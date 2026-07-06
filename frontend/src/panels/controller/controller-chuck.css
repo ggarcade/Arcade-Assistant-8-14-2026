@@ -1,0 +1,3178 @@
+/* ============================================================
+   CONTROLLER CHUCK — Arcade Cabinet Panel Styles
+   Layout: P3/P4 top row, P1/P2 bottom row (matches physical cabinet)
+   Button law: 1-2-3-7 / 4-5-6-8 (top / bottom row)
+   ============================================================ */
+
+@import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Orbitron:wght@400;700;900&display=swap');
+
+/* ── Root Variables ─────────────────────────────────────── */
+:root {
+  --chuck-bg: #080c0a;
+  --chuck-panel-bg: #0d120e;
+  --chuck-border: #1a2e1d;
+  --chuck-green: #00ff41;
+  --chuck-cyan: #00e5ff;
+  --chuck-orange: #ff7700;
+  --chuck-purple: #bb44ff;
+  --chuck-red: #ff2244;
+  --chuck-text: #b0c8b8;
+  --chuck-text-dim: #4a6a52;
+  --chuck-font-mono: 'Share Tech Mono', monospace;
+  --chuck-font-title: 'Orbitron', sans-serif;
+  --sidebar-bg: #0d120e;
+  /* consumed by chuck-sidebar.css */
+
+  /* Player colors */
+  --p1-color: #00ff41;
+  --p1-glow: rgba(0, 255, 65, 0.25);
+  --p2-color: #00e5ff;
+  --p2-glow: rgba(0, 229, 255, 0.25);
+  --p3-color: #ff7700;
+  --p3-glow: rgba(255, 119, 0, 0.25);
+  --p4-color: #bb44ff;
+  --p4-glow: rgba(187, 68, 255, 0.25);
+
+  /* Button colors (SNES-ish) */
+  --btn-1: #00bb44;
+  /* green */
+  --btn-2: #ffcc00;
+  /* yellow */
+  --btn-3: #ff4444;
+  /* red */
+  --btn-7: #4488ff;
+  /* blue */
+  --btn-4: #00bb44;
+  --btn-5: #ffcc00;
+  --btn-6: #ff4444;
+  --btn-8: #4488ff;
+}
+
+/* ── Shell ──────────────────────────────────────────────── */
+.chuck-shell {
+  display: flex;
+  flex-direction: column;
+  /* Fill the viewport regardless of parent scroll state */
+  height: 100vh;
+  max-height: 100vh;
+  overflow: hidden;
+  /* Isolate from parent scroll context */
+  position: relative;
+  isolation: isolate;
+  background: var(--chuck-bg);
+  color: var(--chuck-text);
+  font-family: var(--chuck-font-mono);
+  /* Point 6: background grid recedes — controls dominate */
+  background-image:
+    linear-gradient(rgba(0, 255, 65, 0.015) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 255, 65, 0.015) 1px, transparent 1px),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='400'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='400' height='400' filter='url(%23n)' opacity='0.025'/%3E%3C/svg%3E");
+  background-size: 40px 40px, 40px 40px, 400px 400px;
+}
+
+/* ── Header ───────────────────────────────────────── */
+.chuck-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(0, 0, 0, 0.6);
+  border-bottom: 1px solid var(--chuck-border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  min-height: 0;
+}
+
+/* ── Header consolidated action bar ───────────────────────── */
+/* All 7 controls live here now. Top strip is removed from chuck-main —
+   this gives all remaining height to the 4 player cards.               */
+.chuck-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  flex: 1;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+
+/* Header buttons are slightly smaller than top-strip buttons — fits in 1 line */
+.chuck-header-actions .chuck-strip-btn {
+  padding: 3px 8px;
+  font-size: 8.5px;
+  letter-spacing: 0.8px;
+  white-space: nowrap;
+}
+
+.chuck-header-actions .chuck-strip-btn.appliance {
+  border-color: rgba(0, 229, 255, 0.45);
+  color: var(--chuck-cyan);
+  background: rgba(0, 229, 255, 0.08);
+}
+
+.chuck-header-actions .chuck-strip-btn.diagnostic,
+.chuck-strip-btn.diagnostic {
+  border-color: rgba(255, 204, 0, 0.42);
+  color: #ffd966;
+  background: rgba(255, 204, 0, 0.08);
+}
+
+.chuck-strip-btn.proof {
+  border-color: rgba(255, 204, 0, 0.45);
+  color: #ffd966;
+  background: rgba(255, 204, 0, 0.08);
+}
+
+.chuck-strip-btn.proof.accepted {
+  border-color: rgba(0, 255, 65, 0.55);
+  color: var(--chuck-green);
+  background: rgba(0, 255, 65, 0.1);
+}
+
+.chuck-strip-btn.diagnostic.active {
+  border-color: rgba(255, 204, 0, 0.78);
+  box-shadow: 0 0 10px rgba(255, 204, 0, 0.24);
+}
+
+.chuck-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.chuck-title {
+  font-family: var(--chuck-font-title);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--chuck-green);
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  margin: 0;
+}
+
+.chuck-subtitle {
+  font-size: 10px;
+  color: var(--chuck-text-dim);
+  margin: 0;
+  letter-spacing: 1px;
+}
+
+.chuck-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--chuck-green);
+  box-shadow: 0 0 6px var(--chuck-green);
+  flex-shrink: 0;
+}
+
+.chuck-status-dot.offline {
+  background: var(--chuck-red);
+  box-shadow: 0 0 6px var(--chuck-red);
+}
+
+.chuck-chat-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  background: transparent;
+  border: 1px solid var(--chuck-green);
+  color: var(--chuck-green);
+  font-family: var(--chuck-font-mono);
+  font-size: 11px;
+  border-radius: 4px;
+  cursor: pointer;
+  letter-spacing: 1px;
+  transition: all 0.2s;
+}
+
+.chuck-chat-toggle:hover {
+  background: rgba(0, 255, 65, 0.1);
+  box-shadow: 0 0 8px rgba(0, 255, 65, 0.3);
+}
+
+/* ── 2/4 Player Switcher ─────────────────────────────────── */
+.chuck-mode-switcher {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--chuck-border);
+  border-radius: 6px;
+  padding: 3px;
+}
+
+.chuck-mode-btn {
+  padding: 4px 14px;
+  border-radius: 4px;
+  border: none;
+  font-family: var(--chuck-font-title);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  cursor: pointer;
+  transition: all 0.2s;
+  background: transparent;
+  color: var(--chuck-text-dim);
+}
+
+.chuck-mode-btn.active {
+  background: rgba(0, 255, 65, 0.15);
+  color: var(--chuck-green);
+  box-shadow: 0 0 8px rgba(0, 255, 65, 0.2);
+}
+
+.chuck-mode-btn:hover:not(.active) {
+  color: var(--chuck-text);
+}
+
+/* ── Center Logo Zone ────────────────────────────────────── */
+.chuck-center-logo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 0;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.chuck-center-logo::before,
+.chuck-center-logo::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(0, 255, 65, 0.2));
+}
+
+.chuck-center-logo::after {
+  background: linear-gradient(90deg, rgba(0, 255, 65, 0.2), transparent);
+}
+
+.chuck-logo-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* Point 5: 72px → 88px (+22%) — logo anchors the vertical midpoint */
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  margin: 0 16px;
+  background: transparent;
+  border: none;
+  position: relative;
+  overflow: hidden;
+  /* Point 5: stronger glow radius */
+  box-shadow: 0 0 20px rgba(0, 255, 65, 0.45), 0 0 40px rgba(0, 255, 65, 0.15);
+  flex-shrink: 0;
+}
+
+.chuck-logo-badge::before {
+  display: none;
+}
+
+.chuck-logo-badge img {
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+
+.chuck-logo-text {
+  font-family: var(--chuck-font-title);
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 4px;
+  color: var(--chuck-green);
+  text-shadow: 0 0 10px rgba(0, 255, 65, 0.5);
+}
+
+.chuck-logo-sub {
+  font-size: 7px;
+  color: var(--chuck-text-dim);
+  letter-spacing: 3px;
+  text-transform: uppercase;
+}
+
+/* ── 4P Mode: hide logo zone — reclaims full space for player rows ── */
+.chuck-main[data-mode="4p"] .chuck-center-logo {
+  display: none;
+}
+
+.chuck-main[data-mode="4p"] .chuck-logo-badge {
+  width: 62px;
+  height: 62px;
+  box-shadow: 0 0 14px rgba(0, 255, 65, 0.4), 0 0 28px rgba(0, 255, 65, 0.12);
+}
+
+.chuck-main[data-mode="4p"] .chuck-logo-badge img {
+  width: 62px;
+  height: 62px;
+}
+
+/* 4P: scale down buttons + joystick so all 4 cards fit without clipping */
+.chuck-main[data-mode="4p"] .chuck-btn-circle-face {
+  width: 44px;
+  height: 44px;
+  font-size: 11px;
+  border-width: 2px;
+}
+
+.chuck-main[data-mode="4p"] .chuck-joystick {
+  width: 66px;
+  height: 66px;
+}
+
+.chuck-main[data-mode="4p"] .chuck-joystick-inner {
+  width: 24px;
+  height: 24px;
+}
+
+/* 4P: tighter card padding to further reclaim height */
+.chuck-main[data-mode="4p"] .chuck-player-card {
+  padding: 4px;
+  gap: 2px;
+}
+
+/* ── 2P mode: identical card sizing as 4P ─────────────────── */
+/* Keeps the UI consistent; the only visual diff is no P3/P4 top row */
+.chuck-main[data-mode="2p"] .chuck-logo-badge {
+  width: 62px;
+  height: 62px;
+}
+
+.chuck-main[data-mode="2p"] .chuck-logo-badge img {
+  width: 62px;
+  height: 62px;
+}
+
+.chuck-main[data-mode="2p"] .chuck-btn-circle-face {
+  width: 44px;
+  height: 44px;
+  font-size: 11px;
+  border-width: 2px;
+}
+
+.chuck-main[data-mode="2p"] .chuck-joystick {
+  width: 66px;
+  height: 66px;
+}
+
+.chuck-main[data-mode="2p"] .chuck-joystick-inner {
+  width: 24px;
+  height: 24px;
+}
+
+.chuck-main[data-mode="2p"] .chuck-player-card {
+  padding: 4px;
+  gap: 2px;
+}
+
+/* Hide center logo in 2P — top strip already has the logo */
+.chuck-main[data-mode="2p"] .chuck-center-logo {
+  display: none;
+}
+
+/* 2P player row: fills available space */
+.chuck-shell[data-mode="2p"] .chuck-player-row {
+  flex: 1;
+  gap: 10px;
+}
+
+/* CHUCK-UI-REORG scroll fix (2026-07-02): this was justify-content: center.
+   Centering a scroll container's content is a scroll killer: once content
+   overflows (the below-fold diagnostics live after the player row now), the
+   overflow splits above AND below the viewport and part of it becomes
+   unreachable - scrolling appears broken. flex-start restores normal scroll
+   math; the 2P player row keeps its flex: 1, so it still absorbs the free
+   space and the cards sit visually centered exactly as before. */
+.chuck-shell[data-mode="2p"] .chuck-main {
+  justify-content: flex-start;
+  gap: 14px;
+}
+
+/* Let 2P cards grow to fill available space */
+.chuck-shell[data-mode="2p"] .chuck-player-card {
+  overflow: hidden;
+}
+
+/* Override the mode-2p centered/enlarged controller layout */
+.chuck-player-card.mode-2p .chuck-controller-layout {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.chuck-player-card.mode-2p .chuck-button-row {
+  justify-content: flex-start;
+}
+
+.chuck-player-card.mode-2p .chuck-utility-row {
+  justify-content: flex-start;
+}
+
+
+/* ── Flame Graphics ──────────────────────────────────────── */
+.chuck-flames {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 60px;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0.12;
+}
+
+.chuck-flames svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Flame in player card corners */
+.chuck-player-card {
+  position: relative;
+  overflow: hidden;
+}
+
+.chuck-player-card::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 30px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+.chuck-player-card.p1::after {
+  background: linear-gradient(to top, rgba(0, 255, 65, 0.06), transparent);
+}
+
+.chuck-player-card.p2::after {
+  background: linear-gradient(to top, rgba(0, 229, 255, 0.06), transparent);
+}
+
+.chuck-player-card.p3::after {
+  background: linear-gradient(to top, rgba(255, 119, 0, 0.06), transparent);
+}
+
+.chuck-player-card.p4::after {
+  background: linear-gradient(to top, rgba(187, 68, 255, 0.06), transparent);
+}
+
+.chuck-player-card:hover::after {
+  opacity: 1;
+}
+
+/* ── Board status pill in header */
+.chuck-board-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--chuck-border);
+  border-radius: 4px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.chuck-board-pill-name {
+  color: var(--chuck-text);
+  font-weight: bold;
+}
+
+.chuck-board-pill-status {
+  color: var(--chuck-green);
+  font-size: 9px;
+  letter-spacing: 1px;
+}
+
+.chuck-board-pill-status.offline {
+  color: var(--chuck-red);
+}
+
+.chuck-board-pill-status.scanning {
+  color: var(--chuck-cyan);
+  animation: pulse 1s infinite;
+}
+
+/* ── Body Layout — Two-zone: slim left rail + controller stage ── */
+/* Rail width is set by CabinetControlStatus (200px fixed).
+   The controller stage gets all remaining space.              */
+.chuck-body {
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  flex: 1;
+  overflow: hidden;
+  gap: 0;
+}
+
+/* Left rail wraps CabinetControlStatus + config previews in a single
+   scrollable column so the right side is purely the controller stage. */
+.chuck-left-rail {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  gap: 0;
+}
+
+.chuck-readiness {
+  border-bottom: 1px solid var(--chuck-border);
+  background: rgba(6, 16, 18, 0.92);
+  padding: 8px;
+  font-family: var(--chuck-font-mono);
+  flex-shrink: 0;
+}
+
+.chuck-readiness--ready {
+  border-left: 3px solid var(--chuck-green);
+}
+
+.chuck-readiness--degraded,
+.chuck-readiness--needs_setup {
+  border-left: 3px solid #ffd966;
+}
+
+.chuck-readiness--blocked {
+  border-left: 3px solid #ff5f5f;
+}
+
+.chuck-readiness__header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chuck-readiness__header > div:first-child,
+.chuck-readiness__body,
+.chuck-readiness__diagnosis {
+  min-width: 0;
+}
+
+.chuck-readiness__header span,
+.chuck-readiness__next span,
+.chuck-readiness__diagnosis span,
+.chuck-readiness__body dt {
+  display: block;
+  color: var(--chuck-text-dim);
+  font-size: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chuck-readiness__header strong {
+  color: var(--chuck-text);
+  font-size: 14px;
+  line-height: 1.15;
+}
+
+.chuck-readiness__actions {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.chuck-readiness__actions .chuck-strip-btn {
+  min-height: 26px;
+  padding: 4px 6px;
+  font-size: 8px;
+  flex: 1 1 72px;
+}
+
+.chuck-readiness__body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.chuck-readiness__body p,
+.chuck-readiness__diagnosis p {
+  margin: 0;
+  color: var(--chuck-text);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.chuck-readiness__body dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 0;
+}
+
+.chuck-readiness__body dd {
+  margin: 1px 0 0;
+  color: var(--chuck-cyan);
+  font-size: 9px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.chuck-readiness__next {
+  border-top: 1px solid rgba(0, 229, 255, 0.14);
+  padding-top: 6px;
+}
+
+.chuck-readiness__next strong,
+.chuck-readiness__diagnosis strong {
+  display: block;
+  color: #f2fff5;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.chuck-readiness__diagnosis {
+  margin-top: 8px;
+  padding: 7px;
+  border: 1px solid rgba(255, 217, 102, 0.28);
+  background: rgba(34, 24, 4, 0.46);
+}
+
+.chuck-readiness__diagnosis em {
+  display: block;
+  margin-top: 4px;
+  color: var(--chuck-cyan);
+  font-size: 8px;
+  font-style: normal;
+  line-height: 1.35;
+}
+
+/* Config previews sit below CabinetControlStatus in the left rail */
+.chuck-config-previews {
+  border-top: 1px solid var(--chuck-border);
+  padding: 6px 8px;
+  font-family: var(--chuck-font-mono);
+  font-size: 9px;
+}
+
+.chuck-config-previews-toggle {
+  cursor: pointer;
+  color: var(--chuck-green);
+  letter-spacing: 1px;
+  padding: 4px 0;
+  list-style: none;
+  user-select: none;
+}
+
+.chuck-config-previews-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.chuck-config-previews-toggle::before {
+  content: '▶ ';
+  font-size: 8px;
+}
+
+.chuck-config-previews[open] .chuck-config-previews-toggle::before {
+  content: '▼ ';
+}
+
+.chuck-config-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.chuck-refresh-previews-btn {
+  background: rgba(0, 255, 65, 0.08);
+  border: 1px solid var(--chuck-border);
+  color: var(--chuck-green);
+  padding: 4px 8px;
+  font-family: var(--chuck-font-mono);
+  font-size: 9px;
+  letter-spacing: 1px;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background 0.2s;
+}
+
+.chuck-refresh-previews-btn:hover {
+  background: rgba(0, 255, 65, 0.15);
+}
+
+/* ── Main Panel Grid ────────────────────────────────────── */
+/* Top strip is REMOVED from chuck-main — zero padding at top.
+   Player cards start immediately and claim all available height. */
+.chuck-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 4px 8px 8px 8px;
+  gap: 4px;
+  overflow-y: auto;
+  position: relative;
+}
+
+.chuck-appliance-status {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid rgba(0, 229, 255, 0.2);
+  background: rgba(0, 20, 24, 0.62);
+  flex-shrink: 0;
+}
+
+.chuck-appliance-status__item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.chuck-appliance-status__item span,
+.chuck-override-review span {
+  color: var(--chuck-text-dim);
+  font-size: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chuck-appliance-status__item strong,
+.chuck-override-review strong {
+  color: var(--chuck-text);
+  font-size: 10px;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chuck-appliance-status__item em,
+.chuck-override-review em {
+  color: var(--chuck-cyan);
+  font-size: 8px;
+  font-style: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chuck-appliance-warning {
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 204, 0, 0.32);
+  background: rgba(255, 204, 0, 0.08);
+  color: #ffd966;
+  font-size: 10px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.chuck-input-proof-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid rgba(255, 204, 0, 0.28);
+  background: rgba(255, 204, 0, 0.08);
+  color: #ffd966;
+  font-size: 10px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.chuck-input-proof-banner--proof_detected {
+  border-color: rgba(0, 255, 65, 0.38);
+  background: rgba(0, 255, 65, 0.08);
+  color: var(--chuck-green);
+}
+
+.chuck-input-proof-banner--not_readable,
+.chuck-input-proof-banner--error {
+  border-color: rgba(255, 77, 77, 0.38);
+  background: rgba(255, 77, 77, 0.1);
+  color: #ff9b9b;
+}
+
+.chuck-input-proof-banner span {
+  display: block;
+  color: inherit;
+  font-size: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chuck-input-proof-banner strong {
+  display: block;
+  color: #f2fff5;
+  font-size: 10px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.chuck-raw-monitor {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid rgba(0, 229, 255, 0.24);
+  background: rgba(0, 12, 18, 0.68);
+  color: #eaffff;
+  flex-shrink: 0;
+}
+
+.chuck-raw-monitor--input_detected {
+  border-color: rgba(0, 255, 65, 0.4);
+  background: rgba(0, 28, 12, 0.7);
+}
+
+.chuck-raw-monitor--not_readable,
+.chuck-raw-monitor--error {
+  border-color: rgba(255, 77, 77, 0.34);
+  background: rgba(36, 8, 8, 0.66);
+}
+
+.chuck-raw-monitor__header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: start;
+}
+
+.chuck-raw-monitor__header span,
+.chuck-raw-monitor__row span {
+  display: block;
+  color: var(--chuck-text-dim);
+  font-size: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chuck-raw-monitor__header strong {
+  display: block;
+  color: #f2fff5;
+  font-size: 10px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.chuck-raw-monitor__header em {
+  color: var(--chuck-cyan);
+  font-size: 8px;
+  font-style: normal;
+  text-align: right;
+}
+
+.chuck-raw-monitor__rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 5px;
+}
+
+.chuck-raw-monitor__row {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid rgba(0, 255, 65, 0.16);
+  background: rgba(0, 0, 0, 0.32);
+}
+
+.chuck-raw-monitor__row.moved {
+  border-color: rgba(0, 255, 65, 0.55);
+  box-shadow: 0 0 10px rgba(0, 255, 65, 0.16);
+}
+
+.chuck-raw-monitor__row.unavailable {
+  border-color: rgba(255, 255, 255, 0.09);
+  opacity: 0.74;
+}
+
+.chuck-raw-monitor__row strong {
+  color: #f2fff5;
+  font-size: 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chuck-raw-monitor__row em {
+  color: var(--chuck-cyan);
+  font-size: 8px;
+  font-style: normal;
+  overflow-wrap: anywhere;
+}
+
+.chuck-capture-receipt {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid rgba(0, 229, 255, 0.26);
+  background: rgba(0, 16, 20, 0.72);
+  color: #eaffff;
+  flex-shrink: 0;
+}
+
+.chuck-capture-receipt--waiting {
+  border-color: rgba(255, 204, 0, 0.34);
+  background: rgba(24, 18, 0, 0.68);
+}
+
+.chuck-capture-receipt--detected {
+  border-color: rgba(0, 229, 255, 0.42);
+  box-shadow: 0 0 10px rgba(0, 229, 255, 0.12);
+}
+
+.chuck-capture-receipt--confirmed {
+  border-color: rgba(0, 255, 65, 0.48);
+  background: rgba(0, 30, 12, 0.72);
+  box-shadow: 0 0 12px rgba(0, 255, 65, 0.14);
+}
+
+.chuck-capture-receipt--rejected {
+  border-color: rgba(255, 77, 77, 0.38);
+  background: rgba(36, 8, 8, 0.68);
+}
+
+.chuck-capture-receipt span {
+  color: var(--chuck-text-dim);
+  font-size: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chuck-capture-receipt strong {
+  color: #f2fff5;
+  font-size: 11px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.chuck-capture-receipt em {
+  color: var(--chuck-cyan);
+  font-size: 8px;
+  font-style: normal;
+  overflow-wrap: anywhere;
+}
+
+.chuck-diagnostic-test {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid rgba(255, 204, 0, 0.25);
+  background: rgba(14, 12, 4, 0.72);
+  flex-shrink: 0;
+}
+
+.chuck-diagnostic-test--listening {
+  border-color: rgba(0, 255, 65, 0.38);
+  background: rgba(0, 32, 12, 0.68);
+}
+
+.chuck-diagnostic-test--detected {
+  border-color: rgba(0, 229, 255, 0.36);
+  background: rgba(0, 22, 28, 0.7);
+}
+
+.chuck-diagnostic-test--missed {
+  border-color: rgba(255, 77, 77, 0.36);
+  background: rgba(36, 8, 8, 0.68);
+}
+
+.chuck-diagnostic-test__copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chuck-diagnostic-test__copy span {
+  color: var(--chuck-text-dim);
+  font-size: 8px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chuck-diagnostic-test__copy strong {
+  color: #f2fff5;
+  font-size: 10.5px;
+  line-height: 1.25;
+}
+
+.chuck-diagnostic-test__copy em {
+  color: var(--chuck-cyan);
+  font-size: 8px;
+  font-style: normal;
+}
+
+.chuck-diagnostic-test__actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.chuck-override-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid rgba(187, 68, 255, 0.3);
+  background: rgba(24, 10, 32, 0.72);
+  flex-shrink: 0;
+}
+
+.chuck-override-review > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.chuck-player-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  /* Point 4: tighter horizontal gap between cards */
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+
+/* ── Player Card — framed composition, not corner-docked ── */
+.chuck-player-card {
+  background: var(--chuck-panel-bg);
+  border: 2px solid var(--chuck-border);
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  /* flex-start: header at top, controller-layout fills remaining space */
+  justify-content: flex-start;
+  gap: 4px;
+  position: relative;
+  transition: border-color 0.2s, box-shadow 0.2s, transform 0.3s ease,
+    opacity 0.3s ease, filter 0.3s ease;
+  cursor: pointer;
+}
+
+/* ── Focus Mode: active card slides from its grid position to center ── */
+.chuck-player-card.focus-active {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  /* Lock width so card doesn't reshape when leaving the grid */
+  width: var(--flip-w, 260px);
+  /* Viewport clamp: visual size = real * 1.35 (see scale below).
+     Cap the real box so the scaled visual stays within ~92% of the viewport
+     in both axes — keeps the focused card fully on-screen on small windows
+     without redesigning the FLIP layout. */
+  max-width: calc(92vw / 1.35);
+  max-height: calc(92vh / 1.35);
+  overflow-y: auto;
+  transform: translate(-50%, -50%) scale(1.35);
+  z-index: 50;
+  box-shadow: 0 0 40px rgba(0, 255, 65, 0.45), inset 0 0 16px rgba(0, 255, 65, 0.08);
+  border-color: rgba(0, 255, 65, 0.9) !important;
+  /* FLIP animation: starts at grid origin, ends at center */
+  animation: flip-to-center 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+@keyframes flip-to-center {
+  from {
+    /* Start at the card's natural grid position (stored as CSS vars by JS) */
+    transform: translate(calc(-50% + var(--flip-x, 0px)),
+        calc(-50% + var(--flip-y, 0px))) scale(1.0);
+    box-shadow: none;
+    border-color: inherit;
+  }
+
+  to {
+    transform: translate(-50%, -50%) scale(1.35);
+    box-shadow: 0 0 40px rgba(0, 255, 65, 0.45), inset 0 0 16px rgba(0, 255, 65, 0.08);
+    border-color: rgba(0, 255, 65, 0.9);
+  }
+}
+
+/* Dimmed cards disappear — active card is the only focal point */
+.chuck-player-card.focus-dimmed {
+  opacity: 0.12;
+  filter: blur(1px) brightness(0.4);
+  transform: scale(0.95);
+  pointer-events: none;
+  transition: all 0.3s ease;
+}
+
+/* ── Return animation: premium dissolve back to grid corner ─── */
+.chuck-player-card.focus-returning {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--flip-w, 260px);
+  /* Match focus-active clamp so the return animation starts from the same
+     on-screen footprint and never briefly blows past the viewport edges. */
+  max-width: calc(92vw / 1.35);
+  max-height: calc(92vh / 1.35);
+  z-index: 50;
+  pointer-events: none;
+  animation: return-to-grid 0.5s cubic-bezier(0.55, 0, 1, 0.45) both;
+}
+
+@keyframes return-to-grid {
+  0% {
+    transform: translate(-50%, -50%) scale(1.35);
+    box-shadow: 0 0 40px rgba(0, 255, 65, 0.45);
+    filter: brightness(1) blur(0px);
+    opacity: 1;
+  }
+
+  /* Brief "breath out" — the card pulses before releasing */
+  18% {
+    transform: translate(-50%, -50%) scale(1.52);
+    box-shadow: 0 0 60px rgba(0, 255, 65, 0.6);
+    filter: brightness(1.5) blur(0px);
+    opacity: 1;
+  }
+
+  /* Arc back to original grid position, fading and blurring out */
+  100% {
+    transform: translate(calc(-50% + var(--flip-x, 0px)),
+        calc(-50% + var(--flip-y, 0px))) scale(1.0);
+    box-shadow: none;
+    filter: brightness(0.8) blur(3px);
+    opacity: 0;
+  }
+}
+
+
+
+
+/* Phase 1: higher opacity rims — visible at rest, not just on hover */
+
+.chuck-player-card.p1 {
+  border-color: rgba(0, 255, 65, 0.55);
+  box-shadow: 0 0 6px rgba(0, 255, 65, 0.1), inset 0 0 8px rgba(0, 255, 65, 0.03);
+}
+
+.chuck-player-card.p2 {
+  border-color: rgba(0, 229, 255, 0.55);
+  box-shadow: 0 0 6px rgba(0, 229, 255, 0.1), inset 0 0 8px rgba(0, 229, 255, 0.03);
+}
+
+.chuck-player-card.p3 {
+  border-color: rgba(255, 119, 0, 0.55);
+  box-shadow: 0 0 6px rgba(255, 119, 0, 0.1), inset 0 0 8px rgba(255, 119, 0, 0.03);
+}
+
+.chuck-player-card.p4 {
+  border-color: rgba(187, 68, 255, 0.55);
+  box-shadow: 0 0 6px rgba(187, 68, 255, 0.1), inset 0 0 8px rgba(187, 68, 255, 0.03);
+}
+
+/* Hover: full glow authority */
+.chuck-player-card.p1:hover {
+  border-color: var(--p1-color);
+  box-shadow: 0 0 18px var(--p1-glow), inset 0 0 12px rgba(0, 255, 65, 0.05);
+}
+
+.chuck-player-card.p2:hover {
+  border-color: var(--p2-color);
+  box-shadow: 0 0 18px var(--p2-glow), inset 0 0 12px rgba(0, 229, 255, 0.05);
+}
+
+.chuck-player-card.p3:hover {
+  border-color: var(--p3-color);
+  box-shadow: 0 0 18px var(--p3-glow), inset 0 0 12px rgba(255, 119, 0, 0.05);
+}
+
+.chuck-player-card.p4:hover {
+  border-color: var(--p4-color);
+  box-shadow: 0 0 18px var(--p4-glow), inset 0 0 12px rgba(187, 68, 255, 0.05);
+}
+
+.chuck-player-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chuck-player-badge {
+  font-family: var(--chuck-font-title);
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 2px;
+}
+
+.p1 .chuck-player-badge {
+  color: var(--p1-color);
+}
+
+.p2 .chuck-player-badge {
+  color: var(--p2-color);
+}
+
+.p3 .chuck-player-badge {
+  color: var(--p3-color);
+}
+
+.p4 .chuck-player-badge {
+  color: var(--p4-color);
+}
+
+.chuck-player-status {
+  font-size: 9px;
+  color: var(--chuck-text-dim);
+  letter-spacing: 1px;
+}
+
+.chuck-player-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+/* ── Controller Layout Area — cluster centered in card ────── */
+.chuck-controller-layout {
+  display: flex;
+  align-items: center;
+  /* Center the joystick+button cluster as one unit, preserve L→R arcade order */
+  justify-content: center;
+  gap: 8px;
+  flex: 1;
+}
+
+/* ── 2P Mode: bilateral symmetry — controls centered ──────── */
+
+/* Card becomes a centered column in 2P mode */
+.chuck-player-card.mode-2p {
+  justify-content: center;
+  align-items: stretch;
+}
+
+/* Header centers in 2P mode */
+.chuck-player-card.mode-2p .chuck-player-header {
+  justify-content: center;
+}
+
+/* Control cluster: centered horizontally, tighter gap */
+.chuck-player-card.mode-2p .chuck-controller-layout {
+  justify-content: center;
+  gap: 12px;
+  flex: 0 0 auto;
+}
+
+/* Button rows: centered rather than left-anchored */
+.chuck-player-card.mode-2p .chuck-button-row {
+  justify-content: center;
+}
+
+/* Utility row: centered */
+.chuck-player-card.mode-2p .chuck-utility-row {
+  justify-content: center;
+}
+
+/* ── Directional Arrow Overlay ──────────────────────────────── */
+.chuck-dir-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 0.25s;
+  pointer-events: none;
+  z-index: 5;
+}
+
+/* Show arrows on card hover or focus-active */
+.chuck-player-card:hover .chuck-dir-overlay,
+.chuck-player-card.focus-active .chuck-dir-overlay {
+  opacity: 1;
+  pointer-events: all;
+}
+
+/* Idle arrow — more pronounced, clearly visible */
+.chuck-dir-arrow {
+  fill: rgba(0, 255, 65, 0.5);
+  stroke: rgba(0, 255, 65, 0.9);
+  stroke-width: 1;
+  cursor: pointer;
+  transition: fill 0.15s, stroke 0.15s, transform 0.15s;
+}
+
+.chuck-dir-arrow:hover {
+  fill: rgba(0, 255, 65, 0.85);
+  stroke: #00ff41;
+  stroke-width: 1.5;
+}
+
+.chuck-dir-arrow.pressed {
+  fill: rgba(0, 255, 65, 0.95);
+  stroke: #8bffae;
+  stroke-width: 1.6;
+  filter: drop-shadow(0 0 10px rgba(0, 255, 65, 0.55));
+  transform: scale(1.08);
+}
+
+/* Waiting state base — cyan, larger */
+.chuck-dir-arrow.waiting {
+  fill: rgba(0, 229, 255, 0.75);
+  stroke: #00e5ff;
+  stroke-width: 1.5;
+}
+
+/* ── Flow toward center animations (each arrow nudges inward) ── */
+.chuck-dir-arrow[data-dir="up"].waiting {
+  animation: dir-flow-up 0.55s ease-in-out infinite;
+}
+
+.chuck-dir-arrow[data-dir="down"].waiting {
+  animation: dir-flow-down 0.55s ease-in-out infinite;
+}
+
+.chuck-dir-arrow[data-dir="left"].waiting {
+  animation: dir-flow-left 0.55s ease-in-out infinite;
+}
+
+.chuck-dir-arrow[data-dir="right"].waiting {
+  animation: dir-flow-right 0.55s ease-in-out infinite;
+}
+
+@keyframes dir-flow-up {
+
+  0%,
+  100% {
+    transform: translateY(0px);
+    fill: rgba(0, 229, 255, 0.65);
+  }
+
+  50% {
+    transform: translateY(4px);
+    fill: rgba(0, 229, 255, 1.0);
+  }
+}
+
+@keyframes dir-flow-down {
+
+  0%,
+  100% {
+    transform: translateY(0px);
+    fill: rgba(0, 229, 255, 0.65);
+  }
+
+  50% {
+    transform: translateY(-4px);
+    fill: rgba(0, 229, 255, 1.0);
+  }
+}
+
+@keyframes dir-flow-left {
+
+  0%,
+  100% {
+    transform: translateX(0px);
+    fill: rgba(0, 229, 255, 0.65);
+  }
+
+  50% {
+    transform: translateX(4px);
+    fill: rgba(0, 229, 255, 1.0);
+  }
+}
+
+@keyframes dir-flow-right {
+
+  0%,
+  100% {
+    transform: translateX(0px);
+    fill: rgba(0, 229, 255, 0.65);
+  }
+
+  50% {
+    transform: translateX(-4px);
+    fill: rgba(0, 229, 255, 1.0);
+  }
+}
+
+/* ── Joystick Graphic — Phase 2: stronger presence ──────────── */
+.chuck-joystick-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.chuck-joystick {
+  /* Point 3: 64px → 74px (+15%) — joystick commands space */
+  width: 74px;
+  height: 74px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 38% 33%, #2e422e, #0a0f0b);
+  /* Point 3: 3px → 4px ring, brighter */
+  border: 4px solid #3e7a3e;
+  box-shadow: 0 0 12px rgba(0, 255, 65, 0.22), inset 0 1px 3px rgba(0, 0, 0, 0.6);
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chuck-joystick-inner {
+  /* Point 3: 24px → 28px inner ball */
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 38% 33%, #5a9a5a, #1c321c);
+  border: 2px solid #6ab46a;
+  box-shadow: 0 0 8px rgba(0, 255, 65, 0.25), 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+
+/* 8-way directional tick marks */
+.chuck-joystick::before,
+.chuck-joystick::after {
+  content: '';
+  position: absolute;
+  background: rgba(0, 255, 65, 0.2);
+}
+
+.chuck-joystick::before {
+  width: 2px;
+  height: 100%;
+  top: 0;
+  left: calc(50% - 1px);
+}
+
+.chuck-joystick::after {
+  width: 100%;
+  height: 2px;
+  left: 0;
+  top: calc(50% - 1px);
+}
+
+/* Diagonal lines via box-shadow on pseudo span */
+.chuck-joystick-diag {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.chuck-joystick-diag::before,
+.chuck-joystick-diag::after {
+  content: '';
+  position: absolute;
+  background: rgba(0, 255, 65, 0.15);
+  width: 2px;
+  height: 100%;
+  top: 0;
+  left: calc(50% - 1px);
+  transform-origin: center;
+}
+
+.chuck-joystick-diag::before {
+  transform: rotate(45deg);
+}
+
+.chuck-joystick-diag::after {
+  transform: rotate(-45deg);
+}
+
+.chuck-joystick-label {
+  font-size: 8px;
+  color: var(--chuck-text-dim);
+  letter-spacing: 1px;
+  text-align: center;
+}
+
+/* ── Button Grid ─────────────────────────────────────────── */
+.chuck-button-area {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  /* flex: 0 0 auto — cluster sized to content, enables true centering */
+  flex: 0 0 auto;
+}
+
+.chuck-button-row {
+  display: flex;
+  gap: 5px;
+  justify-content: flex-start;
+}
+
+.chuck-btn-circle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.chuck-btn-circle-face {
+  /* Point 2: 40px → 52px (+30%) — buttons are PRIMARY interaction */
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--chuck-font-title);
+  font-size: 13px;
+  font-weight: 700;
+  border: 3px solid transparent;
+  transition: all 0.15s;
+  box-shadow: inset 0 3px 6px rgba(0, 0, 0, 0.45), 0 0 5px rgba(255, 255, 255, 0.06);
+  position: relative;
+}
+
+/* Point 2: bold color saturation + strong idle glow — eye lands here first */
+.chuck-btn-circle[data-btn="1"] .chuck-btn-circle-face,
+.chuck-btn-circle[data-btn="4"] .chuck-btn-circle-face {
+  background: radial-gradient(circle at 36% 30%, #00f050, #005a1e);
+  border-color: #00ff66;
+  color: #fff;
+  box-shadow: inset 0 3px 6px rgba(0, 0, 0, 0.4), 0 0 10px rgba(0, 255, 80, 0.45);
+}
+
+.chuck-btn-circle[data-btn="2"] .chuck-btn-circle-face,
+.chuck-btn-circle[data-btn="5"] .chuck-btn-circle-face {
+  background: radial-gradient(circle at 36% 30%, #ffd400, #886000);
+  border-color: #ffe033;
+  color: #110a00;
+  box-shadow: inset 0 3px 6px rgba(0, 0, 0, 0.4), 0 0 10px rgba(255, 210, 0, 0.45);
+}
+
+.chuck-btn-circle[data-btn="3"] .chuck-btn-circle-face,
+.chuck-btn-circle[data-btn="6"] .chuck-btn-circle-face {
+  background: radial-gradient(circle at 36% 30%, #ff2244, #7a0010);
+  border-color: #ff5566;
+  color: #fff;
+  box-shadow: inset 0 3px 6px rgba(0, 0, 0, 0.4), 0 0 10px rgba(255, 34, 68, 0.45);
+}
+
+.chuck-btn-circle[data-btn="7"] .chuck-btn-circle-face,
+.chuck-btn-circle[data-btn="8"] .chuck-btn-circle-face {
+  background: radial-gradient(circle at 36% 30%, #2255ff, #0a1a88);
+  border-color: #5588ff;
+  color: #fff;
+  box-shadow: inset 0 3px 6px rgba(0, 0, 0, 0.4), 0 0 10px rgba(34, 85, 255, 0.45);
+}
+
+.chuck-btn-circle-face:hover {
+  transform: scale(1.12);
+  filter: brightness(1.35);
+}
+
+.chuck-btn-circle-face.pressed {
+  transform: scale(0.9);
+  filter: brightness(1.6);
+  box-shadow: 0 0 16px currentColor;
+}
+
+/* Waiting for cabinet button press — cyan pulse */
+.chuck-btn-circle-face.waiting {
+  border-color: #00e5ff !important;
+  box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.6), 0 0 16px rgba(0, 229, 255, 0.4) !important;
+  animation: btn-wait 0.7s ease-in-out infinite;
+}
+
+@keyframes btn-wait {
+
+  0%,
+  100% {
+    box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.6), 0 0 12px rgba(0, 229, 255, 0.3);
+  }
+
+  50% {
+    box-shadow: 0 0 0 4px rgba(0, 229, 255, 0.9), 0 0 24px rgba(0, 229, 255, 0.6);
+  }
+}
+
+/* Pin label under button */
+.chuck-btn-pin {
+  font-size: 7px;
+  color: var(--chuck-text-dim);
+  text-align: center;
+  white-space: nowrap;
+  max-width: 36px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chuck-btn-pin.mapped {
+  color: var(--chuck-green);
+}
+
+/* ── START / SELECT Row ─────────────────────────────────── */
+.chuck-utility-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.chuck-util-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.chuck-util-btn-face {
+  width: 28px;
+  height: 14px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, #2a2a2a, #111);
+  border: 1px solid #444;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 7px;
+  color: #888;
+  letter-spacing: 0.5px;
+  transition: all 0.15s;
+}
+
+.chuck-util-btn-face:hover {
+  background: linear-gradient(180deg, #3a3a3a, #222);
+  border-color: #777;
+  color: #ccc;
+}
+
+.chuck-util-label {
+  font-size: 7px;
+  color: var(--chuck-text-dim);
+  letter-spacing: 0.5px;
+}
+
+/* ── Right Sidebar ──────────────────────────────────────── */
+.chuck-sidebar {
+  width: 260px;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.4);
+  border-left: 1px solid var(--chuck-border);
+  display: flex;
+  flex-direction: column;
+}
+
+.chuck-sidebar-header {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--chuck-border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chuck-sidebar-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--chuck-green);
+}
+
+.chuck-sidebar-title {
+  font-family: var(--chuck-font-title);
+  font-size: 10px;
+  color: var(--chuck-green);
+  letter-spacing: 1px;
+}
+
+.chuck-sidebar-status {
+  font-size: 8px;
+  color: var(--chuck-text-dim);
+}
+
+.chuck-chat-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chuck-chat-msg {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 10px;
+  line-height: 1.5;
+  max-width: 220px;
+}
+
+.chuck-chat-msg.chuck {
+  background: rgba(0, 255, 65, 0.08);
+  border: 1px solid rgba(0, 255, 65, 0.15);
+  color: var(--chuck-text);
+  align-self: flex-start;
+}
+
+.chuck-chat-msg.user {
+  background: rgba(0, 229, 255, 0.08);
+  border: 1px solid rgba(0, 229, 255, 0.15);
+  color: var(--chuck-text);
+  align-self: flex-end;
+}
+
+.chuck-chat-msg.system {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--chuck-text-dim);
+  font-style: italic;
+  font-size: 9px;
+  align-self: center;
+}
+
+.chuck-chat-input-row {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--chuck-border);
+}
+
+.chuck-chat-input {
+  flex: 1;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid var(--chuck-border);
+  border-radius: 4px;
+  color: var(--chuck-text);
+  font-family: var(--chuck-font-mono);
+  font-size: 10px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.chuck-chat-input:focus {
+  border-color: var(--chuck-green);
+}
+
+.chuck-chat-input::placeholder {
+  color: var(--chuck-text-dim);
+}
+
+.chuck-chat-send {
+  background: transparent;
+  border: 1px solid var(--chuck-green);
+  color: var(--chuck-green);
+  border-radius: 4px;
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: all 0.15s;
+  display: flex;
+  align-items: center;
+}
+
+.chuck-chat-send:hover {
+  background: rgba(0, 255, 65, 0.15);
+}
+
+/* Device info at bottom of sidebar */
+.chuck-device-info {
+  padding: 8px 12px;
+  border-top: 1px solid var(--chuck-border);
+  font-size: 9px;
+}
+
+.chuck-device-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.chuck-device-label {
+  color: var(--chuck-text-dim);
+  letter-spacing: 0.5px;
+  font-size: 8px;
+}
+
+.chuck-device-name {
+  color: var(--chuck-text);
+  font-weight: bold;
+}
+
+.chuck-device-status-pill {
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 8px;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+
+.chuck-device-status-pill.ready {
+  background: rgba(0, 255, 65, 0.15);
+  color: var(--chuck-green);
+  border: 1px solid rgba(0, 255, 65, 0.3);
+}
+
+.chuck-device-status-pill.scanning {
+  background: rgba(0, 229, 255, 0.15);
+  color: var(--chuck-cyan);
+  border: 1px solid rgba(0, 229, 255, 0.3);
+  animation: pulse 1s infinite;
+}
+
+.chuck-device-status-pill.offline {
+  background: rgba(255, 34, 68, 0.15);
+  color: var(--chuck-red);
+  border: 1px solid rgba(255, 34, 68, 0.3);
+}
+
+.chuck-scan-btn {
+  width: 100%;
+  margin-top: 6px;
+  padding: 4px;
+  background: transparent;
+  border: 1px solid var(--chuck-border);
+  color: var(--chuck-text-dim);
+  font-family: var(--chuck-font-mono);
+  font-size: 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  letter-spacing: 1px;
+  transition: all 0.15s;
+}
+
+.chuck-scan-btn:hover {
+  border-color: var(--chuck-cyan);
+  color: var(--chuck-cyan);
+}
+
+/* ── Bottom Action Bar ──────────────────────────────────── */
+.chuck-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: rgba(0, 0, 0, 0.6);
+  border-top: 1px solid var(--chuck-border);
+  flex-shrink: 0;
+}
+
+.chuck-pending-badge {
+  padding: 2px 10px;
+  background: rgba(255, 204, 0, 0.15);
+  border: 1px solid rgba(255, 204, 0, 0.3);
+  color: #ffcc00;
+  font-size: 9px;
+  border-radius: 99px;
+  font-family: var(--chuck-font-mono);
+  letter-spacing: 1px;
+}
+
+.chuck-action-btn {
+  padding: 5px 14px;
+  border-radius: 4px;
+  font-family: var(--chuck-font-mono);
+  font-size: 10px;
+  letter-spacing: 1px;
+  cursor: pointer;
+  transition: all 0.15s;
+  border: 1px solid;
+}
+
+.chuck-action-btn.preview {
+  background: transparent;
+  border-color: var(--chuck-cyan);
+  color: var(--chuck-cyan);
+}
+
+.chuck-action-btn.preview:hover {
+  background: rgba(0, 229, 255, 0.1);
+  box-shadow: 0 0 8px rgba(0, 229, 255, 0.3);
+}
+
+.chuck-action-btn.apply {
+  background: rgba(0, 255, 65, 0.15);
+  border-color: var(--chuck-green);
+  color: var(--chuck-green);
+}
+
+.chuck-action-btn.apply:hover:not(:disabled) {
+  background: rgba(0, 255, 65, 0.25);
+  box-shadow: 0 0 8px rgba(0, 255, 65, 0.4);
+}
+
+.chuck-action-btn.apply:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.chuck-action-btn.reset {
+  background: transparent;
+  border-color: var(--chuck-red);
+  color: var(--chuck-red);
+  margin-left: auto;
+}
+
+.chuck-action-btn.reset:hover {
+  background: rgba(255, 34, 68, 0.1);
+}
+
+/* Detection mode toggle */
+.chuck-detection-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--chuck-text-dim);
+  cursor: pointer;
+}
+
+.chuck-detection-toggle input[type="checkbox"] {
+  accent-color: var(--chuck-green);
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+.chuck-detection-toggle.active {
+  color: var(--chuck-green);
+}
+
+/* ── Overlay / Chat Panel ───────────────────────────────── */
+.chuck-chat-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  z-index: 100;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.chuck-chat-panel {
+  width: 320px;
+  height: 100%;
+  background: #0a0f0a;
+  border-left: 1px solid var(--chuck-green);
+  display: flex;
+  flex-direction: column;
+  box-shadow: -4px 0 20px rgba(0, 255, 65, 0.1);
+}
+
+.chuck-chat-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--chuck-border);
+}
+
+.chuck-chat-panel-close {
+  margin-left: auto;
+  background: transparent;
+  border: 1px solid var(--chuck-border);
+  color: var(--chuck-text-dim);
+  border-radius: 4px;
+  width: 24px;
+  height: 24px;
+  cursor: pointer;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s;
+}
+
+.chuck-chat-panel-close:hover {
+  border-color: var(--chuck-red);
+  color: var(--chuck-red);
+}
+
+/* ── PIN Edit modal ─────────────────────────────────────── */
+.chuck-pin-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chuck-pin-modal {
+  background: #0d120e;
+  border: 1px solid var(--chuck-green);
+  border-radius: 8px;
+  padding: 20px;
+  width: 280px;
+  box-shadow: 0 0 30px rgba(0, 255, 65, 0.2);
+}
+
+.chuck-pin-modal h3 {
+  font-family: var(--chuck-font-title);
+  font-size: 12px;
+  color: var(--chuck-green);
+  margin: 0 0 14px 0;
+  letter-spacing: 2px;
+}
+
+.chuck-pin-modal label {
+  display: block;
+  font-size: 10px;
+  color: var(--chuck-text-dim);
+  margin-bottom: 4px;
+  letter-spacing: 1px;
+}
+
+.chuck-pin-modal input {
+  width: 100%;
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid var(--chuck-border);
+  border-radius: 4px;
+  color: var(--chuck-text);
+  font-family: var(--chuck-font-mono);
+  font-size: 13px;
+  padding: 6px 10px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.chuck-pin-modal input:focus {
+  border-color: var(--chuck-green);
+}
+
+.chuck-pin-modal-hint {
+  font-size: 9px;
+  color: var(--chuck-cyan);
+  margin: 6px 0;
+  min-height: 14px;
+}
+
+.chuck-pin-modal-error {
+  font-size: 9px;
+  color: var(--chuck-red);
+  margin-top: 4px;
+  min-height: 14px;
+}
+
+.chuck-pin-modal-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  justify-content: flex-end;
+}
+
+/* ── Loading ─────────────────────────────────────────────── */
+.chuck-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--chuck-text-dim);
+  font-family: var(--chuck-font-mono);
+  font-size: 12px;
+}
+
+.chuck-spinner {
+  width: 32px;
+  height: 32px;
+  border: 2px solid var(--chuck-border);
+  border-top-color: var(--chuck-green);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+/* ── Animations ─────────────────────────────────────────── */
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pulse {
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* ── Scrollbar ──────────────────────────────────────────── */
+.chuck-chat-messages::-webkit-scrollbar,
+.chuck-main::-webkit-scrollbar {
+  width: 4px;
+}
+
+.chuck-chat-messages::-webkit-scrollbar-track,
+.chuck-main::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chuck-chat-messages::-webkit-scrollbar-thumb,
+.chuck-main::-webkit-scrollbar-thumb {
+  background: var(--chuck-border);
+  border-radius: 2px;
+}
+
+/* ── 4P Mode: collapse action bar to save vertical space ─── */
+/* The action bar was pushing P3/P4 off-screen in 4P view     */
+.chuck-shell[data-mode="4p"] .chuck-action-bar {
+  min-height: 0;
+  padding: 2px 8px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Hide the detection toggle text label in 4P — just keep the checkbox */
+.chuck-shell[data-mode="4p"] .chuck-detection-toggle {
+  font-size: 0;
+  gap: 0;
+}
+
+/* Shrink action buttons in 4P */
+.chuck-shell[data-mode="4p"] .chuck-action-btn {
+  padding: 2px 8px;
+  font-size: 8px;
+  letter-spacing: 0.5px;
+}
+
+/* ── 4P Mode: compact, contained player rows ───────────────── */
+/* Rows shrink to their content size — no more filling the full  */
+/* viewport. chuck-main centers them with intentional breathing  */
+/* room between and around each row.                             */
+/* CHUCK-UI-REORG scroll fix (2026-07-02): plain center is a scroll
+   killer once content overflows (overflow splits above and below the
+   viewport and part becomes unreachable). "safe center" centers when
+   content fits and falls back to start-aligned when it overflows.
+   Engines without safe-position support keep the flex-start line. */
+.chuck-shell[data-mode="4p"] .chuck-main {
+  justify-content: flex-start;
+  justify-content: safe center;
+  gap: 14px;
+}
+
+.chuck-shell[data-mode="4p"] .chuck-player-row {
+  /* Fill available vertical space */
+  flex: 1;
+  gap: 10px;
+}
+
+/* Let 4P cards grow to fill available space */
+.chuck-shell[data-mode="4p"] .chuck-player-card {
+  overflow: hidden;
+}
+
+/* ── 4P Logo Header — sits above P3/P4 row ─────────────────── */
+.chuck-4p-logo-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 0 0;
+  flex-shrink: 0;
+}
+
+.chuck-4p-logo-header img {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  box-shadow: 0 0 14px rgba(0, 255, 65, 0.45), 0 0 28px rgba(0, 255, 65, 0.15);
+  filter: drop-shadow(0 0 4px rgba(0, 255, 65, 0.4));
+}
+
+/* ── Top Strip: Logo + Board Status + Quick Actions ─────────── */
+.chuck-top-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(0, 20, 8, 0.7);
+  border: 1px solid rgba(0, 255, 65, 0.18);
+  box-shadow: 0 0 8px rgba(0, 255, 65, 0.06);
+  flex-shrink: 0;
+}
+
+.chuck-top-strip-logo {
+  flex-shrink: 0;
+}
+
+.chuck-top-strip-logo img {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+  box-shadow: 0 0 12px rgba(0, 255, 65, 0.45), 0 0 24px rgba(0, 255, 65, 0.15);
+  filter: drop-shadow(0 0 4px rgba(0, 255, 65, 0.4));
+}
+
+.chuck-top-strip-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.chuck-top-strip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--chuck-text-dim);
+  flex-shrink: 0;
+}
+
+.chuck-top-strip-dot.ready {
+  background: var(--chuck-green);
+  box-shadow: 0 0 6px var(--chuck-green);
+}
+
+.chuck-top-strip-dot.offline,
+.chuck-top-strip-dot.error {
+  background: var(--chuck-red);
+  box-shadow: 0 0 6px var(--chuck-red);
+}
+
+.chuck-top-strip-board {
+  font-family: var(--chuck-font-mono);
+  font-size: 10px;
+  color: var(--chuck-text);
+  letter-spacing: 1px;
+}
+
+.chuck-top-strip-state {
+  font-family: var(--chuck-font-title);
+  font-size: 8px;
+  letter-spacing: 2px;
+  color: var(--chuck-text-dim);
+}
+
+.chuck-top-strip-state.ready {
+  color: var(--chuck-green);
+}
+
+.chuck-top-strip-state.offline,
+.chuck-top-strip-state.error {
+  color: var(--chuck-red);
+}
+
+.chuck-top-strip-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.chuck-strip-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(0, 255, 65, 0.3);
+  background: rgba(0, 255, 65, 0.06);
+  color: var(--chuck-green);
+  font-family: var(--chuck-font-title);
+  font-size: 9px;
+  letter-spacing: 1px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.chuck-strip-btn:hover {
+  background: rgba(0, 255, 65, 0.14);
+  border-color: rgba(0, 255, 65, 0.6);
+  box-shadow: 0 0 8px rgba(0, 255, 65, 0.2);
+}
+
+.chuck-strip-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.chuck-strip-btn.detect.active {
+  background: rgba(0, 255, 65, 0.18);
+  border-color: var(--chuck-green);
+  box-shadow: 0 0 10px rgba(0, 255, 65, 0.3);
+}
+
+.chuck-strip-detect-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--chuck-text-dim);
+  flex-shrink: 0;
+  transition: all 0.2s;
+}
+
+.chuck-strip-detect-dot.on {
+  background: var(--chuck-green);
+  box-shadow: 0 0 6px var(--chuck-green);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.chuck-flash-banner {
+  margin: 10px 10px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(0, 255, 65, 0.28);
+  background: rgba(0, 255, 65, 0.08);
+  color: var(--chuck-green);
+  font-family: var(--chuck-font-body);
+  font-size: 12px;
+}
+
+.chuck-flash-banner.error {
+  border-color: rgba(255, 77, 77, 0.35);
+  background: rgba(255, 77, 77, 0.1);
+  color: #ff9b9b;
+}
+
+.chuck-flash-banner.success {
+  border-color: rgba(57, 255, 20, 0.35);
+}
+
+/* ── Diagnostics Status Bar ─────────────────────────────────── */
+/* Slim always-visible strip between top-strip and player rows.  */
+/* Tapping expands the full diagnostics panel below player cards */
+.chuck-diag-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(0, 255, 65, 0.1);
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--chuck-font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-align: left;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.chuck-diag-bar:hover {
+  background: rgba(0, 255, 65, 0.05);
+  border-color: rgba(0, 255, 65, 0.25);
+}
+
+.chuck-diag-bar--open {
+  border-color: rgba(0, 255, 65, 0.3);
+  background: rgba(0, 255, 65, 0.06);
+}
+
+.chuck-diag-bar--warn {
+  border-color: rgba(255, 120, 0, 0.3);
+}
+
+/* Status pills inside the bar */
+.chuck-diag-bar__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(0, 255, 65, 0.15);
+  color: var(--chuck-text);
+  font-size: 8px;
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+}
+
+.chuck-diag-bar__pill--board {
+  border-color: rgba(0, 255, 65, 0.25);
+  color: var(--chuck-green);
+}
+
+.chuck-diag-bar__pill--pending {
+  border-color: rgba(255, 204, 0, 0.35);
+  color: #ffcc00;
+  background: rgba(255, 204, 0, 0.08);
+}
+
+.chuck-diag-bar__pill--error {
+  border-color: rgba(255, 60, 60, 0.4);
+  color: var(--chuck-red);
+  background: rgba(255, 60, 60, 0.08);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+/* Live status dot inside board pill */
+.chuck-diag-bar__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--chuck-text-dim);
+  flex-shrink: 0;
+}
+
+.chuck-diag-bar__dot.ready {
+  background: var(--chuck-green);
+  box-shadow: 0 0 5px var(--chuck-green);
+}
+
+.chuck-diag-bar__dot.offline,
+.chuck-diag-bar__dot.error {
+  background: var(--chuck-red);
+  box-shadow: 0 0 5px var(--chuck-red);
+}
+
+.chuck-diag-bar__dot.scanning {
+  background: var(--chuck-cyan);
+  animation: pulse 0.8s ease-in-out infinite;
+}
+
+/* Expand chevron — pushes to far right */
+.chuck-diag-bar__expand {
+  margin-left: auto;
+  color: var(--chuck-text-dim);
+  font-size: 8px;
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ── Player rows: flex priority — always fill space above diag panel ─── */
+/* Ensures player cards expand to fill available height without diagnostics  */
+/* stealing vertical space. `flex-shrink: 0` on diag panel prevents squeeze. */
+.chuck-main > .chuck-player-row {
+  flex: 1;
+  min-height: 0;
+}
+
+/* chuck-diagnostics-panel is secondary — sits below players, does not flex */
+.chuck-diagnostics-panel {
+  flex-shrink: 0;
+}
+
+/* ── Diagnostics panel — slimmed instrument readout ─────────── */
+/* Previously a heavy bordered card grid;
+   now a compact borderless readout rail below the top strip.   */
+.chuck-diagnostics-panel {
+  margin: 6px 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(0, 255, 65, 0.12);
+  border-radius: 4px;
+  background: rgba(4, 10, 6, 0.7);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 2-column readout grid — tight, high-density but not cramped */
+.chuck-diagnostics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px;
+}
+
+/* Each readout cell — no inner border box, just a subtle separator */
+.chuck-diagnostic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  padding: 6px 8px;
+  border-left: 2px solid rgba(0, 255, 65, 0.12);
+  background: transparent;
+}
+
+.chuck-diagnostic-card--wide {
+  grid-column: span 2;
+}
+
+.chuck-diagnostic-label {
+  color: var(--chuck-text-dim);
+  font-size: 8.5px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.chuck-diagnostic-card strong {
+  color: #d8f0e0;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.chuck-diagnostic-help {
+  color: var(--chuck-text-dim);
+  font-size: 9.5px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.chuck-callout-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.chuck-callout-chip {
+  padding: 3px 8px;
+  border: 1px solid rgba(0, 255, 65, 0.2);
+  background: rgba(0, 255, 65, 0.06);
+  color: var(--chuck-green);
+  font-size: 9px;
+  border-radius: 3px;
+}
+
+.chuck-callout-chip.warn {
+  border-color: rgba(255, 209, 102, 0.3);
+  background: rgba(255, 209, 102, 0.07);
+  color: #ffd166;
+}
+
+.chuck-callout-chip.error {
+  border-color: rgba(255, 77, 77, 0.3);
+  background: rgba(255, 77, 77, 0.07);
+  color: #ff9b9b;
+}
+
+.chuck-diagnostics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(0, 255, 65, 0.08);
+}
+
+/* ── Mapping Confirmation Animations ──────────────────────── */
+
+/* Button: white flash → green ring burst → settle back */
+.chuck-btn-circle-face.confirmed {
+  animation: btn-confirmed 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+  border-color: var(--chuck-green) !important;
+}
+
+@keyframes btn-confirmed {
+  0% {
+    transform: scale(1);
+    background: rgba(255, 255, 255, 0.9);
+    box-shadow: 0 0 0 0 rgba(0, 255, 65, 0);
+  }
+
+  25% {
+    transform: scale(1.35);
+    background: rgba(255, 255, 255, 0.7);
+    box-shadow: 0 0 24px 8px rgba(0, 255, 65, 0.8);
+  }
+
+  60% {
+    transform: scale(1.1);
+    background: rgba(0, 30, 10, 0.95);
+    box-shadow: 0 0 12px 4px rgba(0, 255, 65, 0.4);
+  }
+
+  100% {
+    transform: scale(1);
+    background: rgba(0, 20, 8, 0.9);
+    box-shadow: 0 0 6px 2px rgba(0, 255, 65, 0.15);
+  }
+}
+
+/* Direction arrow: flash bright green then fade to settled glow */
+.chuck-dir-arrow.confirmed {
+  fill: rgba(0, 255, 65, 0.95);
+  filter: drop-shadow(0 0 6px rgba(0, 255, 65, 1));
+  animation: dir-confirmed 0.6s ease-out both;
+}
+
+@keyframes dir-confirmed {
+  0% {
+    fill: rgba(255, 255, 255, 0.95);
+    filter: drop-shadow(0 0 10px rgba(255, 255, 255, 1));
+  }
+
+  30% {
+    fill: rgba(0, 255, 65, 1);
+    filter: drop-shadow(0 0 8px rgba(0, 255, 65, 1));
+  }
+
+  100% {
+    fill: rgba(0, 255, 65, 0.7);
+    filter: drop-shadow(0 0 4px rgba(0, 255, 65, 0.5));
+  }
+}
+
+/* ── MAPPED badge — floats above the confirmed element ───── */
+.chuck-mapped-badge {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  background: linear-gradient(135deg, rgba(0, 40, 15, 0.97), rgba(0, 20, 8, 0.97));
+  border: 1px solid var(--chuck-green);
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-family: var(--chuck-font-title);
+  font-size: 9px;
+  letter-spacing: 1.5px;
+  color: var(--chuck-green);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 60;
+  box-shadow: 0 0 12px rgba(0, 255, 65, 0.4);
+  animation: badge-pop 1.8s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Badge on joystick: centered above the wrap */
+.chuck-joystick .chuck-mapped-badge.dir {
+  bottom: calc(100% + 4px);
+}
+
+@keyframes badge-pop {
+  0% {
+    opacity: 0;
+    transform: translateX(-50%) translateY(8px) scale(0.85);
+  }
+
+  15% {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1.05);
+  }
+
+  75% {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+
+  100% {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-6px) scale(0.95);
+  }
+}
+
+/* Ensure parent containers allow badge to overflow */
+.chuck-btn-circle,
+.chuck-joystick {
+  position: relative;
+  overflow: visible;
+}
+
+.chuck-guided-flow {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) auto;
+  gap: 8px 12px;
+  align-items: center;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(0, 255, 65, 0.2);
+  border-radius: 4px;
+  background: rgba(2, 16, 8, 0.82);
+  box-shadow: inset 0 0 18px rgba(0, 255, 65, 0.05);
+}
+
+.chuck-guided-flow__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.chuck-guided-flow__copy span,
+.chuck-guided-flow__metrics span {
+  color: var(--chuck-text-dim);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.chuck-guided-flow__copy strong {
+  color: #d8f0e0;
+  font-family: var(--chuck-font-title);
+  font-size: 13px;
+  letter-spacing: 0.08em;
+}
+
+.chuck-guided-flow__copy em,
+.chuck-guided-flow__review span {
+  color: var(--chuck-green);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 1.35;
+}
+
+.chuck-guided-flow__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.chuck-guided-flow__metrics,
+.chuck-guided-flow__listener,
+.chuck-guided-flow__review,
+.chuck-guided-flow__save-note {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chuck-guided-flow__metrics span {
+  padding: 3px 7px;
+  border: 1px solid rgba(0, 255, 65, 0.14);
+  border-radius: 3px;
+  background: rgba(0, 255, 65, 0.04);
+}
+
+.chuck-guided-flow__review span {
+  padding: 4px 8px;
+  border-left: 2px solid rgba(255, 209, 102, 0.65);
+  background: rgba(255, 209, 102, 0.07);
+  color: #ffd166;
+}
+
+.chuck-guided-flow__listener {
+  padding: 5px 8px;
+  border-left: 2px solid rgba(0, 229, 255, 0.62);
+  background: rgba(0, 229, 255, 0.07);
+  color: #b9f7ff;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.chuck-guided-flow__save-note {
+  padding: 6px 8px;
+  border-left: 2px solid rgba(255, 204, 0, 0.72);
+  background: rgba(255, 204, 0, 0.08);
+  color: #fff0a6;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.chuck-guided-save {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) auto;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 9px;
+  border: 1px solid rgba(0, 229, 255, 0.25);
+  background: rgba(0, 18, 22, 0.6);
+}
+
+.chuck-guided-save__copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.chuck-guided-save__copy span,
+.chuck-guided-save__status span {
+  color: var(--chuck-text-dim);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.chuck-guided-save__copy strong {
+  color: #f2fff5;
+  font-family: var(--chuck-font-title);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+}
+
+.chuck-guided-save__copy em {
+  color: #b9f7ff;
+  font-size: 10px;
+  font-style: normal;
+  line-height: 1.35;
+}
+
+.chuck-guided-save__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.chuck-guided-save__status {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chuck-guided-save__status span {
+  padding: 3px 7px;
+  border: 1px solid rgba(0, 229, 255, 0.18);
+  border-radius: 3px;
+  background: rgba(0, 229, 255, 0.05);
+}
+
+.chuck-strip-btn.workflow.active,
+.chuck-guided-flow--teaching {
+  border-color: rgba(0, 229, 255, 0.45);
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.14);
+}
+
+.chuck-teach-rejected {
+  align-self: center;
+  margin: 0 0 4px;
+  color: #ff9b9b;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* ============================================================ */
+/* CHUCK-UI-REORG (2026-07-02): panel-first layout.             */
+/* The player grid owns the viewport; chrome moved to a slim    */
+/* coach bar, the left rail, a conditional bottom save dock,    */
+/* and a below-the-fold diagnostics section. All colors and     */
+/* borders reuse the existing green/cyan terminal vocabulary.   */
+/* ============================================================ */
+
+/* Status strip relocated into the left rail: same card, vertical flow. */
+.chuck-appliance-status--rail {
+  grid-template-columns: 1fr;
+  gap: 8px;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  border-bottom: 1px solid var(--chuck-border);
+  background: rgba(6, 16, 18, 0.92);
+  flex-shrink: 0;
+}
+
+/* One-line coach bar: the panel's single narrator. Mirrors the old
+   guided-flow styling so the aesthetic reads unchanged. */
+.chuck-coach-bar {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) auto auto;
+  gap: 6px 12px;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid rgba(0, 255, 65, 0.2);
+  border-radius: 4px;
+  background: rgba(2, 16, 8, 0.82);
+  box-shadow: inset 0 0 18px rgba(0, 255, 65, 0.05);
+  flex-shrink: 0;
+}
+
+.chuck-coach-bar--teaching {
+  border-color: rgba(0, 229, 255, 0.45);
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.14);
+}
+
+.chuck-coach-bar__copy {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chuck-coach-bar__copy span {
+  font-size: 8px;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: rgba(0, 255, 65, 0.55);
+  flex-shrink: 0;
+}
+
+.chuck-coach-bar__copy strong {
+  font-size: 12px;
+  color: var(--chuck-text);
+  letter-spacing: 0.4px;
+}
+
+.chuck-coach-bar__copy em {
+  font-style: normal;
+  font-size: 10px;
+  color: rgba(200, 255, 220, 0.6);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chuck-coach-bar__chips {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.chuck-coach-bar__chip {
+  font-size: 9px;
+  letter-spacing: 0.6px;
+  padding: 2px 7px;
+  border: 1px solid rgba(0, 229, 255, 0.18);
+  border-radius: 3px;
+  background: rgba(0, 229, 255, 0.05);
+  color: var(--chuck-text);
+  white-space: nowrap;
+}
+
+.chuck-coach-bar__chip.warn {
+  border-color: rgba(255, 204, 0, 0.4);
+  background: rgba(255, 204, 0, 0.07);
+  color: #ffd75e;
+}
+
+.chuck-coach-bar__chip.pending {
+  border-color: rgba(0, 255, 65, 0.4);
+  background: rgba(0, 255, 65, 0.08);
+  color: var(--chuck-green);
+}
+
+.chuck-coach-bar__echo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.chuck-coach-bar__echo em {
+  font-style: normal;
+  font-size: 9px;
+  letter-spacing: 0.5px;
+  color: rgba(0, 229, 255, 0.75);
+}
+
+/* Bottom save dock: sticks to the bottom of the scrolling main column,
+   rendered only when there is something to preview, save, or discard. */
+.chuck-save-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(0, 14, 18, 0.96);
+  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.5), inset 0 0 18px rgba(0, 229, 255, 0.05);
+  flex-shrink: 0;
+}
+
+.chuck-save-dock__copy {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chuck-save-dock__copy span {
+  font-size: 8px;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: rgba(0, 229, 255, 0.6);
+  flex-shrink: 0;
+}
+
+.chuck-save-dock__copy strong {
+  font-size: 11px;
+  color: var(--chuck-text);
+}
+
+.chuck-save-dock__copy em {
+  font-style: normal;
+  font-size: 9px;
+  color: rgba(200, 255, 220, 0.55);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chuck-save-dock__actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chuck-save-dock__status {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 9px;
+  letter-spacing: 0.5px;
+  color: rgba(200, 255, 220, 0.6);
+}
+
+.chuck-save-dock__review {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 9px;
+  color: #ffd75e;
+}
+
+/* Below-the-fold diagnostics: reachable by scrolling, never taxing the
+   grid's height. */
+.chuck-below-fold {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(0, 255, 65, 0.2);
+  flex-shrink: 0;
+}
+
+.chuck-below-fold__title {
+  font-size: 8px;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  color: rgba(0, 255, 65, 0.45);
+}
+
+/* Maintenance section in the left rail: destructive actions behind a
+   typed confirmation phrase. */
+.chuck-maintenance {
+  border-top: 1px solid var(--chuck-border);
+  padding: 8px;
+  flex-shrink: 0;
+}
+
+.chuck-maintenance__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.chuck-maintenance__warning {
+  margin: 0;
+  font-size: 9px;
+  line-height: 1.5;
+  color: #ffd75e;
+}
+
+.chuck-maintenance__confirm {
+  padding: 5px 8px;
+  border: 1px solid rgba(255, 77, 77, 0.35);
+  border-radius: 3px;
+  background: rgba(20, 4, 4, 0.8);
+  color: var(--chuck-text);
+  font-family: var(--chuck-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.5px;
+}
+
+.chuck-maintenance__confirm:focus {
+  outline: none;
+  border-color: rgba(255, 77, 77, 0.7);
+}
+
+/* CHUCK-UI-REORG scroll fix (2026-07-02): index.css declares a global
+   `main { min-height: 100vh }` for page-level layouts, and the Chuck work
+   surface is a <main> element, so it inherited a forced full-window minimum
+   inside a container that is shorter by the header height. That pushed its
+   bottom 50-plus pixels into clipped, unreachable space and shortchanged its
+   scroll range. The class rule wins over the element rule and restores the
+   height chain: shell > body > layout > main all clamp cleanly. */
+.chuck-main {
+  min-height: 0;
+}
+
+/* Belt for the left rail across engine quirks, plus a visible, grabbable
+   scrollbar. The unstyled native scrollbar renders nearly invisible against
+   the dark cabinet theme, which reads as "this menu cannot scroll". */
+.chuck-left-rail {
+  min-height: 0;
+}
+
+.chuck-left-rail::-webkit-scrollbar {
+  width: 8px;
+}
+
+.chuck-left-rail::-webkit-scrollbar-track {
+  background: rgba(0, 20, 10, 0.6);
+}
+
+.chuck-left-rail::-webkit-scrollbar-thumb {
+  background: rgba(0, 255, 65, 0.35);
+  border-radius: 3px;
+}
+
+.chuck-left-rail::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 255, 65, 0.6);
+}
+
+/* ── CHUCK-FIXCARD-01: proposed-fix pulse ─────────────────────────────
+   While Chuck's proposal card is open, the controls it references pulse
+   on the player grid: the control losing a role breathes amber first
+   ("this one"), then the destination breathes green ("becomes this one").
+   The stagger lives entirely in CSS via keyframe offsets — the LLM only
+   names control keys; it never drives animation. Class-only: no layout,
+   no geometry, the sacred player grid is untouched. */
+
+@keyframes chuck-fix-pulse-from {
+  0%, 45%, 100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+    border-color: rgba(245, 158, 11, 0.55);
+  }
+  18% {
+    box-shadow: 0 0 14px 5px rgba(245, 158, 11, 0.55);
+    border-color: #f59e0b;
+  }
+}
+
+@keyframes chuck-fix-pulse-to {
+  0%, 40%, 95%, 100% {
+    box-shadow: 0 0 0 0 rgba(0, 255, 65, 0);
+    border-color: rgba(0, 255, 65, 0.55);
+  }
+  62% {
+    box-shadow: 0 0 16px 6px rgba(0, 255, 65, 0.6);
+    border-color: #00ff41;
+  }
+}
+
+.chuck-btn-circle-face.fix-from {
+  animation: chuck-fix-pulse-from 2.4s ease-in-out infinite;
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.chuck-btn-circle-face.fix-to {
+  animation: chuck-fix-pulse-to 2.4s ease-in-out infinite;
+  border-color: rgba(0, 255, 65, 0.55);
+}
+
+@keyframes chuck-fix-dir-from {
+  0%, 45%, 100% { fill-opacity: 0.25; }
+  18% { fill-opacity: 0.95; }
+}
+
+@keyframes chuck-fix-dir-to {
+  0%, 40%, 95%, 100% { fill-opacity: 0.25; }
+  62% { fill-opacity: 0.95; }
+}
+
+.chuck-dir-arrow.fix-from {
+  fill: #f59e0b;
+  animation: chuck-fix-dir-from 2.4s ease-in-out infinite;
+}
+
+.chuck-dir-arrow.fix-to {
+  fill: #00ff41;
+  animation: chuck-fix-dir-to 2.4s ease-in-out infinite;
+}
+
+/* The card of the player being worked on gets a steady ring so the
+   operator knows WHICH player Chuck is talking about at a glance. */
+.chuck-player-card.fix-focus {
+  outline: 1px solid rgba(0, 255, 65, 0.45);
+  outline-offset: 2px;
+}
+
+.chuck-player-card.fix-focus .chuck-player-badge {
+  color: #00ff41;
+  text-shadow: 0 0 8px rgba(0, 255, 65, 0.6);
+}

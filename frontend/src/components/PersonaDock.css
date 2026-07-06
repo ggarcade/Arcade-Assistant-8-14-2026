@@ -1,0 +1,380 @@
+/* ============================================================================
+ * PersonaDock — Slide-in sidebar for switching between Arcade Assistant panels
+ * ============================================================================
+ * WHY: the Electron window has no browser back button. Instead of a flat
+ * "Back" link, this dock gives direct one-click access to all 9 panels
+ * from any active panel view. Slides in from the left edge on hover.
+ * ========================================================================= */
+
+.persona-dock-trigger {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 18px;
+  height: 100vh;
+  z-index: 9999;
+  /* Invisible hover strip along the left edge of the screen */
+}
+
+.persona-dock {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 92px;
+  height: 100vh;
+  z-index: 9998;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  gap: 10px;
+  background: linear-gradient(
+    180deg,
+    rgba(2, 6, 23, 0.97) 0%,
+    rgba(8, 15, 35, 0.97) 100%
+  );
+  border-right: 1px solid rgba(34, 211, 238, 0.2);
+  box-shadow: 4px 0 24px rgba(0, 0, 0, 0.6),
+    2px 0 8px rgba(34, 211, 238, 0.08);
+  backdrop-filter: blur(16px);
+
+  /* Slide animation */
+  transform: translateX(-100%);
+  opacity: 0;
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms ease;
+  pointer-events: none;
+}
+
+.persona-dock.visible {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* ── Home button (back to chooser grid) ── */
+
+.persona-dock-home {
+  width: 62px;
+  height: 62px;
+  border-radius: 16px;
+  border: 1px solid rgba(34, 211, 238, 0.3);
+  background: rgba(34, 211, 238, 0.08);
+  color: #22d3ee;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+  transition: all 200ms ease;
+  flex-shrink: 0;
+  margin-bottom: 4px;
+}
+
+.persona-dock-home:hover {
+  background: rgba(34, 211, 238, 0.18);
+  border-color: rgba(34, 211, 238, 0.6);
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.3);
+  transform: scale(1.08);
+}
+
+/* ── Separator line ── */
+
+.persona-dock-separator {
+  width: 32px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(34, 211, 238, 0.35),
+    transparent
+  );
+  flex-shrink: 0;
+  margin: 2px 0;
+}
+
+/* ── Refresh button ── */
+
+.persona-dock-refresh {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.06);
+  color: #94a3b8;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  transition: all 200ms ease;
+  flex-shrink: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.persona-dock-refresh__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 200ms ease;
+}
+
+.persona-dock-refresh:hover {
+  background: rgba(34, 211, 238, 0.12);
+  border-color: rgba(34, 211, 238, 0.45);
+  color: #22d3ee;
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.2);
+  transform: scale(1.08);
+}
+
+/* ── Coin-drop animation (on click) ── */
+
+.persona-dock-refresh.coin-dropping {
+  border-color: rgba(255, 215, 0, 0.6);
+  background: rgba(255, 215, 0, 0.08);
+  cursor: default;
+  animation: coin-accepted-flash 0.8s ease;
+}
+
+.persona-dock-refresh.coin-dropping .persona-dock-refresh__icon {
+  font-size: 24px;
+  animation: coin-drop 0.6s cubic-bezier(0.55, 0, 0.67, 1.2) forwards;
+}
+
+/* The coin drops from above into a "slot" */
+@keyframes coin-drop {
+  0% {
+    transform: translateY(-20px) scale(1.2);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(-10px) scale(1.1);
+  }
+  60% {
+    transform: translateY(2px) scale(1);
+  }
+  70% {
+    /* Tiny bounce — coin hits the slot */
+    transform: translateY(-2px) scale(0.95);
+  }
+  85% {
+    transform: translateY(6px) scale(0.8);
+    opacity: 0.8;
+  }
+  100% {
+    /* Coin slides down through the slot and disappears */
+    transform: translateY(16px) scale(0.5);
+    opacity: 0;
+  }
+}
+
+/* Gold flash when coin is accepted */
+@keyframes coin-accepted-flash {
+  0% {
+    box-shadow: 0 0 0 rgba(255, 215, 0, 0);
+  }
+  40% {
+    box-shadow: 0 0 20px rgba(255, 215, 0, 0.5),
+      0 0 40px rgba(255, 215, 0, 0.2);
+  }
+  70% {
+    box-shadow: 0 0 30px rgba(255, 215, 0, 0.6),
+      0 0 60px rgba(255, 215, 0, 0.25),
+      inset 0 0 12px rgba(255, 215, 0, 0.15);
+  }
+  100% {
+    box-shadow: 0 0 8px rgba(255, 215, 0, 0.3);
+  }
+}
+
+/* Visual "coin slot" — thin horizontal line at the bottom of the button */
+.persona-dock-coin-slot {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 20px;
+  height: 3px;
+  border-radius: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 215, 0, 0.7),
+    rgba(255, 215, 0, 0.9),
+    rgba(255, 215, 0, 0.7),
+    transparent
+  );
+  box-shadow: 0 0 6px rgba(255, 215, 0, 0.5);
+  animation: slot-glow 0.8s ease forwards;
+}
+
+@keyframes slot-glow {
+  0% {
+    opacity: 0;
+    width: 0;
+  }
+  30% {
+    opacity: 1;
+    width: 20px;
+  }
+  100% {
+    opacity: 0.4;
+    width: 20px;
+  }
+}
+
+.persona-dock-refresh:hover .persona-dock-tooltip {
+  opacity: 1;
+}
+
+.persona-dock-refresh .persona-dock-tooltip {
+  position: absolute;
+  left: 80px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  background: rgba(2, 6, 23, 0.95);
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  letter-spacing: 0.3px;
+}
+
+/* ── Persona avatar buttons ── */
+
+.persona-dock-item {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: rgba(15, 23, 42, 0.8);
+  cursor: pointer;
+  overflow: hidden;
+  transition: all 200ms ease;
+  flex-shrink: 0;
+}
+
+.persona-dock-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  transition: transform 200ms ease;
+}
+
+.persona-dock-item:hover {
+  border-color: rgba(148, 163, 184, 0.5);
+  transform: scale(1.12);
+  box-shadow: 0 0 10px rgba(148, 163, 184, 0.2);
+}
+
+.persona-dock-item:hover img {
+  transform: scale(1.05);
+}
+
+/* Active persona — glowing cyan ring */
+.persona-dock-item.active {
+  border-color: #22d3ee;
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.5),
+    0 0 4px rgba(34, 211, 238, 0.8);
+}
+
+.persona-dock-item.active::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 1px solid rgba(34, 211, 238, 0.2);
+  animation: dock-glow-pulse 2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes dock-glow-pulse {
+  0%, 100% {
+    opacity: 0.4;
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.2);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 16px rgba(34, 211, 238, 0.4);
+  }
+}
+
+/* ── Tooltip (persona name on hover) ── */
+
+.persona-dock-tooltip {
+  position: absolute;
+  left: 80px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  background: rgba(2, 6, 23, 0.95);
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  letter-spacing: 0.3px;
+}
+
+.persona-dock-item:hover .persona-dock-tooltip {
+  opacity: 1;
+}
+
+.persona-dock-home:hover .persona-dock-tooltip {
+  opacity: 1;
+}
+
+.persona-dock-home .persona-dock-tooltip {
+  position: absolute;
+  left: 80px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  background: rgba(2, 6, 23, 0.95);
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  letter-spacing: 0.3px;
+}
+
+/* ── Scrollable if many personas ── */
+
+.persona-dock-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  flex: 1;
+  width: 100%;
+  padding: 0 12px;
+  scrollbar-width: none;
+}
+
+.persona-dock-list::-webkit-scrollbar {
+  display: none;
+}

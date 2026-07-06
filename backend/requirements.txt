@@ -1,0 +1,43 @@
+# requirements.txt = intent/floors for development.
+# requirements.lock.txt = exact versions validated on the golden drive.
+# Cabinet provisioning installs requirements.lock.txt when present, with requirements.txt fallback.
+fastapi>=0.104.1
+uvicorn>=0.24.0
+pydantic>=2.5.0
+cachetools>=5.3.0
+python-dotenv>=1.0.0
+python-multipart>=0.0.6
+PyYAML>=6.0
+pyusb>=1.2.1
+anthropic>=0.75.0
+hidapi>=0.15.0
+pydub>=0.25.1
+structlog>=24.1.0
+pytest>=7.4.0
+pytest-cov>=4.1.0
+pytest-asyncio>=0.21.0
+hypothesis>=6.100.0
+httpx>=0.25.0
+mss>=10.2.0
+requests>=2.31.0
+feedparser>=6.0.10
+watchdog>=3.0.0
+keyboard>=0.13.5
+# pynput: keyboard-mode encoder capture in Chuck input learn. Without it the
+# keyboard listener silently degrades to disabled (input_detector.py).
+pynput>=1.7,<2
+pygame>=2.6,<3
+psutil>=5.9.0
+# Optional offline semantic search for LaunchBox library queries
+numpy>=1.26.0
+onnxruntime>=1.17.0
+tokenizers>=0.15.0
+# rapidfuzz: Fast fuzzy string matching for game title search
+# If unavailable, system gracefully degrades to stdlib difflib
+rapidfuzz>=3.0.0
+# Optional: enable .7z extraction for PS2 auto-extract
+# py7zr>=0.21
+
+# Pinned to avoid ClientOptions.storage regression
+supabase==2.23.2
+pywin32>=306           # Windows DPAPI support for secrets_loader.py

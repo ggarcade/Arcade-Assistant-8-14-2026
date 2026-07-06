@@ -1,0 +1,111 @@
+{
+  "schema_version": "1.0.0",
+  "mapping_kind": "wizard_gamepad",
+  "live_write_authority": "none",
+  "authoritative_for": [],
+  "generated_at": "2026-05-16T00:00:00Z",
+  "generated_by": "canonical_gamepad_mapping_v1_fixture",
+  "source_preference_version": 2,
+  "selected_profile": {
+    "profile_id": null,
+    "profile_name": "Unknown gamepad profile",
+    "profile_manufacturer": null,
+    "profile_source": "missing_or_not_selected",
+    "profile_catalog_path": null
+  },
+  "physical_alias": null,
+  "transport_identity": {
+    "transport_name": null,
+    "transport_source": "unknown",
+    "reported_layout": null,
+    "confidence": "none",
+    "is_present": false,
+    "notes": "No transport identity is available in this minimal missing-mappings fixture."
+  },
+  "usb_identity": {
+    "vid": null,
+    "pid": null,
+    "vid_pid": null,
+    "manufacturer": null,
+    "product": null,
+    "source": "unknown",
+    "is_present": false
+  },
+  "players": [
+    {
+      "player_index": 1,
+      "player_label": "Player 1",
+      "mapping_source": "gamepad_preferences.mappings",
+      "mapping_status": "missing_mappings",
+      "digital_controls": {},
+      "dpad": {},
+      "analog_controls": {},
+      "triggers": {},
+      "notes": [
+        "This fixture intentionally contains no captured controls.",
+        "The empty groups preserve the CanonicalGamepadMapping envelope without pretending a mapping exists."
+      ]
+    }
+  ],
+  "calibration": {
+    "source": "gamepad_preferences.calibration",
+    "deadzone_source": "gamepad_preferences.deadzone",
+    "default_deadzone": null,
+    "axis_ranges": {},
+    "notes": "No calibration data is available because no mappings were captured."
+  },
+  "compatibility": {
+    "current_consumers": [],
+    "allowed_future_consumers": [
+      "console_wizard_emulator_adapters_after_explicit_wiring"
+    ],
+    "do_not_feed_into": [
+      "generate_configs",
+      "chuck_controls_json",
+      "live_emulator_config_writers"
+    ],
+    "contains_emulator_paths": false,
+    "contains_chuck_pins": false,
+    "contains_emulator_output_syntax": false
+  },
+  "provenance": {
+    "derived_from": [
+      {
+        "source_name": "gamepad_preferences.json",
+        "source_role": "saved Wizard preference format",
+        "access_mode": "read_only"
+      }
+    ],
+    "normalizer_status": "not_implemented_in_slice_1",
+    "fixture_status": "documentation_example"
+  },
+  "safety": {
+    "live_write_authority": "none",
+    "current_consumers": [],
+    "allowed_future_consumers": [
+      "console_wizard_emulator_adapters_after_explicit_wiring"
+    ],
+    "do_not_feed_into": [
+      "generate_configs",
+      "chuck_controls_json",
+      "live_emulator_config_writers"
+    ],
+    "no_live_emulator_write_authority": true,
+    "no_chuck_write_authority": true,
+    "is_generate_configs_input": false,
+    "is_adapter_output": false,
+    "can_rewrite_gamepad_preferences": false,
+    "can_write_live_emulator_config": false,
+    "can_write_chuck_controls_json": false,
+    "contains_emulator_config_paths": false,
+    "contains_chuck_control_pins": false,
+    "chuck_mapping_mixed_into_gamepad_mapping": false,
+    "notes": [
+      "CanonicalGamepadMapping V1 is a derived view only.",
+      "No live-write authority is granted by this data.",
+      "No generate-configs wiring is granted by this data.",
+      "No Chuck controls.json mixing is allowed.",
+      "Missing mappings must remain visibly incomplete and must not trigger fallback live writes."
+    ]
+  }
+}

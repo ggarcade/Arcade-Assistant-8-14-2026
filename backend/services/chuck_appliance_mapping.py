@@ -1,0 +1,1050 @@
+"""Controller Chuck appliance mapping renderer.
+
+This module turns Chuck's cabinet mapping dictionary into emulator config
+targets without using Wizard state or the generic cascade baseline. The base
+truth is always ``config/mappings/controls.json``. Optional per-profile/game
+overrides live under the active user's ``panels.controller_chuck`` tendency
+namespace and are applied only to the effective mapping used for rendering.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+import shutil
+import tempfile
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .backup import create_backup
+from .controller_chuck_domains import forbidden_chuck_domain_message, get_chuck_domain
+from .gamepad_preferences import sanitize_user_profile_id, tendency_profiles_root, tendency_path
+from .mame_config_generator import MAMEConfigError, generate_mame_config, validate_mame_config
+from .policies import is_allowed_file
+from .runtime_state import load_runtime_state
+from .tendency_service import TendencyService
+from . import audit_log
+
+import logging
+logger = logging.getLogger(__name__)
+from .backup import restore_from_backup
+
+CHUCK_PANEL = "controller_chuck"
+# CHUCK-2/D7 (Greg 2026-06-11): Chuck owns the native cabinet lanes + arcade profiles. Extended for full emulators per integrate_claude_chuck_full_emulators.
+# Demul and light-gun/Flycast work transferred out; do not rebuild CHUCK-1 R1/R2 here.
+CHUCK_TARGETS = ("mame", "mame_gamepad", "model2", "supermodel")
+# CHUCK-2/D7 (Greg 2026-06-11): 4-emulator default per Codex suggestion in plan (mame, mame_gamepad, model2, supermodel); arcade_profiles handled separately.
+MANAGED_BEGIN = "; BEGIN CONTROLLER CHUCK GENERATED"
+MANAGED_END = "; END CONTROLLER CHUCK GENERATED"
+RUNTIME_STATE_FRESHNESS_SECONDS = 300
+
+EXTRA_INSTALL_HINTS: Dict[str, Tuple[Path, ...]] = {
+    "mame": (Path("Emulators") / "MAME",),
+    "mame_gamepad": (Path("Emulators") / "MAME Gamepad", Path("Emulators") / "MAME"),
+    "model2": (Path("Emulators") / "Sega Model 2",),
+    "supermodel": (Path("Emulators") / "Super Model",),
+}
+
+EXTRA_CONFIG_HINTS: Dict[str, Tuple[Path, ...]] = {
+    "mame": (Path("Emulators") / "MAME" / "cfg" / "default.cfg",),
+    "mame_gamepad": (
+        Path("Emulators") / "MAME Gamepad" / "cfg" / "default.cfg",
+        Path("Emulators") / "MAME" / "cfg" / "default.cfg",
+    ),
+    "model2": (
+        Path("Emulators") / "Sega Model 2" / "EMULATOR.INI",
+        Path("Emulators") / "Model2" / "EMULATOR.INI",
+    ),
+    "supermodel": (
+        Path("Emulators") / "Super Model" / "Config" / "Supermodel.ini",
+        Path("Emulators") / "Supermodel" / "Config" / "Supermodel.ini",
+    ),
+}
+
+
+class ChuckApplianceError(Exception):
+    """Raised for invalid appliance mapping requests."""
+
+
+def _normalize_targets(targets: Optional[List[str]] = None) -> Tuple[str, ...]:
+    """Return Chuck-owned lanes to render, preserving the canonical lane order."""
+    if targets is None:
+        return CHUCK_TARGETS
+    requested = [str(target or "").strip().lower() for target in targets]
+    requested = [target for target in requested if target]
+    if not requested:
+        raise ChuckApplianceError("At least one Chuck target is required.")
+    unknown = sorted(set(requested) - set(CHUCK_TARGETS))
+    if unknown:
+        forbidden = [
+            message
+            for target in unknown
+            for message in [forbidden_chuck_domain_message(target)]
+            if message
+        ]
+        if forbidden:
+            raise ChuckApplianceError(
+                "Unsupported Chuck target(s): "
+                f"{', '.join(unknown)}. {forbidden[0]} Route this request to Wiz."
+            )
+        raise ChuckApplianceError(
+            f"Unsupported Chuck target(s): {', '.join(unknown)}. "
+            f"Allowed targets: {', '.join(CHUCK_TARGETS)}."
+        )
+    # WHY(CHUCK-SAVE-01): target-scoped saves let the cabinet prove MAME first
+    # without changing the stable all-lane Save All default.
+    return tuple(target for target in CHUCK_TARGETS if target in set(requested))
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_relative(path: Optional[Path], drive_root: Path) -> Optional[str]:
+    if path is None:
+        return None
+    try:
+        return str(path.resolve().relative_to(drive_root.resolve()))
+    except ValueError:
+        return str(path)
+    except OSError as exc:
+        logger.warning("safe_relative_failed path=%s drive_root=%s err=%s", path, drive_root, exc)
+        return str(path)
+
+
+def _is_under_root(path: Path, drive_root: Path) -> bool:
+    try:
+        path.resolve().relative_to(drive_root.resolve())
+        return True
+    except ValueError:
+        return False
+    except OSError as exc:
+        logger.warning("root_check_failed path=%s drive_root=%s err=%s", path, drive_root, exc)
+        return False
+
+
+def _read_json_if_exists(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
+
+
+def _controls_path(drive_root: Path) -> Path:
+    return drive_root / "config" / "mappings" / "controls.json"
+
+
+def load_base_controls(drive_root: Path) -> Dict[str, Any]:
+    path = _controls_path(drive_root)
+    if not path.exists():
+        raise ChuckApplianceError("controls.json is missing; run Controller Chuck mapping first.")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ChuckApplianceError(f"controls.json could not be read: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("mappings"), dict):
+        raise ChuckApplianceError("controls.json is invalid; expected a top-level mappings object.")
+    return data
+
+
+def _read_chuck_panel(drive_root: Path, user_profile_id: str) -> Dict[str, Any]:
+    path = tendency_path(drive_root, user_profile_id)
+    try:
+        data = _read_json_if_exists(path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        logger.warning("chuck_panel_read_failed path=%s err=%s", path, exc)
+        raise ChuckApplianceError(f"Controller Chuck panel state could not be read: {exc}") from exc
+    panels = data.get("panels") if isinstance(data, dict) else None
+    panel = panels.get(CHUCK_PANEL) if isinstance(panels, dict) else None
+    return panel if isinstance(panel, dict) else {}
+
+
+def _save_chuck_panel(drive_root: Path, user_profile_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    service = TendencyService(profiles_root=tendency_profiles_root(drive_root))
+    data = service.load(safe_user)
+    panels = data.setdefault("panels", {})
+    panel = panels.setdefault(CHUCK_PANEL, {})
+    panel.update(updates)
+    service.save(safe_user, data)
+    return panel
+
+
+def _normalize_game_text(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+
+
+def _game_key(game: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(game, dict):
+        return None
+    game_id = str(game.get("game_id") or game.get("launchbox_game_id") or "").strip()
+    if game_id:
+        return f"id:{game_id}"
+    title = _normalize_game_text(game.get("title") or game.get("game_title"))
+    platform = _normalize_game_text(game.get("platform") or game.get("system_id"))
+    if title:
+        return f"title:{platform}:{title}"
+    return None
+
+
+def _runtime_state_is_fresh(state: Dict[str, Any]) -> bool:
+    if not state or state.get("mode") != "in_game":
+        return False
+    raw = state.get("last_updated")
+    if not raw:
+        return False
+    try:
+        updated = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - updated).total_seconds() <= RUNTIME_STATE_FRESHNESS_SECONDS
+    except (TypeError, ValueError) as exc:
+        logger.warning("runtime_state_timestamp_invalid raw=%s err=%s", raw, exc)
+        return False
+
+
+def resolve_game_context(drive_root: Path, explicit_game: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if isinstance(explicit_game, dict) and _game_key(explicit_game):
+        game = {
+            "game_id": explicit_game.get("game_id") or explicit_game.get("launchbox_game_id"),
+            "title": explicit_game.get("title") or explicit_game.get("game_title"),
+            "platform": explicit_game.get("platform") or explicit_game.get("system_id"),
+            "rom_name": explicit_game.get("rom_name") or explicit_game.get("game_rom"),
+            "key": _game_key(explicit_game),
+        }
+        return {"source": "explicit", "fresh": True, "game": game, "warning": None}
+
+    state = load_runtime_state(drive_root)
+    fresh = _runtime_state_is_fresh(state)
+    game = {
+        "game_id": state.get("launchbox_game_id") or state.get("game_id"),
+        "title": state.get("game_title") or state.get("title"),
+        "platform": state.get("platform") or state.get("system_id"),
+        "rom_name": state.get("game_rom") or state.get("rom_name") or state.get("rom"),
+    }
+    key = _game_key(game)
+    if fresh and key:
+        game["key"] = key
+        return {"source": "runtime_state", "fresh": True, "game": game, "warning": None}
+    return {
+        "source": "none",
+        "fresh": False,
+        "game": None,
+        "warning": "No fresh current game context; choose a game before saving a game-specific Chuck override.",
+    }
+
+
+def _normalize_control_key(value: Any) -> str:
+    key = str(value or "").strip().lower()
+    if not re.fullmatch(r"p[1-4]\.(?:coin|start|up|down|left|right|button[1-8])", key):
+        raise ChuckApplianceError(f"Unsupported Chuck control key: {value}")
+    return key
+
+
+def normalize_remaps(payload: Any) -> List[Dict[str, str]]:
+    raw = payload or []
+    if isinstance(raw, dict):
+        if isinstance(raw.get("swap"), list) and len(raw["swap"]) == 2:
+            a = _normalize_control_key(raw["swap"][0])
+            b = _normalize_control_key(raw["swap"][1])
+            return [{"target": a, "source": b}, {"target": b, "source": a}]
+        if isinstance(raw.get("swaps"), list):
+            remaps: List[Dict[str, str]] = []
+            for pair in raw["swaps"]:
+                if isinstance(pair, list) and len(pair) == 2:
+                    a = _normalize_control_key(pair[0])
+                    b = _normalize_control_key(pair[1])
+                    remaps.extend([{"target": a, "source": b}, {"target": b, "source": a}])
+            if remaps:
+                return remaps
+        return [
+            {"target": _normalize_control_key(target), "source": _normalize_control_key(source)}
+            for target, source in raw.items()
+        ]
+
+    remaps = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            target = item.get("target") or item.get("to") or item.get("control")
+            source = item.get("source") or item.get("from") or item.get("use")
+            remaps.append({
+                "target": _normalize_control_key(target),
+                "source": _normalize_control_key(source),
+            })
+    if not remaps:
+        raise ChuckApplianceError("At least one logical remap is required.")
+    return remaps
+
+
+def _override_id(user_profile_id: str, game: Dict[str, Any], remaps: List[Dict[str, str]]) -> str:
+    basis = json.dumps(
+        {"profile": user_profile_id, "game": game.get("key"), "remaps": remaps},
+        sort_keys=True,
+    )
+    return "chuckovr_" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_override(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    game = raw.get("game") if isinstance(raw.get("game"), dict) else {}
+    remaps = raw.get("remaps")
+    if not isinstance(remaps, list) or not _game_key(game):
+        return None
+    try:
+        normalized_remaps = normalize_remaps(remaps)
+    except ChuckApplianceError:
+        return None
+    return {
+        "override_id": str(raw.get("override_id") or "").strip(),
+        "profile_id": sanitize_user_profile_id(raw.get("profile_id")),
+        "game": {**game, "key": _game_key(game)},
+        "remaps": normalized_remaps,
+        "enabled": raw.get("enabled") is not False,
+        "source": str(raw.get("source") or "saved").strip(),
+        "reason": str(raw.get("reason") or "").strip(),
+        "created_at": raw.get("created_at"),
+        "updated_at": raw.get("updated_at"),
+        "last_apply_summary": raw.get("last_apply_summary") if isinstance(raw.get("last_apply_summary"), dict) else None,
+    }
+
+
+def _saved_overrides(drive_root: Path, user_profile_id: str) -> List[Dict[str, Any]]:
+    panel = _read_chuck_panel(drive_root, user_profile_id)
+    overrides = panel.get("overrides")
+    if not isinstance(overrides, list):
+        return []
+    normalized = []
+    for raw in overrides:
+        item = _normalize_override(raw)
+        if item:
+            normalized.append(item)
+    return normalized
+
+
+def _matching_override(drive_root: Path, user_profile_id: str, game: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    key = _game_key(game)
+    if not key:
+        return None
+    for item in _saved_overrides(drive_root, user_profile_id):
+        if item.get("enabled") and item.get("game", {}).get("key") == key:
+            return item
+    return None
+
+
+def apply_override_to_controls(base_controls: Dict[str, Any], override: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    effective = deepcopy(base_controls)
+    if not override:
+        return effective
+    mappings = effective.setdefault("mappings", {})
+    base_mappings = base_controls.get("mappings") or {}
+    for remap in override.get("remaps") or []:
+        target = remap["target"]
+        source = remap["source"]
+        if source not in base_mappings or target not in base_mappings:
+            raise ChuckApplianceError(f"Override references missing controls: {target} <- {source}")
+        replacement = deepcopy(base_mappings[source])
+        replacement["label"] = base_mappings[target].get("label") or target.replace(".", " ").title()
+        replacement["logical_override_source"] = source
+        replacement["logical_override_id"] = override.get("override_id")
+        mappings[target] = replacement
+    effective["chuck_effective_mapping"] = {
+        "source": "profile_game_override",
+        "override_id": override.get("override_id"),
+        "game": override.get("game"),
+        "applied_at": _now_iso(),
+    }
+    return effective
+
+
+def _player_num(control_key: str) -> int:
+    try:
+        return int(control_key[1])
+    except (IndexError, ValueError) as exc:
+        logger.warning("player_number_parse_failed control_key=%s err=%s", control_key, exc)
+        return 1
+
+
+def _joy_binding(control_key: str, control_data: Dict[str, Any]) -> str:
+    keycode = str(control_data.get("keycode") or "").strip().upper()
+    js_match = re.search(r"_JS(\d+)$", keycode)
+    player = int(js_match.group(1)) + 1 if js_match else _player_num(control_key)
+
+    if keycode.startswith("BTN_"):
+        parts = keycode.split("_")
+        try:
+            return f"JOY{player}_BUTTON{int(parts[1]) + 1}"
+        except (IndexError, ValueError) as exc:
+            logger.warning("joy_button_binding_failed key=%s err=%s", control_key, exc)
+            return f"JOY{player}_BUTTON1"  # fallback logged failure, no silent pass
+    if "DPAD_UP" in keycode:
+        return f"JOY{player}_POV1_UP"
+    if "DPAD_DOWN" in keycode:
+        return f"JOY{player}_POV1_DOWN"
+    if "DPAD_LEFT" in keycode:
+        return f"JOY{player}_POV1_LEFT"
+    if "DPAD_RIGHT" in keycode:
+        return f"JOY{player}_POV1_RIGHT"
+
+    if control_key.endswith(".coin"):
+        return f"JOY{player}_BUTTON7"
+    if control_key.endswith(".start"):
+        return f"JOY{player}_BUTTON8"
+    if control_key.endswith(".up"):
+        return f"JOY{player}_YAXIS_NEG"
+    if control_key.endswith(".down"):
+        return f"JOY{player}_YAXIS_POS"
+    if control_key.endswith(".left"):
+        return f"JOY{player}_XAXIS_NEG"
+    if control_key.endswith(".right"):
+        return f"JOY{player}_XAXIS_POS"
+    button_match = re.search(r"\.button(\d+)$", control_key)
+    if button_match:
+        return f"JOY{player}_BUTTON{int(button_match.group(1))}"
+    return f"JOY{player}_BUTTON1"
+
+
+def _quoted_joy(control_key: str, control_data: Dict[str, Any]) -> str:
+    return f"\"{_joy_binding(control_key, control_data)}\""
+
+
+def _generic_key(control_key: str) -> str:
+    player = control_key[:2].upper()
+    suffix = control_key.split(".", 1)[1].upper()
+    return f"{player}_{suffix}"
+
+
+def _model2_patch(mappings: Dict[str, Any]) -> Dict[str, str]:
+    patch = {"XInput": "1"}
+    for control_key, data in mappings.items():
+        if not isinstance(data, dict):
+            continue
+        player = _player_num(control_key)
+        suffix = control_key.split(".", 1)[1]
+        if suffix in {"coin", "start", "up", "down", "left", "right"} or suffix.startswith("button"):
+            native = f"InputP{player}{suffix.title()}"
+            patch[native] = _quoted_joy(control_key, data)
+    return patch
+
+
+def _supermodel_patch(mappings: Dict[str, Any]) -> Dict[str, str]:
+    key_map = {
+        "p1.start": "InputStart1",
+        "p2.start": "InputStart2",
+        "p1.coin": "InputCoin1",
+        "p2.coin": "InputCoin2",
+        "p1.up": "InputJoyUp",
+        "p1.down": "InputJoyDown",
+        "p1.left": "InputJoyLeft",
+        "p1.right": "InputJoyRight",
+        "p2.up": "InputJoyUp2",
+        "p2.down": "InputJoyDown2",
+        "p2.left": "InputJoyLeft2",
+        "p2.right": "InputJoyRight2",
+        "p1.button1": "InputGuard",
+        "p1.button2": "InputPunch",
+        "p1.button3": "InputKick",
+        "p1.button4": "InputEscape",
+        "p2.button1": "InputGuard2",
+        "p2.button2": "InputPunch2",
+        "p2.button3": "InputKick2",
+        "p2.button4": "InputEscape2",
+    }
+    patch = {}
+    for control_key, native_key in key_map.items():
+        data = mappings.get(control_key)
+        if isinstance(data, dict):
+            patch[native_key] = _quoted_joy(control_key, data)
+    return patch
+
+
+def _generic_patch(mappings: Dict[str, Any]) -> Dict[str, str]:
+    patch = {}
+    for control_key, data in mappings.items():
+        if isinstance(data, dict):
+            patch[_generic_key(control_key)] = _quoted_joy(control_key, data)
+    return patch
+
+
+def _render_text_config(emulator: str, effective_controls: Dict[str, Any]) -> str:
+    mappings = effective_controls.get("mappings") or {}
+    if emulator == "model2":
+        patch = _model2_patch(mappings)
+    elif emulator == "supermodel":
+        patch = _supermodel_patch(mappings)
+    else:
+        patch = _generic_patch(mappings)
+    lines = [
+        MANAGED_BEGIN,
+        "source = config/mappings/controls.json",
+        "generated_by = controller_chuck",
+    ]
+    for key in sorted(patch):
+        lines.append(f"{key} = {patch[key]}")
+    lines.append(MANAGED_END)
+    return "\n".join(lines) + "\n"
+
+
+def _replace_managed_block(original: str, block: str) -> str:
+    pattern = re.compile(
+        rf"\n?{re.escape(MANAGED_BEGIN)}.*?{re.escape(MANAGED_END)}\n?",
+        re.DOTALL,
+    )
+    stripped = pattern.sub("\n", original or "").rstrip()
+    return f"{stripped}\n\n{block}" if stripped else block
+
+
+def _render_for_emulator(emulator: str, effective_controls: Dict[str, Any], current_text: str = "") -> str:
+    if emulator in {"mame", "mame_gamepad"}:
+        xml = generate_mame_config(effective_controls)
+        errors = validate_mame_config(xml)
+        if errors:
+            raise MAMEConfigError("; ".join(errors[:3]))
+        return xml + "\n"
+    return _replace_managed_block(current_text, _render_text_config(emulator, effective_controls))
+
+
+def _candidate_config_hints(emulator: str) -> List[Path]:
+    hints: List[Path] = list(EXTRA_CONFIG_HINTS.get(emulator, ()))
+    domain = get_chuck_domain(emulator)
+    if domain:
+        hints.extend(Path(hint) for hint in domain.controller_config.config_path_hints)
+        hints.extend(Path(hint) for hint in domain.config_path_hints)
+    deduped = []
+    seen = set()
+    for hint in hints:
+        key = hint.as_posix().lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(hint)
+    return deduped
+
+
+def _install_present(drive_root: Path, emulator: str) -> bool:
+    hints: List[Path] = list(EXTRA_INSTALL_HINTS.get(emulator, ()))
+    domain = get_chuck_domain(emulator)
+    if domain:
+        hints.extend(Path(hint) for hint in domain.install_path_hints)
+    return any((drive_root / hint).exists() for hint in hints)
+
+
+def _resolve_target_path(drive_root: Path, emulator: str) -> Tuple[Optional[Path], str, str]:
+    hints = _candidate_config_hints(emulator)
+    for hint in hints:
+        candidate = drive_root / hint
+        if candidate.exists() and candidate.is_file():
+            return candidate, "ready", ""
+    if not _install_present(drive_root, emulator):
+        return None, "not_installed", "Emulator folder was not found on this drive."
+    if hints:
+        candidate = drive_root / hints[0]
+        if candidate.parent.exists():
+            return candidate, "missing", "Config file is missing; Chuck can create it after preview."
+    return None, "missing", "No config path could be resolved."
+
+
+def _diff_text(current: str, proposed: str, label: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            current.splitlines(keepends=True),
+            proposed.splitlines(keepends=True),
+            fromfile=f"current/{label}",
+            tofile=f"proposed/{label}",
+        )
+    )
+
+
+def _preview_id(payload: Dict[str, Any]) -> str:
+    safe_payload = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(safe_payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _effective_mapping(
+    drive_root: Path,
+    user_profile_id: str,
+    game: Optional[Dict[str, Any]],
+    transient_override: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], str]:
+    base = load_base_controls(drive_root)
+    override = transient_override or _matching_override(drive_root, user_profile_id, game)
+    effective = apply_override_to_controls(base, override)
+    # Guard: load arcade_encoders_misc before any generator call for arcade games + Assistant override
+    is_arcade = game and 'arcade' in str(game.get('title', '')).lower()
+    if is_arcade:
+        misc_path = drive_root / 'backend' / 'profiles' / 'controller_chuck' / 'arcade_encoders_misc.json'
+        if misc_path.exists():
+            try:
+                misc = json.loads(misc_path.read_text(encoding='utf-8'))
+                effective = {**effective, **misc} if isinstance(misc, dict) else effective
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                logger.warning("arcade_encoders_misc_load_failed path=%s err=%s", misc_path, exc)  # logged failure, no silent pass
+    source = "profile_game_override" if override else "controls_json"
+    return effective, override, source
+
+
+def preview_configure_all(
+    drive_root: Path,
+    *,
+    user_profile_id: Optional[str] = None,
+    game: Optional[Dict[str, Any]] = None,
+    transient_override: Optional[Dict[str, Any]] = None,
+    targets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    game_context = resolve_game_context(drive_root, game)
+    effective_game = game_context.get("game")
+    selected_targets = _normalize_targets(targets)
+    effective, override, mapping_source = _effective_mapping(
+        drive_root,
+        safe_user,
+        effective_game,
+        transient_override=transient_override,
+    )
+
+    lanes: List[Dict[str, Any]] = []
+    ready = changed = missing = not_installed = failed = 0
+    for emulator in selected_targets:
+        target_path, status, reason = _resolve_target_path(drive_root, emulator)
+        domain = get_chuck_domain(emulator)
+        lane: Dict[str, Any] = {
+            "emulator": emulator,
+            "display_name": domain.display_name if domain else emulator,
+            "status": status,
+            "path": _safe_relative(target_path, drive_root),
+            "reason": reason,
+            "changed": False,
+            "diff": "",
+        }
+        if status in {"ready", "missing"} and target_path is not None:
+            try:
+                current = target_path.read_text(encoding="utf-8", errors="replace") if target_path.exists() else ""
+                proposed = _render_for_emulator(emulator, effective, current)
+                lane["proposed_hash"] = hashlib.sha256(proposed.encode("utf-8")).hexdigest()
+                lane["changed"] = current != proposed
+                lane["diff"] = _diff_text(current, proposed, lane["path"] or emulator)
+                ready += 1
+                if lane["changed"]:
+                    changed += 1
+            except (ChuckApplianceError, MAMEConfigError, OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("configure_all_preview_render_failed emulator=%s err=%s", emulator, exc)
+                lane["status"] = "failed"
+                lane["reason"] = f"Render failed: {exc}"
+                failed += 1
+        elif status == "not_installed":
+            not_installed += 1
+        else:
+            missing += 1
+        lanes.append(lane)
+
+    payload = {
+        "user_profile_id": safe_user,
+        "game_key": _game_key(effective_game),
+        "mapping_source": mapping_source,
+        "override_id": override.get("override_id") if override else None,
+        "targets": list(selected_targets),
+        "lanes": [
+            {
+                "emulator": lane["emulator"],
+                "status": lane["status"],
+                "path": lane["path"],
+                "changed": lane["changed"],
+                "proposed_hash": lane.get("proposed_hash"),
+            }
+            for lane in lanes
+        ],
+    }
+    return {
+        "status": "preview_ready",
+        "preview_id": _preview_id(payload),
+        "user_profile_id": safe_user,
+        "game": effective_game,
+        "game_context": game_context,
+        "mapping_source": mapping_source,
+        "target_ids": list(selected_targets),
+        "override": override,
+        "source_mapping": "config/mappings/controls.json",
+        "lanes": lanes,
+        "summary": {
+            "targets": len(selected_targets),
+            "ready": ready,
+            "changed": changed,
+            "missing": missing,
+            "not_installed": not_installed,
+            "failed": failed,
+        },
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp", prefix=f"{path.stem}_")
+    try:
+        import os as _os
+
+        with _os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        Path(tmp_path).replace(path)
+    except OSError as exc:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        except OSError as inner:
+            logger.warning("atomic_write_cleanup_failed path=%s err=%s", tmp_path, inner)
+        logger.error("atomic_write_failed path=%s err=%s", path, exc)
+        raise
+
+
+def _rollback_configure_all_results(
+    drive_root: Path,
+    results: List[Dict[str, Any]],
+    *,
+    reason: str,
+) -> Dict[str, int]:
+    rolled_back = 0
+    rollback_failed = 0
+    for result in results:
+        if result.get("rollback_status") == "restored":
+            continue
+        if result.get("status") not in {"applied", "failed"}:
+            continue
+        backup_rel = result.get("backup_path")
+        if not backup_rel:
+            continue
+        backup_path = Path(backup_rel)
+        if not backup_path.is_absolute():
+            backup_path = drive_root / backup_path
+        target_path, _, _ = _resolve_target_path(drive_root, result["emulator"])
+        if target_path is None or not backup_path.exists():
+            result["rollback_status"] = "failed"
+            result["rollback_error"] = "Rollback target or backup path is missing."
+            rollback_failed += 1
+            logger.error(
+                "configure_all_rollback_missing_path emulator=%s backup=%s target=%s",
+                result.get("emulator"),
+                backup_rel,
+                target_path,
+            )
+            continue
+        try:
+            restore_from_backup(backup_path, target_path)
+            logger.info("rolled_back_emulator=%s backup=%s", result["emulator"], backup_rel)
+            result["rollback_status"] = "restored"
+            result["rollback_reason"] = reason
+            if result.get("status") == "applied":
+                result["status"] = "rolled_back"
+                result["reason"] = reason
+            rolled_back += 1
+        except (OSError, shutil.Error) as exc:
+            result["rollback_status"] = "failed"
+            result["rollback_error"] = str(exc)
+            rollback_failed += 1
+            logger.error("rollback_failed emulator=%s backup=%s err=%s", result.get("emulator"), backup_rel, exc)
+            continue
+    return {
+        "rolled_back": rolled_back,
+        "rollback_failed": rollback_failed,
+        "rollback_complete": rollback_failed == 0,
+    }
+
+
+def apply_configure_all(
+    drive_root: Path,
+    *,
+    manifest: Dict[str, Any],
+    user_profile_id: Optional[str] = None,
+    game: Optional[Dict[str, Any]] = None,
+    preview_id: Optional[str] = None,
+    transient_override: Optional[Dict[str, Any]] = None,
+    targets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    preview = preview_configure_all(
+        drive_root,
+        user_profile_id=user_profile_id,
+        game=game,
+        transient_override=transient_override,
+        targets=targets,
+    )
+    if not preview_id or preview_id != preview["preview_id"]:
+        raise ChuckApplianceError("Preview confirmation is required before applying Chuck target configs.")
+
+    sanctioned_paths = manifest.get("sanctioned_paths", []) if isinstance(manifest, dict) else []
+    results: List[Dict[str, Any]] = []
+    written_hash_by_path: Dict[str, str] = {}
+    applied = skipped = failed = 0
+
+    for lane in preview["lanes"]:
+        emulator = lane["emulator"]
+        target_path, _status, _reason = _resolve_target_path(drive_root, emulator)
+        result = {key: lane.get(key) for key in ("emulator", "display_name", "path", "changed")}
+        if lane.get("status") not in {"ready", "missing"} or target_path is None:
+            result.update({"status": lane.get("status"), "reason": lane.get("reason")})
+            skipped += 1
+            results.append(result)
+            continue
+        if not _is_under_root(target_path, drive_root) or not is_allowed_file(target_path, drive_root, sanctioned_paths):
+            result.update({"status": "blocked", "reason": "Target path is outside sanctioned Chuck write areas."})
+            failed += 1
+            results.append(result)
+            continue
+        try:
+            effective, _override, _source = _effective_mapping(
+                drive_root,
+                preview["user_profile_id"],
+                preview.get("game"),
+                transient_override=transient_override,
+            )
+            current = target_path.read_text(encoding="utf-8", errors="replace") if target_path.exists() else ""
+            proposed = _render_for_emulator(emulator, effective, current)
+            proposed_hash = hashlib.sha256(proposed.encode("utf-8")).hexdigest()
+            path_key = str(target_path.resolve()).lower()
+            if written_hash_by_path.get(path_key) == proposed_hash:
+                result.update({"status": "shared_target", "reason": "Same target already written by another Chuck lane."})
+                skipped += 1
+                results.append(result)
+                continue
+            if current == proposed:
+                result.update({"status": "no_changes", "backup_path": None})
+                skipped += 1
+                results.append(result)
+                continue
+            backup_path = create_backup(target_path, drive_root) if target_path.exists() else None
+            if backup_path:
+                result["backup_path"] = _safe_relative(backup_path, drive_root)
+            _atomic_write_text(target_path, proposed)
+            readback = target_path.read_text(encoding="utf-8", errors="replace")
+            if readback != proposed:
+                raise ChuckApplianceError("Readback validation failed after write.")
+            written_hash_by_path[path_key] = proposed_hash
+            result.update({
+                "status": "applied",
+                "backup_path": result.get("backup_path"),
+                "validation": {"readback": "ok"},
+            })
+            applied += 1
+        except ChuckApplianceError as exc:
+            logger.warning("configure_all_lane_failed emulator=%s err=%s", emulator, exc)
+            result.update({"status": "failed", "reason": str(exc)})
+            failed += 1
+        except (MAMEConfigError, OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            logger.exception("configure_all_lane_unexpected_failure emulator=%s", emulator)
+            result.update({"status": "failed", "reason": str(exc)})
+            failed += 1
+        results.append(result)
+
+    rollback_stats = {"rolled_back": 0, "rollback_failed": 0}
+    if failed > 0:
+        rollback_stats = _rollback_configure_all_results(
+            drive_root,
+            results,
+            reason="rolled back due to partial failure in configure_all",
+        )
+
+    summary = {
+        "applied": applied,
+        "skipped": skipped,
+        "failed": failed,
+        "targets": len(results),
+        **rollback_stats,
+    }
+    try:
+        audit_log.append_strict({
+            "scope": "controller_chuck",
+            "action": "configure_all_apply",
+            "user_profile_id": preview["user_profile_id"],
+            "game": preview.get("game"),
+            "mapping_source": preview.get("mapping_source"),
+            "summary": summary,
+            "backup_paths": [r.get("backup_path") for r in results if r.get("backup_path")],
+            "lanes_with_backup": [r for r in results if r.get("backup_path")],
+        })
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        logger.error("configure_all_audit_log_failed err=%s", exc)
+        audit_rollback = _rollback_configure_all_results(
+            drive_root,
+            results,
+            reason="rolled back because configure_all audit log append failed",
+        )
+        summary = {
+            **summary,
+            "audit_failed": 1,
+            "rolled_back": summary.get("rolled_back", 0) + audit_rollback["rolled_back"],
+            "rollback_failed": summary.get("rollback_failed", 0) + audit_rollback["rollback_failed"],
+            "rollback_complete": summary.get("rollback_complete", True) and audit_rollback["rollback_complete"],
+        }
+        return {
+            "status": "failed",
+            "preview_id": preview["preview_id"],
+            "user_profile_id": preview["user_profile_id"],
+            "game": preview.get("game"),
+            "mapping_source": preview.get("mapping_source"),
+            "target_ids": preview.get("target_ids"),
+            "summary": summary,
+            "audit_log_written": False,
+            "audit_error": str(exc),
+            "lanes": results,
+        }
+
+    _save_chuck_panel(
+        drive_root,
+        preview["user_profile_id"],
+        {
+            "last_configure_all": {
+                "saved_at": _now_iso(),
+                "game": preview.get("game"),
+                "mapping_source": preview.get("mapping_source"),
+                "target_ids": preview.get("target_ids"),
+                "override_id": preview.get("override", {}).get("override_id") if preview.get("override") else None,
+                "summary": summary,
+                "lanes": results,
+            }
+        },
+    )
+    return {
+        "status": "applied" if failed == 0 else "partial",
+        "preview_id": preview["preview_id"],
+        "user_profile_id": preview["user_profile_id"],
+        "game": preview.get("game"),
+        "mapping_source": preview.get("mapping_source"),
+        "target_ids": preview.get("target_ids"),
+        "summary": summary,
+        "audit_log_written": True,
+        "lanes": results,
+    }
+
+
+def preview_override(
+    drive_root: Path,
+    *,
+    user_profile_id: Optional[str],
+    game: Optional[Dict[str, Any]],
+    remaps: Any,
+    reason: Optional[str] = None,
+    source: str = "ai",
+) -> Dict[str, Any]:
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    game_context = resolve_game_context(drive_root, game)
+    resolved_game = game_context.get("game")
+    if not resolved_game:
+        return {"status": "needs_game", "user_profile_id": safe_user, "game_context": game_context}
+    normalized_remaps = normalize_remaps(remaps)
+    override = {
+        "override_id": _override_id(safe_user, resolved_game, normalized_remaps),
+        "profile_id": safe_user,
+        "game": resolved_game,
+        "remaps": normalized_remaps,
+        "enabled": True,
+        "source": source or "ai",
+        "reason": reason or "",
+        "created_at": _now_iso(),
+        "updated_at": _now_iso(),
+    }
+    configure_preview = preview_configure_all(
+        drive_root,
+        user_profile_id=safe_user,
+        game=resolved_game,
+        transient_override=override,
+    )
+    return {
+        "status": "preview_ready",
+        "preview_id": configure_preview["preview_id"],
+        "user_profile_id": safe_user,
+        "game": resolved_game,
+        "override": override,
+        "configure_preview": configure_preview,
+    }
+
+
+def apply_override(
+    drive_root: Path,
+    *,
+    manifest: Dict[str, Any],
+    user_profile_id: Optional[str],
+    game: Optional[Dict[str, Any]],
+    remaps: Any,
+    preview_id: Optional[str],
+    reason: Optional[str] = None,
+    source: str = "ai",
+) -> Dict[str, Any]:
+    preview = preview_override(
+        drive_root,
+        user_profile_id=user_profile_id,
+        game=game,
+        remaps=remaps,
+        reason=reason,
+        source=source,
+    )
+    if preview.get("status") != "preview_ready":
+        return preview
+    if not preview_id or preview_id != preview["preview_id"]:
+        raise ChuckApplianceError("Override preview confirmation is required before applying.")
+
+    safe_user = preview["user_profile_id"]
+    override = preview["override"]
+    existing = [
+        item for item in _saved_overrides(drive_root, safe_user)
+        if item.get("override_id") != override["override_id"]
+        and item.get("game", {}).get("key") != override["game"].get("key")
+    ]
+    existing.append(override)
+    _save_chuck_panel(
+        drive_root,
+        safe_user,
+        {
+            "overrides": existing,
+            "overrides_updated_at": _now_iso(),
+        },
+    )
+
+    apply_result = apply_configure_all(
+        drive_root,
+        manifest=manifest,
+        user_profile_id=safe_user,
+        game=override["game"],
+        preview_id=preview_id,
+        transient_override=override,
+    )
+    override["last_apply_summary"] = apply_result.get("summary")
+    _save_chuck_panel(
+        drive_root,
+        safe_user,
+        {
+            "overrides": [
+                override if item.get("override_id") == override["override_id"] else item
+                for item in _saved_overrides(drive_root, safe_user)
+            ],
+            "overrides_updated_at": _now_iso(),
+        },
+    )
+    return {
+        "status": "applied",
+        "user_profile_id": safe_user,
+        "game": override["game"],
+        "override": override,
+        "apply_result": apply_result,
+    }
+
+
+def delete_override(drive_root: Path, *, user_profile_id: Optional[str], override_id: str) -> Dict[str, Any]:
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    target = str(override_id or "").strip()
+    current = _saved_overrides(drive_root, safe_user)
+    remaining = [item for item in current if item.get("override_id") != target]
+    if len(remaining) == len(current):
+        return {"status": "not_found", "user_profile_id": safe_user, "override_id": target}
+    _save_chuck_panel(
+        drive_root,
+        safe_user,
+        {
+            "overrides": remaining,
+            "overrides_updated_at": _now_iso(),
+        },
+    )
+    return {
+        "status": "removed",
+        "user_profile_id": safe_user,
+        "override_id": target,
+        "message": "Override removed. Run Apply All Chuck Targets to render the base cabinet mapping again.",
+    }

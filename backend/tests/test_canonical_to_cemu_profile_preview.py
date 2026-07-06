@@ -1,0 +1,327 @@
+import copy
+import json
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from backend.services.canonical_to_cemu_profile_preview import (
+    render_canonical_to_cemu_profile_preview,
+)
+from backend.services.cemu_controller_config_parser import (
+    parse_cemu_controller_profile_xml_text,
+)
+from backend.services.console_wizard_domains import LIVE_WRITE_DOMAIN_IDS
+
+
+PROFILE_XML = """<?xml version="1.0" encoding="utf-8"?>
+<controllerProfile name="Arcade P1" uuid="profile-uuid-1" customRoot="root-kept">
+  <type>Wii U GamePad</type>
+  <api>XInput</api>
+  <device>Arcade Encoder</device>
+  <mappings profileUnknownAttr="mapping-kept">
+    <button name="ButtonB" customAttr="south-kept">button_9</button>
+    <button name="ButtonA" value="button_8" vendorAttr="east-kept" />
+    <button name="ButtonPlus">button_7</button>
+    <button name="DPadUp">button_12</button>
+    <axis name="LeftStickX" input="axis_9" deadzone="0.20" />
+  </mappings>
+  <futureControllerMapping enabled="yes">
+    <childSetting custom="kept">kept for audit</childSetting>
+  </futureControllerMapping>
+</controllerProfile>
+"""
+
+EMULATED_CONTROLLER_XML = """<?xml version="1.0" encoding="utf-8"?>
+<emulated_controller>
+  <type>Wii U GamePad</type>
+  <controller>
+    <api>XInput</api>
+    <uuid>0</uuid>
+    <display_name>Controller 1</display_name>
+    <rumble>0.4</rumble>
+    <mappings>
+      <entry><mapping>1</mapping><button>12</button></entry>
+      <entry><mapping>2</mapping><button>13</button></entry>
+      <entry><mapping>3</mapping><button>14</button></entry>
+      <entry><mapping>4</mapping><button>15</button></entry>
+      <entry><mapping>5</mapping><button>8</button></entry>
+      <entry><mapping>6</mapping><button>9</button></entry>
+      <entry><mapping>7</mapping><button>42</button></entry>
+      <entry><mapping>8</mapping><button>43</button></entry>
+      <entry><mapping>9</mapping><button>4</button></entry>
+      <entry><mapping>10</mapping><button>5</button></entry>
+      <entry><mapping>11</mapping><button>0</button></entry>
+      <entry><mapping>12</mapping><button>1</button></entry>
+      <entry><mapping>13</mapping><button>2</button></entry>
+      <entry><mapping>14</mapping><button>3</button></entry>
+    </mappings>
+  </controller>
+  <controller>
+    <api>SDLController</api>
+    <uuid>0_030000005e0400008e02000000007200</uuid>
+    <display_name>Xbox 360 Controller</display_name>
+    <mappings />
+  </controller>
+  <cemu_preview>
+    <schema>wizard_snapshot_mapping</schema>
+    <live_write_authority>cemu</live_write_authority>
+  </cemu_preview>
+  <controller0>
+    <mapping_kind>cemu_controller_profile_live_intent</mapping_kind>
+    <controls><ButtonA>old</ButtonA></controls>
+  </controller0>
+</emulated_controller>
+"""
+
+
+def _canonical_mapping(**overrides):
+    mapping = {
+        "schema_version": "1.0.0",
+        "mapping_kind": "wizard_gamepad",
+        "live_write_authority": "none",
+        "authoritative_for": [],
+        "selected_profile": {
+            "profile_id": "xbox_360",
+            "profile_name": "Xbox 360 Controller",
+        },
+        "players": [
+            {
+                "player_index": 1,
+                "digital_controls": {
+                    "south": {"input_kind": "button", "button_index": 0},
+                    "east": {"input_kind": "button", "button_index": 1},
+                    "start": {"input_kind": "button", "button_index": 9},
+                },
+                "dpad": {
+                    "dpad_up": {"input_kind": "button", "button_index": 12},
+                },
+                "analog_controls": {
+                    "left_stick_x": {"input_kind": "axis", "axis_index": 0},
+                },
+                "triggers": {},
+            }
+        ],
+    }
+    for key, value in overrides.items():
+        mapping[key] = value
+    return mapping
+
+
+def _root(xml_text):
+    return ET.fromstring(xml_text)
+
+
+def _mapping_values(xml_text):
+    values = {}
+    for element in _root(xml_text).iter():
+        name = element.attrib.get("name")
+        if not name:
+            continue
+        values[name] = (element.text or element.attrib.get("value") or element.attrib.get("input") or "").strip()
+    return values
+
+
+def _emulated_mapping_values(xml_text):
+    values = {}
+    for entry in _root(xml_text).findall("./controller/mappings/entry"):
+        mapping = entry.find("mapping")
+        button = entry.find("button")
+        if mapping is not None and button is not None:
+            values[(mapping.text or "").strip()] = (button.text or "").strip()
+    return values
+
+
+def test_renderer_is_pure_and_does_not_perform_file_io(monkeypatch):
+    def fail_if_file_io_is_attempted(*args, **kwargs):
+        raise AssertionError("Cemu proposed-config renderer must not perform file I/O")
+
+    monkeypatch.setattr("builtins.open", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "read_text", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "read_bytes", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "write_text", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "write_bytes", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "mkdir", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "unlink", fail_if_file_io_is_attempted)
+    monkeypatch.setattr(Path, "rmdir", fail_if_file_io_is_attempted)
+
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+
+    assert result["status"] == "preview_ready"
+    assert result["safety"]["reads_files"] is False
+    assert result["safety"]["writes_files"] is False
+
+
+def test_valid_controller_profile_xml_produces_parseable_proposed_xml():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+
+    proposed_root = _root(result["proposed_xml_text"])
+
+    assert proposed_root.tag == "controllerProfile"
+    assert result["parse_validation"]["parse_success"] is True
+    assert result["parse_validation"]["valid"] is True
+
+
+def test_output_root_remains_controller_profile():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+
+    assert result["parse_validation"]["root_tag"] == "controllerProfile"
+    assert result["parse_validation"]["root_is_controller_profile"] is True
+
+
+def test_unknown_cemu_specific_nodes_are_preserved():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+    root = _root(result["proposed_xml_text"])
+
+    future_node = root.find("futureControllerMapping")
+    child = root.find("futureControllerMapping/childSetting")
+
+    assert future_node is not None
+    assert future_node.attrib["enabled"] == "yes"
+    assert child is not None
+    assert child.text == "kept for audit"
+    assert result["parse_validation"]["unknown_nodes_preserved"] is True
+
+
+def test_unknown_attributes_are_preserved():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+    root = _root(result["proposed_xml_text"])
+    button_b = root.find("./mappings/button[@name='ButtonB']")
+    button_a = root.find("./mappings/button[@name='ButtonA']")
+    left_stick_x = root.find("./mappings/axis[@name='LeftStickX']")
+
+    assert root.attrib["customRoot"] == "root-kept"
+    assert root.find("mappings").attrib["profileUnknownAttr"] == "mapping-kept"
+    assert button_b.attrib["customAttr"] == "south-kept"
+    assert button_a.attrib["vendorAttr"] == "east-kept"
+    assert left_stick_x.attrib["deadzone"] == "0.20"
+    assert result["parse_validation"]["unknown_attributes_preserved"] is True
+
+
+def test_renderer_does_not_introduce_absolute_paths():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+
+    assert "C:\\" not in result["proposed_xml_text"]
+    assert "W:\\" not in result["proposed_xml_text"]
+    assert result["parse_validation"]["absolute_paths_introduced"] is False
+    assert result["parse_validation"]["introduced_absolute_paths"] == []
+
+
+def test_renderer_does_not_include_confirmation_phrases():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+    proposed_lower = result["proposed_xml_text"].casefold()
+
+    assert "apply cemu" not in proposed_lower
+    assert "restore cemu" not in proposed_lower
+    assert "backup cemu" not in proposed_lower
+    assert result["parse_validation"]["confirmation_phrase_present"] is False
+
+
+def test_renderer_returns_no_live_write_authority():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+
+    assert result["live_write_authority"] == "none"
+    assert result["safety"]["live_write_authority"] == "none"
+    assert result["provenance"]["live_write_authority"] == "none"
+    assert result["renderer_scope"] == "preview_only"
+    assert result["source"] == "backend_generated"
+    assert result["frontend_xml_allowed"] is False
+    # Blast-radius ratified - 9 Wizard console/handheld emulators.
+    # (flycast_dreamcast excluded: audit-only fallback, Redream is primary)
+    assert LIVE_WRITE_DOMAIN_IDS == {
+        "retroarch", "dolphin", "cemu", "pcsx2", "duckstation", "ppsspp",
+        "rpcs3", "yuzu", "redream",
+    }
+
+
+def test_renderer_is_deterministic_for_same_input():
+    first = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+    second = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def test_noop_incomplete_mapping_returns_warning_instead_of_invented_data():
+    incomplete = _canonical_mapping(
+        players=[
+            {
+                "player_index": 1,
+                "mapping_status": "missing_mappings",
+                "digital_controls": {},
+                "dpad": {},
+                "analog_controls": {},
+                "triggers": {},
+            }
+        ]
+    )
+
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, incomplete)
+
+    assert result["changed_controls"] == []
+    assert result["changed_keys"] == []
+    assert _mapping_values(result["proposed_xml_text"]) == _mapping_values(PROFILE_XML)
+    assert any(warning["code"] == "missing_mappings" for warning in result["warnings"])
+
+
+def test_proposed_hash_changes_when_known_mapping_changes():
+    first_mapping = _canonical_mapping()
+    second_mapping = copy.deepcopy(first_mapping)
+    second_mapping["players"][0]["digital_controls"]["south"]["button_index"] = 2
+
+    first = render_canonical_to_cemu_profile_preview(PROFILE_XML, first_mapping)
+    second = render_canonical_to_cemu_profile_preview(PROFILE_XML, second_mapping)
+
+    assert first["proposed_hash"] != second["proposed_hash"]
+    assert _mapping_values(first["proposed_xml_text"])["ButtonB"] == "button_0"
+    assert _mapping_values(second["proposed_xml_text"])["ButtonB"] == "button_2"
+
+
+def test_output_can_be_parsed_by_existing_cemu_parser():
+    result = render_canonical_to_cemu_profile_preview(PROFILE_XML, _canonical_mapping())
+    parser_result = parse_cemu_controller_profile_xml_text(result["proposed_xml_text"])
+    mapping_values = {mapping["name"]: mapping["value"] for mapping in parser_result["mappings"]}
+
+    assert parser_result["parse_success"] is True
+    assert parser_result["root_tag"] == "controllerProfile"
+    assert mapping_values["ButtonB"] == "button_0"
+    assert mapping_values["ButtonA"] == "button_1"
+    assert mapping_values["ButtonPlus"] == "button_9"
+    assert mapping_values["LeftStickX"] == "axis_0"
+
+
+def test_emulated_controller_root_updates_native_mapping_entries():
+    result = render_canonical_to_cemu_profile_preview(
+        EMULATED_CONTROLLER_XML,
+        {
+            "cemu_controls": {
+                "ButtonA": "5",
+                "ButtonB": "button_6",
+                "ButtonPlus": "9",
+                "DPadUp": "10",
+            }
+        },
+    )
+    mapping_values = _emulated_mapping_values(result["proposed_xml_text"])
+
+    assert result["status"] == "preview_ready"
+    assert result["parse_validation"]["valid"] is True
+    assert result["parse_validation"]["root_is_emulated_controller"] is True
+    assert mapping_values["1"] == "5"
+    assert mapping_values["2"] == "6"
+    assert mapping_values["9"] == "9"
+    assert mapping_values["11"] == "10"
+
+
+def test_emulated_controller_removes_stale_wizard_snapshot_nodes_only():
+    result = render_canonical_to_cemu_profile_preview(
+        EMULATED_CONTROLLER_XML,
+        {"cemu_controls": {"ButtonA": "5"}},
+    )
+    root = _root(result["proposed_xml_text"])
+
+    assert root.find("cemu_preview") is None
+    assert root.find("controller0") is None
+    assert root.find("./controller/rumble").text == "0.4"
+    assert root.find("./controller[2]/display_name").text == "Xbox 360 Controller"
+    assert any(warning["code"] == "stale_wizard_snapshot_removed" for warning in result["warnings"])
+    assert result["parse_validation"]["unknown_nodes_preserved"] is True

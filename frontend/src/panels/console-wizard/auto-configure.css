@@ -1,0 +1,220 @@
+/* Auto-Configure Section - Console Wizard
+   Device pill, guarded batch actions, and per-emulator result chips. */
+
+.auto-configure-section {
+  background: linear-gradient(135deg, rgba(30, 35, 55, 0.85), rgba(22, 26, 40, 0.92));
+  border: 1px solid rgba(120, 180, 255, 0.12);
+  border-radius: 12px;
+  padding: 16px 20px;
+  margin-bottom: 16px;
+  backdrop-filter: blur(8px);
+}
+
+.auto-configure-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.auto-configure-device-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Device status pill */
+.device-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border-radius: 20px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  transition: all 0.2s ease;
+}
+
+.device-pill.connected {
+  background: linear-gradient(135deg, rgba(46, 204, 113, 0.18), rgba(46, 204, 113, 0.08));
+  border: 1px solid rgba(46, 204, 113, 0.35);
+  color: #5efa9c;
+}
+
+.device-pill.none {
+  background: rgba(241, 196, 15, 0.1);
+  border: 1px solid rgba(241, 196, 15, 0.3);
+  color: #f1c40f;
+}
+
+.device-meta {
+  font-size: 0.75rem;
+  color: rgba(180, 200, 230, 0.6);
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+}
+
+.scan-btn {
+  background: rgba(100, 140, 220, 0.08);
+  border: 1px solid rgba(100, 140, 220, 0.2);
+  color: rgba(180, 200, 240, 0.8);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.scan-btn:hover:not(:disabled) {
+  background: rgba(100, 140, 220, 0.15);
+  border-color: rgba(100, 140, 220, 0.4);
+  color: #b4c8f0;
+}
+
+.scan-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Action buttons row */
+.auto-configure-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.auto-config-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 18px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.25s ease;
+  border: 1px solid transparent;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* Primary: CONFIGURE ALL WIZARD TARGETS */
+.auto-config-btn.primary {
+  background: linear-gradient(135deg, #6366f1, #8b5cf6);
+  color: #fff;
+  border-color: rgba(139, 92, 246, 0.4);
+  box-shadow: 0 2px 12px rgba(99, 102, 241, 0.3);
+}
+
+.auto-config-btn.primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #7c7ff7, #a78bfa);
+  box-shadow: 0 4px 20px rgba(99, 102, 241, 0.45);
+  transform: translateY(-1px);
+}
+
+.auto-config-btn.apply {
+  background: rgba(46, 204, 113, 0.14);
+  color: #5efa9c;
+  border-color: rgba(46, 204, 113, 0.35);
+}
+
+.auto-config-btn.apply:hover:not(:disabled) {
+  background: rgba(46, 204, 113, 0.24);
+  border-color: rgba(46, 204, 113, 0.55);
+  transform: translateY(-1px);
+}
+
+.auto-config-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  transform: none !important;
+  box-shadow: none !important;
+}
+
+/* Status messages */
+.auto-configure-status {
+  margin-top: 12px;
+  padding: 10px 16px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auto-configure-status.success {
+  background: rgba(46, 204, 113, 0.08);
+  border: 1px solid rgba(46, 204, 113, 0.2);
+  color: #5efa9c;
+}
+
+.auto-configure-status.error {
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.auto-configure-status.info {
+  background: rgba(14, 165, 233, 0.08);
+  border: 1px solid rgba(14, 165, 233, 0.2);
+  color: #7dd3fc;
+}
+
+.auto-configure-status.warning {
+  background: rgba(245, 158, 11, 0.09);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  color: #facc15;
+}
+
+.device-tag {
+  font-size: 0.72rem;
+  color: rgba(180, 200, 230, 0.5);
+  font-style: italic;
+}
+
+.batch-summary {
+  font-size: 0.76rem;
+  color: rgba(210, 225, 255, 0.75);
+}
+
+/* Per-emulator result chips */
+.result-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.result-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-family: 'SF Mono', 'Cascadia Code', monospace;
+}
+
+.result-chip.ok {
+  background: rgba(46, 204, 113, 0.12);
+  color: #5efa9c;
+}
+
+.result-chip.fail {
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+
+.result-chip.info {
+  background: rgba(14, 165, 233, 0.12);
+  color: #7dd3fc;
+}
+
+.result-chip.warn {
+  background: rgba(241, 196, 15, 0.12);
+  color: #fde68a;
+}

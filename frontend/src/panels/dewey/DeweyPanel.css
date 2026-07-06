@@ -1,0 +1,1982 @@
+/* ============================================================
+   Dewey: Arcade Historian - Gallery Canvas
+   Scoped under .dewey-historian to avoid global collisions.
+   ============================================================ */
+
+/* ---------- CSS Custom Properties ---------- */
+.dewey-historian {
+  --dh-primary: #00f2ff;
+  --dh-secondary: #39ff14;
+  --dh-bg-dark: #050a14;
+  --dh-font-display: 'Orbitron', sans-serif;
+  --dh-font-sans: 'Rajdhani', sans-serif;
+}
+
+/* ---------- Root wrapper ---------- */
+.dewey-historian {
+  font-family: var(--dh-font-sans);
+  background-color: var(--dh-bg-dark);
+  background-image:
+    linear-gradient(rgba(0, 242, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 242, 255, 0.05) 1px, transparent 1px);
+  background-size: 50px 50px;
+  color: #ffffff;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.dewey-historian .dh-overlay-boot-frame {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background:
+    linear-gradient(rgba(0, 242, 255, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(57, 255, 20, 0.07) 1px, transparent 1px),
+    rgba(5, 10, 20, 0.94);
+  background-size: 28px 28px;
+}
+
+.dewey-historian .dh-overlay-boot-frame-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  color: var(--dh-primary);
+  font-family: var(--dh-font-display);
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.dewey-historian .dh-overlay-boot-kicker {
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.dewey-historian .dh-overlay-boot-frame strong {
+  font-size: 20px;
+  letter-spacing: 0.08em;
+  text-shadow: 0 0 18px rgba(0, 242, 255, 0.65);
+}
+
+/* ---------- Ambient background blobs ---------- */
+.dewey-historian .dh-ambient {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: -1;
+  overflow: hidden;
+}
+
+.dewey-historian .dh-ambient-cyan {
+  position: absolute;
+  top: -10%;
+  left: -10%;
+  width: 40%;
+  height: 40%;
+  background: rgba(0, 242, 255, 0.05);
+  filter: blur(150px);
+  border-radius: 50%;
+}
+
+.dewey-historian .dh-ambient-lime {
+  position: absolute;
+  bottom: -10%;
+  right: -10%;
+  width: 40%;
+  height: 40%;
+  background: rgba(57, 255, 20, 0.05);
+  filter: blur(150px);
+  border-radius: 50%;
+}
+
+/* ---------- Glass pill (header bar) ---------- */
+.dewey-historian .glass-pill {
+  background: rgba(10, 22, 40, 0.6);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(0, 242, 255, 0.2);
+}
+
+.dewey-historian .dh-header {
+  position: fixed;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+}
+
+.dewey-historian .dh-header-inner {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 12px 28px;
+  border-radius: 9999px;
+  border: 1px solid rgba(0, 242, 255, 0.3);
+  box-shadow: 0 0 15px rgba(0, 242, 255, 0.4);
+}
+
+.dewey-historian .dh-header-identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-right: 20px;
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.dewey-historian .dh-header-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1.5px solid rgba(0, 242, 255, 0.5);
+  flex-shrink: 0;
+}
+
+.dewey-historian .dh-header-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Profile dropdown in header */
+.dewey-historian .dh-profile-select-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  position: relative;
+}
+
+.dewey-historian .dh-profile-select-tag {
+  font-size: 10px;
+  font-family: var(--dh-font-display);
+  font-weight: 700;
+  letter-spacing: 0.25em;
+  text-transform: uppercase;
+  color: rgba(0, 242, 255, 0.5);
+  line-height: 1;
+}
+
+.dewey-historian .dh-profile-select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  background: rgba(0, 242, 255, 0.08);
+  border: 1px solid rgba(0, 242, 255, 0.3);
+  border-radius: 6px;
+  color: var(--dh-primary);
+  font-family: var(--dh-font-display);
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  padding: 6px 32px 6px 12px;
+  cursor: pointer;
+  outline: none;
+  transition: all 0.25s ease;
+  min-width: 145px;
+}
+
+.dewey-historian .dh-profile-select:hover {
+  background: rgba(0, 242, 255, 0.15);
+  border-color: rgba(0, 242, 255, 0.6);
+  box-shadow: 0 0 12px rgba(0, 242, 255, 0.25);
+}
+
+.dewey-historian .dh-profile-select:focus {
+  background: rgba(0, 242, 255, 0.18);
+  border-color: var(--dh-primary);
+  box-shadow: 0 0 16px rgba(0, 242, 255, 0.35);
+}
+
+.dewey-historian .dh-profile-select option {
+  background: #0a1628;
+  color: var(--dh-primary);
+  font-family: var(--dh-font-sans);
+  font-size: 13px;
+  padding: 8px;
+}
+
+/* Custom dropdown arrow */
+.dewey-historian .dh-profile-select-wrap::after {
+  content: 'v';
+  position: absolute;
+  right: 10px;
+  bottom: 5px;
+  color: var(--dh-primary);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.dewey-historian .dh-header-session {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.dewey-historian .dh-header-session-info {
+  display: flex;
+  flex-direction: column;
+}
+
+.dewey-historian .dh-header-session-tag {
+  font-size: 10px;
+  color: rgba(0, 242, 255, 0.6);
+  text-transform: uppercase;
+  font-family: var(--dh-font-display);
+  line-height: 1;
+}
+
+.dewey-historian .dh-header-session-user {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.dewey-historian .dh-header-settings {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--dh-primary);
+  transition: background 0.2s;
+}
+
+.dewey-historian .dh-header-settings:hover {
+  background: rgba(0, 242, 255, 0.1);
+}
+
+/* ---------- Main content area ---------- */
+.dewey-historian .dh-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.dewey-historian .dh-scroll-area {
+  flex: 1;
+  width: 100%;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 96px 24px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 32px;
+  position: relative;
+}
+
+/* ---------- Custom scrollbar ---------- */
+.dewey-historian .dh-scroll-area::-webkit-scrollbar {
+  width: 6px;
+}
+
+.dewey-historian .dh-scroll-area::-webkit-scrollbar-track {
+  background: rgba(0, 242, 255, 0.05);
+}
+
+.dewey-historian .dh-scroll-area::-webkit-scrollbar-thumb {
+  background: rgba(0, 242, 255, 0.2);
+  border-radius: 3px;
+}
+
+.dewey-historian .dh-scroll-area::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 242, 255, 0.4);
+}
+
+/* ---------- Gallery carousel ---------- */
+.dewey-historian .dh-gallery {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  height: 450px;
+  margin-top: 32px;
+  position: relative;
+  perspective: 1000px;
+}
+
+/* Side cards */
+.dewey-historian .dh-card-side {
+  width: 280px;
+  height: 360px;
+  border-radius: 12px;
+  overflow: hidden;
+  position: relative;
+  cursor: pointer;
+  flex-shrink: 0;
+  background: rgba(10, 22, 40, 0.4);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(57, 255, 20, 0.3);
+  transform: scale(0.9);
+  opacity: 0.6;
+  z-index: 10;
+  filter: grayscale(40%);
+  transition: all 0.5s ease;
+}
+
+.dewey-historian .dh-card-side:hover {
+  opacity: 0.9;
+  filter: grayscale(0%);
+  border-color: rgba(0, 242, 255, 0.6);
+}
+
+.dewey-historian .dh-card-year-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  background: rgba(0, 0, 0, 0.6);
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(57, 255, 20, 0.3);
+  font-size: 10px;
+  color: var(--dh-secondary);
+  font-family: var(--dh-font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.15em;
+  z-index: 20;
+}
+
+.dewey-historian .dh-card-img-wrap {
+  width: 100%;
+  height: 100%;
+  position: relative;
+}
+
+.dewey-historian .dh-card-img-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.dewey-historian .dh-card-gradient-up {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to top, rgba(5, 10, 20, 0.9), transparent);
+  z-index: 10;
+  pointer-events: none;
+}
+
+.dewey-historian .dh-card-gradient-down {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom, transparent, transparent 50%, rgba(5, 10, 20, 0.9));
+  z-index: 10;
+  pointer-events: none;
+}
+
+.dewey-historian .dh-card-side-info {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  z-index: 20;
+}
+
+.dewey-historian .dh-card-side-info h3 {
+  font-family: var(--dh-font-display);
+  font-weight: 700;
+  font-size: 18px;
+  color: rgba(255, 255, 255, 0.8);
+  margin: 0;
+}
+
+.dewey-historian .dh-card-side-info p {
+  font-size: 12px;
+  color: rgba(57, 255, 20, 0.6);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  margin: 0;
+}
+
+/* Active (center) card */
+.dewey-historian .dh-card-active {
+  width: 340px;
+  height: 420px;
+  border-radius: 16px;
+  overflow: hidden;
+  position: relative;
+  cursor: pointer;
+  flex-shrink: 0;
+  z-index: 30;
+  background: rgba(10, 22, 40, 0.85);
+  backdrop-filter: blur(30px);
+  border: 2px solid rgba(0, 242, 255, 0.6);
+  box-shadow: 0 0 30px rgba(0, 242, 255, 0.3), 0 0 10px rgba(57, 255, 20, 0.2);
+  transform: scale(1.05);
+  transition: all 0.5s ease;
+}
+
+.dewey-historian .dh-card-active-tags {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 16px;
+  z-index: 20;
+  display: flex;
+  gap: 8px;
+}
+
+.dewey-historian .dh-tag-cyan {
+  background: rgba(0, 242, 255, 0.2);
+  border: 1px solid rgba(0, 242, 255, 0.5);
+  color: var(--dh-primary);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: var(--dh-font-display);
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  box-shadow: 0 0 10px rgba(0, 242, 255, 0.3);
+}
+
+.dewey-historian .dh-tag-lime {
+  background: rgba(57, 255, 20, 0.2);
+  border: 1px solid rgba(57, 255, 20, 0.5);
+  color: var(--dh-secondary);
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: var(--dh-font-display);
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+}
+
+.dewey-historian .dh-card-active img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 0.7s;
+}
+
+.dewey-historian .dh-card-image-button {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.dewey-historian .dh-card-image-button:focus-visible {
+  outline: 2px solid var(--dh-primary);
+  outline-offset: -4px;
+}
+
+.dewey-historian .dh-card-active:hover img {
+  transform: scale(1.05);
+}
+
+.dewey-historian .dh-card-active-overlay {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  padding: 24px;
+  z-index: 20;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.8), transparent);
+}
+
+.dewey-historian .dh-card-active-overlay h2 {
+  font-family: var(--dh-font-display);
+  font-weight: 700;
+  font-size: 30px;
+  color: #fff;
+  margin: 0 0 4px;
+  letter-spacing: -0.02em;
+  text-shadow: 0 0 10px rgba(0, 242, 255, 0.5);
+}
+
+.dewey-historian .dh-card-active-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.dewey-historian .dh-card-active-meta .dh-publisher {
+  color: var(--dh-secondary);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.15em;
+  font-weight: 700;
+}
+
+.dewey-historian .dh-card-active-meta .dh-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.3);
+}
+
+.dewey-historian .dh-card-active-meta .dh-genre {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  font-family: monospace;
+}
+
+.dewey-historian .dh-card-active-desc {
+  font-size: 14px;
+  color: #d1d5db;
+  line-height: 1.5;
+  margin-bottom: 16px;
+  font-weight: 500;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.dewey-historian .dh-card-active-actions {
+  display: flex;
+  gap: 12px;
+}
+
+.dewey-historian .dh-btn-inspect {
+  flex: 1;
+  background: rgba(0, 242, 255, 0.2);
+  border: 1px solid rgba(0, 242, 255, 0.5);
+  color: var(--dh-primary);
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  letter-spacing: 0.1em;
+  transition: background 0.2s;
+}
+
+.dewey-historian .dh-btn-inspect:hover {
+  background: rgba(0, 242, 255, 0.3);
+}
+
+.dewey-historian .dh-btn-fav {
+  width: 40px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: transparent;
+  border-radius: 4px;
+  color: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.dewey-historian .dh-btn-fav:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.dewey-historian .dh-card-active-border {
+  position: absolute;
+  inset: 0;
+  border-radius: 16px;
+  border: 1px solid rgba(0, 242, 255, 0.3);
+  pointer-events: none;
+  box-shadow: inset 0 0 20px rgba(0, 242, 255, 0.1);
+}
+
+/* Hide side cards on small screens */
+@media (max-width: 768px) {
+  .dewey-historian .dh-card-side {
+    display: none;
+  }
+
+  .dewey-historian .dh-card-active {
+    width: 100%;
+    max-width: 450px;
+  }
+}
+
+@media (min-width: 769px) {
+  .dewey-historian .dh-card-active {
+    width: 450px;
+  }
+}
+
+/* ---------- Era analysis text ---------- */
+.dewey-historian .dh-era-analysis {
+  width: 100%;
+  max-width: 672px;
+  text-align: center;
+  padding: 0 16px;
+  position: relative;
+}
+
+.dewey-historian .dh-era-analysis::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  top: -24px;
+  width: 1px;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, rgba(57, 255, 20, 0.5));
+}
+
+.dewey-historian .dh-era-analysis h3 {
+  color: var(--dh-primary);
+  font-family: var(--dh-font-display);
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  margin: 0 0 8px;
+}
+
+.dewey-historian .dh-era-analysis p {
+  color: #fff;
+  font-family: var(--dh-font-sans);
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.6;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  margin: 0;
+}
+
+/* ---------- Chat messages area (overlay mode) ---------- */
+.dewey-historian .dh-chat-messages {
+  width: 100%;
+  max-width: 672px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px;
+  margin-top: 16px;
+  /* Push first message below identity pill */
+}
+
+.dewey-historian .dh-message {
+  max-width: 80%;
+  padding: 12px 16px;
+  border-radius: 12px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  animation: dh-msg-slide 0.3s ease;
+}
+
+@keyframes dh-msg-slide {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.dewey-historian .dh-message.user {
+  align-self: flex-end;
+  background: linear-gradient(135deg, #1e7ed6 0%, #0d4a7f 100%);
+  border: 1px solid var(--dh-primary);
+  color: #fff;
+  border-radius: 12px 12px 2px 12px;
+}
+
+.dewey-historian .dh-message.user.voice-draft {
+  opacity: 0.86;
+  border-style: dashed;
+}
+
+.dewey-historian .dh-message.user.voice-draft .dh-msg-body > span::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  margin-left: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  vertical-align: middle;
+  background: rgba(255, 255, 255, 0.88);
+  animation: dh-voice-dot 0.9s ease-in-out infinite;
+}
+
+@keyframes dh-voice-dot {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+
+  50% {
+    opacity: 1;
+    transform: translateY(-1px);
+  }
+}
+
+.dewey-historian .dh-message.dewey {
+  align-self: flex-start;
+  background: rgba(0, 242, 255, 0.1);
+  border: 1px solid rgba(0, 242, 255, 0.3);
+  color: #e0f0ff;
+  border-radius: 12px 12px 12px 2px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.dewey-historian .dh-message.dewey.has-archive-card {
+  max-width: min(92%, 540px);
+}
+
+/* Avatar inside chat bubbles */
+.dewey-historian .dh-msg-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1.5px solid rgba(0, 242, 255, 0.4);
+  flex-shrink: 0;
+  box-shadow: 0 0 8px rgba(0, 242, 255, 0.2);
+}
+
+.dewey-historian .dh-msg-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.dewey-historian .dh-msg-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.dewey-historian .dh-inline-archive-cards {
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.dewey-historian .dh-inline-archive-card {
+  width: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+  background: rgba(5, 14, 28, 0.72);
+  border: 1px solid rgba(57, 255, 20, 0.22);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.24);
+}
+
+.dewey-historian .dh-inline-archive-media {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  min-height: 120px;
+  max-height: 220px;
+  display: block;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  background: rgba(0, 242, 255, 0.06);
+}
+
+.dewey-historian .dh-inline-archive-media-button {
+  cursor: pointer;
+}
+
+.dewey-historian .dh-inline-archive-media-button:focus-visible {
+  outline: 2px solid var(--dh-primary);
+  outline-offset: -2px;
+}
+
+.dewey-historian .dh-inline-archive-media img,
+.dewey-historian .dh-inline-archive-media video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.dewey-historian .dh-inline-archive-media video {
+  /* WHY(DEWEY-MEDIA-TRUTH-01): gameplay snaps are evidence, not decorative crops; preserve the full frame. */
+  object-fit: contain;
+  background: #02060e;
+}
+
+.dewey-historian .dh-inline-archive-media-video {
+  background: #02060e;
+}
+
+.dewey-historian .dh-inline-archive-fallback {
+  width: 100%;
+  height: 100%;
+  min-height: 120px;
+  display: grid;
+  place-items: center;
+  color: rgba(0, 242, 255, 0.62);
+  background:
+    linear-gradient(135deg, rgba(0, 242, 255, 0.12), rgba(57, 255, 20, 0.08)),
+    rgba(5, 14, 28, 0.82);
+}
+
+.dewey-historian .dh-inline-archive-fallback .material-symbols-outlined {
+  font-size: 34px;
+}
+
+.dewey-historian .dh-inline-archive-copy {
+  padding: 10px 12px 12px;
+}
+
+.dewey-historian .dh-inline-archive-kicker-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.dewey-historian .dh-inline-archive-kicker {
+  color: var(--dh-secondary);
+  font-family: var(--dh-font-display);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.dewey-historian .dh-inline-archive-source-tag {
+  flex: 0 0 auto;
+  border: 1px solid rgba(0, 242, 255, 0.28);
+  border-radius: 999px;
+  padding: 2px 6px;
+  color: rgba(224, 240, 255, 0.82);
+  background: rgba(0, 242, 255, 0.08);
+  font-size: 10px;
+  line-height: 1.2;
+  text-transform: lowercase;
+}
+
+.dewey-historian .dh-inline-archive-copy h4 {
+  margin: 0;
+  color: #fff;
+  font-family: var(--dh-font-display);
+  font-size: 16px;
+  line-height: 1.25;
+}
+
+.dewey-historian .dh-inline-archive-subtitle {
+  margin: 4px 0 0;
+  color: rgba(224, 240, 255, 0.72);
+  font-size: 12px;
+}
+
+.dewey-historian .dh-inline-archive-description {
+  margin: 8px 0 0;
+  color: rgba(224, 240, 255, 0.86);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.dewey-historian .dh-inline-archive-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dewey-historian .dh-inline-archive-action {
+  border: 1px solid rgba(0, 242, 255, 0.34);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: rgba(0, 242, 255, 0.08);
+  color: var(--dh-primary);
+  font-family: var(--dh-font-display);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.dewey-historian .dh-inline-archive-action:hover,
+.dewey-historian .dh-inline-archive-action:focus-visible {
+  border-color: rgba(57, 255, 20, 0.55);
+  color: var(--dh-secondary);
+}
+
+@media (max-width: 640px) {
+  .dewey-historian .dh-message.dewey.has-archive-card {
+    max-width: 96%;
+  }
+
+  .dewey-historian .dh-inline-archive-cards {
+    max-width: 100%;
+  }
+
+  .dewey-historian .dh-inline-archive-media {
+    min-height: 96px;
+    max-height: 180px;
+  }
+}
+
+.dewey-historian .dh-message.error {
+  border-color: rgba(255, 99, 99, 0.7);
+  background: rgba(120, 0, 0, 0.25);
+  color: #ffd6d6;
+}
+
+.dewey-historian .dh-message-time {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.5);
+  margin-top: 4px;
+  text-align: right;
+}
+
+.dewey-historian .dh-system-msg {
+  background: rgba(0, 242, 255, 0.05);
+  border: 1px solid rgba(0, 242, 255, 0.2);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 12px;
+  color: #88c0ff;
+  text-align: center;
+  margin: 8px auto;
+  max-width: 80%;
+}
+
+.dewey-historian .dh-typing {
+  align-self: flex-start;
+  background: rgba(0, 242, 255, 0.08);
+  border: 1px dashed rgba(0, 242, 255, 0.4);
+  border-radius: 12px 12px 12px 2px;
+  padding: 12px 16px;
+  max-width: 80%;
+  color: #88c0ff;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ---------- Handoff chips ---------- */
+.dewey-historian .dh-handoff {
+  width: 100%;
+  max-width: 672px;
+  padding: 16px;
+  border-top: 1px solid rgba(0, 242, 255, 0.15);
+  background: rgba(10, 20, 35, 0.55);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dewey-historian .dh-handoff-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #e6f6ff;
+}
+
+.dewey-historian .dh-handoff-subtitle {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.dewey-historian .dh-handoff-quote {
+  font-size: 12px;
+  color: #e0f2ff;
+  background: rgba(0, 30, 60, 0.75);
+  border-left: 3px solid var(--dh-primary);
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-style: italic;
+}
+
+.dewey-historian .dh-handoff-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dewey-historian .dh-handoff-chip {
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 242, 255, 0.6);
+  background: rgba(0, 80, 130, 0.35);
+  color: #e0f2ff;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.dewey-historian .dh-handoff-chip:hover {
+  border-color: var(--dh-primary);
+  background: rgba(0, 150, 255, 0.35);
+  box-shadow: 0 0 12px rgba(0, 242, 255, 0.35);
+}
+
+/* ---------- Bottom dock: avatar + input + pills ---------- */
+.dewey-historian .dh-dock {
+  width: 100%;
+  z-index: 10;
+  padding-bottom: 5vh;
+  margin-top: auto;
+}
+
+.dewey-historian .dh-dock-inner {
+  max-width: 1024px;
+  margin: 0 auto;
+  padding: 0 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+
+/* Avatar with glow layers */
+.dewey-historian .dh-avatar-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  position: relative;
+}
+
+.dewey-historian .dh-avatar-icon {
+  width: 80px;
+  height: 80px;
+  position: relative;
+  margin-bottom: 8px;
+}
+
+.dewey-historian .dh-avatar-icon::before {
+  content: '';
+  position: absolute;
+  inset: -10px;
+  background: radial-gradient(circle, rgba(0, 242, 255, 0.2) 0%, transparent 70%);
+  border-radius: 50%;
+  z-index: -1;
+}
+
+.dewey-historian .dh-avatar-icon::after {
+  content: '';
+  position: absolute;
+  inset: -20px;
+  background: radial-gradient(circle, rgba(57, 255, 20, 0.1) 0%, transparent 70%);
+  border-radius: 50%;
+  z-index: -2;
+}
+
+.dewey-historian .dh-avatar-icon .dh-avatar-blur {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 242, 255, 0.2);
+  filter: blur(20px);
+  border-radius: 50%;
+}
+
+.dewey-historian .dh-avatar-icon img {
+  position: relative;
+  z-index: 10;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.dewey-historian .dh-avatar-block .dh-archive-tag {
+  color: rgba(0, 242, 255, 0.6);
+  font-family: var(--dh-font-display);
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+  font-size: 10px;
+  margin-bottom: 4px;
+}
+
+.dewey-historian .dh-avatar-block h2 {
+  font-family: var(--dh-font-display);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #fff;
+  text-transform: uppercase;
+  margin: 0;
+}
+
+/* Input bar */
+.dewey-historian .dh-input-wrap {
+  width: 100%;
+  max-width: 768px;
+}
+
+.dewey-historian .dh-input-glow {
+  position: relative;
+}
+
+.dewey-historian .dh-input-glow::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  background: linear-gradient(to right, rgba(0, 242, 255, 0.2), rgba(57, 255, 20, 0.2));
+  border-radius: 2rem;
+  filter: blur(20px);
+  opacity: 0.75;
+  transition: opacity 0.3s;
+}
+
+.dewey-historian .dh-input-glow:focus-within::before {
+  opacity: 1;
+}
+
+.dewey-historian .dh-input-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 8px;
+  border-radius: 2rem;
+  transition: border-color 0.3s;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+}
+
+.dewey-historian .dh-input-bar:focus-within {
+  border-color: rgba(0, 242, 255, 0.5);
+}
+
+.dewey-historian .dh-input-left {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding-left: 16px;
+}
+
+/* Eq button (mic trigger) */
+.dewey-historian .dh-eq-btn {
+  background: transparent;
+  border: none;
+  padding: 8px;
+  border-radius: 50%;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.2s;
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.dewey-historian .dh-eq-btn:hover {
+  background: rgba(0, 242, 255, 0.1);
+}
+
+.dewey-historian .dh-eq-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.dewey-historian .dh-eq-btn .dh-eq-icon {
+  color: rgba(0, 242, 255, 0.6);
+  transition: color 0.3s, text-shadow 0.3s;
+  font-size: 28px;
+}
+
+.dewey-historian .dh-eq-btn:hover .dh-eq-icon {
+  color: var(--dh-primary);
+  text-shadow: 0 0 12px rgba(0, 242, 255, 0.6);
+}
+
+/* Knight Rider scanning animation when recording */
+.dewey-historian .dh-eq-btn.recording {
+  background: rgba(255, 50, 50, 0.08);
+}
+
+.dewey-historian .dh-eq-btn.recording .dh-eq-icon {
+  color: #ff4444;
+  text-shadow: 0 0 16px rgba(255, 68, 68, 0.8);
+  animation: dh-knight-rider 1.2s ease-in-out infinite;
+}
+
+@keyframes dh-knight-rider {
+  0% {
+    color: #ff4444;
+    text-shadow: -8px 0 12px rgba(255, 68, 68, 0.9), 0 0 6px rgba(255, 68, 68, 0.4);
+  }
+
+  25% {
+    color: #ff6600;
+    text-shadow: 0 0 16px rgba(255, 102, 0, 0.9), 8px 0 12px rgba(0, 242, 255, 0.3);
+  }
+
+  50% {
+    color: var(--dh-primary);
+    text-shadow: 8px 0 12px rgba(0, 242, 255, 0.9), 0 0 6px rgba(0, 242, 255, 0.4);
+  }
+
+  75% {
+    color: #ff6600;
+    text-shadow: 0 0 16px rgba(255, 102, 0, 0.9), -8px 0 12px rgba(0, 242, 255, 0.3);
+  }
+
+  100% {
+    color: #ff4444;
+    text-shadow: -8px 0 12px rgba(255, 68, 68, 0.9), 0 0 6px rgba(255, 68, 68, 0.4);
+  }
+}
+
+/* Idle state - gentle pulse */
+.dewey-historian .dh-input-left .dh-eq-icon {
+  color: rgba(0, 242, 255, 0.6);
+  animation: dh-pulse 2s infinite;
+}
+
+@keyframes dh-pulse {
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.dewey-historian .dh-input-left input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #fff;
+  font-size: 18px;
+  padding: 12px 0;
+  font-weight: 500;
+  font-family: var(--dh-font-sans);
+}
+
+.dewey-historian .dh-input-left input::placeholder {
+  color: rgba(255, 255, 255, 0.2);
+}
+
+.dewey-historian .dh-input-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 8px;
+}
+
+.dewey-historian .dh-status-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.dewey-historian .dh-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dh-secondary);
+  animation: dh-pulse 2s infinite;
+  box-shadow: 0 0 8px #39ff14;
+}
+
+.dewey-historian .dh-status-label {
+  font-size: 10px;
+  font-family: var(--dh-font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: rgba(57, 255, 20, 0.8);
+}
+
+.dewey-historian .dh-status-pill.speaking {
+  border-color: rgba(0, 242, 255, 0.5);
+  background: rgba(0, 242, 255, 0.12);
+}
+
+.dewey-historian .dh-status-dot.speaking {
+  background: var(--dh-primary);
+  animation: dh-pulse 1s infinite;
+  box-shadow: 0 0 10px rgba(0, 242, 255, 0.9);
+}
+
+.dewey-historian .dh-status-label.speaking {
+  color: rgba(0, 242, 255, 0.95);
+}
+
+.dewey-historian .dh-stop-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 242, 255, 0.3);
+  background: rgba(10, 24, 42, 0.6);
+  color: rgba(0, 242, 255, 0.8);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.92);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.2s ease;
+}
+
+.dewey-historian .dh-stop-btn.visible {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.dewey-historian .dh-stop-btn:hover:not(:disabled) {
+  border-color: rgba(0, 242, 255, 0.65);
+  color: var(--dh-primary);
+}
+
+.dewey-historian .dh-stop-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.dewey-historian .dh-send-btn {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--dh-primary);
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 0 15px rgba(0, 242, 255, 0.4);
+  transition: background 0.2s, transform 0.1s;
+  color: #000;
+}
+
+.dewey-historian .dh-send-btn:hover {
+  background: var(--dh-secondary);
+}
+
+.dewey-historian .dh-send-btn:active {
+  transform: scale(0.95);
+}
+
+.dewey-historian .dh-send-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Mic button */
+.dewey-historian .dh-mic-btn {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(0, 242, 255, 0.15);
+  border: 1px solid rgba(0, 242, 255, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.2s;
+  color: var(--dh-primary);
+  overflow: hidden;
+  padding: 0;
+}
+
+.dewey-historian .dh-mic-btn:hover {
+  background: rgba(0, 242, 255, 0.25);
+  box-shadow: 0 0 15px rgba(0, 242, 255, 0.3);
+}
+
+.dewey-historian .dh-mic-btn.recording {
+  background: rgba(255, 75, 75, 0.3);
+  border-color: #ff4b4b;
+  animation: dh-pulse-red 1.5s ease-in-out infinite;
+}
+
+@keyframes dh-pulse-red {
+
+  0%,
+  100% {
+    box-shadow: 0 0 15px rgba(255, 75, 75, 0.5);
+  }
+
+  50% {
+    box-shadow: 0 0 30px rgba(255, 75, 75, 0.9);
+  }
+}
+
+.dewey-historian .dh-mic-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dewey-historian .dh-mic-btn img {
+  width: 60%;
+  height: 60%;
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 0 6px rgba(0, 242, 255, 0.6));
+}
+
+/* Quick-action pills */
+.dewey-historian .dh-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.dewey-historian .dh-pill {
+  padding: 8px 16px;
+  border-radius: 9999px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  background: rgba(10, 22, 40, 0.4);
+  border: 1px solid transparent;
+  background-image:
+    linear-gradient(rgba(10, 22, 40, 1), rgba(10, 22, 40, 1)),
+    linear-gradient(135deg, #00f2ff 0%, #39ff14 100%);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  transition: all 0.3s ease;
+}
+
+.dewey-historian .dh-pill:hover {
+  box-shadow: 0 0 15px rgba(0, 242, 255, 0.3), 0 0 25px rgba(57, 255, 20, 0.2);
+  transform: translateY(-1px);
+}
+
+.dewey-historian .dh-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+  transform: none;
+}
+
+.dewey-historian .dh-reference-photo-input {
+  display: none;
+}
+
+.dewey-historian .dh-reference-photo-pill.attached {
+  box-shadow: 0 0 14px rgba(57, 255, 20, 0.26);
+}
+
+.dewey-historian .dh-pill .dh-pill-label {
+  font-size: 10px;
+  font-family: var(--dh-font-display);
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.8);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  transition: color 0.2s;
+}
+
+.dewey-historian .dh-pill:hover .dh-pill-label {
+  color: #fff;
+}
+
+.dewey-historian .dh-reference-photo-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+  color: rgba(224, 240, 255, 0.68);
+  font-size: 11px;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.dewey-historian .dh-reference-photo-hint button {
+  border: 1px solid rgba(57, 255, 20, 0.3);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: rgba(57, 255, 20, 0.08);
+  color: var(--dh-secondary);
+  cursor: pointer;
+  font-family: var(--dh-font-display);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.dewey-historian .dh-reference-photo-hint button:hover,
+.dewey-historian .dh-reference-photo-hint button:focus-visible {
+  border-color: rgba(0, 242, 255, 0.46);
+  color: var(--dh-primary);
+}
+
+/* ---------- Footer ---------- */
+.dewey-historian .dh-footer {
+  position: fixed;
+  bottom: 24px;
+  left: 0;
+  width: 100%;
+  pointer-events: none;
+  z-index: 50;
+}
+
+.dewey-historian .dh-footer-inner {
+  max-width: 1024px;
+  margin: 0 auto;
+  padding: 0 24px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  font-family: var(--dh-font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.dewey-historian .dh-footer-left,
+.dewey-historian .dh-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.dewey-historian .dh-footer-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dewey-historian .dh-footer-dot-cyan {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--dh-primary);
+  animation: dh-pulse 2s infinite;
+}
+
+.dewey-historian .dh-footer-dot-lime {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--dh-secondary);
+}
+
+.dewey-historian .dh-footer-right span {
+  pointer-events: auto;
+  cursor: pointer;
+  transition: color 0.2s;
+}
+
+.dewey-historian .dh-footer-right span:hover {
+  color: var(--dh-primary);
+}
+
+/* ---------- Hero Card Expansion ---------- */
+.dewey-historian .dh-expand-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 10, 20, 0.7);
+  z-index: 25;
+  cursor: pointer;
+  animation: dh-fade-in 0.3s ease;
+}
+
+@keyframes dh-fade-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+.dewey-historian .dh-gallery-expanded {
+  z-index: 30;
+  position: relative;
+}
+
+.dewey-historian .dh-card-hero-expanded {
+  width: 520px !important;
+  max-width: 90vw;
+  height: auto !important;
+  min-height: 480px;
+  transform: scale(1.1) !important;
+  z-index: 35 !important;
+  box-shadow: 0 0 50px rgba(0, 242, 255, 0.4), 0 0 20px rgba(57, 255, 20, 0.2) !important;
+}
+
+.dewey-historian .dh-card-hero-expanded .dh-card-active-desc {
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+}
+
+.dewey-historian .dh-expanded-specs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(0, 242, 255, 0.2);
+  animation: dh-msg-slide 0.3s ease;
+}
+
+.dewey-historian .dh-spec-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.7);
+  font-family: var(--dh-font-display);
+  letter-spacing: 0.05em;
+}
+
+.dewey-historian .dh-spec-row .material-symbols-outlined {
+  color: var(--dh-primary);
+  font-size: 14px;
+}
+
+/* ---------- Interactive stat clicks ---------- */
+.dewey-historian .dh-stat-click {
+  cursor: pointer;
+  transition: all 0.2s ease;
+  position: relative;
+}
+
+.dewey-historian .dh-stat-click:hover {
+  color: #fff !important;
+  text-shadow: 0 0 8px var(--dh-primary);
+}
+
+.dewey-historian .dh-stat-click::after {
+  content: '';
+  position: absolute;
+  bottom: -2px;
+  left: 0;
+  width: 0;
+  height: 1px;
+  background: var(--dh-primary);
+  transition: width 0.2s ease;
+}
+
+.dewey-historian .dh-stat-click:hover::after {
+  width: 100%;
+}
+
+.dewey-historian .dh-cpu-stat {
+  color: var(--dh-primary) !important;
+  font-family: var(--dh-font-display);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+}
+
+.dewey-historian .dh-cpu-stat:hover {
+  color: var(--dh-secondary) !important;
+  text-shadow: 0 0 10px var(--dh-secondary);
+}
+
+/* ---------- Technical Briefing panel ---------- */
+.dewey-historian .dh-tech-briefing {
+  width: 100%;
+  max-width: 672px;
+  padding: 16px 20px;
+  border-radius: 12px;
+  background: rgba(10, 22, 40, 0.7);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(0, 242, 255, 0.25);
+  box-shadow: 0 0 20px rgba(0, 242, 255, 0.1);
+  animation: dh-msg-slide 0.3s ease;
+}
+
+.dewey-historian .dh-tech-briefing.dh-tech-loading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: rgba(0, 242, 255, 0.7);
+  font-size: 13px;
+  font-family: var(--dh-font-display);
+  letter-spacing: 0.05em;
+}
+
+.dewey-historian .dh-tech-briefing.dh-tech-loading .dh-tech-icon {
+  animation: dh-pulse 1s infinite;
+}
+
+.dewey-historian .dh-tech-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.dewey-historian .dh-tech-header h4 {
+  flex: 1;
+  font-family: var(--dh-font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--dh-primary);
+  margin: 0;
+}
+
+.dewey-historian .dh-tech-icon {
+  color: var(--dh-primary);
+  font-size: 20px;
+}
+
+.dewey-historian .dh-tech-close {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: rgba(255, 255, 255, 0.5);
+  transition: all 0.2s;
+}
+
+.dewey-historian .dh-tech-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.dewey-historian .dh-tech-close .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.dewey-historian .dh-tech-content {
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 14px;
+  line-height: 1.6;
+  font-weight: 500;
+  margin: 0;
+}
+
+/* ---------- Image preview ---------- */
+.dewey-historian .dh-image-preview {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: rgba(2, 6, 14, 0.9);
+  backdrop-filter: blur(10px);
+}
+
+.dewey-historian .dh-image-preview-panel {
+  width: min(1180px, 96vw);
+  /* WHY(DEWEY-GALLERY-01): the lightbox should size to the current asset while
+     max-height keeps tall cabinet photos and videos inside the viewport. */
+  height: auto;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid rgba(0, 242, 255, 0.38);
+  border-radius: 10px;
+  background: rgba(5, 14, 28, 0.96);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.58), 0 0 34px rgba(0, 242, 255, 0.18);
+}
+
+.dewey-historian .dh-image-preview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border-bottom: 1px solid rgba(57, 255, 20, 0.18);
+}
+
+.dewey-historian .dh-image-preview-title {
+  min-width: 0;
+}
+
+.dewey-historian .dh-image-preview-kicker {
+  display: block;
+  color: var(--dh-secondary);
+  font-family: var(--dh-font-display);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.dewey-historian .dh-image-preview-title h3 {
+  margin: 3px 0 0;
+  color: #fff;
+  font-family: var(--dh-font-display);
+  font-size: clamp(18px, 2.4vw, 28px);
+  line-height: 1.18;
+  overflow-wrap: anywhere;
+}
+
+.dewey-historian .dh-image-preview-close,
+.dewey-historian .dh-image-preview-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(0, 242, 255, 0.36);
+  background: rgba(0, 242, 255, 0.08);
+  color: var(--dh-primary);
+  cursor: pointer;
+}
+
+.dewey-historian .dh-image-preview-close {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border-radius: 6px;
+}
+
+.dewey-historian .dh-image-preview-close:hover,
+.dewey-historian .dh-image-preview-nav:hover,
+.dewey-historian .dh-image-preview-close:focus-visible,
+.dewey-historian .dh-image-preview-nav:focus-visible {
+  border-color: rgba(57, 255, 20, 0.58);
+  color: var(--dh-secondary);
+}
+
+.dewey-historian .dh-image-preview-stage {
+  position: relative;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  flex: 0 1 auto;
+  padding: 18px;
+  background: #02060e;
+}
+
+.dewey-historian .dh-image-preview-media {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+}
+
+.dewey-historian .dh-image-preview-media img,
+.dewey-historian .dh-image-preview-media video {
+  /* WHY(DEWEY-MEDIA-2): width:auto lets images/video scale by aspect ratio
+     instead of stretching edge-to-edge. max-width/max-height keep them inside
+     the viewport. Cabinet photos (nearly square) no longer blow up and crop. */
+  width: auto;
+  height: auto;
+  max-inline-size: 100%;
+  max-height: calc(92vh - 160px);
+  object-fit: contain;
+  display: block;
+}
+
+.dewey-historian .dh-image-preview-media video {
+  /* WHY(DEWEY-MEDIA-TRUTH-01): metadata can load after layout; width:100% prevents a tiny default video box. */
+  width: 100%;
+  max-inline-size: 100%;
+  background: #02060e;
+}
+
+.dewey-historian .dh-image-preview-nav {
+  position: absolute;
+  top: 50%;
+  width: 44px;
+  height: 64px;
+  transform: translateY(-50%);
+  border-radius: 8px;
+  background: rgba(5, 14, 28, 0.72);
+}
+
+.dewey-historian .dh-image-preview-prev {
+  left: 16px;
+}
+
+.dewey-historian .dh-image-preview-next {
+  right: 16px;
+}
+
+.dewey-historian .dh-image-preview-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border-top: 1px solid rgba(0, 242, 255, 0.18);
+  color: rgba(224, 240, 255, 0.82);
+  font-size: 13px;
+}
+
+.dewey-historian .dh-image-preview-caption p {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.dewey-historian .dh-image-preview-caption span {
+  flex: 0 0 auto;
+  color: var(--dh-secondary);
+  font-family: var(--dh-font-display);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+}
+
+@media (max-width: 640px) {
+  .dewey-historian .dh-image-preview {
+    padding: 12px;
+  }
+
+  .dewey-historian .dh-image-preview-panel {
+    width: 100%;
+    max-height: 94vh;
+  }
+
+  .dewey-historian .dh-image-preview-stage {
+    padding: 10px;
+  }
+
+  .dewey-historian .dh-image-preview-media img,
+  .dewey-historian .dh-image-preview-media video {
+    max-height: calc(94vh - 120px);
+  }
+
+  .dewey-historian .dh-image-preview-nav {
+    width: 38px;
+    height: 52px;
+  }
+
+  .dewey-historian .dh-image-preview-prev {
+    left: 8px;
+  }
+
+  .dewey-historian .dh-image-preview-next {
+    right: 8px;
+  }
+
+  .dewey-historian .dh-image-preview-caption {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+  }
+}
+
+/* ---------- Material Symbols ---------- */
+.dewey-historian .material-symbols-outlined {
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}

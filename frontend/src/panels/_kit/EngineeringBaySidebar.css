@@ -1,0 +1,609 @@
+/* EngineeringBaySidebar.css
+ * Generic sidebar for all Engineering Bay personas.
+ * Colors driven by CSS variables set via inline style on the root element:
+ *   --eb-accent : persona accent hex   (e.g. #A855F7 for Vicky)
+ *   --eb-glow   : persona glow rgba    (e.g. rgba(168,85,247,0.35))
+ */
+
+/* ── Root shell ─────────────────────────────────────────────────── */
+.eb-sidebar {
+    display: flex;
+    flex-direction: column;
+    width: 320px;
+    min-width: 260px;
+    max-width: 360px;
+    height: 100vh;
+    position: fixed;
+    top: 0;
+    right: 0;
+    z-index: 999;
+    background: #0a0c10;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    transition: border-color 0.4s, box-shadow 0.4s;
+    flex-shrink: 0;
+}
+
+/* ── Diagnosis / always-on state ──────────────────────────────── */
+.eb-sidebar--active {
+    border-left-color: var(--eb-accent);
+    box-shadow: -3px 0 14px var(--eb-glow);
+    animation: eb-border-pulse 3s ease-in-out infinite;
+}
+
+/* ── Collapsed state (controlled by isOpen prop) ─────────────── */
+.eb-sidebar--collapsed {
+    width: 0;
+    min-width: 0;
+    max-width: 0;
+    border-left: none;
+    overflow: hidden;
+    pointer-events: none;
+    opacity: 0;
+    transition: width 0.3s ease, min-width 0.3s ease, max-width 0.3s ease, opacity 0.2s ease;
+}
+
+.eb-sidebar:not(.eb-sidebar--collapsed) {
+    transition: width 0.3s ease, min-width 0.3s ease, max-width 0.3s ease, opacity 0.25s ease 0.05s;
+}
+
+/* ── Close button in header ──────────────────────────────────── */
+.eb-header__close {
+    background: none;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    color: rgba(255, 255, 255, 0.5);
+    font-size: 14px;
+    width: 28px;
+    height: 28px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.2s, border-color 0.2s, background 0.2s;
+    flex-shrink: 0;
+    padding: 0;
+    line-height: 1;
+}
+
+.eb-header__close:hover {
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.3);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+@keyframes eb-border-pulse {
+
+    0%,
+    100% {
+        box-shadow: -3px 0 14px var(--eb-glow);
+    }
+
+    50% {
+        box-shadow: -3px 0 28px var(--eb-glow);
+    }
+}
+
+/* ── Header ─────────────────────────────────────────────────────── */
+.eb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    flex-shrink: 0;
+    gap: 8px;
+}
+
+.eb-header__title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: rgba(255, 255, 255, 0.9);
+    text-transform: uppercase;
+}
+
+.eb-header__icon {
+    font-size: 16px;
+}
+
+.eb-header__icon2 {
+    font-size: 12px;
+    opacity: 0.35;
+}
+
+.eb-header__pill {
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--eb-accent) 20%, transparent);
+    color: var(--eb-accent);
+    border: 1px solid color-mix(in srgb, var(--eb-accent) 40%, transparent);
+    animation: eb-pill-blink 2s ease-in-out infinite;
+}
+
+@keyframes eb-pill-blink {
+
+    0%,
+    100% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0.55;
+    }
+}
+
+/* ── Message list ───────────────────────────────────────────────── */
+.eb-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
+}
+
+.eb-empty {
+    margin: auto;
+    text-align: center;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.3);
+    line-height: 1.7;
+    padding: 0 16px;
+}
+
+.eb-empty__icon {
+    font-size: 28px;
+    display: block;
+    margin-bottom: 8px;
+    opacity: 0.5;
+}
+
+/* ── Message bubbles ────────────────────────────────────────────── */
+.eb-msg {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-width: 90%;
+}
+
+.eb-msg--user {
+    align-self: flex-end;
+    align-items: flex-end;
+}
+
+.eb-msg--assistant {
+    align-self: flex-start;
+    align-items: flex-start;
+    flex-direction: row;
+    gap: 7px;
+}
+
+.eb-msg--system {
+    align-self: center;
+    align-items: center;
+}
+
+.eb-msg__avatar {
+    font-size: 16px;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.eb-msg__text {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    padding: 8px 11px;
+    border-radius: 12px;
+    word-break: break-word;
+    white-space: pre-wrap;
+}
+
+.eb-msg--user .eb-msg__text {
+    background: color-mix(in srgb, var(--eb-accent) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--eb-accent) 22%, transparent);
+    color: rgba(255, 255, 255, 0.9);
+    border-radius: 12px 12px 3px 12px;
+}
+
+.eb-msg--assistant .eb-msg__text {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: rgba(255, 255, 255, 0.85);
+    border-radius: 3px 12px 12px 12px;
+}
+
+.eb-msg--system .eb-msg__text {
+    background: color-mix(in srgb, var(--eb-accent) 8%, transparent);
+    border: 1px solid color-mix(in srgb, var(--eb-accent) 18%, transparent);
+    color: color-mix(in srgb, var(--eb-accent) 80%, white);
+    border-radius: 8px;
+    font-size: 11px;
+    text-align: center;
+}
+
+.eb-msg__time {
+    font-size: 9px;
+    color: rgba(255, 255, 255, 0.25);
+    padding: 0 4px;
+}
+
+/* ── KITT Scanner ───────────────────────────────────────────────── */
+.eb-kitt {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    align-self: flex-start;
+    padding: 10px 14px;
+    max-width: 220px;
+}
+
+.eb-kitt__label {
+    font-size: 8px;
+    font-family: 'Courier New', Courier, monospace;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--eb-accent);
+    opacity: 0.7;
+}
+
+.eb-kitt__track {
+    width: 160px;
+    height: 6px;
+    background: rgba(0, 0, 5, 0.95);
+    border-radius: 3px;
+    overflow: hidden;
+    position: relative;
+    box-shadow: inset 0 0 4px rgba(0, 0, 0, 0.6),
+        0 0 6px color-mix(in srgb, var(--eb-accent) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--eb-accent) 15%, transparent);
+}
+
+.eb-kitt__orb {
+    position: absolute;
+    top: -2px;
+    width: 56px;
+    height: 10px;
+    border-radius: 5px;
+    background: linear-gradient(90deg,
+            transparent 0%,
+            color-mix(in srgb, var(--eb-accent) 20%, transparent) 15%,
+            color-mix(in srgb, var(--eb-accent) 70%, transparent) 35%,
+            var(--eb-accent) 48%,
+            white 54%,
+            color-mix(in srgb, var(--eb-accent) 70%, transparent) 65%,
+            color-mix(in srgb, var(--eb-accent) 20%, transparent) 85%,
+            transparent 100%);
+    box-shadow: 0 0 10px 3px var(--eb-glow),
+        0 0 24px 8px color-mix(in srgb, var(--eb-accent) 30%, transparent),
+        0 0 40px 12px color-mix(in srgb, var(--eb-accent) 10%, transparent);
+    animation: eb-kitt-sweep 1.2s ease-in-out infinite alternate;
+    filter: blur(0.5px);
+}
+
+@keyframes eb-kitt-sweep {
+    from {
+        left: -56px;
+    }
+
+    to {
+        left: 160px;
+    }
+}
+
+/* Ambient (idle) — dim the orb, slow the sweep */
+.eb-kitt--ambient .eb-kitt__orb {
+    background: linear-gradient(90deg,
+            transparent 0%,
+            color-mix(in srgb, var(--eb-accent) 8%, transparent) 20%,
+            color-mix(in srgb, var(--eb-accent) 35%, transparent) 48%,
+            color-mix(in srgb, var(--eb-accent) 8%, transparent) 80%,
+            transparent 100%);
+    box-shadow: 0 0 6px 2px color-mix(in srgb, var(--eb-accent) 25%, transparent),
+        0 0 14px 4px color-mix(in srgb, var(--eb-accent) 8%, transparent);
+    animation: eb-kitt-sweep 2.8s ease-in-out infinite alternate;
+    filter: none;
+}
+
+.eb-kitt--ambient .eb-kitt__track {
+    border-color: color-mix(in srgb, var(--eb-accent) 7%, transparent);
+    box-shadow: none;
+}
+
+.eb-kitt--ambient .eb-kitt__label {
+    opacity: 0.3;
+}
+
+/* ── Input row ──────────────────────────────────────────────────── */
+.eb-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    flex-shrink: 0;
+}
+
+.eb-input {
+    flex: 1;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 10px;
+    color: rgba(255, 255, 255, 0.9);
+    font-family: inherit;
+    font-size: 12px;
+    padding: 8px 11px;
+    resize: none;
+    outline: none;
+    line-height: 1.4;
+    max-height: 96px;
+    overflow-y: auto;
+    transition: border-color 0.2s;
+}
+
+.eb-input:focus {
+    border-color: color-mix(in srgb, var(--eb-accent) 40%, transparent);
+}
+
+.eb-input::placeholder {
+    color: rgba(255, 255, 255, 0.22);
+}
+
+.eb-input:disabled {
+    opacity: 0.4;
+}
+
+.eb-send {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    border: none;
+    background: color-mix(in srgb, var(--eb-accent) 18%, transparent);
+    color: var(--eb-accent);
+    font-size: 14px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.18s, transform 0.12s;
+    outline: none;
+}
+
+.eb-send:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--eb-accent) 32%, transparent);
+    transform: scale(1.08);
+}
+
+.eb-send:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
+}
+
+/* ── Layout wrapper (used in each panel) ───────────────────────── */
+.eb-layout {
+    display: flex;
+    width: 100%;
+    align-items: flex-start;
+}
+
+.eb-layout__main {
+    flex: 1;
+    min-width: 0;
+}
+
+/* ── Mic toggle button ─────────────────────────────────────────── */
+.eb-mic {
+    background: none;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 6px;
+    color: #d1d5db;
+    padding: 6px 10px;
+    cursor: pointer;
+    font-size: 16px;
+    transition: all 0.2s;
+    flex-shrink: 0;
+}
+
+.eb-mic:hover:not(:disabled) {
+    border-color: var(--eb-accent, #00e5ff);
+    color: #fff;
+}
+
+.eb-mic:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+.eb-mic--loading:disabled,
+.eb-mic--unavailable:disabled {
+    opacity: 0.6;
+}
+
+.eb-mic--loading:not(.eb-mic--recording) {
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fbbf24;
+}
+
+.eb-mic--unavailable:not(.eb-mic--recording) {
+    border-color: rgba(148, 163, 184, 0.45);
+    color: #94a3b8;
+}
+
+.eb-mic--recording {
+    background: rgba(239, 68, 68, 0.2);
+    border-color: #ef4444;
+    color: #ef4444;
+    animation: eb-mic-pulse 1s ease-in-out infinite;
+}
+
+@keyframes eb-mic-pulse {
+
+    0%,
+    100% {
+        box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.3);
+    }
+
+    50% {
+        box-shadow: 0 0 0 6px rgba(239, 68, 68, 0);
+    }
+}
+/* Mode strip and chip paging refinements */
+.eb-mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px 7px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    flex-shrink: 0;
+}
+
+.eb-mode-row__pill {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    border-radius: 999px;
+    padding: 3px 8px;
+    color: rgba(255, 255, 255, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.eb-mode-row__pill--diag {
+    border-color: color-mix(in srgb, var(--eb-accent) 45%, transparent);
+    color: var(--eb-accent);
+    background: color-mix(in srgb, var(--eb-accent) 14%, transparent);
+}
+
+.eb-mode-row__status {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.45);
+}
+
+.eb-mode-row__status--live {
+    color: color-mix(in srgb, var(--eb-accent) 82%, white);
+}
+
+.eb-chipbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 10px;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    flex-shrink: 0;
+}
+
+.eb-chipbar__more {
+    border: 1px solid color-mix(in srgb, var(--eb-accent) 40%, transparent);
+    background: color-mix(in srgb, var(--eb-accent) 12%, transparent);
+    color: color-mix(in srgb, var(--eb-accent) 84%, white);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.eb-chipbar__more:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.eb-hf-hint {
+    font-size: 10px;
+    letter-spacing: 0.03em;
+    color: color-mix(in srgb, var(--eb-accent) 78%, white);
+    background: color-mix(in srgb, var(--eb-accent) 8%, transparent);
+    border-top: 1px solid color-mix(in srgb, var(--eb-accent) 18%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--eb-accent) 18%, transparent);
+    padding: 6px 12px;
+    flex-shrink: 0;
+}
+
+/* Shared panel-level drawer wrapper for EngineeringBaySidebar */
+.eb-chat-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.48);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+    z-index: 880;
+}
+
+.eb-chat-backdrop--visible {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.eb-chat-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    height: 100vh;
+    width: 340px;
+    min-width: 300px;
+    max-width: 380px;
+    z-index: 900;
+    transform: translateX(100%);
+    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    display: flex;
+    flex-direction: column;
+    background: #0a0c10;
+    border-left: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: -10px 0 32px rgba(0, 0, 0, 0.62);
+}
+
+.eb-chat-drawer--open {
+    transform: translateX(0);
+}
+
+.eb-chat-drawer .eb-sidebar {
+    position: relative;
+    top: auto;
+    right: auto;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    height: 100%;
+    z-index: auto;
+    border-left: none;
+    box-shadow: none;
+}
+
+.eb-chat-drawer__close {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 10;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(0, 0, 0, 0.6);
+    color: rgba(255, 255, 255, 0.65);
+    font-size: 13px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s ease;
+}
+
+.eb-chat-drawer__close:hover {
+    background: rgba(255, 80, 80, 0.22);
+    border-color: rgba(255, 80, 80, 0.44);
+    color: #ff9f9f;
+}

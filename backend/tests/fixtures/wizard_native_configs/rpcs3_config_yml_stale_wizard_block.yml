@@ -1,0 +1,61 @@
+# WIZ-4 R0 sanitized excerpt from <DRIVE_ROOT>/LaunchBox/Emulators/rpcs3/config/config.yml
+# Captured read-only on 2026-06-11. This is evidence of a stale generic Wizard block
+# appended to the main RPCS3 config file, not evidence of native pad-profile grammar.
+
+Miscellaneous:
+  Automatically start games after boot: true
+  Exit RPCS3 when process finishes: true
+  Start games in fullscreen mode: true
+  Prevent display sleep while running games: true
+  Show trophy popups: true
+  Show shader compilation hint: true
+  Use native user interface: true
+  GDB Server: 127.0.0.1:2345
+  Silence All Logs: false
+  Window Title Format: 'FPS: %F | %R | %V | %T [%t]'
+  Pause Emulation During Home Menu: false
+Log: {}
+rpcs3_preview:
+  schema: wizard_snapshot_mapping
+  mapping_source: config/mappings/controls.json
+  emulator_shape: rpcs3_pad_profile_preview
+  live_config_syntax: rpcs3_yaml
+  live_write_authority: rpcs3
+pad0:
+  player: p1
+  profile: pad0
+  mapping_kind: rpcs3_pad_profile_live_intent
+  controls:
+    Select: '1'
+    Start: '2'
+    Cross: '4'
+    Circle: '5'
+    Square: '6'
+    Triangle: '7'
+    L1: '14'
+    R1: '15'
+    L2: '16'
+    R2: '17'
+    Up: '10'
+    Down: '11'
+    Left: '12'
+    Right: '13'
+pad1:
+  player: p2
+  profile: pad1
+  mapping_kind: rpcs3_pad_profile_live_intent
+  controls:
+    Select: '18'
+    Start: '19'
+    Cross: '20'
+    Circle: '21'
+    Square: '22'
+    Triangle: '23'
+    L1: '24'
+    R1: '25'
+    L2: '26'
+    R2: '27'
+    Up: '28'
+    Down: '29'
+    Left: '30'
+    Right: '31'

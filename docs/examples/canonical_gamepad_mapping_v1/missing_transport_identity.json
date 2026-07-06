@@ -1,0 +1,285 @@
+{
+  "schema_version": "1.0.0",
+  "mapping_kind": "wizard_gamepad",
+  "live_write_authority": "none",
+  "authoritative_for": [],
+  "generated_at": "2026-05-16T00:00:00Z",
+  "generated_by": "canonical_gamepad_mapping_v1_fixture",
+  "source_preference_version": 2,
+  "selected_profile": {
+    "profile_id": "xbox_360",
+    "profile_name": "Xbox 360 Controller",
+    "profile_manufacturer": "Microsoft",
+    "profile_source": "user_selected",
+    "profile_catalog_path": "backend/data/controller_profiles/xbox_360.json"
+  },
+  "physical_alias": null,
+  "transport_identity": {
+    "transport_name": null,
+    "transport_source": "unknown",
+    "reported_layout": null,
+    "confidence": "none",
+    "is_present": false,
+    "notes": "No browser Gamepad API or detector transport name was available when this canonical view was derived."
+  },
+  "usb_identity": {
+    "vid": null,
+    "pid": null,
+    "vid_pid": null,
+    "manufacturer": null,
+    "product": null,
+    "source": "unknown",
+    "is_present": false
+  },
+  "players": [
+    {
+      "player_index": 1,
+      "player_label": "Player 1",
+      "mapping_source": "gamepad_preferences.mappings",
+      "digital_controls": {
+        "south": {
+          "input_kind": "button",
+          "button_index": 0,
+          "source_label": "A",
+          "canonical_position": "bottom face button"
+        },
+        "east": {
+          "input_kind": "button",
+          "button_index": 1,
+          "source_label": "B",
+          "canonical_position": "right face button"
+        },
+        "west": {
+          "input_kind": "button",
+          "button_index": 2,
+          "source_label": "X",
+          "canonical_position": "left face button"
+        },
+        "north": {
+          "input_kind": "button",
+          "button_index": 3,
+          "source_label": "Y",
+          "canonical_position": "top face button"
+        },
+        "left_shoulder": {
+          "input_kind": "button",
+          "button_index": 4,
+          "source_label": "LB",
+          "canonical_position": "left shoulder"
+        },
+        "right_shoulder": {
+          "input_kind": "button",
+          "button_index": 5,
+          "source_label": "RB",
+          "canonical_position": "right shoulder"
+        },
+        "left_trigger_digital": {
+          "input_kind": "derived_from_axis",
+          "source_trigger": "left_trigger",
+          "activation_threshold": 0.5,
+          "source_label": "LT",
+          "canonical_position": "left trigger digital press"
+        },
+        "right_trigger_digital": {
+          "input_kind": "derived_from_axis",
+          "source_trigger": "right_trigger",
+          "activation_threshold": 0.5,
+          "source_label": "RT",
+          "canonical_position": "right trigger digital press"
+        },
+        "select": {
+          "input_kind": "button",
+          "button_index": 6,
+          "source_label": "Back",
+          "canonical_position": "select or back"
+        },
+        "start": {
+          "input_kind": "button",
+          "button_index": 7,
+          "source_label": "Start",
+          "canonical_position": "start or menu"
+        },
+        "left_stick_press": {
+          "input_kind": "button",
+          "button_index": 8,
+          "source_label": "LS",
+          "canonical_position": "left stick press"
+        },
+        "right_stick_press": {
+          "input_kind": "button",
+          "button_index": 9,
+          "source_label": "RS",
+          "canonical_position": "right stick press"
+        },
+        "guide": {
+          "input_kind": "button",
+          "button_index": 10,
+          "source_label": "Guide",
+          "canonical_position": "system guide or home"
+        }
+      },
+      "dpad": {
+        "dpad_up": {
+          "input_kind": "button",
+          "button_index": 12,
+          "source_label": "D-Pad Up"
+        },
+        "dpad_down": {
+          "input_kind": "button",
+          "button_index": 13,
+          "source_label": "D-Pad Down"
+        },
+        "dpad_left": {
+          "input_kind": "button",
+          "button_index": 14,
+          "source_label": "D-Pad Left"
+        },
+        "dpad_right": {
+          "input_kind": "button",
+          "button_index": 15,
+          "source_label": "D-Pad Right"
+        }
+      },
+      "analog_controls": {
+        "left_stick_x": {
+          "input_kind": "axis",
+          "axis_index": 0,
+          "axis_range": [-1.0, 1.0],
+          "positive_direction": "right",
+          "deadzone": 0.15,
+          "source_label": "Left Stick X"
+        },
+        "left_stick_y": {
+          "input_kind": "axis",
+          "axis_index": 1,
+          "axis_range": [-1.0, 1.0],
+          "positive_direction": "down",
+          "deadzone": 0.15,
+          "source_label": "Left Stick Y"
+        },
+        "right_stick_x": {
+          "input_kind": "axis",
+          "axis_index": 2,
+          "axis_range": [-1.0, 1.0],
+          "positive_direction": "right",
+          "deadzone": 0.15,
+          "source_label": "Right Stick X"
+        },
+        "right_stick_y": {
+          "input_kind": "axis",
+          "axis_index": 3,
+          "axis_range": [-1.0, 1.0],
+          "positive_direction": "down",
+          "deadzone": 0.15,
+          "source_label": "Right Stick Y"
+        }
+      },
+      "triggers": {
+        "left_trigger": {
+          "input_kind": "axis",
+          "axis_index": 4,
+          "axis_range": [0.0, 1.0],
+          "resting_value": 0.0,
+          "deadzone": 0.0,
+          "digital_fallback_control": "left_trigger_digital",
+          "source_label": "LT"
+        },
+        "right_trigger": {
+          "input_kind": "axis",
+          "axis_index": 5,
+          "axis_range": [0.0, 1.0],
+          "resting_value": 0.0,
+          "deadzone": 0.0,
+          "digital_fallback_control": "right_trigger_digital",
+          "source_label": "RT"
+        }
+      }
+    }
+  ],
+  "calibration": {
+    "source": "gamepad_preferences.calibration",
+    "deadzone_source": "gamepad_preferences.deadzone",
+    "default_deadzone": 0.15,
+    "axis_ranges": {
+      "left_stick_x": {
+        "minimum": -1.0,
+        "center": 0.0,
+        "maximum": 1.0
+      },
+      "left_stick_y": {
+        "minimum": -1.0,
+        "center": 0.0,
+        "maximum": 1.0
+      },
+      "right_stick_x": {
+        "minimum": -1.0,
+        "center": 0.0,
+        "maximum": 1.0
+      },
+      "right_stick_y": {
+        "minimum": -1.0,
+        "center": 0.0,
+        "maximum": 1.0
+      }
+    }
+  },
+  "compatibility": {
+    "current_consumers": [],
+    "allowed_future_consumers": [
+      "console_wizard_emulator_adapters_after_explicit_wiring"
+    ],
+    "do_not_feed_into": [
+      "generate_configs",
+      "chuck_controls_json",
+      "live_emulator_config_writers"
+    ],
+    "contains_emulator_paths": false,
+    "contains_chuck_pins": false,
+    "contains_emulator_output_syntax": false
+  },
+  "provenance": {
+    "derived_from": [
+      {
+        "source_name": "gamepad_preferences.json",
+        "source_role": "saved Wizard preference format",
+        "access_mode": "read_only"
+      },
+      {
+        "source_name": "backend/data/controller_profiles/xbox_360.json",
+        "source_role": "selected profile catalog data",
+        "access_mode": "read_only"
+      }
+    ],
+    "normalizer_status": "not_implemented_in_slice_1",
+    "fixture_status": "documentation_example"
+  },
+  "safety": {
+    "live_write_authority": "none",
+    "current_consumers": [],
+    "allowed_future_consumers": [
+      "console_wizard_emulator_adapters_after_explicit_wiring"
+    ],
+    "do_not_feed_into": [
+      "generate_configs",
+      "chuck_controls_json",
+      "live_emulator_config_writers"
+    ],
+    "no_live_emulator_write_authority": true,
+    "no_chuck_write_authority": true,
+    "is_generate_configs_input": false,
+    "is_adapter_output": false,
+    "can_rewrite_gamepad_preferences": false,
+    "can_write_live_emulator_config": false,
+    "can_write_chuck_controls_json": false,
+    "contains_emulator_config_paths": false,
+    "contains_chuck_control_pins": false,
+    "chuck_mapping_mixed_into_gamepad_mapping": false,
+    "notes": [
+      "CanonicalGamepadMapping V1 is a derived view only.",
+      "No live-write authority is granted by this data.",
+      "No generate-configs wiring is granted by this data.",
+      "No Chuck controls.json mixing is allowed.",
+      "Missing transport identity does not merge this mapping with USB detection or Chuck cabinet mapping."
+    ]
+  }
+}

@@ -1,0 +1,271 @@
+# ============================================
+# Arcade Assistant - Git Ignore Configuration
+# CODE ONLY - No ROMs, ISOs, BIOS, or large assets
+# ============================================
+
+# ---------------------------
+# ROMs, ISOs, BIOS - NEVER COMMIT THESE
+# ---------------------------
+*.iso
+*.ISO
+*.bin
+*.BIN
+*.rom
+*.ROM
+*.cue
+*.CUE
+*.gdi
+*.GDI
+*.chd
+*.CHD
+*.zip
+*.7z
+*.rar
+**/Roms/
+**/ROMs/
+**/roms/
+**/Bios/
+**/BIOS/
+**/bios/
+**/_tmp/
+**/Console ROMs/
+
+# ---------------------------
+# Environment & Secrets (NEVER commit these!)
+# ---------------------------
+.env
+.env.backup
+.env.production
+.env.win
+.env.wsl
+# Keep these template files:
+# .env.example
+# .env.template
+
+# ---------------------------
+# Python
+# ---------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+.pytest_cache/
+*.egg-info/
+.eggs/
+*.egg
+
+# ---------------------------
+# Node.js
+# ---------------------------
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ---------------------------
+# Build Artifacts
+# ---------------------------
+frontend/dist/
+dist/
+build/
+*.bundle.js
+*.bundle.js.map
+
+# ---------------------------
+# Cache & Generated Files
+# ---------------------------
+.config/
+backend/cache/
+# Generated Dewey media index; rebuilt on boot and intentionally untracked (Q12).
+backend/data/dewey_image_index.json
+backend/data/dewey_platform_registry.json
+backend/models/onnx/
+.cache/
+*.cache
+
+# ---------------------------
+# Logs
+# ---------------------------
+logs/
+*.log
+*.err
+*.out
+backend.log
+backend.err
+backend_*.log
+gateway_*.log
+startup.log
+uvicorn.log
+refactor.log
+
+# ---------------------------
+# Backup Files
+# ---------------------------
+*.bak
+*.bak-*
+*.bak_*
+*.old
+*.orig
+backups/
+README.md.*.bak
+
+# ---------------------------
+# Large Audit/Data Files
+# ---------------------------
+audit_file_tree.txt
+audit_frontend_files.txt
+audit_python_files.txt
+audit_env.txt
+audit_ports.txt
+openapi_temp.json
+pylint_report.txt
+pytest_cov.txt
+
+# ---------------------------
+# IDE & Editor
+# ---------------------------
+.vscode/settings.json
+.vscode/mcp.json
+.idea/
+*.swp
+*.swo
+*~
+.superdesign/
+.kiro/
+
+# ---------------------------
+# OS Files
+# ---------------------------
+nul
+Thumbs.db
+.DS_Store
+Desktop.ini
+
+# ---------------------------
+# Temporary Files
+# ---------------------------
+tmp/
+temp/
+*.tmp
+temp_*.json
+TEMP_*.txt
+
+# ---------------------------
+# Test Artifacts
+# ---------------------------
+.pytest_cache/
+.hypothesis/
+htmlcov/
+.coverage
+coverage.xml
+
+# ---------------------------
+# Brain/Agent Working Files
+# ---------------------------
+.gemini/
+.aa/
+.playwright-cli/
+ANTIGRAVITY_SPEC_*.md
+CODEX_ORDER_*.md
+CODEX_PROMPT_*.md
+HANDOFF_*.md
+RESEARCH_INBOX_*.md
+
+# ---------------------------
+# Large State/Data Directories
+# ---------------------------
+state/
+AA_DRIVE_ROOT_NOT_SET/
+
+# ---------------------------
+# Large Binary/Media Files
+# ---------------------------
+*.dll
+*.exe
+*.mp3
+*.wav
+*.ogg
+*.mp4
+*.avi
+*.mkv
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.psd
+
+# Exception: Keep public assets that are small and needed for the app
+!frontend/public/*.png
+!frontend/public/*.jpg
+!frontend/public/*.jpeg
+!frontend/public/assets/controllers/*.png
+
+# ---------------------------
+# Exception: Production dist/ must travel with the golden drive (serve-only)
+# ---------------------------
+!frontend/dist/
+!frontend/dist/**
+!frontend/dist/assets/
+!frontend/dist/assets/**
+!frontend/dist/assets/controllers/*.png
+!frontend/dist/assets/*.js
+!frontend/dist/assets/*.css
+!frontend/dist/index.html
+
+# ---------------------------
+# Development-only Clutter
+# ---------------------------
+.agent/
+.claude/
+.cursor/plans/
+.dev_root/
+.grok/
+__screenshots/
+test-results/
+plugin/bin/
+plugin/obj/
+.tmp_*
+*_INSERT.md
+checkpoint-*.bat
+push-checkpoint.bat
+push-*-session-*.bat
+git-push-launcher.bat
+frontend/public/*.backup.png
+frontend/dist/*.backup.png
+
+# Local tool state
+supabase/.temp/
+**/supabase/.temp/
+
+# Generated Dewey indexes stay local; rebuild or distribute as artifacts.
+# WHY(DEWEY-INDEX-SIZE-01): GitHub rejects normal Git blobs over 100 MB, and
+# the full generated art/library indexes exceed that limit in this workspace.
+gateway/data/dewey_art_index.json
+backend/data/dewey_library_index_v1.json
+backend/data/dewey_library_index_nes_v1.json
+backend/data/dewey_knowledge_index.json
+backend/data/dewey_knowledge_base.xml
+backend/data/dewey_knowledge_search_cache.json
+
+# Large cache files (generated at runtime)
+backend/cache/launchbox_search_cache.json
+backend/cache/launchbox_parser_cache.json
+backend/cache/launchbox_vectors.npy
+
+# Agent working directory (large, not source)
+.aa/
+
+# UV cache
+.uv-cache/
+
+# Playwright MCP
+.playwright-mcp/
+
+# Frontend build dist (large, rebuilable) — override previous un-ignore
+# ponytail: if dist needs to travel with golden drive, un-ignore selectively
+frontend/dist/

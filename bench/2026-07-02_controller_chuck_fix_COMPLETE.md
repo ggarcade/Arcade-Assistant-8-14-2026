@@ -1,0 +1,1 @@
+﻿controller_chuck_fix COMPLETE + NotebookLM primary enforced permanently for project. GUI full arcade+override section live. Config generator wired for MAME/arcade+Assistant overrides. Dist verified post-build intentional. All changes backed to NotebookLM + repomix + bench md. Git hygiene deferred until explicit command. Ready for cabinet smoke test or next broken module.

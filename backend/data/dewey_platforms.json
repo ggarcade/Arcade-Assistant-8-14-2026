@@ -1,0 +1,1880 @@
+{
+  "version": 1,
+  "generated_at": "2026-06-28T13:29:32.787491+00:00",
+  "platforms": {
+    "American Laser Games": {
+      "aliases": [],
+      "game_count": 22,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Amstrad CPC": {
+      "aliases": [],
+      "game_count": 3058,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Apple II": {
+      "aliases": [],
+      "game_count": 5589,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo"
+      ]
+    },
+    "Arcade": {
+      "aliases": [
+        "arcade"
+      ],
+      "game_count": 64298,
+      "media_types": [
+        "Advertisement Flyer - Back",
+        "Advertisement Flyer - Front",
+        "Arcade - Cabinet",
+        "Arcade - Circuit Board",
+        "Arcade - Control Panel",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Spine",
+        "Cart - 3D"
+      ]
+    },
+    "Arcade Shmups": {
+      "aliases": [],
+      "game_count": 307,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Atari 2600": {
+      "aliases": [
+        "atari 2600",
+        "2600",
+        "atari vcs"
+      ],
+      "game_count": 9712,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Back",
+        "Arcade - Cabinet",
+        "Arcade - Circuit Board",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D"
+      ]
+    },
+    "Atari 5200": {
+      "aliases": [],
+      "game_count": 401,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Atari 7800": {
+      "aliases": [],
+      "game_count": 875,
+      "media_types": [
+        "Arcade - Marquee",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Atari 8-Bit": {
+      "aliases": [],
+      "game_count": 411,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Atari Classics": {
+      "aliases": [],
+      "game_count": 133,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Atari G42": {
+      "aliases": [],
+      "game_count": 4,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Atari GX2": {
+      "aliases": [],
+      "game_count": 6,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Atari Jaguar": {
+      "aliases": [],
+      "game_count": 846,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Atari Lynx": {
+      "aliases": [],
+      "game_count": 1160,
+      "media_types": [
+        "Arcade - Marquee",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Fanart - Background",
+        "Fanart - Cart - Front",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Atari ST": {
+      "aliases": [],
+      "game_count": 4735,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Atlus Collection": {
+      "aliases": [],
+      "game_count": 26,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Banpresto": {
+      "aliases": [],
+      "game_count": 79,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Big Fish Games": {
+      "aliases": [],
+      "game_count": 285,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Bomberman Collection": {
+      "aliases": [],
+      "game_count": 108,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Brezzasoft Crystal System": {
+      "aliases": [],
+      "game_count": 6,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Capcom Classics": {
+      "aliases": [],
+      "game_count": 113,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Capcom Play System": {
+      "aliases": [],
+      "game_count": 65,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Capcom Play System II": {
+      "aliases": [],
+      "game_count": 39,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Capcom Play System III": {
+      "aliases": [],
+      "game_count": 153,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Casio PV-2000": {
+      "aliases": [],
+      "game_count": 13,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Castlevania Collection": {
+      "aliases": [],
+      "game_count": 56,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Cave 3rd": {
+      "aliases": [],
+      "game_count": 65,
+      "media_types": [
+        "Clear Logo",
+        "Fanart - Background"
+      ]
+    },
+    "ColecoVision": {
+      "aliases": [],
+      "game_count": 1781,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Fanart - Background",
+        "Fanart - Cart - Front",
+        "Screenshot - Game Select",
+        "Screenshot - Game Title"
+      ]
+    },
+    "Commodore 64": {
+      "aliases": [],
+      "game_count": 11422,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Commodore Amiga": {
+      "aliases": [],
+      "game_count": 12334,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Commodore Amiga CD32": {
+      "aliases": [],
+      "game_count": 657,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Commodore CDTV": {
+      "aliases": [],
+      "game_count": 116,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Contra Collection": {
+      "aliases": [],
+      "game_count": 41,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Crash Bandicoot Collection": {
+      "aliases": [],
+      "game_count": 32,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "DOS Box": {
+      "aliases": [],
+      "game_count": 1267,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Daphne": {
+      "aliases": [],
+      "game_count": 50,
+      "media_types": [
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Data East Classics": {
+      "aliases": [],
+      "game_count": 121,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Devil May Cry Collection": {
+      "aliases": [],
+      "game_count": 12,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Donkey Kong Collection": {
+      "aliases": [],
+      "game_count": 39,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Double Dragon Collection": {
+      "aliases": [],
+      "game_count": 26,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Doujin Fighting Games": {
+      "aliases": [],
+      "game_count": 21,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Doujin Soft": {
+      "aliases": [],
+      "game_count": 79,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Dragon Warrior Wheel": {
+      "aliases": [],
+      "game_count": 54,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Examu EX-Board": {
+      "aliases": [],
+      "game_count": 13,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Exidy Classics": {
+      "aliases": [],
+      "game_count": 38,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Fatal Fury collection": {
+      "aliases": [],
+      "game_count": 29,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Final Fantasy Collection": {
+      "aliases": [],
+      "game_count": 171,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Frontend": {
+      "aliases": [],
+      "game_count": 5,
+      "media_types": [
+        "Video - Snap"
+      ]
+    },
+    "Fruit Machine": {
+      "aliases": [],
+      "game_count": 18,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Future Pinball": {
+      "aliases": [],
+      "game_count": 1659,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "GCE Vectrex": {
+      "aliases": [],
+      "game_count": 368,
+      "media_types": [
+        "Arcade - Marquee",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Fanart - Background",
+        "Fanart - Box - Back",
+        "Fanart - Box - Front",
+        "Fanart - Cart - Front",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "GOG.com": {
+      "aliases": [],
+      "game_count": 1633,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Gaelco": {
+      "aliases": [],
+      "game_count": 6,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Gamate": {
+      "aliases": [],
+      "game_count": 41,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "GamePark 32": {
+      "aliases": [],
+      "game_count": 53,
+      "media_types": [
+        "Clear Logo",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Ghost'n Goblins Collection": {
+      "aliases": [],
+      "game_count": 14,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Golfing Wheel": {
+      "aliases": [],
+      "game_count": 86,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Gradius Collection": {
+      "aliases": [],
+      "game_count": 46,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Guilty Gear Collection": {
+      "aliases": [],
+      "game_count": 26,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "HBMAME": {
+      "aliases": [],
+      "game_count": 6471,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Hacked Games": {
+      "aliases": [],
+      "game_count": 1072,
+      "media_types": [
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Harvest Moon Collection": {
+      "aliases": [],
+      "game_count": 27,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Hudson Collection": {
+      "aliases": [],
+      "game_count": 14,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Irem Classics": {
+      "aliases": [],
+      "game_count": 187,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Jaleco Corp": {
+      "aliases": [],
+      "game_count": 55,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Kaneko": {
+      "aliases": [],
+      "game_count": 41,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Killer Instinct Collection": {
+      "aliases": [],
+      "game_count": 8,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Koei Collection": {
+      "aliases": [],
+      "game_count": 100,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Konami Classics": {
+      "aliases": [],
+      "game_count": 154,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Konami e-AMUSEMENT": {
+      "aliases": [],
+      "game_count": 25,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Konix Multi-System": {
+      "aliases": [],
+      "game_count": 2,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Legend of Zelda Wheel": {
+      "aliases": [],
+      "game_count": 61,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Limenko Power System 2": {
+      "aliases": [],
+      "game_count": 8,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Locomalito Games": {
+      "aliases": [],
+      "game_count": 18,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "MAME 4 Players": {
+      "aliases": [],
+      "game_count": 6716,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "MAME Kids": {
+      "aliases": [],
+      "game_count": 6689,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Magnavox Odyssey 2": {
+      "aliases": [],
+      "game_count": 388,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Main Menu": {
+      "aliases": [],
+      "game_count": 1084,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Mattel Intellivision": {
+      "aliases": [],
+      "game_count": 699,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Video - Snap"
+      ]
+    },
+    "Media Packs": {
+      "aliases": [],
+      "game_count": 987,
+      "media_types": [
+        "Badges",
+        "Controller Inputs",
+        "Platform Clear Logos",
+        "Platform Icons"
+      ]
+    },
+    "Mega Man Collection": {
+      "aliases": [],
+      "game_count": 121,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Metal Slug Collection": {
+      "aliases": [],
+      "game_count": 21,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Microsoft MS-DOS": {
+      "aliases": [],
+      "game_count": 9595,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Microsoft MSX": {
+      "aliases": [],
+      "game_count": 1969,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Microsoft MSX2": {
+      "aliases": [],
+      "game_count": 343,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Microsoft MSX2+": {
+      "aliases": [],
+      "game_count": 152,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Microsoft Windows 3.x": {
+      "aliases": [],
+      "game_count": 1080,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Microsoft Xbox": {
+      "aliases": [],
+      "game_count": 3521,
+      "media_types": [
+        "Accessories",
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Microsoft Xbox 360": {
+      "aliases": [],
+      "game_count": 767,
+      "media_types": [
+        "Arcade - Controls Information",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Disc",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Mitchell Corporation": {
+      "aliases": [],
+      "game_count": 42,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "NEC PC-FX": {
+      "aliases": [],
+      "game_count": 217,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "NEC SuperGrafx": {
+      "aliases": [],
+      "game_count": 32,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "NEC TurboGrafx-16": {
+      "aliases": [],
+      "game_count": 4643,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Fanart - Background",
+        "Screenshot - Game Title"
+      ]
+    },
+    "NEC TurboGrafx-CD": {
+      "aliases": [],
+      "game_count": 2140,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Clear Logo",
+        "Disc",
+        "Fanart - Background",
+        "Screenshot - Game Select",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo 64": {
+      "aliases": [
+        "n64"
+      ],
+      "game_count": 5343,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Back",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo"
+      ]
+    },
+    "Nintendo 64 DD": {
+      "aliases": [],
+      "game_count": 30,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo DS": {
+      "aliases": [],
+      "game_count": 28101,
+      "media_types": [
+        "Arcade - Control Panel",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Fanart - Background"
+      ]
+    },
+    "Nintendo Entertainment System": {
+      "aliases": [
+        "nes",
+        "nintendo entertainment system",
+        "famicom"
+      ],
+      "game_count": 17603,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Back",
+        "Arcade - Control Panel",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back"
+      ]
+    },
+    "Nintendo Famicom Disk System": {
+      "aliases": [],
+      "game_count": 385,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Game & Watch": {
+      "aliases": [],
+      "game_count": 276,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Game Boy": {
+      "aliases": [
+        "game boy",
+        "gb"
+      ],
+      "game_count": 9913,
+      "media_types": [
+        "Advertisement Flyer - Front",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Fanart - Background",
+        "Fanart - Box - Front"
+      ]
+    },
+    "Nintendo Game Boy Advance": {
+      "aliases": [
+        "gba"
+      ],
+      "game_count": 17227,
+      "media_types": [
+        "Advertisement Flyer - Back",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Fanart - Background"
+      ]
+    },
+    "Nintendo Game Boy Color": {
+      "aliases": [
+        "gbc"
+      ],
+      "game_count": 7887,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Fanart - Background",
+        "Fanart - Cart - Front",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo GameCube": {
+      "aliases": [
+        "gamecube",
+        "gc",
+        "nintendo gamecube"
+      ],
+      "game_count": 8108,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Front",
+        "Arcade - Control Panel",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Spine",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Disc"
+      ]
+    },
+    "Nintendo Pokemon Mini": {
+      "aliases": [],
+      "game_count": 69,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Super Game Boy": {
+      "aliases": [],
+      "game_count": 292,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Switch": {
+      "aliases": [],
+      "game_count": 2434,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Disc",
+        "Fanart - Background",
+        "Fanart - Box - Back"
+      ]
+    },
+    "Nintendo Virtual Boy": {
+      "aliases": [],
+      "game_count": 327,
+      "media_types": [
+        "Arcade - Circuit Board",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Wii": {
+      "aliases": [],
+      "game_count": 7579,
+      "media_types": [
+        "Accessories",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Disc",
+        "Fanart - Background",
+        "Fanart - Disc",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Nintendo Wii U": {
+      "aliases": [],
+      "game_count": 2230,
+      "media_types": [
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Clear Logo",
+        "Disc",
+        "Fanart - Background",
+        "Fanart - Box - Front",
+        "Fanart - Disc",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Wii U VC": {
+      "aliases": [],
+      "game_count": 185,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Nintendo Wii U Ware": {
+      "aliases": [],
+      "game_count": 770,
+      "media_types": [
+        "Clear Logo",
+        "Fanart - Background"
+      ]
+    },
+    "Nintendo WiiWare": {
+      "aliases": [],
+      "game_count": 1064,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "OpenBOR": {
+      "aliases": [],
+      "game_count": 502,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "PC GAMES": {
+      "aliases": [],
+      "game_count": 1465,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "PS3": {
+      "aliases": [],
+      "game_count": 2,
+      "media_types": [
+        "Clear Logo",
+        "Fanart - Background"
+      ]
+    },
+    "Panasonic 3DO": {
+      "aliases": [],
+      "game_count": 687,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Video - Snap"
+      ]
+    },
+    "Philips CD-i": {
+      "aliases": [],
+      "game_count": 429,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Platform Categories": {
+      "aliases": [],
+      "game_count": 4,
+      "media_types": [
+        "Arcade",
+        "Computers",
+        "Consoles",
+        "Handhelds"
+      ]
+    },
+    "Platform Icons": {
+      "aliases": [],
+      "game_count": 268,
+      "media_types": [
+        "Platform Categories",
+        "Platforms",
+        "Playlists"
+      ]
+    },
+    "Platforms": {
+      "aliases": [],
+      "game_count": 68,
+      "media_types": [
+        "Arcade",
+        "Atari 2600",
+        "Atari 7800",
+        "Atari Jaguar",
+        "Atari Lynx",
+        "ColecoVision",
+        "GCE Vectrex",
+        "Microsoft Xbox",
+        "Microsoft Xbox 360",
+        "NEC TurboGrafx-16",
+        "NEC TurboGrafx-CD",
+        "Nintendo 64",
+        "Nintendo DS",
+        "Nintendo Entertainment System",
+        "Nintendo Game Boy"
+      ]
+    },
+    "Playlists": {
+      "aliases": [],
+      "game_count": 39,
+      "media_types": [
+        "Arcade 2-Player Games",
+        "Arcade 4-Player Games",
+        "Arcade Atari Classics",
+        "Arcade Ball & Paddle Games",
+        "Arcade Beat Em Ups",
+        "Arcade Board & Card Games",
+        "Arcade Capcom Classics",
+        "Arcade Capcom Play System",
+        "Arcade Capcom Play System II",
+        "Arcade Capcom Play System III",
+        "Arcade Cave",
+        "Arcade Data East Classics",
+        "Arcade Fighting Games",
+        "Arcade Flying Games",
+        "Arcade Irem Classics"
+      ]
+    },
+    "SNES CD": {
+      "aliases": [],
+      "game_count": 120,
+      "media_types": [
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "SNK Neo Geo AES": {
+      "aliases": [],
+      "game_count": 3,
+      "media_types": [
+        "Console Photo",
+        "Controller"
+      ]
+    },
+    "SNK Neo Geo CD": {
+      "aliases": [],
+      "game_count": 368,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "SNK Neo Geo Pocket": {
+      "aliases": [],
+      "game_count": 123,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "SNK Neo Geo Pocket Color": {
+      "aliases": [],
+      "game_count": 202,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Sammy Atomiswave": {
+      "aliases": [],
+      "game_count": 59,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "ScummVM": {
+      "aliases": [],
+      "game_count": 539,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sega 32X": {
+      "aliases": [
+        "32x",
+        "sega 32x"
+      ],
+      "game_count": 513,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Sega CD": {
+      "aliases": [],
+      "game_count": 1014,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Disc",
+        "Fanart - Background",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Sega Dreamcast": {
+      "aliases": [
+        "dreamcast",
+        "dc",
+        "sega dreamcast"
+      ],
+      "game_count": 4934,
+      "media_types": [
+        "Accessories",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Disc",
+        "Fanart - Background",
+        "Screenshot - Game Select",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "Sega Game Gear": {
+      "aliases": [],
+      "game_count": 1024,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Video - Snap"
+      ]
+    },
+    "Sega Genesis": {
+      "aliases": [
+        "genesis",
+        "mega drive"
+      ],
+      "game_count": 16058,
+      "media_types": [
+        "Advertisement Flyer - Back",
+        "Advertisement Flyer - Front",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo"
+      ]
+    },
+    "Sega Master System": {
+      "aliases": [],
+      "game_count": 2062,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Sega Model 1": {
+      "aliases": [],
+      "game_count": 5,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Sega Model 2": {
+      "aliases": [],
+      "game_count": 112,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sega Model 3": {
+      "aliases": [],
+      "game_count": 63,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sega Naomi": {
+      "aliases": [],
+      "game_count": 532,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sega SC-3000": {
+      "aliases": [],
+      "game_count": 51,
+      "media_types": [
+        "Clear Logo",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Sega SG-1000": {
+      "aliases": [],
+      "game_count": 350,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sega ST-V": {
+      "aliases": [],
+      "game_count": 140,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sega Saturn": {
+      "aliases": [
+        "saturn",
+        "sega saturn"
+      ],
+      "game_count": 4750,
+      "media_types": [
+        "Accessories",
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Sega Triforce": {
+      "aliases": [],
+      "game_count": 14,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Sharp X68000": {
+      "aliases": [],
+      "game_count": 2951,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Sinclair ZX Spectrum": {
+      "aliases": [],
+      "game_count": 3952,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Sony PSP": {
+      "aliases": [],
+      "game_count": 3640,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Video - Snap"
+      ]
+    },
+    "Sony Playstation": {
+      "aliases": [
+        "playstation",
+        "ps1",
+        "psx",
+        "sony playstation"
+      ],
+      "game_count": 21988,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Back",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Console Photo",
+        "Controller"
+      ]
+    },
+    "Sony Playstation 2": {
+      "aliases": [
+        "playstation 2",
+        "ps2",
+        "sony playstation 2"
+      ],
+      "game_count": 13094,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Back",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Disc",
+        "Fanart - Background",
+        "Fanart - Disc",
+        "Screenshot - Game Select"
+      ]
+    },
+    "Sony Playstation 3": {
+      "aliases": [],
+      "game_count": 5143,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Spine",
+        "Clear Logo",
+        "Console Photo",
+        "Controller",
+        "Disc",
+        "Fanart - Background",
+        "Fanart - Box - Back",
+        "Fanart - Box - Front",
+        "Fanart - Disc"
+      ]
+    },
+    "Sony Playstation 3 Ware": {
+      "aliases": [],
+      "game_count": 320,
+      "media_types": [
+        "Clear Logo"
+      ]
+    },
+    "Sony Playstation Minis": {
+      "aliases": [],
+      "game_count": 1356,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Super Nintendo Entertainment System": {
+      "aliases": [
+        "snes",
+        "super nintendo",
+        "super nes"
+      ],
+      "game_count": 14979,
+      "media_types": [
+        "Accessories",
+        "Advertisement Flyer - Front",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Back - Reconstructed",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Back",
+        "Cart - Front",
+        "Clear Logo"
+      ]
+    },
+    "Taito Type X": {
+      "aliases": [],
+      "game_count": 151,
+      "media_types": [
+        "Box - Front",
+        "Clear Logo",
+        "Screenshot - Gameplay",
+        "Video - Snap"
+      ]
+    },
+    "Taito Type X2": {
+      "aliases": [],
+      "game_count": 57,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Tandy TRS-80 Color Computer": {
+      "aliases": [],
+      "game_count": 541,
+      "media_types": [
+        "Clear Logo",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Watara Supervision": {
+      "aliases": [],
+      "game_count": 86,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "Windows": {
+      "aliases": [],
+      "game_count": 854,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Cart - Front",
+        "Clear Logo",
+        "Disc",
+        "Fanart - Background",
+        "Fanart - Box - Back",
+        "Fanart - Box - Front",
+        "Fanart - Disc",
+        "Screenshot - Game Select",
+        "Screenshot - Game Title"
+      ]
+    },
+    "WonderSwan": {
+      "aliases": [],
+      "game_count": 1491,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - 3D",
+        "Cart - Front",
+        "Clear Logo",
+        "Fanart - Background",
+        "Fanart - Box - Back",
+        "Fanart - Cart - Front",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "WonderSwan Color": {
+      "aliases": [],
+      "game_count": 1085,
+      "media_types": [
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Back",
+        "Box - Front",
+        "Box - Full",
+        "Box - Spine",
+        "Cart - Front",
+        "Clear Logo",
+        "Fanart - Background",
+        "Fanart - Cart - Front",
+        "Screenshot - Game Select",
+        "Screenshot - Game Title",
+        "Video - Snap"
+      ]
+    },
+    "Xbox 360": {
+      "aliases": [],
+      "game_count": 8,
+      "media_types": [
+        "Banner",
+        "Box - Back",
+        "Box - Front",
+        "Box - Spine",
+        "Clear Logo",
+        "Disc",
+        "Fanart - Background",
+        "Screenshot - Gameplay"
+      ]
+    },
+    "final fight collection": {
+      "aliases": [],
+      "game_count": 21,
+      "media_types": [
+        "Clear Logo",
+        "Video - Snap"
+      ]
+    },
+    "teknoparrot": {
+      "aliases": [],
+      "game_count": 1545,
+      "media_types": [
+        "Advertisement Flyer - Back",
+        "Advertisement Flyer - Front",
+        "Arcade - Cabinet",
+        "Arcade - Circuit Board",
+        "Arcade - Control Panel",
+        "Arcade - Controls Information",
+        "Arcade - Marquee",
+        "Banner",
+        "Box - 3D",
+        "Box - Front",
+        "Box - Front - Reconstructed",
+        "Cart - Front",
+        "Clear Logo",
+        "Disc",
+        "Fanart - Background"
+      ]
+    }
+  }
+}

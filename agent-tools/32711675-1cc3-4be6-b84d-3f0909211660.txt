@@ -1,0 +1,410 @@
+﻿============================= test session starts =============================
+platform win32 -- Python 3.10.11, pytest-9.0.2, pluggy-1.6.0 -- W:\Arcade Assistant Master Build\Arcade Assistant Local\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: W:\Arcade Assistant Master Build\Arcade Assistant Local
+configfile: pytest.ini
+plugins: anyio-4.12.1, hypothesis-6.151.9, asyncio-1.3.0, cov-7.0.0
+asyncio: mode=strict, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 2189 items / 2024 deselected / 165 selected
+
+backend/tests/test_cabinet_overview_service.py::test_cabinet_overview_wires_lora_dewey_and_wiz_adapters PASSED [  0%]
+backend/tests/test_dewey_collection_trivia.py::test_collection_questions_generates_from_launchbox_sample PASSED [  1%]
+backend/tests/test_dewey_collection_trivia.py::test_collection_questions_returns_empty_when_launchbox_unavailable PASSED [  1%]
+backend/tests/test_dewey_collection_trivia.py::test_collection_questions_generation_failure_is_empty_200 PASSED [  2%]
+backend/tests/test_dewey_collection_trivia.py::test_collection_questions_requires_state_scope PASSED [  3%]
+backend/tests/test_dewey_collection_trivia_convergence.py::test_get_and_post_collection_trivia_share_generated_question_source PASSED [  3%]
+backend/tests/test_dewey_collection_trivia_convergence.py::test_collection_post_keeps_static_fallback_when_generation_fails PASSED [  4%]
+backend/tests/test_dewey_collection_trivia_convergence.py::test_trivia_expiry_remains_thirty_days_under_cadence PASSED [  4%]
+backend/tests/test_dewey_context.py::test_context_assembler_uses_active_actor_and_tendencies PASSED [  5%]
+backend/tests/test_dewey_context.py::test_context_assembler_missing_state_is_read_only PASSED [  6%]
+backend/tests/test_dewey_context.py::test_context_assembler_ignores_corrupt_tendency_json PASSED [  6%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Chuck, my joystick buttons are mapped wrong.-controller_chuck-True] PASSED [  7%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Can Control-a-Chuck help fix player two wiring?-controller_chuck-True] PASSED [  7%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[The control panel encoder needs pin mapping help.-controller_chuck-True] PASSED [  8%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Wizard needs to remap my Xbox controller.-console_wizard-True] PASSED [  9%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Set up an 8BitDo gamepad profile for me.-console_wizard-True] PASSED [  9%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[My PlayStation controller is broken in the menu.-console_wizard-True] PASSED [ 10%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Gunner needs to calibrate the light gun.-gunner-True] PASSED [ 10%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Retro Shooter calibration is way off.-gunner-True] PASSED [ 11%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[The LEDs need a new attract scene.-led_blinky-True] PASSED [ 12%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[LED Blinky should fix the cabinet lights.-led_blinky-True] PASSED [ 12%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[LoRa should launch Robotron.-launchbox-True] PASSED [ 13%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Import this ROM into LaunchBox.-launchbox-True] PASSED [ 13%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Vicky needs a new voice macro.-voice-True] PASSED [ 14%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[My microphone voice commands are not working.-voice-True] PASSED [ 15%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Doc, run diagnostics on the cabinet logs.-doc-True] PASSED [ 15%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[System health needs a crash report check.-doc-True] PASSED [ 16%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Ask Sam for the high score leaderboard.-sam-True] PASSED [ 16%]
+backend/tests/test_dewey_front_door.py::test_route_handoff_targets[Can Scorekeeper Sam build a tournament bracket?-sam-True] PASSED [ 17%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Any gaming news today?-news_query] PASSED [ 18%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[What are the latest arcade headlines?-news_query] PASSED [ 18%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Look at the screen.-screen_look] PASSED [ 19%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[What do you see?-screen_look] PASSED [ 20%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Help me with this boss.-coach_request] PASSED [ 20%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[What should I do?-coach_request] PASSED [ 21%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Give me a tip.-coach_request] PASSED [ 21%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Give me Robotron trivia.-trivia_request] PASSED [ 22%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Quiz me on Galaga questions.-trivia_request] PASSED [ 23%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[What about PlayChoice?-hardware_entity] PASSED [ 23%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Did Nintendo have an arcade cabinet with Duck Hunt in it?-hardware_entity] PASSED [ 24%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Tell me about Robotron.-lore_question] PASSED [ 24%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Who made Mortal Kombat?-lore_question] PASSED [ 25%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Compare the arcade version of Galaga with the home version.-lore_question] PASSED [ 26%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Hey Dewey, how are you doing?-open_chat] PASSED [ 26%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[Thanks, that helps.-open_chat] PASSED [ 27%]
+backend/tests/test_dewey_front_door.py::test_non_route_front_door_intents[The cabinet looks great tonight.-open_chat] PASSED [ 27%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Can you show me pictures of a Robotron cabinet?-robotron 2084-Arcade - Cabinet] PASSED [ 28%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Can you show me a picture of what Robotron 84 would look like?-robotron 2084-Arcade - Cabinet] PASSED [ 29%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Can I see a picture of a PlayChoice cabinet?-PlayChoice-10-Arcade - Cabinet] PASSED [ 29%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[He showed me the arcade cabinet for Mortal Kombat.-mortal kombat-Arcade - Cabinet] PASSED [ 30%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Show me Pacman gameplay screenshots.-Pac-Man-Screenshot - Gameplay] PASSED [ 30%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Can I see the marquee for Street Fighter 2?-Street Fighter II-Arcade - Marquee] PASSED [ 31%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Show me the Galaga logo.-galaga-Clear Logo] FAILED [ 32%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Show me a flyer for Donkey Kong.-donkey kong-Advertisement Flyer - Front] FAILED [ 32%]
+backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Play a video of Robotron moving.-robotron 2084-video] PASSED [ 33%]
+backend/tests/test_dewey_front_door.py::test_contextual_media_request_uses_active_subject PASSED [ 33%]
+backend/tests/test_dewey_front_door.py::test_contextual_gameplay_request_strips_active_media_suffix PASSED [ 34%]
+backend/tests/test_dewey_front_door.py::test_visual_overview_requests_get_cabinet_and_gameplay_slots PASSED [ 35%]
+backend/tests/test_dewey_front_door.py::test_dewey_13_media_and_lore_keep_priority_over_screen_look PASSED [ 35%]
+backend/tests/test_dewey_front_door.py::test_coach_1_priority_keeps_existing_front_door_routes PASSED [ 36%]
+backend/tests/test_dewey_front_door.py::test_invalid_route_tag_has_no_classifier_route PASSED [ 36%]
+backend/tests/test_dewey_front_door.py::test_known_route_tag_validates_to_registry_target PASSED [ 37%]
+backend/tests/test_dewey_historian_prompt.py::test_dewey_prompt_encourages_cabinet_aware_historian_answers PASSED [ 38%]
+backend/tests/test_dewey_historian_prompt.py::test_dewey_prompt_includes_target_history_anchors PASSED [ 38%]
+backend/tests/test_dewey_historian_prompt.py::test_dewey_prompt_uses_backend_classified_routing_and_media PASSED [ 39%]
+backend/tests/test_dewey_historian_prompt.py::test_dewey_prompt_defines_knowledge_priority PASSED [ 40%]
+backend/tests/test_dewey_historian_prompt.py::test_dewey_prompt_acts_on_certainty_and_asks_on_ambiguity PASSED [ 40%]
+backend/tests/test_dewey_knowledge_store.py::test_knowledge_store_loads_catalog_and_searches PASSED [ 41%]
+backend/tests/test_dewey_knowledge_store.py::test_search_by_title_honors_platform_and_prefers_arcade PASSED [ 41%]
+backend/tests/test_dewey_knowledge_store.py::test_collection_stats_are_loaded_from_summary PASSED [ 42%]
+backend/tests/test_dewey_knowledge_store.py::test_invalid_or_missing_catalog_is_not_ready PASSED [ 43%]
+backend/tests/test_dewey_media_intent.py::test_robotron_plain_picture_request_is_media_intent PASSED [ 43%]
+backend/tests/test_dewey_media_intent.py::test_robotron_84_look_request_includes_cabinet_and_gameplay_images PASSED [ 44%]
+backend/tests/test_dewey_media_intent.py::test_playchoice_picture_request_is_hardware_media_intent PASSED [ 44%]
+backend/tests/test_dewey_media_intent.py::test_plain_robotron_history_request_is_not_media_intent PASSED [ 45%]
+backend/tests/test_dewey_media_intent.py::test_contextual_cabinet_request_uses_active_subject PASSED [ 46%]
+backend/tests/test_dewey_media_intent.py::test_contextual_gameplay_screenshots_strip_active_media_suffix PASSED [ 46%]
+backend/tests/test_dewey_media_intent.py::test_stt_showed_me_artifact_is_media_intent PASSED [ 47%]
+backend/tests/test_dewey_media_intent.py::test_history_can_restore_mortal_kombat_active_subject PASSED [ 47%]
+backend/tests/test_dewey_media_intent.py::test_duck_hunt_arcade_question_gets_hardware_context PASSED [ 48%]
+backend/tests/test_dewey_media_intent.py::test_duck_hunt_arcade_guidance_is_context_not_reply_rewrite PASSED [ 49%]
+backend/tests/test_dewey_media_intent.py::test_what_about_playchoice_gets_hardware_context PASSED [ 49%]
+backend/tests/test_dewey_media_intent.py::test_robotron_alias_resolves_local_cabinet_images FAILED [ 50%]
+backend/tests/test_dewey_media_intent.py::test_dewey_image_index_parser_accepts_new_manifest_shape PASSED [ 50%]
+backend/tests/test_dewey_media_intent.py::test_dewey_image_index_parser_accepts_video_manifest_entries PASSED [ 51%]
+backend/tests/test_dewey_media_intent.py::test_dewey_video_url_matches_gateway_build_video_url_grammar PASSED [ 52%]
+backend/tests/test_dewey_media_intent.py::test_dewey_image_index_parser_keeps_legacy_array_shape PASSED [ 52%]
+backend/tests/test_dewey_media_intent.py::test_vs_duck_hunt_alias_resolves_arcade_cabinet_images PASSED [ 53%]
+backend/tests/test_dewey_media_intent.py::test_video_media_request_resolves_video_snap_before_image_alternates PASSED [ 53%]
+backend/tests/test_dewey_media_intent.py::test_video_media_request_falls_back_to_labeled_stills_on_video_miss PASSED [ 54%]
+backend/tests/test_dewey_media_intent.py::test_video_media_request_reports_unavailable_without_old_video_fence PASSED [ 55%]
+backend/tests/test_dewey_media_intent.py::test_greg_pacman_gameplay_phrasings_resolve_video_gallery_media PASSED [ 55%]
+backend/tests/test_dewey_media_intent.py::test_greg_gameplay_snapless_title_names_honest_video_miss PASSED [ 56%]
+backend/tests/test_dewey_media_intent.py::test_greg_gameplay_unavailable_is_honest_without_video_disabled_copy PASSED [ 56%]
+backend/tests/test_dewey_media_intent.py::test_packmate_alias_resolves_to_pacman_for_cabinet_media PASSED [ 57%]
+backend/tests/test_dewey_media_intent.py::test_greg_packmate_then_that_transcript_attaches_cabinet_and_video PASSED [ 58%]
+backend/tests/test_dewey_media_intent.py::test_history_fallback_supplies_active_subject_for_pronoun_gameplay PASSED [ 58%]
+backend/tests/test_dewey_media_intent.py::test_titleless_pronoun_gameplay_without_subject_stays_unresolved PASSED [ 59%]
+backend/tests/test_dewey_media_intent.py::test_missing_image_reply_is_helpful_not_braintrust PASSED [ 60%]
+backend/tests/test_dewey_media_intent.py::test_deterministic_media_request_overrides_wrong_tool_media_type PASSED [ 60%]
+backend/tests/test_dewey_media_intent.py::test_playchoice_missing_image_reply_is_hardware_aware PASSED [ 61%]
+backend/tests/test_dewey_media_intent.py::test_sse_done_payload_includes_gallery_images PASSED [ 61%]
+backend/tests/test_dewey_media_intent.py::test_sse_done_payload_carries_gallery_media_without_polluting_gallery_images PASSED [ 62%]
+backend/tests/test_dewey_news_chat.py::test_news_chat_context_names_selected_article_and_source_health PASSED [ 63%]
+backend/tests/test_dewey_news_chat.py::test_news_context_quotes_instruction_shaped_headline_as_data PASSED [ 63%]
+backend/tests/test_dewey_news_chat.py::test_news_chat_cites_selected_article_first PASSED [ 64%]
+backend/tests/test_dewey_news_chat.py::test_news_chat_route_streams_cited_articles PASSED [ 64%]
+backend/tests/test_dewey_router.py::test_profile_route_returns_profile_from_service PASSED [ 65%]
+backend/tests/test_dewey_router.py::test_profile_route_returns_404_when_service_has_no_profile PASSED [ 66%]
+backend/tests/test_dewey_router.py::test_profile_create_route_rate_limits_repeated_user PASSED [ 66%]
+backend/tests/test_dewey_router.py::test_trivia_questions_filter_by_category_and_difficulty PASSED [ 67%]
+backend/tests/test_dewey_router.py::test_handoff_rejects_traversal_target_without_file_escape PASSED [ 67%]
+backend/tests/test_dewey_router.py::test_handoff_valid_target_writes_compatible_payload PASSED [ 68%]
+backend/tests/test_dewey_router.py::test_handoff_requires_state_scope PASSED [ 69%]
+backend/tests/test_dewey_router.py::test_chat_route_appends_player_context PASSED [ 69%]
+backend/tests/test_dewey_router.py::test_chat_route_appends_fresh_runtime_truth_context PASSED [ 70%]
+backend/tests/test_dewey_router.py::test_chat_route_omits_stale_runtime_truth_context PASSED [ 70%]
+backend/tests/test_dewey_router.py::test_chat_route_appends_dewey_library_knowledge_context PASSED [ 71%]
+backend/tests/test_dewey_router.py::test_chat_route_appends_collection_awareness_for_open_collection_question PASSED [ 72%]
+backend/tests/test_dewey_router.py::test_chat_route_missing_drive_root_does_not_use_runtime_truth_fallback PASSED [ 72%]
+backend/tests/test_dewey_router.py::test_chat_route_uses_deterministic_classifier_target PASSED [ 73%]
+backend/tests/test_dewey_router.py::test_chat_validates_llm_route_tag_only_for_open_chat PASSED [ 73%]
+backend/tests/test_dewey_router.py::test_chat_drops_invalid_llm_route_tag PASSED [ 74%]
+backend/tests/test_dewey_router.py::test_chat_sam_route_is_emitted_as_renderable_chip PASSED [ 75%]
+backend/tests/test_dewey_router.py::test_chat_media_request_resolves_gallery_before_model PASSED [ 75%]
+backend/tests/test_dewey_router.py::test_chat_screen_look_appends_live_screen_context PASSED [ 76%]
+backend/tests/test_dewey_router.py::test_chat_coach_request_appends_live_coaching_context PASSED [ 76%]
+backend/tests/test_dewey_router.py::test_chat_open_chat_does_not_load_optional_context PASSED [ 77%]
+backend/tests/test_dewey_router.py::test_chat_titleless_media_ask_asks_back_without_gallery_or_model PASSED [ 78%]
+backend/tests/test_dewey_router.py::test_chat_news_verdict_loads_news_context PASSED [ 78%]
+backend/tests/test_dewey_router.py::test_chat_html_to_plain_text_strips_tags_and_decodes_entities PASSED [ 79%]
+backend/tests/test_dewey_router.py::test_news_query_detection PASSED     [ 80%]
+backend/tests/test_dewey_service.py::test_get_profile_returns_default_and_persists_local_fallback PASSED [ 80%]
+backend/tests/test_dewey_service.py::test_create_profile_persists_remote_local_and_emits PASSED [ 81%]
+backend/tests/test_dewey_service.py::test_update_profile_invalidates_cached_value PASSED [ 81%]
+backend/tests/test_dewey_service.py::test_profile_preferences_validate_family_rules PASSED [ 82%]
+backend/tests/test_dewey_service.py::test_supabase_failure_still_persists_local_profile PASSED [ 83%]
+backend/tests/test_dewey_startup_background.py::test_deferred_startup_does_not_wait_for_dewey_maintenance PASSED [ 83%]
+backend/tests/test_dewey_startup_background.py::test_dewey_maintenance_background_calls_maintenance_once PASSED [ 84%]
+backend/tests/test_dewey_startup_background.py::test_dewey_maintenance_background_logs_and_suppresses_failure PASSED [ 84%]
+backend/tests/test_dewey_trivia_scheduler_startup.py::test_dewey_trivia_refresh_env_defaults_on PASSED [ 85%]
+backend/tests/test_dewey_trivia_scheduler_startup.py::test_dewey_trivia_refresh_env_primary_disables_over_legacy PASSED [ 86%]
+backend/tests/test_dewey_trivia_scheduler_startup.py::test_dewey_trivia_refresh_env_uses_legacy_fallback PASSED [ 86%]
+backend/tests/test_dewey_trivia_scheduler_startup.py::test_startup_helper_starts_enabled_scheduler PASSED [ 87%]
+backend/tests/test_dewey_trivia_scheduler_startup.py::test_startup_helper_respects_disabled_scheduler PASSED [ 87%]
+backend/tests/test_dewey_trivia_scheduler_startup.py::test_startup_helper_logs_failure_without_crashing PASSED [ 88%]
+backend/tests/test_dewey_vision_service.py::test_parse_gemini_description_reads_first_text_part PASSED [ 89%]
+backend/tests/test_dewey_vision_service.py::test_coaching_prompt_distinguishes_visible_and_game_knowledge PASSED [ 89%]
+backend/tests/test_dewey_vision_service.py::test_missing_api_key_deflects_without_capture PASSED [ 90%]
+backend/tests/test_dewey_vision_service.py::test_capture_failure_deflects PASSED [ 90%]
+backend/tests/test_dewey_vision_service.py::test_success_deletes_ephemeral_screenshot PASSED [ 91%]
+backend/tests/test_dewey_vision_service.py::test_coach_describe_screen_uses_coaching_options_and_deletes_capture PASSED [ 92%]
+backend/tests/test_dewey_vision_service.py::test_look_endpoint_uses_explicit_payload PASSED [ 92%]
+backend/tests/test_dewey_vision_service.py::test_look_endpoint_uses_runtime_context_when_payload_is_empty PASSED [ 93%]
+backend/tests/test_dewey_vision_service.py::test_look_endpoint_returns_deflection_shape PASSED [ 93%]
+backend/tests/test_dewey_wikipedia_service.py::test_wikipedia_service_fetches_and_caches_summary PASSED [ 94%]
+backend/tests/test_dewey_wikipedia_service.py::test_wikipedia_service_refetches_expired_cache PASSED [ 95%]
+backend/tests/test_dewey_wikipedia_service.py::test_retriever_marks_wikipedia_context_as_not_in_local_catalog PASSED [ 95%]
+backend/tests/test_dewey_wikipedia_service.py::test_retriever_does_not_use_wikipedia_when_local_catalog_matches PASSED [ 96%]
+backend/tests/test_drive_a_ai_client.py::test_resolver_uses_dewey_local_fallback_when_neither_exists PASSED [ 96%]
+backend/tests/test_drive_a_ai_client.py::test_resolver_raises_panel_config_not_found_for_non_dewey_panel PASSED [ 97%]
+backend/tests/test_sam_constitution.py::test_routing_triggers_map_to_owner_gems[who made this game, some trivia please-Dewey] PASSED [ 98%]
+backend/tests/test_sam_front_door.py::test_classifier_matches_existing_route_handoffs[who made this game, some trivia please-Dewey-handoff_dewey] PASSED [ 98%]
+backend/tests/test_tts_voice_profiles.py::test_dewey_voice_profile_uses_original_default PASSED [ 99%]
+backend/tests/test_tts_voice_profiles.py::test_dewey_voice_profile_respects_env_override PASSED [100%]
+
+================================== FAILURES ===================================
+_ test_media_requests_are_classified[Show me the Galaga logo.-galaga-Clear Logo] _
+
+utterance = 'Show me the Galaga logo.', expected_title = 'galaga'
+expected_media_type = 'Clear Logo'
+
+    @pytest.mark.parametrize(
+        ("utterance", "expected_title", "expected_media_type"),
+        [
+            ("Can you show me pictures of a Robotron cabinet?", "robotron 2084", "Arcade - Cabinet"),
+            ("Can you show me a picture of what Robotron 84 would look like?", "robotron 2084", "Arcade - Cabinet"),
+            ("Can I see a picture of a PlayChoice cabinet?", "PlayChoice-10", "Arcade - Cabinet"),
+            ("He showed me the arcade cabinet for Mortal Kombat.", "mortal kombat", "Arcade - Cabinet"),
+            ("Show me Pacman gameplay screenshots.", "Pac-Man", "Screenshot - Gameplay"),
+            ("Can I see the marquee for Street Fighter 2?", "Street Fighter II", "Arcade - Marquee"),
+            ("Show me the Galaga logo.", "galaga", "Clear Logo"),
+            ("Show me a flyer for Donkey Kong.", "donkey kong", "Advertisement Flyer - Front"),
+            ("Play a video of Robotron moving.", "robotron 2084", "video"),
+        ],
+    )
+    def test_media_requests_are_classified(utterance, expected_title, expected_media_type):
+        verdict = classifier.classify(utterance)
+
+        assert verdict["intent"] == "media_request"
+>       assert verdict["slots"]["game_title"].lower() == expected_title.lower()
+E       AssertionError: assert 'galaga 1987' == 'galaga'
+E
+E         - galaga
+E         + galaga 1987
+
+backend\tests\test_dewey_front_door.py:81: AssertionError
+_ test_media_requests_are_classified[Show me a flyer for Donkey Kong.-donkey kong-Advertisement Flyer - Front] _
+
+utterance = 'Show me a flyer for Donkey Kong.', expected_title = 'donkey kong'
+expected_media_type = 'Advertisement Flyer - Front'
+
+    @pytest.mark.parametrize(
+        ("utterance", "expected_title", "expected_media_type"),
+        [
+            ("Can you show me pictures of a Robotron cabinet?", "robotron 2084", "Arcade - Cabinet"),
+            ("Can you show me a picture of what Robotron 84 would look like?", "robotron 2084", "Arcade - Cabinet"),
+            ("Can I see a picture of a PlayChoice cabinet?", "PlayChoice-10", "Arcade - Cabinet"),
+            ("He showed me the arcade cabinet for Mortal Kombat.", "mortal kombat", "Arcade - Cabinet"),
+            ("Show me Pacman gameplay screenshots.", "Pac-Man", "Screenshot - Gameplay"),
+            ("Can I see the marquee for Street Fighter 2?", "Street Fighter II", "Arcade - Marquee"),
+            ("Show me the Galaga logo.", "galaga", "Clear Logo"),
+            ("Show me a flyer for Donkey Kong.", "donkey kong", "Advertisement Flyer - Front"),
+            ("Play a video of Robotron moving.", "robotron 2084", "video"),
+        ],
+    )
+    def test_media_requests_are_classified(utterance, expected_title, expected_media_type):
+        verdict = classifier.classify(utterance)
+
+        assert verdict["intent"] == "media_request"
+>       assert verdict["slots"]["game_title"].lower() == expected_title.lower()
+E       AssertionError: assert 'donkey kong 1988' == 'donkey kong'
+E
+E         - donkey kong
+E         + donkey kong 1988
+E         ?            +++++
+
+backend\tests\test_dewey_front_door.py:81: AssertionError
+______________ test_robotron_alias_resolves_local_cabinet_images ______________
+
+    def test_robotron_alias_resolves_local_cabinet_images():
+        urls = dewey_chat._resolve_local_images("Robotron", "Arcade - Cabinet", limit=3)
+
+>       assert urls
+E       assert []
+
+backend\tests\test_dewey_media_intent.py:145: AssertionError
+============================== warnings summary ===============================
+backend\models\game.py:9
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\models\game.py:9: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    class Game(BaseModel):
+
+backend\services\scorekeeper\models.py:47
+backend\services\scorekeeper\models.py:47
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:47: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('is_kid', pre=True, always=True)
+
+backend\services\scorekeeper\models.py:71
+backend\services\scorekeeper\models.py:71
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:71: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('mode')
+
+backend\services\scorekeeper\models.py:102
+backend\services\scorekeeper\models.py:102
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:102: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('mode')
+
+backend\services\scorekeeper\models.py:107
+backend\services\scorekeeper\models.py:107
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:107: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('players')
+
+backend\services\scorekeeper\models.py:120
+backend\services\scorekeeper\models.py:120
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:120: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('bracket_size', pre=True, always=True)
+
+backend\services\scorekeeper\models.py:135
+backend\services\scorekeeper\models.py:135
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:135: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('rating_variant')
+
+backend\services\scorekeeper\models.py:174
+backend\services\scorekeeper\models.py:174
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:174: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('winner')
+
+backend\services\scorekeeper\models.py:198
+backend\services\scorekeeper\models.py:198
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:198: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('round_name', pre=True, always=True)
+
+backend\services\scorekeeper\models.py:235
+backend\services\scorekeeper\models.py:235
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:235: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('total_matches', pre=True, always=True)
+
+backend\services\scorekeeper\models.py:290
+backend\services\scorekeeper\models.py:290
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:290: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('score_a')
+
+backend\services\scorekeeper\models.py:337
+backend\services\scorekeeper\models.py:337
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:337: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('is_kid', pre=True, always=True)
+
+backend\services\scorekeeper\models.py:373
+backend\services\scorekeeper\models.py:373
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:373: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('initials')
+
+backend\services\scorekeeper\models.py:388
+backend\services\scorekeeper\models.py:388
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:388: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('reason')
+
+backend\services\scorekeeper\models.py:429
+backend\services\scorekeeper\models.py:429
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:429: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('moderation_status')
+
+backend\services\scorekeeper\models.py:447
+backend\services\scorekeeper\models.py:447
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:447: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('default_visibility')
+
+backend\services\scorekeeper\models.py:483
+backend\services\scorekeeper\models.py:483
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:483: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('role')
+
+backend\services\scorekeeper\models.py:514
+backend\services\scorekeeper\models.py:514
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\models.py:514: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('role')
+
+backend\services\scorekeeper\service.py:48
+backend\services\scorekeeper\service.py:48
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\service.py:48: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('is_kid', pre=True, always=True)
+
+backend\services\scorekeeper\service.py:72
+backend\services\scorekeeper\service.py:72
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\service.py:72: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('mode')
+
+backend\services\scorekeeper\service.py:84
+backend\services\scorekeeper\service.py:84
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\service.py:84: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('rating_variant')
+
+backend\services\scorekeeper\service.py:93
+backend\services\scorekeeper\service.py:93
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\service.py:93: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('bracket_size', pre=True, always=True)
+
+backend\services\scorekeeper\service.py:161
+backend\services\scorekeeper\service.py:161
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\scorekeeper\service.py:161: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('score_a')
+
+backend\services\voice\models.py:51
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\voice\models.py:51: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('color')
+
+backend\services\voice\models.py:71
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\voice\models.py:71: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('target')
+
+backend\services\voice\models.py:91
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\voice\models.py:91: PydanticDeprecatedSince20: Pydantic V1 style `@validator` validators are deprecated. You should migrate to Pydantic V2 style `@field_validator` validators, see the migration guide for more details. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    @validator('action', always=True)
+
+backend\routers\hotkey.py:247
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\routers\hotkey.py:247: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @router.on_event("startup")
+
+backend\routers\hotkey.py:263
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\routers\hotkey.py:263: DeprecationWarning:
+          on_event is deprecated, use lifespan event handlers instead.
+
+          Read more about it in the
+          [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
+
+    @router.on_event("shutdown")
+
+backend\routers\wizard_router.py:176
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\routers\wizard_router.py:176: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    class ControlsJsonSchema(BaseModel):
+
+backend\services\hardware.py:52
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\services\hardware.py:52: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.12/migration/
+    class DeviceInfo(BaseModel):
+
+backend\tests\test_hardware.py:612
+  W:\Arcade Assistant Master Build\Arcade Assistant Local\backend\tests\test_hardware.py:612: PytestUnknownMarkWarning: Unknown pytest.mark.integration - is this a typo?  You can register custom marks to avoid this warning - for details, see https://docs.pytest.org/en/stable/how-to/mark.html
+    @pytest.mark.integration
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Show me the Galaga logo.-galaga-Clear Logo]
+FAILED backend/tests/test_dewey_front_door.py::test_media_requests_are_classified[Show me a flyer for Donkey Kong.-donkey kong-Advertisement Flyer - Front]
+FAILED backend/tests/test_dewey_media_intent.py::test_robotron_alias_resolves_local_cabinet_images
+======== 3 failed, 162 passed, 2024 deselected, 53 warnings in 21.18s =========

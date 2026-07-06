@@ -1,0 +1,281 @@
+{
+  "schema_version": "1.0",
+  "profiles": [
+    {
+      "id": "pactotech_2000t",
+      "family": "PactoTech/PactoTex",
+      "model": "2000T",
+      "board_class": "cabinet_encoder",
+      "players_supported": 2,
+      "vid_pid_patterns": ["045e:028e", "045e:02ea"],
+      "hardware_id_patterns": ["VID_045E&PID_028E", "VID_045E&PID_02EA"],
+      "name_tokens": ["pactotech", "pactotex", "pacto", "2000t"],
+      "manufacturer_tokens": ["pactotech", "pactotex", "pacto"],
+      "product_tokens": ["pactotech", "pactotex", "pacto", "2000t"],
+      "topology_rules": [
+        {
+          "type": "xinput_interface_count",
+          "vid_pid_patterns": ["045e:028e", "045e:02ea"],
+          "interfaces_exact": 2,
+          "detection_source": "windows_pnp_xinput_topology"
+        }
+      ],
+      "usb_personality": ["xinput", "hid"],
+      "input_capture_backend": ["pygame_xinput", "windows_pnp"],
+      "confidence_rules": {
+        "topology_match": 0.98,
+        "vid_pid_only": 0.45,
+        "name_token": 0.72
+      },
+      "operator_declaration_required": false,
+      "cabinet_authoritative": "automatic_when_topology_matches",
+      "arcade_stick_authoritative": "not_default",
+      "source_guard_rules": {
+        "require_vid_pid_match": true,
+        "require_interface_membership": true,
+        "expected_joystick_indices_from_interfaces": true
+      },
+      "known_mode_switching": ["Windows may report the board as Xbox 360/XInput."],
+      "notes": "V1 proven cabinet board family. Windows Xbox descriptor is subordinate evidence, not the logical board identity."
+    },
+    {
+      "id": "pactotech_4000t",
+      "family": "PactoTech/PactoTex",
+      "model": "4000T",
+      "board_class": "cabinet_encoder",
+      "players_supported": 4,
+      "vid_pid_patterns": ["045e:028e", "045e:02ea"],
+      "hardware_id_patterns": ["VID_045E&PID_028E", "VID_045E&PID_02EA"],
+      "name_tokens": ["pactotech", "pactotex", "pacto", "4000t"],
+      "manufacturer_tokens": ["pactotech", "pactotex", "pacto"],
+      "product_tokens": ["pactotech", "pactotex", "pacto", "4000t"],
+      "topology_rules": [
+        {
+          "type": "xinput_interface_count",
+          "vid_pid_patterns": ["045e:028e", "045e:02ea"],
+          "interfaces_min": 4,
+          "detection_source": "windows_pnp_xinput_topology"
+        }
+      ],
+      "usb_personality": ["xinput", "hid"],
+      "input_capture_backend": ["pygame_xinput", "windows_pnp"],
+      "confidence_rules": {
+        "topology_match": 0.98,
+        "vid_pid_only": 0.45,
+        "name_token": 0.72
+      },
+      "operator_declaration_required": false,
+      "cabinet_authoritative": "automatic_when_topology_matches",
+      "arcade_stick_authoritative": "not_default",
+      "source_guard_rules": {
+        "require_vid_pid_match": true,
+        "require_interface_membership": true,
+        "expected_joystick_indices_from_interfaces": true
+      },
+      "known_mode_switching": ["Windows may report the board as Xbox 360/XInput."],
+      "notes": "V1 proven cabinet board family. Four or more IG interfaces promote to the logical 4-player cabinet encoder."
+    },
+    {
+      "id": "brook_generic_fighting_board",
+      "family": "Brook",
+      "model": "Generic fighting/encoder board",
+      "board_class": "fight_stick_encoder",
+      "players_supported": 1,
+      "vid_pid_patterns": ["UNKNOWN"],
+      "hardware_id_patterns": ["BROOK"],
+      "name_tokens": ["brook", "fighting board", "fight board", "arcade stick"],
+      "manufacturer_tokens": ["brook"],
+      "product_tokens": ["brook", "fighting", "fight board", "arcade stick"],
+      "topology_rules": [],
+      "usb_personality": ["xinput", "dinput", "hid"],
+      "input_capture_backend": ["pygame_xinput", "hid", "windows_pnp"],
+      "confidence_rules": {
+        "name_token": 0.78,
+        "manufacturer_token": 0.82,
+        "vid_pid_only": 0.6
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "declaration_required",
+      "arcade_stick_authoritative": "candidate",
+      "source_guard_rules": {
+        "preserve_vid_pid": true,
+        "preserve_device_instance_id": true,
+        "preserve_joystick_index": true
+      },
+      "known_mode_switching": ["Brook boards can present differently by firmware or console mode."],
+      "notes": "First-class V1.5 arcade-control family. Do not auto-promote to full cabinet authority without topology evidence or operator declaration."
+    },
+    {
+      "id": "brook_universal_fighting_board",
+      "family": "Brook",
+      "model": "Universal Fighting Board",
+      "board_class": "fight_stick_encoder",
+      "players_supported": 1,
+      "vid_pid_patterns": ["0c12:0ef8"],
+      "hardware_id_patterns": ["VID_0C12&PID_0EF8", "BROOK"],
+      "name_tokens": ["brook", "universal fighting board", "fighting board"],
+      "manufacturer_tokens": ["brook"],
+      "product_tokens": ["brook", "universal fighting board"],
+      "topology_rules": [],
+      "usb_personality": ["xinput", "dinput", "hid"],
+      "input_capture_backend": ["pygame_xinput", "hid", "windows_pnp"],
+      "confidence_rules": {
+        "vid_pid": 0.86,
+        "name_token": 0.78,
+        "manufacturer_token": 0.82
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "declaration_required",
+      "arcade_stick_authoritative": "candidate",
+      "source_guard_rules": {
+        "preserve_vid_pid": true,
+        "preserve_device_instance_id": true,
+        "preserve_joystick_index": true
+      },
+      "known_mode_switching": ["Codebase hint only: validate VID/PID at runtime before claiming exact hardware identity."],
+      "notes": "VID/PID appears in the existing Chuck USB known-board hints; still not cabinet-authoritative by default."
+    },
+    {
+      "id": "ultimarc_ipac_2",
+      "family": "Ultimarc",
+      "model": "I-PAC 2",
+      "board_class": "keyboard_encoder",
+      "players_supported": 2,
+      "vid_pid_patterns": ["d209:0501"],
+      "hardware_id_patterns": ["VID_D209&PID_0501"],
+      "name_tokens": ["i-pac2", "i-pac 2", "ipac2", "ipac 2"],
+      "manufacturer_tokens": ["ultimarc"],
+      "product_tokens": ["i-pac", "ipac"],
+      "topology_rules": [],
+      "usb_personality": ["keyboard", "hid"],
+      "input_capture_backend": ["keyboard", "hid"],
+      "confidence_rules": {
+        "vid_pid": 0.9,
+        "manufacturer_token": 0.78,
+        "name_token": 0.72
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "declaration_required",
+      "arcade_stick_authoritative": "not_default",
+      "source_guard_rules": {
+        "preserve_vid_pid": true,
+        "preserve_device_instance_id": true
+      },
+      "known_mode_switching": ["Keyboard/HID encoder mode may depend on programmed profile."],
+      "notes": "V1.5 candidate. Needs explicit cabinet declaration before controls.json authority."
+    },
+    {
+      "id": "ultimarc_ipac_4",
+      "family": "Ultimarc",
+      "model": "I-PAC 4",
+      "board_class": "keyboard_encoder",
+      "players_supported": 4,
+      "vid_pid_patterns": ["d209:0502"],
+      "hardware_id_patterns": ["VID_D209&PID_0502"],
+      "name_tokens": ["i-pac4", "i-pac 4", "ipac4", "ipac 4"],
+      "manufacturer_tokens": ["ultimarc"],
+      "product_tokens": ["i-pac", "ipac"],
+      "topology_rules": [],
+      "usb_personality": ["keyboard", "hid"],
+      "input_capture_backend": ["keyboard", "hid"],
+      "confidence_rules": {
+        "vid_pid": 0.9,
+        "manufacturer_token": 0.78,
+        "name_token": 0.72
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "declaration_required",
+      "arcade_stick_authoritative": "not_default",
+      "source_guard_rules": {
+        "preserve_vid_pid": true,
+        "preserve_device_instance_id": true
+      },
+      "known_mode_switching": ["Keyboard/HID encoder mode may depend on programmed profile."],
+      "notes": "V1.5 candidate. Needs explicit cabinet declaration before controls.json authority."
+    },
+    {
+      "id": "zero_delay_generic_usb_encoder",
+      "family": "Zero Delay",
+      "model": "Generic USB encoder",
+      "board_class": "unknown_hid",
+      "players_supported": 1,
+      "vid_pid_patterns": ["UNKNOWN"],
+      "hardware_id_patterns": ["DRAGONRISE", "ZERO_DELAY", "ZERO DELAY"],
+      "name_tokens": ["zero delay", "dragonrise", "reyann", "generic usb joystick", "usb gamepad"],
+      "manufacturer_tokens": ["dragonrise", "zero delay", "reyann"],
+      "product_tokens": ["zero delay", "generic usb joystick", "usb gamepad"],
+      "topology_rules": [],
+      "usb_personality": ["dinput", "hid"],
+      "input_capture_backend": ["pygame_xinput", "hid"],
+      "confidence_rules": {
+        "name_token": 0.68,
+        "manufacturer_token": 0.72
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "declaration_required",
+      "arcade_stick_authoritative": "declaration_required",
+      "source_guard_rules": {
+        "preserve_vid_pid": true,
+        "preserve_device_instance_id": true,
+        "preserve_joystick_index": true
+      },
+      "known_mode_switching": ["Generic boards may expose inconsistent names and VID/PID pairs."],
+      "notes": "Never authoritative automatically; operator declaration is required."
+    },
+    {
+      "id": "xin_mo_generic_hid_encoder",
+      "family": "Xin-Mo",
+      "model": "Generic HID encoder",
+      "board_class": "unknown_hid",
+      "players_supported": 2,
+      "vid_pid_patterns": ["UNKNOWN"],
+      "hardware_id_patterns": ["XIN-MO", "XIN MO", "XM-10"],
+      "name_tokens": ["xin-mo", "xin mo", "xm-10", "dual arcade"],
+      "manufacturer_tokens": ["xin-mo", "xin mo"],
+      "product_tokens": ["xin-mo", "xin mo", "dual arcade"],
+      "topology_rules": [],
+      "usb_personality": ["dinput", "hid"],
+      "input_capture_backend": ["pygame_xinput", "hid"],
+      "confidence_rules": {
+        "name_token": 0.72,
+        "manufacturer_token": 0.76
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "declaration_required",
+      "arcade_stick_authoritative": "declaration_required",
+      "source_guard_rules": {
+        "preserve_vid_pid": true,
+        "preserve_device_instance_id": true,
+        "preserve_joystick_index": true
+      },
+      "known_mode_switching": ["Some boards expose two-player controls as one HID joystick."],
+      "notes": "V1.5 candidate; topology/operator declaration must decide authority."
+    },
+    {
+      "id": "unknown_arcade_encoder_fallback",
+      "family": "Unknown",
+      "model": "Unknown arcade-control HID",
+      "board_class": "unknown_hid",
+      "players_supported": null,
+      "vid_pid_patterns": ["UNKNOWN"],
+      "hardware_id_patterns": [],
+      "name_tokens": [],
+      "manufacturer_tokens": [],
+      "product_tokens": [],
+      "topology_rules": [],
+      "usb_personality": ["keyboard", "dinput", "xinput", "hid"],
+      "input_capture_backend": ["keyboard", "pygame_xinput", "hid"],
+      "confidence_rules": {
+        "fallback": 0.25
+      },
+      "operator_declaration_required": true,
+      "cabinet_authoritative": "never_automatic",
+      "arcade_stick_authoritative": "never_automatic",
+      "source_guard_rules": {
+        "preserve_all_available_evidence": true
+      },
+      "known_mode_switching": [],
+      "notes": "Fallback candidate only. It must never become cabinet truth without explicit operator declaration and proof."
+    }
+  ]
+}

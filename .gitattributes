@@ -1,0 +1,29 @@
+# Keep text normalization predictable for future commits without rewriting history.
+* text=auto
+
+# Scripts and source should stay text-normalized across Windows clones.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.py text
+*.js text
+*.jsx text
+*.ts text
+*.tsx text
+*.css text
+*.html text
+*.json text
+*.md text
+
+# Golden-drive assets and generated bundles are binary deliverables.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff2 binary
+*.mp4 binary
+*.zip binary
+*.exe binary
+*.dll binary
+frontend/dist/** binary

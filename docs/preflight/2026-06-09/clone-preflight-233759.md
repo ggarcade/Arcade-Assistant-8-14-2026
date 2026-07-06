@@ -1,0 +1,462 @@
+# Arcade Assistant Clone Preflight - 2026-06-09 23:37:59
+
+**Verdict:** BLOCKED
+**Root:** `W:/Arcade Assistant Master Build`
+**Repo:** `W:/Arcade Assistant Master Build/Arcade Assistant Local`
+**Scanned text files:** 2808
+
+## Summary
+
+- Blockers: 359
+- Warnings: 39
+- Skipped by design: 41
+
+## Blockers
+
+- .aa/backups/dolphin/gcpadnew/20260526/20260526T185123718479Z_auto-configure-dolphin-dbac86f3_GCPadNew.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/dolphin/gcpadnew/20260527/20260527T213520291440Z_auto-configure-dolphin-3303d76b_GCPadNew.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/dolphin/gcpadnew/20260531/20260531T021528359705Z_auto-configure-dolphin-a3fa83af_GCPadNew.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T165329058112Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T165618106388Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T170308277199Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T171532219189Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T171639577877Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T173614527133Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260527/20260527T200144551716Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260528/20260528T012536322721Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260529/20260529T204928614666Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/pcsx2/keyboard/20260602/20260602T060544985195Z_apply_PCSX2.ini.bak.metadata.json: backup file must not ship
+- .aa/backups/scorekeeper/20260217_185136/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260405_123107/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260405_123127/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260511_203646/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260511_210935/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260511_210936/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260513_193322/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260514_180950_847329/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260514_180951_721017/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260514_181040_580613/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_171753_619392/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_172216_466394/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_173503_657561/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_184644_961831/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_184646_077278/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213404_597333/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213406_208031/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213513_110661/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213513_765240/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213729_909868/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213824_861002/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_213944_119295/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_214302_980210/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260515_214448_757349/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260516_125347_566083/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260516_133705_779019/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260516_185558_331010/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260516_205550_648321/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260517_212334_658149/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260517_212621_588055/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260518_162638_929998/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260519_141624_493657/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260520_212358_718443/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260520_213252_423221/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260521_175408_790316/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260522_153935_171185/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260522_200125_988786/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260522_201135_960069/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260522_203034_231889/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260522_203232_176535/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260525_215443_220831/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260525_230247_741097/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260525_230400_138009/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260525_233027_339343/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_132941_085834/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_143521_446905/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_151347_761697/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_151433_503112/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_152822_389829/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_153305_779563/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_153415_215126/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_153415_483712/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_153510_784203/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_153637_438588/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_153657_818670/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_160140_460352/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_160717_954372/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_163510_372475/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_171610_486781/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_175835_417814/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_192140_013951/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_193825_594395/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_211446_707576/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260526_234331_757078/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_125543_436363/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_130145_204651/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_131504_390773/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_132211_885976/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_142846_521536/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_144058_238527/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154637_562368/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154704_586841/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154716_378912/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154728_138187/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154740_295335/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154751_786221/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_154803_493196/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_155322_995744/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_155334_813477/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_155356_028039/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_155728_054980/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_155739_922742/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_160051_621511/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_162014_409283/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_212417_657388/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_220718_485282/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260527_222623_765006/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_115542_046037/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_155813_143433/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_173919_738398/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_173920_490473/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_173933_364423/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174228_000068/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174240_624700/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174301_130444/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174321_006480/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174332_718172/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174345_435803/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174356_880750/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_174427_266068/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184030_478664/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184043_439861/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184055_352447/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184108_089103/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184119_841251/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184132_721398/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184144_514299/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184157_429048/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184209_522737/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184235_502740/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184247_310862/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_184337_833956/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_185908_886905/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_190107_987619/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_195832_706524/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_195938_225213/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260528_211045_902843/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_003600_298514/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_162408_825550/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_163524_226467/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_163551_668166/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_163734_582605/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_164046_566225/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_164158_126918/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260529_164442_115347/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_162311_641499/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_162312_443429/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_201126_114091/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_201126_755214/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_201722_537732/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_201809_970605/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_210858_488046/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_211536_536041/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_211750_514795/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260530_220740_372065/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_111814_855039/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_112156_800940/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_124031_596885/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_140054_496936/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_140055_189337/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_140737_959165/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_140738_652091/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_142200_379798/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_142234_985433/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_145131_319916/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_150318_886133/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_150652_780035/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_150818_522161/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_161846_784972/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_174804_098541/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_180721_008621/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_182136_479325/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_184808_472794/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_201946_622547/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_205658_292870/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_205806_134763/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_215626_988931/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_215627_694026/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_221201_919570/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_221202_855851/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_222422_044664/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_224331_718652/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_224331_981310/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_230319_985304/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_230807_396815/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260531_231717_963577/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_164116_249403/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_164255_662188/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_164349_327393/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_185445_165677/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_185446_420110/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_185651_524370/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_185652_464907/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_185812_670201/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_191315_658824/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260601_195015_086334/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_002357_579180/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_002434_888372/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_003720_858857/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_003827_244266/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_005057_180893/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_005502_538055/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_015500_760972/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_020151_770055/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_022447_836845/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_022449_971749/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_022451_369320/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_022452_819182/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_022519_380941/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_022520_106297/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_084532_765908/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_084534_303986/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_084617_565000/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_084618_297773/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_091731_304997/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_095001_483175/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_095345_998372/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_095630_211616/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_095924_496961/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_100132_089214/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_112646_214698/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260602_181255_449803/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_113131_790962/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_165513_095983/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_171040_857094/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_190348_738125/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_190349_785223/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_194322_514080/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_194323_647344/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_194509_369022/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260603_195529_240016/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260604_163931_335563/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_132427_764975/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_133510_011331/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_133825_226981/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_134936_236290/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_141316_539521/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_141801_617745/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_144450_217669/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_144451_518632/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_144653_265187/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_144653_978330/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_145756_163790/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_164940_900526/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_172227_236081/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_173906_339175/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_174401_808315/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_180601_874259/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_180602_570875/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_181353_012210/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_182740_675405/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_182741_605717/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_183356_695025/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_183357_389934/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_185526_669817/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_185652_798116/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_185755_969949/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_185919_755783/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_190151_221529/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_190154_513624/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_190529_269848/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_190630_488967/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_200535_265440/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_200537_048790/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_200553_065321/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_200553_743917/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_200555_863855/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_200556_110731/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_201626_464777/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_203416_789812/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_203418_116215/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_205626_077507/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_205627_709331/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_205807_764874/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_212830_356455/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_221830_788534/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_222427_369856/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_224356_150554/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_230139_213643/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_230419_054913/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_230531_041995/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_230942_229184/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260605_231226_731266/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_010001_765915/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_010005_071339/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_105419_421749/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_105530_733902/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_105533_787263/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_120934_541474/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260606_122442_963703/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_141826_522934/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_141937_307719/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_144544_667445/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_144724_945961/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_144728_002503/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_145203_170859/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_153415_167551/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_153534_434777/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_154935_293604/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_161419_454239/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_163559_609193/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260607_164926_662429/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_105823_358656/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_110448_221343/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_111038_815422/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_144214_408200/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_152008_868494/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_172916_341276/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_172932_534790/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_182838_808973/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_182842_049525/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_220104_538657/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_220934_114790/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_222800_135255/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_232256_427570/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_233059_887772/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_233451_394864/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260608_234847_831378/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_002537_161015/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_101701_875376/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_102353_111607/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_102356_204686/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_110619_613934/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_110620_367533/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_111255_968164/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_113252_094758/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_122648_471375/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_123225_700969/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_131438_308126/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_132303_397994/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_132836_291469/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_141901_503986/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_142131_655579/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_152449_487223/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_154333_361544/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_154419_517192/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_161533_857304/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_185539_096291/snapshot.json: contains JWT-shaped content
+- .aa/backups/scorekeeper/20260609_185854_075563/snapshot.json: contains JWT-shaped content
+- Arcade Assistant Local/.env: contains JWT-shaped content
+- Arcade Assistant Local/.env: contains non-placeholder SUPABASE_SERVICE_ROLE_KEY
+- Arcade Assistant Local/.env: contains non-placeholder SUPABASE_SERVICE_KEY
+- Arcade Assistant Local/backend/services/launch_remediation.py: contains non-placeholder SUPABASE_SERVICE_KEY
+- Arcade Assistant Local/backend/tests/test_supabase_proxy_auth.py: contains JWT-shaped content
+- Arcade Assistant Local/docs/FLEET_MANAGER_HANDOFF.md: contains non-placeholder SUPABASE_SERVICE_KEY
+- Arcade Assistant Local/docs/FLEET_MANAGER_INTEGRATION_SPEC.md: contains non-placeholder SUPABASE_SERVICE_KEY
+- Arcade Assistant Local/docs/golden-drive-execution-plan-2026-06-09.md: contains non-placeholder SUPABASE_SERVICE_ROLE_KEY
+- Arcade Assistant Local/docs/golden-drive-execution-plan-2026-06-09.md: contains non-placeholder SUPABASE_SERVICE_KEY
+- Arcade Assistant Local/gateway/tests/launchbox_ai.compat.spec.js: contains JWT-shaped content
+- Arcade Assistant Local/gateway/tests/sttAdapter.spec.js: contains JWT-shaped content
+- Arcade Assistant Local/gateway/tests/supabaseProxyAuth.spec.js: contains JWT-shaped content
+- Arcade Assistant Local/gateway/tests/test_panel_config_resolver.js: contains JWT-shaped content
+- Arcade Assistant Local/gateway/tests/tts.dewey_profile.spec.js: contains JWT-shaped content
+- Arcade Assistant Local/scripts/migrate_a_drive.py: contains non-placeholder SUPABASE_SERVICE_KEY
+- Arcade Assistant Local/scripts/setup-env.sh: contains sk-style API key content
+- Arcade Assistant Local/tests/test_preflight_appliance.py: contains JWT-shaped content
+- .aa/device_id.txt: cabinet identity leftover
+- .aa/cabinet_manifest.json: cabinet identity leftover
+- Arcade Assistant Local/.aa/device_id.txt: cabinet identity leftover
+- Arcade Assistant Local/.aa/cabinet_manifest.json: cabinet identity leftover
+- .git: .git directory must not ship
+- Arcade Assistant Local/.git: .git directory must not ship
+- Arcade Assistant Local/.hypothesis: dev leftover directory must not ship
+- Arcade Assistant Local/.pytest_cache: dev leftover directory must not ship
+- Arcade Assistant Local/.venv: dev leftover directory must not ship
+- Arcade Assistant Local/gateway/node_modules: required repo directory missing
+
+## Warnings
+
+- Arcade Assistant Local/AGENTS.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CLAUDE.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/GEMINI.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/GROK.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/OPENAI.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/ROLLING_LOG.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_DOC_PREAUDIT_NEXT_SESSION.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LED_BLINKY_PREAUDIT_NEXT_SESSION.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB1_CACHE_SSOT_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB2_PLATFORM_MATCH_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB2C_PLATFORM_RESOLUTION_SSOT_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB2C_STEP1_SHARED_RESOLVER_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB2C_STEP2_COUNT_PATH_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB2C_STEP3_ALIAS_CONTRACT_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_LORA_LIB2C_STEP4_LAUNCH_PATH_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_ORDER_SEC1_Q1_Q2_2026-06-09.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_PROMPT_LORA_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_PROMPT_LORA_STEP3_HYGIENE_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_PROMPT_LORA_STEP4_RESILIENCE_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_PROMPT_LORA_STEP5_MODEL_SSOT_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_PROMPT_T1A_MUTENESS_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/CODEX_PROMPT_T1B_SANITIZE_2026-06-01.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/HANDOFF_2026-05-31.md: agent/dev doc ships unless scrubbed
+- Arcade Assistant Local/.codex: dev tool directory ships unless scrubbed
+- Arcade Assistant Local/frontend-doc-vite.err.log: repo-root log file ships unless scrubbed
+- Arcade Assistant Local/frontend-doc-vite.out.log: repo-root log file ships unless scrubbed
+- Arcade Assistant Local/frontend-vite-chuck.err.log: repo-root log file ships unless scrubbed
+- Arcade Assistant Local/frontend-vite-chuck.out.log: repo-root log file ships unless scrubbed
+- backend: drive-level legacy directory pending D5 decision
+- frontend: drive-level legacy directory pending D5 decision
+- config: drive-level legacy directory pending D5 decision
+- configs: drive-level legacy directory pending D5 decision
+- prompts: drive-level legacy directory pending D5 decision
+- templates: drive-level legacy directory pending D5 decision
+- state: drive-level legacy directory pending D5 decision
+- logs: drive-level legacy directory pending D5 decision
+- Arcade Assistant: drive-level legacy directory pending D5 decision
+- golden-drive: drive-level legacy directory pending D5 decision
+- fleet-console: drive-level legacy directory pending D5 decision
+
+## Skipped By Design
+
+- $RECYCLE.BIN
+- Bios
+- Console ROMs
+- Dewey Images Artwork for Arcade Assistant General Questions
+- Emulators
+- Gun Build
+- LaunchBox
+- Playnite
+- RocketBlinky
+- Roms
+- ThirdScreen-v5.0.12
+- Tools
+- _INSTALL
+- Arcade Assistant Local/.venv
+- Arcade Assistant Local/node_modules
+- Arcade Assistant Local/__pycache__
+- Arcade Assistant Local/backend/__pycache__
+- Arcade Assistant Local/backend/capabilities/__pycache__
+- Arcade Assistant Local/backend/constants/__pycache__
+- Arcade Assistant Local/backend/models/__pycache__
+- Arcade Assistant Local/backend/policies/__pycache__
+- Arcade Assistant Local/backend/routers/__pycache__
+- Arcade Assistant Local/backend/schemas/__pycache__
+- Arcade Assistant Local/backend/scripts/__pycache__
+- Arcade Assistant Local/backend/services/__pycache__
+- Arcade Assistant Local/backend/services/adapters/__pycache__
+- Arcade Assistant Local/backend/services/blinky/__pycache__
+- Arcade Assistant Local/backend/services/chuck/__pycache__
+- Arcade Assistant Local/backend/services/dewey/__pycache__
+- Arcade Assistant Local/backend/services/engineering_bay/__pycache__
+- Arcade Assistant Local/backend/services/gunner/__pycache__
+- Arcade Assistant Local/backend/services/led_engine/__pycache__
+- Arcade Assistant Local/backend/services/scorekeeper/__pycache__
+- Arcade Assistant Local/backend/services/voice/__pycache__
+- Arcade Assistant Local/backend/tests/__pycache__
+- Arcade Assistant Local/backend/utils/__pycache__
+- Arcade Assistant Local/frontend/dist
+- Arcade Assistant Local/frontend/node_modules
+- Arcade Assistant Local/scripts/__pycache__
+- Arcade Assistant Local/tests/__pycache__
+- Arcade Assistant Local/tests/backend/__pycache__
+
+VERDICT: BLOCKED (359 blockers)
