@@ -75,7 +75,7 @@ const CalibrationTab = ({
                     color: wizardState.isActive ? '#10b981' : '#9333ea',
                     marginBottom: '16px'
                 }}>
-                    {wizardState.isActive ? 'Click Screen Control to Map' : 'Arcade Panel Preview'}
+                    {wizardState.isActive ? 'Press Lit Cabinet Control to Map' : 'Arcade Panel Preview'}
                 </div>
 
                 {wizardState.isActive && (
@@ -89,7 +89,7 @@ const CalibrationTab = ({
                         fontSize: '14px',
                         fontWeight: '600'
                     }}>
-                        Click the screen control that matches the blinking LED.
+                        Press the lit cabinet control. If cabinet capture is unavailable, click the matching screen control here.
                     </div>
                 )}
 

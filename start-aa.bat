@@ -21,6 +21,11 @@ set "AA_SHELL_FAILED_MARKER=%AA_IDENTITY_ROOT%\.aa\electron-shell-failed.json"
 set "AA_SHELL_LAUNCH_MARKER=%AA_IDENTITY_ROOT%\.aa\electron-shell-launch-start.marker"
 set "DEWEY_OVERLAY_STATUS="
 for %%I in ("%~dp0..") do set "AA_DRIVE_ROOT=%%~fI"
+rem FIX: When repo lives directly under a drive root (e.g. D:\Arcade Assistant Local),
+rem AA_DRIVE_ROOT resolves to "D:\". The trailing backslash escapes the closing quote
+rem in batch arguments, corrupting the value to D:" when passed to Python.
+rem Append a trailing dot so "D:\." is passed instead, then Python's Path normalizes it.
+if "!AA_DRIVE_ROOT:~-1!"=="\" set "AA_DRIVE_ROOT=!AA_DRIVE_ROOT!."
 
 set PYTHON_EXE=python
 if exist "%~dp0.venv\Scripts\python.exe" (

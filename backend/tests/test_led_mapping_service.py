@@ -467,8 +467,9 @@ def test_led_orientation_wizard_writes_readable_source_and_exports_xml(tmp_path,
     assert xml_path.exists()
     xml_text = xml_path.read_text(encoding="utf-8")
     assert 'source="configs/ledblinky/led_channels.json"' in xml_text
-    assert 'index="2"' in xml_text
-    assert 'inputCodes="P1_BUTTON1"' in xml_text
+    assert '<ledController type="0" id="1">' in xml_text
+    assert 'number="2"' in xml_text
+    assert 'inputCodes="|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1"' in xml_text
     assert any(event["port"] == 1 for event in flashed)
 
     LEDCalibrationService._session.is_active = False

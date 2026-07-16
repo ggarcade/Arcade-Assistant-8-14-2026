@@ -227,3 +227,100 @@ def test_mapping_reset_restores_controls_when_mame_regeneration_fails(tmp_path, 
     saved = json.loads((tmp_path / "config" / "mappings" / "controls.json").read_text(encoding="utf-8"))
     assert saved == controls
     assert list((tmp_path / ".aa" / "backups").glob("**/*controls.json"))
+
+
+def test_regenerate_mame_default_config_syncs_mame_gamepad_when_installed(tmp_path):
+    (tmp_path / "Emulators" / "MAME" / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Emulators" / "MAME Gamepad" / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Emulators" / "MAME" / "cfg" / "default.cfg").write_text(
+        '<mameconfig version="10"><system name="default" /></mameconfig>\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg").write_text(
+        '<mameconfig version="10"><system name="default" /></mameconfig>\n',
+        encoding="utf-8",
+    )
+
+    mapping_data = {
+        "encoder_mode": "xinput",
+        "mappings": {
+            "p1.up": {"pin": 10, "type": "joystick", "keycode": "DPAD_UP_JS0"},
+            "p1.down": {"pin": 11, "type": "joystick", "keycode": "DPAD_DOWN_JS0"},
+            "p1.left": {"pin": 12, "type": "joystick", "keycode": "DPAD_LEFT_JS0"},
+            "p1.right": {"pin": 13, "type": "joystick", "keycode": "DPAD_RIGHT_JS0"},
+            "p1.coin": {"pin": 6, "type": "button", "keycode": "BTN_6_JS0"},
+            "p1.start": {"pin": 7, "type": "button", "keycode": "BTN_7_JS0"},
+            "p1.button1": {"pin": 4, "type": "button", "keycode": "BTN_4_JS0"},
+        },
+    }
+
+    result = controller._regenerate_mame_default_config(tmp_path, mapping_data)
+
+    assert result["success"] is True
+    assert result["targets_written"] == 2
+    assert result["paths_relative"] == [
+        "Emulators\\MAME\\cfg\\default.cfg",
+        "Emulators\\MAME Gamepad\\cfg\\default.cfg",
+    ]
+
+    mame_cfg = (tmp_path / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(
+        encoding="utf-8"
+    )
+    gamepad_cfg = (
+        tmp_path / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg"
+    ).read_text(encoding="utf-8")
+    assert "JOYCODE_1_HAT1UP" in mame_cfg
+    assert "JOYCODE_1_BUTTON5" in mame_cfg
+    assert gamepad_cfg == mame_cfg
+
+
+def test_mame_config_apply_route_syncs_mame_gamepad_when_installed(tmp_path):
+    _write_json(
+        tmp_path / "config" / "mappings" / "controls.json",
+        {
+            "version": "1.0",
+            "board": {"name": "Brook Universal Fighting Board"},
+            "encoder_mode": "xinput",
+            "mappings": {
+                "p1.up": {"pin": 10, "type": "joystick", "keycode": "DPAD_UP_JS0"},
+                "p1.down": {"pin": 11, "type": "joystick", "keycode": "DPAD_DOWN_JS0"},
+                "p1.left": {"pin": 12, "type": "joystick", "keycode": "DPAD_LEFT_JS0"},
+                "p1.right": {"pin": 13, "type": "joystick", "keycode": "DPAD_RIGHT_JS0"},
+                "p1.coin": {"pin": 6, "type": "button", "keycode": "BTN_6_JS0"},
+                "p1.start": {"pin": 7, "type": "button", "keycode": "BTN_7_JS0"},
+                "p1.button1": {"pin": 4, "type": "button", "keycode": "BTN_4_JS0"},
+            },
+        },
+    )
+    (tmp_path / "Emulators" / "MAME" / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Emulators" / "MAME Gamepad" / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Emulators" / "MAME" / "cfg" / "default.cfg").write_text(
+        '<mameconfig version="10"><system name="default" /></mameconfig>\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg").write_text(
+        '<mameconfig version="10"><system name="default" /></mameconfig>\n',
+        encoding="utf-8",
+    )
+
+    response = _controller_client(tmp_path).post(
+        "/api/local/controller/mame-config/apply",
+        headers=_reset_headers(),
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["targets_written"] == 2
+    assert body["target_files"] == [
+        "Emulators\\MAME\\cfg\\default.cfg",
+        "Emulators\\MAME Gamepad\\cfg\\default.cfg",
+    ]
+
+    mame_cfg = (tmp_path / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(
+        encoding="utf-8"
+    )
+    gamepad_cfg = (
+        tmp_path / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg"
+    ).read_text(encoding="utf-8")
+    assert "JOYCODE_1_HAT1UP" in mame_cfg
+    assert gamepad_cfg == mame_cfg

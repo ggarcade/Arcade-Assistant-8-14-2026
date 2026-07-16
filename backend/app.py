@@ -28,7 +28,7 @@ except ImportError:
 def load_env_file():
     env_file = Path(__file__).parent.parent / '.env'
     if env_file.exists():
-        with open(env_file, 'r') as f:
+        with open(env_file, 'r', encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#') and '=' in line:
@@ -54,6 +54,52 @@ else:
 
 logger = _logging.getLogger("aa.startup")
 structured_startup_logger = structlog.get_logger("aa.startup")
+
+
+# ── Quiet the /health access-log firehose ──────────────────────────────────
+# WHY: the Electron overlay and start-aa.bat health gates poll GET /health
+# continuously; at that rate the "200 OK" access lines grew backend.log to
+# 116 MB in a single session (seen 2026-07-15), burying real errors under
+# millions of identical lines. Drop ONLY successful health-probe access lines.
+# Failed probes (4xx/5xx) and every other route still log, so real problems
+# stay loud (CODE_STANDARD Rule 1 — fail loud).
+class _HealthProbeAccessFilter(_logging.Filter):
+    # Match the request-line exactly (path + " HTTP") so unrelated routes such
+    # as /api/doc/health-routes keep logging normally.
+    _HEALTH_REQUESTS = ('/health HTTP', '/healthz HTTP')
+    _SUCCESS_CODES = ('200', '204', '304')
+
+    def filter(self, record: "_logging.LogRecord") -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            # Never let the noise filter itself swallow a line it can't parse.
+            return True
+        if not any(req in message for req in self._HEALTH_REQUESTS):
+            return True
+        # Keep failed health probes so an unhealthy backend is still visible.
+        status_fragment = message.rsplit('"', 1)[-1].lstrip()
+        return not any(status_fragment.startswith(code) for code in self._SUCCESS_CODES)
+
+
+_HEALTH_PROBE_ACCESS_FILTER = _HealthProbeAccessFilter()
+
+
+def _install_health_probe_access_filter() -> None:
+    access_logger = _logging.getLogger("uvicorn.access")
+    existing_logger_filters = tuple(access_logger.filters)
+    if not any(isinstance(filter_obj, _HealthProbeAccessFilter) for filter_obj in existing_logger_filters):
+        access_logger.addFilter(_HEALTH_PROBE_ACCESS_FILTER)
+
+    for handler in tuple(access_logger.handlers):
+        existing_handler_filters = tuple(handler.filters)
+        if any(isinstance(filter_obj, _HealthProbeAccessFilter) for filter_obj in existing_handler_filters):
+            continue
+        handler.addFilter(_HEALTH_PROBE_ACCESS_FILTER)
+
+
+_install_health_probe_access_filter()
+
 
 CABINET_REGISTRATION_TIMEOUT_SECONDS: int = 15
 STARTUP_WARNING_SEVERITY: str = "warning"
@@ -1024,6 +1070,7 @@ async def lifespan(app: FastAPI):
     print("=" * 50, flush=True)
     sys.stdout.flush()
 
+    _install_health_probe_access_filter()
     _initialize_readiness_state(app)
     app.state._deferred_startup_task = asyncio.create_task(_run_startup_warmup(app))
     print("FastAPI backend serving while startup warmup runs", flush=True)

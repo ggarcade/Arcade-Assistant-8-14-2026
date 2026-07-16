@@ -4431,9 +4431,16 @@ async def get_cache_stats(
         platforms_count=stats["platforms_count"],
         genres_count=stats["genres_count"],
         xml_files_parsed=stats["xml_files_parsed"],
-        last_updated=None,  # Will parse datetime if needed
+        last_updated=stats.get("last_updated"),
         is_mock_data=stats["is_mock_data"],
         a_drive_status=stats["a_drive_status"],
+        cache_source=stats.get("source"),
+        loaded_from_disk=stats.get("loaded_from_disk"),
+        repaired_path_count=stats.get("repaired_path_count"),
+        unrecoverable_stale_path_count=stats.get("unrecoverable_stale_path_count"),
+        repair_persisted=stats.get("repair_persisted"),
+        current_drive_root=stats.get("current_drive_root"),
+        current_launchbox_root=stats.get("current_launchbox_root"),
     )
 
 
@@ -4624,6 +4631,11 @@ async def get_image_scanner_stats():
         "cache_max_age_days": stats.get("cache_max_age_days", 7),
         "fuzzy_threshold": stats.get("fuzzy_threshold", 0.85),
         "is_initialized": stats.get("is_initialized", False),
+        "repaired_path_count": stats.get("repaired_path_count", 0),
+        "unrecoverable_stale_path_count": stats.get("unrecoverable_stale_path_count", 0),
+        "repair_persisted": stats.get("repair_persisted", False),
+        "current_drive_root": stats.get("current_drive_root"),
+        "current_launchbox_root": stats.get("current_launchbox_root"),
         "last_scan": stats.get("last_scan").isoformat() if stats.get("last_scan") else None,
         "top_platforms": sorted(
             [(platform, count) for platform, count in stats.get("platforms", {}).items()],
@@ -4657,7 +4669,12 @@ async def refresh_image_cache(request: Request):
             "platforms_scanned": stats.get("platforms_scanned", 0),
             "scan_duration_seconds": stats.get("scan_duration", 0),
             "cache_file_exists": stats.get("cache_file_exists", False),
-            "cache_file_size_mb": stats.get("cache_file_size_mb", 0)
+            "cache_file_size_mb": stats.get("cache_file_size_mb", 0),
+            "repaired_path_count": stats.get("repaired_path_count", 0),
+            "unrecoverable_stale_path_count": stats.get("unrecoverable_stale_path_count", 0),
+            "repair_persisted": stats.get("repair_persisted", False),
+            "current_drive_root": stats.get("current_drive_root"),
+            "current_launchbox_root": stats.get("current_launchbox_root"),
         }
     except Exception as e:
         logger.error(f"Failed to refresh image cache: {e}")

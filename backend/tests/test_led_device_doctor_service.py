@@ -122,7 +122,8 @@ async def test_device_doctor_repair_backs_up_settings_and_logs(monkeypatch, tmp_
 
     settings = (ledblinky / "Settings.ini").read_text(encoding="utf-8")
     assert result["status"] == "repaired"
-    assert "LEDControllersOverride=LW" in settings
+    assert "LEDControllersOverride=" in settings
+    assert "LEDControllersOverride=LW" not in settings
     assert "NoLEDs=0" in settings
     assert "PreserveMe=1" in settings
 

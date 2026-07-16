@@ -595,6 +595,16 @@ def test_explicit_exclusions_are_visible_and_reasoned(tmp_path):
     assert "policy excluded" in domains["teknoparrot"]["display_name"].lower()
 
 
+def test_chuck_exclusion_metadata_uses_real_cabinet_model_paths(tmp_path):
+    records = build_console_wizard_domain_inventory(tmp_path, registry=EmulatorRegistry())
+    domains = _domain_map(records)
+
+    assert domains["model2"]["install_path_hints"][0] == "Emulators/Sega Model 2"
+    assert domains["model2"]["controller_config"]["path_hints"][0] == "Emulators/Sega Model 2/EMULATOR.INI"
+    assert domains["supermodel"]["install_path_hints"][0] == "Emulators/Super Model"
+    assert domains["supermodel"]["controller_config"]["path_hints"][0] == "Emulators/Super Model/Config/Supermodel.ini"
+
+
 def test_flycast_ownership_split_is_explicit(tmp_path):
     records = build_console_wizard_domain_inventory(tmp_path, registry=EmulatorRegistry())
     domains = _domain_map(records)

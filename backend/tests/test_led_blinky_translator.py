@@ -64,14 +64,20 @@ def test_translator_generates_ledblinky_xml_from_led_channels_json(tmp_path):
     assert result["success"] is True
     assert Path(result["json_path"]).parts[-3:] == ("configs", "ledblinky", "led_channels.json")
     assert result["translated_count"] == 1
+    assert result["exported_count"] == 1
+    assert result["skipped_count"] == 1
     assert result["warnings"]["unknown_logical_ids"] == ["custom.service"]
 
     xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
     tree = ET.parse(xml_path)
-    ports = tree.getroot().findall("port")
-    assert [(port.get("index"), port.get("deviceId"), port.get("inputCodes")) for port in ports] == [
-        ("7", "ledwiz_0", "P2_BUTTON4"),
-        ("8", "ledwiz_1", ""),
+    root = tree.getroot()
+    controllers = root.findall("ledController")
+    ports = root.findall(".//port")
+    assert [(controller.get("type"), controller.get("id")) for controller in controllers] == [
+        ("0", "1"),
+    ]
+    assert [(port.get("number"), port.get("label"), port.get("type"), port.get("inputCodes")) for port in ports] == [
+        ("7", "P2 Button 4", "S", "|KEYCODE_W|JOYCODE_2_BUTTON4"),
     ]
     assert LEDBlinkyTranslator.validate_xml(drive_root=drive_root)["valid"] is True
 

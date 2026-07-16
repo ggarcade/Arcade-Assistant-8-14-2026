@@ -23,8 +23,9 @@ from backend.services.led_engine.ledwiz_shim_client import get_shim_client
 LEDWIZ_VENDOR_ID = 0xFAFA
 LEDWIZ_PID_MIN = 0x00F0
 LEDWIZ_PID_MAX = 0x00FF
-LEDWIZ_CONTROLLER_OVERRIDE = "LW"
+LEDWIZ_CONTROLLER_OVERRIDE = ""
 LEDBLINKY_NO_CONTROLLER_TEXT = "No LED Controllers Detected"
+LEDBLINKY_INVALID_OVERRIDE_TEXT = "Invalid LEDControllersOverride HardwareId value"
 
 
 @dataclass(frozen=True)
@@ -306,6 +307,7 @@ class LEDDeviceDoctorService:
     def _commercial_snapshot(self) -> Dict[str, Any]:
         log_lines = self._tail_lines(self._log_path(), limit=12)
         no_controller = any(LEDBLINKY_NO_CONTROLLER_TEXT.lower() in line.lower() for line in log_lines)
+        invalid_override = any(LEDBLINKY_INVALID_OVERRIDE_TEXT.lower() in line.lower() for line in log_lines)
         return {
             "root": str(self.ledblinky_root),
             "executable_path": str(self._exe_path()),
@@ -316,6 +318,7 @@ class LEDDeviceDoctorService:
             "log_exists": self._log_path().exists(),
             "recent_log_lines": log_lines,
             "recent_log_no_controller": no_controller,
+            "recent_log_invalid_override": invalid_override,
         }
 
     def _settings_snapshot(self) -> Dict[str, Any]:
@@ -336,7 +339,7 @@ class LEDDeviceDoctorService:
             "path": str(settings_path),
             "led_controllers_override": led_override,
             "no_leds": no_leds,
-            "needs_repair": (led_override or "").strip().upper() != LEDWIZ_CONTROLLER_OVERRIDE or (no_leds or "").strip() != "0",
+            "needs_repair": (led_override or "").strip() != LEDWIZ_CONTROLLER_OVERRIDE or (no_leds or "").strip() != "0",
         }
 
     def _process_snapshot(self) -> Dict[str, Any]:
@@ -405,7 +408,11 @@ class LEDDeviceDoctorService:
             blockers.append("A game lighting session is active; stop the game before repairing LEDBlinky.")
         if not self._is_under_drive_root(self.ledblinky_root):
             blockers.append("LEDBlinky path is outside AA_DRIVE_ROOT.")
-        if not (settings.get("needs_repair") or commercial.get("recent_log_no_controller")):
+        if not (
+            settings.get("needs_repair")
+            or commercial.get("recent_log_no_controller")
+            or commercial.get("recent_log_invalid_override")
+        ):
             blockers.append("No high-confidence LEDBlinky detection repair is currently needed.")
         return (not blockers, blockers)
 
@@ -563,10 +570,18 @@ class LEDDeviceDoctorService:
             {
                 "id": "commercial_ledblinky",
                 "label": "Commercial LEDBlinky",
-                "status": "error" if commercial.get("recent_log_no_controller") else "ok" if commercial.get("exists") else "error",
+                "status": (
+                    "error"
+                    if commercial.get("recent_log_no_controller") or commercial.get("recent_log_invalid_override")
+                    else "ok"
+                    if commercial.get("exists")
+                    else "error"
+                ),
                 "message": (
                     "LEDBlinky.exe recently logged that no LED controllers were detected."
                     if commercial.get("recent_log_no_controller")
+                    else "LEDBlinky.exe recently logged an invalid LEDControllersOverride setting."
+                    if commercial.get("recent_log_invalid_override")
                     else "LEDBlinky.exe is installed and has no recent no-controller log entry."
                     if commercial.get("exists")
                     else "LEDBlinky.exe is missing."
@@ -577,9 +592,9 @@ class LEDDeviceDoctorService:
                 "label": "LEDBlinky settings",
                 "status": "warning" if settings.get("needs_repair") else "ok",
                 "message": (
-                    "Settings need LEDControllersOverride=LW and NoLEDs=0."
+                    "Settings should leave LEDControllersOverride blank and keep NoLEDs=0."
                     if settings.get("needs_repair")
-                    else "Settings already point at LED-Wiz and LEDs are enabled."
+                    else "Settings already leave controller override blank and LEDs enabled."
                 ),
             },
         ]

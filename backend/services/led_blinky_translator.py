@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -115,7 +116,7 @@ _CINEMA_TAG_TO_GENRE: dict[str, str] = {
 }
 
 
-LOGICAL_TO_MAME = {
+LOGICAL_TO_CONTROL = {
     "p1.b1": "P1_BUTTON1", "p1.button1": "P1_BUTTON1",
     "p1.b2": "P1_BUTTON2", "p1.button2": "P1_BUTTON2",
     "p1.b3": "P1_BUTTON3", "p1.button3": "P1_BUTTON3",
@@ -150,7 +151,51 @@ LOGICAL_TO_MAME = {
     "p4.coin": "COIN4",
 }
 
-MAME_TO_LOGICAL = {v: k for k, v in LOGICAL_TO_MAME.items()}
+CONTROL_TO_LOGICAL = {v: k for k, v in LOGICAL_TO_CONTROL.items()}
+
+TRACKBALL_RGB_TYPES = {
+    "trackball.red": "R",
+    "trackball.green": "G",
+    "trackball.blue": "B",
+}
+TRACKBALL_LABEL = "TRACKBALL"
+DEFAULT_CONTROLLER_TYPE = "0"
+
+DEFAULT_INPUT_CODES = {
+    "P1_BUTTON1": "|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1",
+    "P1_BUTTON2": "|KEYCODE_LALT|JOYCODE_1_BUTTON2",
+    "P1_BUTTON3": "|KEYCODE_SPACE|JOYCODE_1_BUTTON3",
+    "P1_BUTTON4": "|KEYCODE_LSHIFT|JOYCODE_1_BUTTON4",
+    "P1_BUTTON5": "|KEYCODE_Z|JOYCODE_1_BUTTON5",
+    "P1_BUTTON6": "|KEYCODE_X|JOYCODE_1_BUTTON6",
+    "P1_BUTTON7": "|KEYCODE_C|JOYCODE_1_BUTTON7",
+    "P1_BUTTON8": "|KEYCODE_V|JOYCODE_1_BUTTON8",
+    "START1": "|KEYCODE_1|JOYCODE_1_START",
+    "COIN1": "|KEYCODE_5|JOYCODE_1_SELECT",
+    "P2_BUTTON1": "|KEYCODE_A|JOYCODE_2_BUTTON1",
+    "P2_BUTTON2": "|KEYCODE_S|JOYCODE_2_BUTTON2",
+    "P2_BUTTON3": "|KEYCODE_Q|JOYCODE_2_BUTTON3",
+    "P2_BUTTON4": "|KEYCODE_W|JOYCODE_2_BUTTON4",
+    "P2_BUTTON5": "|KEYCODE_I|JOYCODE_2_BUTTON5",
+    "P2_BUTTON6": "|KEYCODE_K|JOYCODE_2_BUTTON6",
+    "P2_BUTTON7": "|KEYCODE_J|JOYCODE_2_BUTTON7",
+    "P2_BUTTON8": "|KEYCODE_L|JOYCODE_2_BUTTON8",
+    "START2": "|KEYCODE_2|JOYCODE_2_START",
+    "COIN2": "|KEYCODE_6|JOYCODE_2_SELECT",
+    "P3_BUTTON1": "|JOYCODE_3_BUTTON1",
+    "P3_BUTTON2": "|JOYCODE_3_BUTTON2",
+    "P3_BUTTON3": "|JOYCODE_3_BUTTON3",
+    "P3_BUTTON4": "|JOYCODE_3_BUTTON4",
+    "START3": "|JOYCODE_3_START",
+    "COIN3": "|JOYCODE_3_SELECT",
+    "P4_BUTTON1": "|JOYCODE_4_BUTTON1",
+    "P4_BUTTON2": "|JOYCODE_4_BUTTON2",
+    "P4_BUTTON3": "|JOYCODE_4_BUTTON3",
+    "P4_BUTTON4": "|JOYCODE_4_BUTTON4",
+    "START4": "|JOYCODE_4_START",
+    "COIN4": "|JOYCODE_4_SELECT",
+    "CONTROL_TRACKBALL": "TRACKBALL",
+}
 
 
 def _sanitize_genre_value(value: Optional[str]) -> str:
@@ -243,6 +288,7 @@ class LEDBlinkyTranslator:
 
     SOURCE_RELATIVE_PATH = Path("configs/ledblinky/led_channels.json")
     TARGET_FILENAME = "LEDBlinkyInputMap.xml"
+    CONTROLS_FILENAME = "LEDBlinkyControls.xml"
 
     @classmethod
     def _drive_root(cls, drive_root: Optional[Path] = None) -> Path:
@@ -266,6 +312,12 @@ class LEDBlinkyTranslator:
 
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         return cls.xml_path(drive_root).with_name(f"{cls.TARGET_FILENAME}.{stamp}.bak")
+
+    @classmethod
+    def controls_xml_path(cls, drive_root: Optional[Path] = None) -> Path:
+        """Vendor control dictionary used to resolve valid LEDBlinky input codes."""
+
+        return get_ledblinky_root(cls._drive_root(drive_root)) / cls.CONTROLS_FILENAME
 
     @classmethod
     def load_mapping(cls, drive_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -305,6 +357,56 @@ class LEDBlinkyTranslator:
         if control == "coin":
             return f"{player} Coin"
         return logical_id
+
+    @classmethod
+    def _port_spec(cls, logical_id: str) -> tuple[str, str]:
+        rgb_type = TRACKBALL_RGB_TYPES.get(logical_id)
+        if rgb_type:
+            return TRACKBALL_LABEL, rgb_type
+        return cls.get_logical_label(logical_id), "S"
+
+    @classmethod
+    def _normalize_controller_id(cls, raw_device_id: str, fallback_id: int) -> str:
+        value = str(raw_device_id or "").strip()
+        if value.isdigit():
+            return str(int(value))
+        ledwiz_match = re.fullmatch(r"ledwiz_(\d+)", value.lower())
+        if ledwiz_match:
+            return str(int(ledwiz_match.group(1)) + 1)
+        generic_match = re.search(r"(\d+)$", value)
+        if generic_match:
+            return str(int(generic_match.group(1)))
+        return str(fallback_id)
+
+    @classmethod
+    def _load_vendor_input_codes(cls, drive_root: Optional[Path] = None) -> Dict[str, str]:
+        path = cls.controls_xml_path(drive_root)
+        if not path.exists():
+            return {}
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError as exc:
+            logger.warning("[Translator] Failed to parse %s: %s", path, exc)
+            return {}
+
+        input_codes: Dict[str, str] = {}
+        for control in tree.getroot().findall(".//control"):
+            name = (control.get("name") or "").strip()
+            codes = (control.get("inputCodes") or "").strip()
+            if not name or not codes or name in input_codes:
+                continue
+            input_codes[name] = codes
+        return input_codes
+
+    @classmethod
+    def _resolve_input_codes(cls, logical_id: str, vendor_input_codes: Dict[str, str]) -> Optional[str]:
+        if logical_id in TRACKBALL_RGB_TYPES:
+            return vendor_input_codes.get("CONTROL_TRACKBALL") or DEFAULT_INPUT_CODES["CONTROL_TRACKBALL"]
+
+        control_name = LOGICAL_TO_CONTROL.get(logical_id)
+        if not control_name:
+            return None
+        return vendor_input_codes.get(control_name) or DEFAULT_INPUT_CODES.get(control_name)
 
     @classmethod
     def _normalized_entries(cls, channels: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -358,26 +460,50 @@ class LEDBlinkyTranslator:
         root.set("generatedBy", "ArcadeAssistant")
         root.set("generatedAt", datetime.now().isoformat())
         root.set("source", str(cls.SOURCE_RELATIVE_PATH).replace("\\", "/"))
+        root.set("format", "vendor-compatible")
 
+        vendor_input_codes = cls._load_vendor_input_codes(drive_root)
         translated_count = 0
+        exported_count = 0
         unknown_ids: List[str] = []
+        grouped_entries: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
 
         for entry in entries:
-            logical_id = entry["logical_id"]
-            input_code = LOGICAL_TO_MAME.get(logical_id, "")
-            if input_code:
-                translated_count += 1
-            else:
-                unknown_ids.append(logical_id)
-                logger.warning("[Translator] Unknown logical ID: %s", logical_id)
+            grouped_entries.setdefault(entry["device_id"], []).append(entry)
 
-            port_elem = ET.SubElement(root, "port")
-            port_elem.set("index", str(entry["channel"]))
-            port_elem.set("deviceId", entry["device_id"])
-            port_elem.set("label", cls.get_logical_label(logical_id))
-            port_elem.set("ledType", "Single")
-            port_elem.set("inputCodes", input_code)
-            port_elem.set("colorAdjust", "0")
+        for fallback_id, (raw_device_id, controller_entries) in enumerate(grouped_entries.items(), start=1):
+            controller_elem = ET.SubElement(root, "ledController")
+            controller_elem.set("type", DEFAULT_CONTROLLER_TYPE)
+            controller_elem.set("id", cls._normalize_controller_id(raw_device_id, fallback_id))
+
+            for entry in controller_entries:
+                logical_id = entry["logical_id"]
+                input_codes = cls._resolve_input_codes(logical_id, vendor_input_codes)
+                if not input_codes:
+                    unknown_ids.append(logical_id)
+                    logger.warning("[Translator] Unknown logical ID: %s", logical_id)
+                    continue
+
+                label, port_type = cls._port_spec(logical_id)
+                port_elem = ET.SubElement(controller_elem, "port")
+                port_elem.set("number", str(entry["channel"]))
+                port_elem.set("label", label)
+                port_elem.set("type", port_type)
+                port_elem.set("inputCodes", input_codes)
+                port_elem.set("colorAdjust", "0")
+                translated_count += 1
+                exported_count += 1
+
+            if not controller_elem.findall("port"):
+                root.remove(controller_elem)
+
+        if exported_count <= 0:
+            return {
+                "success": False,
+                "error": "No LEDBlinky-compatible control mappings could be exported.",
+                "hint": "Only mapped buttons and supported analog controls can be translated to LEDBlinky input codes.",
+                "warnings": {"unknown_logical_ids": unknown_ids} if unknown_ids else None,
+            }
 
         xml_str = minidom.parseString(ET.tostring(root, encoding="unicode")).toprettyxml(indent="  ")
         xml_str = "\n".join(line for line in xml_str.split("\n") if line.strip())
@@ -400,6 +526,8 @@ class LEDBlinkyTranslator:
             "success": True,
             "mappings_count": len(entries),
             "translated_count": translated_count,
+            "exported_count": exported_count,
+            "skipped_count": len(entries) - exported_count,
             "xml_path": str(xml_path),
             "json_path": str(json_path),
             "backup_path": str(backup_path) if backup_path else None,
@@ -410,7 +538,7 @@ class LEDBlinkyTranslator:
 
     @classmethod
     def validate_xml(cls, drive_root: Optional[Path] = None) -> Dict[str, Any]:
-        """Validate that LEDBlinkyInputMap.xml exists and is parseable."""
+        """Validate that LEDBlinkyInputMap.xml exists and matches vendor-required structure."""
 
         json_path = cls.json_path(drive_root)
         xml_path = cls.xml_path(drive_root)
@@ -439,12 +567,39 @@ class LEDBlinkyTranslator:
         try:
             tree = ET.parse(xml_path)
             root = tree.getroot()
+            controllers = root.findall("ledController")
+            ports = root.findall(".//port")
+            if root.tag != "LEDBlinkyInputMap":
+                return {
+                    "valid": False,
+                    "error": f"Unexpected root element: {root.tag}",
+                    "path": str(xml_path),
+                    "source_json_path": str(json_path),
+                    "source_json_exists": json_path.exists(),
+                }
+            if not controllers:
+                return {
+                    "valid": False,
+                    "error": "XML is missing <ledController> nodes required by LEDBlinky.",
+                    "path": str(xml_path),
+                    "source_json_path": str(json_path),
+                    "source_json_exists": json_path.exists(),
+                }
+            if not ports:
+                return {
+                    "valid": False,
+                    "error": "XML does not contain any mapped <port> entries.",
+                    "path": str(xml_path),
+                    "source_json_path": str(json_path),
+                    "source_json_exists": json_path.exists(),
+                }
             return {
                 "valid": True,
                 "path": str(xml_path),
                 "source_json_path": str(json_path),
                 "source_json_exists": json_path.exists(),
-                "port_count": len(root.findall("port")),
+                "controller_count": len(controllers),
+                "port_count": len(ports),
                 "generated_by": root.get("generatedBy", "unknown"),
                 "generated_at": root.get("generatedAt", "unknown"),
                 "source": root.get("source", ""),
@@ -472,7 +627,7 @@ class LEDBlinkyTranslator:
             "json_path": str(json_path),
             "xml_exists": xml_exists,
             "xml_path": str(xml_path),
-            "supported_controls": len(LOGICAL_TO_MAME),
+            "supported_controls": len(LOGICAL_TO_CONTROL),
             "validation": validation,
             "ready": json_exists and xml_exists and bool(validation.get("valid")),
             "physical_validation_status": (

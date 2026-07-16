@@ -63,14 +63,15 @@ try:
     PIL_AVAILABLE = True
 except ImportError:
     PIL_AVAILABLE = False
-    print("WARNING: Pillow not installed. Install with: pip install pillow")
+    Image = None
+    ImageTk = None
 
 try:
     import cv2  # OpenCV for video
     CV2_AVAILABLE = True
 except ImportError:
     CV2_AVAILABLE = False
-    print("WARNING: OpenCV not installed. Video playback disabled. Install with: pip install opencv-python")
+    cv2 = None
 
 # -----------------------------------------------------------------------------
 # Configuration
@@ -534,7 +535,7 @@ class MarqueeDisplay:
         self.stop_video()
 
         if not (PIL_AVAILABLE and self.canvas and self.root):
-            logging.warning("Pillow or tkinter not available; cannot display image.")
+            logging.warning("Image display unavailable: Pillow or tkinter is not installed on this cabinet.")
             return
 
         if not image_path.exists():
@@ -574,7 +575,7 @@ class MarqueeDisplay:
         self.current_video = video_path
         self._preview_active = preview
         if not CV2_AVAILABLE:
-            logging.warning("OpenCV not available; cannot play video.")
+            logging.warning("Video playback unavailable: OpenCV is not installed on this cabinet.")
             return
         if not video_path.exists():
             logging.warning("Video not found: %s", video_path)

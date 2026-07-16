@@ -61,6 +61,12 @@ from ..services.mame_config_generator import (
     get_mame_config_summary,
     validate_mame_config,
 )
+from ..services.mame_config_targets import (
+    MAMEConfigWriteError,
+    get_mame_default_cfg_targets,
+    relative_to_drive_root,
+    write_mame_default_cfg_targets,
+)
 from ..services.mame_hot_swap import (
     write_ephemeral_config,
     clear_ephemeral_config,
@@ -259,42 +265,62 @@ def _regenerate_mame_default_config(drive_root: Path, mapping_data: Dict[str, An
     Returns:
         Dict with 'success', 'path', and optional 'error' keys
     """
-    mame_cfg_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
+    target_paths = get_mame_default_cfg_targets(drive_root)
+    primary_path = target_paths[0]
 
     try:
         # Generate clean XInput-only MAME config
         xml_config = generate_mame_config(mapping_data)
 
-        # Ensure directory exists
-        mame_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        backup_map = write_mame_default_cfg_targets(
+            drive_root,
+            xml_config,
+            backup_existing=True,
+        )
+        primary_backup = backup_map.get(primary_path)
+        backup_paths = [str(path) for path in backup_map.values() if path]
 
-        backup_path = None
-        if mame_cfg_path.exists():
-            backup_path = create_backup(mame_cfg_path, drive_root)
-
-        # Write the config
-        mame_cfg_path.write_text(xml_config, encoding="utf-8")
-
-        logger.info("Regenerated MAME default.cfg with %d ports", xml_config.count("<port "))
+        logger.info(
+            "Regenerated %d MAME default.cfg targets with %d ports",
+            len(target_paths),
+            xml_config.count("<port "),
+        )
 
         return {
             "success": True,
-            "path": str(mame_cfg_path),
-            "backup_path": str(backup_path) if backup_path else None,
+            "path": str(primary_path),
+            "paths": [str(path) for path in target_paths],
+            "path_relative": relative_to_drive_root(primary_path, drive_root),
+            "paths_relative": [
+                relative_to_drive_root(path, drive_root) for path in target_paths
+            ],
+            "backup_path": str(primary_backup) if primary_backup else None,
+            "backup_paths": backup_paths,
+            "targets_written": len(target_paths),
             "ports_count": xml_config.count("<port "),
         }
     except MAMEConfigError as exc:
         logger.error("Failed to generate MAME config: %s", exc)
         return {
             "success": False,
-            "path": str(mame_cfg_path),
+            "path": str(primary_path),
+            "paths": [str(path) for path in target_paths],
+            "error": str(exc),
+        }
+    except MAMEConfigWriteError as exc:
+        logger.error("Failed to write synced MAME configs: %s", exc)
+        return {
+            "success": False,
+            "path": str(primary_path),
+            "paths": [str(path) for path in target_paths],
             "error": str(exc),
         }
     except Exception as exc:
         logger.error("Failed to write MAME config: %s", exc)
         return {
             "success": False,
-            "path": str(mame_cfg_path),
+            "path": str(primary_path),
+            "paths": [str(path) for path in target_paths],
             "error": str(exc),
         }
 
@@ -1674,6 +1700,8 @@ async def preview_mame_config(request: Request):
         logger.debug("P2.up mapping: %s", mapping_data['mappings'].get('p2.up', 'MISSING'))
         logger.debug("P2.button1 mapping: %s", mapping_data['mappings'].get('p2.button1', 'MISSING'))
 
+        target_paths = get_mame_default_cfg_targets(drive_root)
+
         # Generate MAME config XML
         xml_content = generate_mame_config(mapping_data)
 
@@ -1691,7 +1719,10 @@ async def preview_mame_config(request: Request):
             },
             "summary": summary,
             "source_mapping": "config/mappings/controls.json",
-            "target_file": "Emulators/MAME/cfg/default.cfg"
+            "target_file": relative_to_drive_root(target_paths[0], drive_root),
+            "target_files": [
+                relative_to_drive_root(path, drive_root) for path in target_paths
+            ],
         }
 
     except MAMEConfigError as e:
@@ -1725,15 +1756,16 @@ async def apply_mame_config(request: Request):
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         mapping_file = drive_root / "config" / "mappings" / "controls.json"
-        # MAME config goes to the actual MAME installation folder
-        mame_config_file = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
+        target_paths = get_mame_default_cfg_targets(drive_root)
+        primary_path = target_paths[0]
 
         # Validate paths are in sanctioned areas
-        if not is_allowed_file(mame_config_file, drive_root, manifest["sanctioned_paths"]):
-            raise HTTPException(
-                status_code=403,
-                detail=f"MAME config path not in sanctioned areas: {mame_config_file}"
-            )
+        for target_path in target_paths:
+            if not is_allowed_file(target_path, drive_root, manifest["sanctioned_paths"]):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"MAME config path not in sanctioned areas: {target_path}"
+                )
 
         # Read current mapping
         if not mapping_file.exists():
@@ -1756,17 +1788,16 @@ async def apply_mame_config(request: Request):
                 detail=f"Generated MAME config failed validation: {', '.join(validation_errors)}"
             )
 
-        # Ensure directory exists
-        mame_config_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Create backup if file exists
-        backup_path = None
-        if mame_config_file.exists() and request.app.state.backup_on_write:
-            backup_path = create_backup(mame_config_file, drive_root)
-
-        # Write MAME config
-        with open(mame_config_file, 'w', encoding='utf-8') as f:
-            f.write(xml_content)
+        backup_map = write_mame_default_cfg_targets(
+            drive_root,
+            xml_content,
+            backup_existing=request.app.state.backup_on_write,
+        )
+        primary_backup = backup_map.get(primary_path)
+        backup_paths = [str(path) for path in backup_map.values() if path]
+        target_files = [
+            relative_to_drive_root(path, drive_root) for path in target_paths
+        ]
 
         # Get summary for response
         summary = get_mame_config_summary(xml_content)
@@ -1778,15 +1809,19 @@ async def apply_mame_config(request: Request):
                 "action": "generate_mame_config",
                 "port_count": summary["port_count"],
                 "player_count": summary["player_count"],
-                "source": "config/mappings/controls.json"
+                "source": "config/mappings/controls.json",
+                "target_files": target_files,
             },
-            backup_path
+            primary_backup
         )
 
         return {
             "status": "applied",
-            "target_file": "Emulators/MAME/cfg/default.cfg",
-            "backup_path": str(backup_path) if backup_path else None,
+            "target_file": target_files[0],
+            "target_files": target_files,
+            "backup_path": str(primary_backup) if primary_backup else None,
+            "backup_paths": backup_paths,
+            "targets_written": len(target_files),
             "summary": summary,
             "validation": {
                 "valid": True,
@@ -1798,6 +1833,11 @@ async def apply_mame_config(request: Request):
         raise HTTPException(
             status_code=400,
             detail=f"MAME config generation failed: {str(e)}"
+        )
+    except MAMEConfigWriteError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"MAME config write failed: {str(e)}"
         )
     except HTTPException:
         raise
@@ -1818,37 +1858,70 @@ async def validate_existing_mame_config(request: Request):
     """
     try:
         drive_root = request.app.state.drive_root
-        mame_config_file = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
+        target_paths = get_mame_default_cfg_targets(drive_root)
+        target_files = [relative_to_drive_root(path, drive_root) for path in target_paths]
+        primary_file = target_files[0]
+        existing_targets = [path for path in target_paths if path.exists()]
 
-        if not mame_config_file.exists():
+        if not existing_targets:
             return {
                 "exists": False,
-                "file_path": "Emulators/MAME/cfg/default.cfg",
+                "file_path": primary_file,
+                "target_files": target_files,
                 "validation": {
                     "valid": False,
                     "errors": ["File does not exist"]
                 },
-                "summary": None
+                "summary": None,
+                "targets": [
+                    {
+                        "file_path": relative_to_drive_root(path, drive_root),
+                        "exists": False,
+                    }
+                    for path in target_paths
+                ],
             }
 
-        # Read existing MAME config
-        with open(mame_config_file, 'r', encoding='utf-8') as f:
-            xml_content = f.read()
+        target_results = []
+        summary = None
+        validation_errors: List[str] = []
 
-        # Validate
-        validation_errors = validate_mame_config(xml_content)
+        for path in target_paths:
+            target_entry: Dict[str, Any] = {
+                "file_path": relative_to_drive_root(path, drive_root),
+                "exists": path.exists(),
+            }
+            if not path.exists():
+                target_results.append(target_entry)
+                continue
 
-        # Get summary
-        summary = get_mame_config_summary(xml_content)
+            with open(path, 'r', encoding='utf-8') as f:
+                xml_content = f.read()
+
+            target_errors = validate_mame_config(xml_content)
+            target_summary = get_mame_config_summary(xml_content)
+            if summary is None:
+                summary = target_summary
+            validation_errors.extend(
+                f"{target_entry['file_path']}: {error}" for error in target_errors
+            )
+            target_entry["validation"] = {
+                "valid": len(target_errors) == 0,
+                "errors": target_errors,
+            }
+            target_entry["summary"] = target_summary
+            target_results.append(target_entry)
 
         return {
             "exists": True,
-            "file_path": "Emulators/MAME/cfg/default.cfg",
+            "file_path": primary_file,
+            "target_files": target_files,
             "validation": {
                 "valid": len(validation_errors) == 0,
                 "errors": validation_errors
             },
-            "summary": summary
+            "summary": summary,
+            "targets": target_results,
         }
 
     except Exception as e:

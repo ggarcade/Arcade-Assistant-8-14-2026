@@ -1,15 +1,15 @@
 # Dewey Image Index Summary
 
 - Index version: 4
-- Built at: 2026-07-06T15:06:55.526312+00:00
+- Built at: 2026-07-16T03:19:29.839820+00:00
 - Normalization dialect: dewey-launchbox-media-v3
 - Dialect note: DEWEY-ARTWORK-01: Dewey artwork is the preferred local media catalog, including Video - Snap clips.
-- Total media count: 477618
+- Total media count: 477616
 - Total unique normalized titles found: 73683
 
 ## Breakdown by Source Tree
 
-- dewey_artwork: 393857
+- dewey_artwork: 393855
 - launchbox_images: 72940
 - launchbox_videos: 10821
 
@@ -17,7 +17,7 @@
 
 - Arcade: 65007
 - Nintendo DS: 28922
-- Nintendo Game Boy Advance: 28824
+- Nintendo Game Boy Advance: 28822
 - Nintendo Entertainment System: 28130
 - Super Nintendo Entertainment System: 24761
 - Sega Genesis: 24417
@@ -207,7 +207,7 @@
 - Clear Logo: 123379
 - Box - Front: 73434
 - Video - Snap: 52449
-- Screenshot - Game Title: 39259
+- Screenshot - Game Title: 39258
 - Arcade - Marquee: 30683
 - Box - 3D: 22101
 - Box - Back: 17358
@@ -215,7 +215,7 @@
 - Box - Spine: 15003
 - Fanart - Background: 13293
 - Box - Full: 12018
-- Screenshot - Gameplay: 11114
+- Screenshot - Gameplay: 11113
 - Video: 10821
 - Cart - 3D: 5912
 - Banner: 5887

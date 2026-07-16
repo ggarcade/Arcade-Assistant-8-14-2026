@@ -101,3 +101,10 @@ class GameCacheStats(BaseModel):
     last_updated: Optional[datetime]
     is_mock_data: bool
     a_drive_status: str
+    cache_source: Optional[str] = None
+    loaded_from_disk: Optional[bool] = None
+    repaired_path_count: Optional[int] = None
+    unrecoverable_stale_path_count: Optional[int] = None
+    repair_persisted: Optional[bool] = None
+    current_drive_root: Optional[str] = None
+    current_launchbox_root: Optional[str] = None

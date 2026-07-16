@@ -81,6 +81,10 @@ if errorlevel 1 exit /b 1
 
 echo.
 echo [STEP 4] Removing state runtime files...
+rem WHY(SEAL-RECONCILE-01 addendum, 2026-07-06): runtime_state.json carries the
+rem donor's last in_game session (found live holding a Dec-2025 test fiction).
+rem Launch routes rewrite it on first play; a clone must not boot wearing it.
+call :DeleteFile "state\runtime_state.json"
 call :DeleteFile "state\marquee_current.json"
 call :DeleteFile "state\teknoparrot_launch.log"
 call :DeleteFile "state\teknoparrot_missing_roms.json"
@@ -157,6 +161,10 @@ rem --- Device identity: reset to generic values ---
 rem --- Drive paths: blank out so start-aa.bat computes them at runtime ---
 rem --- Model: ensure latest production model ---
 rem --- LAUNCHBOX_ROOT: comment out so code auto-detects from drive root ---
+rem --- API keys: scrub to placeholders (proxy handles real keys via Supabase) ---
+rem --- WHY(CLONE-KEY-SCRUB-01, 2026-07-06): Backend boot test proved all 40+
+rem     routers load with placeholder keys. Proxy architecture handles AI calls
+rem     through Supabase Edge Functions. Real keys are dev-only leftovers. ---
 powershell -NoProfile -Command ^
   "$path='.env'; $text=Get-Content $path -Raw; " ^
   "$text=$text -replace '(?m)^DEVICE_NAME=.*$', 'DEVICE_NAME=Arcade Cabinet'; " ^
@@ -166,9 +174,17 @@ powershell -NoProfile -Command ^
   "$text=$text -replace '(?m)^LAUNCHBOX_ROOT=.*$', '# LAUNCHBOX_ROOT auto-detected from drive root'; " ^
   "$text=$text -replace '(?m)^GEMINI_MODEL=.*$', 'GEMINI_MODEL=gemini-3.5-flash'; " ^
   "$text=$text -replace '(?m)^DEWEY_GEMINI_MODEL=.*$', 'DEWEY_GEMINI_MODEL=gemini-3.5-flash'; " ^
+  "$text=$text -replace '(?m)^GEMINI_API_KEY=.*$', 'GEMINI_API_KEY=placeholder-boot-only'; " ^
+  "$text=$text -replace '(?m)^CLAUDE_API_KEY=.*$', 'CLAUDE_API_KEY=placeholder-boot-only'; " ^
+  "$text=$text -replace '(?m)^ANTHROPIC_API_KEY=.*$', 'ANTHROPIC_API_KEY=placeholder-boot-only'; " ^
+  "$text=$text -replace '(?m)^ELEVENLABS_API_KEY=.*$', 'ELEVENLABS_API_KEY=placeholder-boot-only'; " ^
+  "$text=$text -replace '(?m)^OPENAI_API_KEY=.*$', 'OPENAI_API_KEY=placeholder-boot-only'; " ^
+  "$text=$text -replace '(?m)^SUPABASE_SERVICE_ROLE_KEY=.*$', 'SUPABASE_SERVICE_ROLE_KEY=VAULT_MANAGED'; " ^
+  "$text=$text -replace '(?m)^SUPABASE_SERVICE_KEY=.*$', 'SUPABASE_SERVICE_KEY=VAULT_MANAGED'; " ^
   "Set-Content $path $text"
-echo Sanitized .env: device labels, drive paths, model versions
+echo Sanitized .env: device labels, drive paths, model versions, API keys scrubbed
 goto :eof
+
 
 :DeleteFile
 if exist "%~1" (

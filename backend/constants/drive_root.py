@@ -320,9 +320,10 @@ def resolve_runtime_path(
     if not value:
         return None
 
+    expanded = expand_runtime_placeholders(value, drive_root=drive_root)
+    if expanded is not None:
+        value = expanded
     roots = get_runtime_roots(drive_root)
-    value = value.replace("${AA_DRIVE_ROOT}", str(roots["drive_root"]))
-    value = value.replace("${LAUNCHBOX_ROOT}", str(roots["launchbox"]))
 
     windows_value = value.replace("/", "\\")
     windows_lower = windows_value.lower()
@@ -343,6 +344,26 @@ def resolve_runtime_path(
 
     anchor = Path(base) if base is not None else roots["drive_root"]
     return (anchor / translated).resolve()
+
+
+def expand_runtime_placeholders(
+    raw: Optional[str | Path],
+    *,
+    drive_root: Optional[Path] = None,
+) -> Optional[str]:
+    """Expand runtime placeholder tokens without forcing path resolution."""
+    if raw is None:
+        return None
+
+    value = str(raw)
+    if not value.strip():
+        return value
+
+    roots = get_runtime_roots(drive_root)
+    return (
+        value.replace("${AA_DRIVE_ROOT}", str(roots["drive_root"]))
+        .replace("${LAUNCHBOX_ROOT}", str(roots["launchbox"]))
+    )
 
 
 def relativize_runtime_path(path: Path, drive_root: Optional[Path] = None) -> Path:

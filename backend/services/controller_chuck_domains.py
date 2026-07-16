@@ -169,12 +169,12 @@ CHUCK_DOMAINS: Dict[str, ChuckDomain] = {
         domain_id="model2",
         display_name="Sega Model 2 Arcade Controls",
         status=CHUCK_STATUS_LIVE,
-        install_path_hints=("Emulators/Model2", "LaunchBox/Emulators/Model2"),
-        config_path_hints=("Emulators/Model2/EMULATOR.ini",),
+        install_path_hints=("Emulators/Sega Model 2", "Emulators/Model2", "LaunchBox/Emulators/Model2"),
+        config_path_hints=("Emulators/Sega Model 2/EMULATOR.INI", "Emulators/Model2/EMULATOR.INI"),
         controller_config=ChuckControllerConfig(
             config_scope="global",
             config_path_hints=(
-                "EMULATOR.INI",
+                "Emulators/Sega Model 2/EMULATOR.INI",
                 "Emulators/Model2/EMULATOR.INI",
             ),
             config_format="ini",
@@ -195,14 +195,15 @@ CHUCK_DOMAINS: Dict[str, ChuckDomain] = {
         display_name="Supermodel Model 3 Arcade Controls",
         status=CHUCK_STATUS_LIVE,
         install_path_hints=(
+            "Emulators/Super Model",
             "Emulators/Supermodel",
             "LaunchBox/Emulators/Supermodel",
         ),
-        config_path_hints=("Emulators/Supermodel/Config/Supermodel.ini",),
+        config_path_hints=("Emulators/Super Model/Config/Supermodel.ini", "Emulators/Supermodel/Config/Supermodel.ini"),
         controller_config=ChuckControllerConfig(
             config_scope="global",
             config_path_hints=(
-                "Config/Supermodel.ini",
+                "Emulators/Super Model/Config/Supermodel.ini",
                 "Emulators/Supermodel/Config/Supermodel.ini",
             ),
             config_format="ini",

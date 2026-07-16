@@ -266,7 +266,8 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         </div>
         <p style={{ color: '#9ca3af', fontSize: '13px', margin: 0, lineHeight: 1.6 }}>
           Start calibration from the controls above to begin the guided LED orientation wizard.
-          The wizard blinks each LED output in sequence; click the matching screen control to map it.
+          The wizard blinks each LED output in sequence; press the lit cabinet control to map it.
+          If cabinet input is unavailable, you can still click the matching screen control as a fallback.
         </p>
       </div>
     )
@@ -278,8 +279,23 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         <span>🎯</span><span>Wiring Wizard Active</span>
       </div>
       <div style={{ color: '#d1d5db', fontSize: '14px', marginBottom: '12px' }}>
-        Output {wizardState.currentPort || '?'} of {wizardState.totalPorts || '?'}; click the screen control that matches the blinking LED.
+        Output {wizardState.currentPort || '?'} of {wizardState.totalPorts || '?'}; press the lit cabinet control.
       </div>
+      <div style={{ color: '#9ca3af', fontSize: '12px', marginBottom: '10px' }}>
+        {wizardState.inputListenerActive
+          ? (wizardState.inputListenerMessage || 'Cabinet input capture is live. On-screen click fallback remains available.')
+          : (wizardState.inputListenerMessage || 'Cabinet input capture is unavailable. Use the on-screen control fallback.')}
+      </div>
+      {wizardState.inputSourceWarning && (
+        <div style={{ marginBottom: '12px', color: '#fca5a5', fontSize: '12px' }}>
+          {wizardState.inputSourceWarning}
+        </div>
+      )}
+      {wizardState.lastDetectedInput?.control_key && (
+        <div style={{ color: '#86efac', fontSize: '12px', marginBottom: '12px' }}>
+          Last detected cabinet input: {wizardState.lastDetectedInput.control_key}
+        </div>
+      )}
       <div style={{ height: '6px', background: '#1f2937', borderRadius: '3px', overflow: 'hidden', marginBottom: '12px' }}>
         <div style={{
           width: `${wizardState.progressPercent || 0}%`,
@@ -628,6 +644,10 @@ export default function LEDBlinkyPanel() {
     skippedCount: panel.wizard.skippedCount,
     progressPercent: panel.wizard.progressPercent,
     isLoading: panel.wizard.isLoading,
+    inputListenerActive: panel.wizard.inputListenerActive,
+    inputListenerMessage: panel.wizard.inputListenerMessage,
+    inputSourceWarning: panel.wizard.inputSourceWarning,
+    lastDetectedInput: panel.wizard.lastDetectedInput,
   }), [panel.mode, panel.wizard])
 
   // ═════════════════════════════════════════════════════════════════════
@@ -653,7 +673,11 @@ export default function LEDBlinkyPanel() {
       await panel.toggleCalibration()
       return
     }
+    setActiveTab('calibration')
+    await panel.toggleCalibration()
+  }, [panel])
 
+  const launchNativeInputMapTool = useCallback(async () => {
     setIsLaunchingInputMap(true)
     showToast('Opening native LEDBlinky calibration tool...', 'info')
     try {
@@ -667,7 +691,7 @@ export default function LEDBlinkyPanel() {
     } finally {
       setIsLaunchingInputMap(false)
     }
-  }, [panel, showToast])
+  }, [showToast])
 
   const loadStoredProfile = useCallback(async () => {
     if (!selectedStoredProfile) {
@@ -1374,8 +1398,8 @@ export default function LEDBlinkyPanel() {
       lastSpokenPort.current = port
       speakAsBlinky(
         port === 1
-          ? `Calibration started. Output 1 of ${panel.wizard.totalPorts}. Click the screen control that matches the blinking LED.`
-          : `Output ${port} of ${panel.wizard.totalPorts}. Click the screen control that matches the blinking LED.`
+          ? `Calibration started. Output 1 of ${panel.wizard.totalPorts}. Press the lit cabinet control now. If cabinet capture fails, use the on-screen fallback.`
+          : `Output ${port} of ${panel.wizard.totalPorts}. Press the lit cabinet control now.`
       )
     }
   }, [panel.mode, panel.wizard.currentPort, panel.wizard.totalPorts])
@@ -1461,6 +1485,15 @@ export default function LEDBlinkyPanel() {
             </div>
             <div className="led-panel__control-group">
               <button
+                className="led-panel__preset-btn"
+                onClick={launchNativeInputMapTool}
+                disabled={panel.wizard.isLoading || isLaunchingInputMap}
+              >
+                {isLaunchingInputMap ? 'Opening Tool...' : 'Vendor Input Map'}
+              </button>
+            </div>
+            <div className="led-panel__control-group">
+              <button
                 className={`led-panel__preset-btn ${panel.mode === 'design' ? 'led-panel__preset-btn--active' : ''}`}
                 onClick={panel.toggleDesign}
               >
@@ -1521,6 +1554,11 @@ export default function LEDBlinkyPanel() {
                 <span className="led-panel__calibration-text" style={{ fontSize: 11, opacity: 0.7, whiteSpace: 'nowrap' }}>
                   {panel.wizard.mappedCount} mapped · {panel.wizard.skippedCount} skipped
                 </span>
+              </div>
+              <div style={{ marginTop: 8, fontSize: 11, opacity: 0.82 }}>
+                {panel.wizard.inputListenerActive
+                  ? 'Listening for cabinet input. Press the lit control.'
+                  : 'Cabinet input listener is unavailable. Use the on-screen fallback.'}
               </div>
             </div>
           )}

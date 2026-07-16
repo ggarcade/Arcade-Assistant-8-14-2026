@@ -50,6 +50,7 @@ from backend.services.supabase_client import send_telemetry as sb_send_telemetry
 import platform
 
 from backend.constants.drive_root import (
+    expand_runtime_placeholders,
     get_drive_root,
     get_drive_root_or_none,
     get_project_root,
@@ -1253,7 +1254,8 @@ class GameLauncher:
             # Build args from mapping + iso_path
             flags = []
             if mapping.command_line:
-                flags.extend(shlex.split(mapping.command_line))
+                expanded_mapping_command_line = expand_runtime_placeholders(mapping.command_line) or ""
+                flags.extend(shlex.split(expanded_mapping_command_line))
             args = [*flags, iso_path]
 
             # Prepare cleanup callback if temp root created
@@ -1313,6 +1315,7 @@ class GameLauncher:
         # LaunchBox stores flags at EITHER level (e.g., Cemu has "-f -g"
         # on the Emulator object, not the EmulatorPlatform mapping).
         effective_cmd_line = mapping.command_line or getattr(emulator, 'command_line', '') or ''
+        effective_cmd_line = expand_runtime_placeholders(effective_cmd_line) or ""
         if effective_cmd_line:
             command.extend(shlex.split(effective_cmd_line))
 

@@ -218,6 +218,7 @@ def test_learn_wizard_save_promotes_capture_to_controls_mame_and_baseline(tmp_pa
         },
     )
     (tmp_path / "Emulators" / "MAME" / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Emulators" / "MAME Gamepad" / "cfg").mkdir(parents=True, exist_ok=True)
     wizard_mapping._learn_wizard_state = {
         "captures": {
             "p1.button1": {"keycode": "BTN_4_JS0", "key_name": "btn_4_js0"}
@@ -242,7 +243,11 @@ def test_learn_wizard_save_promotes_capture_to_controls_mame_and_baseline(tmp_pa
     assert controls["encoder_mode"] == "xinput"
 
     mame_cfg = (tmp_path / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(encoding="utf-8")
+    gamepad_cfg = (
+        tmp_path / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg"
+    ).read_text(encoding="utf-8")
     assert "JOYCODE_1_BUTTON5" in mame_cfg
+    assert gamepad_cfg == mame_cfg
     assert wizard_mapping._learn_wizard_state == {}
 
 
@@ -314,6 +319,7 @@ def test_visual_wizard_apply_preserves_pins_and_regenerates_mame(tmp_path, monke
         },
     )
     (tmp_path / "Emulators" / "MAME" / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "Emulators" / "MAME Gamepad" / "cfg").mkdir(parents=True, exist_ok=True)
 
     session_id = "session-pacman"
     wizard_mapping._wizard_states = {
@@ -359,8 +365,12 @@ def test_visual_wizard_apply_preserves_pins_and_regenerates_mame(tmp_path, monke
     assert controls["mappings"]["p1.up"]["keycode"] == "DPAD_UP_JS0"
 
     mame_cfg = (tmp_path / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(encoding="utf-8")
+    gamepad_cfg = (
+        tmp_path / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg"
+    ).read_text(encoding="utf-8")
     assert "JOYCODE_1_HAT1UP" in mame_cfg
     assert "JOYCODE_1_HAT1DOWN" in mame_cfg
     assert "JOYCODE_1_SELECT" in mame_cfg
     assert "JOYCODE_1_START" in mame_cfg
+    assert gamepad_cfg == mame_cfg
     assert session_id not in wizard_mapping._wizard_states

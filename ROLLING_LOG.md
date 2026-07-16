@@ -9731,3 +9731,35 @@ Stand down as directed. All further work paused.
   clone-safe health dependency path labels. No other panel code, frontend UI,
   package files, `.env`, `clean_for_clone.bat`, `drive_root.py`, Supabase
   schema, migrations, commits, pushes, or deployments were touched.
+
+### 2026-07-16 - Controller Chuck to MAME Gamepad Sync Repair
+- Investigated a cabinet-side mismatch where Controller Chuck and the learn
+  wizard could save `controls.json` and regenerate `Emulators\MAME\cfg\default.cfg`,
+  but LaunchBox arcade flow was using `Emulators\MAME Gamepad`, leaving the
+  cabinet-facing `default.cfg` stale.
+- Confirmed live root cause on `W:\`: both legacy Chuck save lanes
+  (`backend/routers/controller.py` and `backend/routers/wizard_mapping.py`)
+  hard-coded only `Emulators\MAME\cfg\default.cfg`, while LaunchBox emulator
+  metadata still points arcade play to `..\Emulators\MAME Gamepad\mame.exe`.
+- Added `backend/services/mame_config_targets.py` so Chuck's MAME sync writes
+  every installed MAME lane in lockstep. Updated:
+  `backend/routers/controller.py`,
+  `backend/routers/wizard_mapping.py`,
+  `backend/tests/test_controller_mapping_reset_identity.py`, and
+  `backend/tests/test_wizard_mapping_gamepad.py`.
+- Verified focused regression coverage:
+  `.\.venv\Scripts\python.exe -m pytest backend\tests\test_controller_mapping_reset_identity.py backend\tests\test_wizard_mapping_gamepad.py`
+  passed on July 16, 2026 with 15 tests green.
+- Live cabinet persistence fix applied:
+  `W:\Emulators\MAME\mame.ini` and
+  `W:\Emulators\MAME Gamepad\mame.ini`
+  now both have `writeconfig               1`, so manual in-MAME input changes
+  can persist instead of being discarded.
+- Live cabinet configs were regenerated from current `W:\config\mappings\controls.json`
+  into both:
+  `W:\Emulators\MAME\cfg\default.cfg` and
+  `W:\Emulators\MAME Gamepad\cfg\default.cfg`.
+  Verified after sync that both files hash-identical on July 16, 2026.
+- Operational note for the next handoff: the repo code is fixed for future
+  Chuck saves, but the currently running backend process will not use the new
+  dual-write helper until the next backend restart.

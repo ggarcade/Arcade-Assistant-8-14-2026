@@ -13,16 +13,16 @@ test('Blinky capability actions are executable by the shared sidebar', () => {
   assert.match(panel, /autoExecuteCapabilityAction=\{shouldAutoExecuteBlinkyCapability\}/)
 })
 
-test('LED orientation wizard uses UI-only output-first wording', () => {
+test('LED orientation wizard prefers cabinet input with screen fallback wording', () => {
   const hook = read('../../../hooks/useLEDCalibrationWizard.js')
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const calibrationTab = read('../CalibrationTab.jsx')
 
   const combined = `${hook}\n${panel}\n${calibrationTab}`
-  assert.match(combined, /Click the screen control that matches the blinking LED/i)
-  assert.doesNotMatch(combined, /press .*button/i)
-  assert.doesNotMatch(combined, /button that is blinking/i)
-  assert.doesNotMatch(combined, /select'\]/i)
+  assert.match(combined, /Press the lit cabinet control/i)
+  assert.match(combined, /on-screen fallback/i)
+  assert.match(combined, /\/api\/local\/controller\/input\/start/)
+  assert.match(combined, /\/api\/local\/controller\/input\/latest/)
 })
 
 test('LED Device Doctor is wired as a user-triggered repair flow', () => {

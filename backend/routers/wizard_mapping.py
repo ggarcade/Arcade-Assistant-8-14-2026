@@ -49,6 +49,12 @@ from ..services.mame_config_generator import (
     generate_mame_config,
     validate_mame_config,
 )
+from ..services.mame_config_targets import (
+    MAMEConfigWriteError,
+    get_mame_default_cfg_targets,
+    relative_to_drive_root,
+    write_mame_default_cfg_targets,
+)
 from ..services.mame_pergame_generator import (
     save_pergame_config,
     get_genre_for_rom,
@@ -1130,25 +1136,48 @@ async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks)
 
 
 def _write_mame_config(drive_root, manifest, data, controls_mapped):
+    target_paths = get_mame_default_cfg_targets(drive_root)
+    relative_paths = [relative_to_drive_root(path, drive_root) for path in target_paths]
     try:
-        mame_config_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
         sanctioned_paths = manifest.get("sanctioned_paths", [])
-        if not is_allowed_file(mame_config_path, drive_root, sanctioned_paths):
-            return {"status": "path_not_allowed", "path": str(mame_config_path)}
+        for target_path in target_paths:
+            if not is_allowed_file(target_path, drive_root, sanctioned_paths):
+                return {"status": "path_not_allowed", "path": str(target_path)}
         xml_content = generate_mame_config(data)
         validation_errors = validate_mame_config(xml_content)
         if validation_errors:
             return {"status": "validation_failed", "errors": validation_errors[:3]}
-        mame_config_path.parent.mkdir(parents=True, exist_ok=True)
-        if mame_config_path.exists():
-            create_backup(mame_config_path, drive_root)
-        with open(mame_config_path, "w", encoding="utf-8") as f:
-            f.write(xml_content)
-        return {"status": "success", "path": str(mame_config_path.relative_to(drive_root)), "controls": len(controls_mapped)}
+        backup_map = write_mame_default_cfg_targets(
+            drive_root,
+            xml_content,
+            backup_existing=True,
+        )
+        primary_path = target_paths[0]
+        primary_backup = backup_map.get(primary_path)
+        backup_paths = [
+            relative_to_drive_root(path, drive_root)
+            for path in backup_map.values()
+            if path
+        ]
+        return {
+            "status": "success",
+            "path": relative_paths[0],
+            "paths": relative_paths,
+            "backup_path": (
+                relative_to_drive_root(primary_backup, drive_root)
+                if primary_backup
+                else None
+            ),
+            "backup_paths": backup_paths,
+            "controls": len(controls_mapped),
+            "targets_written": len(relative_paths),
+        }
     except MAMEConfigError as e:
         return {"status": "generation_failed", "error": str(e)}
+    except MAMEConfigWriteError as e:
+        return {"status": "write_failed", "paths": relative_paths, "error": str(e)}
     except Exception as e:
-        return {"status": "write_failed", "error": str(e)}
+        return {"status": "write_failed", "paths": relative_paths, "error": str(e)}
 
 
 def _write_teknoparrot_configs(drive_root, manifest, data):

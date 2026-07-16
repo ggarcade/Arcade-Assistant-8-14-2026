@@ -23,6 +23,10 @@ from backend.models.game import Game
 from backend.constants.a_drive_paths import LaunchBoxPaths, is_on_a_drive
 from backend.constants.paths import Paths
 from backend.services.image_scanner import scanner as image_scanner
+from backend.services.launchbox_media_paths import (
+    build_media_path_repair_stats,
+    repair_parser_cache_payload,
+)
 from backend.services.launchbox_search import hybrid_search, search_index
 from backend.services.platform_names import resolve_platform_filter
 
@@ -171,6 +175,7 @@ class LaunchBoxParser:
     _last_updated: Optional[datetime] = None
     _loaded_from_disk: bool = False  # Track whether cache was loaded from disk
     _library_source: str = "uninitialized"
+    _cache_repair_stats: Dict[str, Any] = build_media_path_repair_stats()
 
     # Cache configuration
     CACHE_DIR = Path(__file__).parent.parent / "cache"
@@ -185,7 +190,8 @@ class LaunchBoxParser:
 
     def __init__(self):
         # Lazy initialization - parse on first use or explicit initialize()
-        pass
+        if not hasattr(self, "_cache_repair_stats") or not isinstance(self._cache_repair_stats, dict):
+            self._cache_repair_stats = build_media_path_repair_stats()
 
     def _has_cache(self) -> bool:
         """Return whether a published library snapshot exists."""
@@ -239,6 +245,7 @@ class LaunchBoxParser:
             "loaded_from_disk": loaded_from_disk,
             "source": source,
             "initialized": bool(cache),
+            **self._cache_repair_stats,
         }
 
     def initialize(self):
@@ -650,6 +657,10 @@ class LaunchBoxParser:
             logger.error(f"Failed to save parser cache to disk: {e}")
             # Non-critical error - continue without disk cache
 
+    def _write_parser_cache_payload_to_disk(self, cache_data: Dict[str, Any]) -> None:
+        with open(self.PARSER_CACHE_FILE, 'w', encoding='utf-8') as f:
+            json.dump(cache_data, f, separators=(',', ':'))
+
     def _load_parser_cache_from_disk(self) -> bool:
         """
         Load parser cache from disk if available and valid.
@@ -741,6 +752,20 @@ class LaunchBoxParser:
                 # Non-fatal; proceed with original cache if normalization fails
                 pass
 
+            cache_data, repair_stats = repair_parser_cache_payload(cache_data)
+            if repair_stats.get("unrecoverable_stale_path_count", 0):
+                logger.info(
+                    "Parser cache contains %s unrecoverable stale LaunchBox media paths - will reparse",
+                    repair_stats["unrecoverable_stale_path_count"],
+                )
+                self._cache_repair_stats = repair_stats
+                return False
+
+            cache_dict = cache_data.get("cache", {})
+            if repair_stats.get("repaired_path_count", 0):
+                self._write_parser_cache_payload_to_disk(cache_data)
+                repair_stats["repair_persisted"] = True
+
             # Convert dictionaries back to Game objects
             new_cache: Dict[str, Game] = {}
             for game_id, game_dict in cache_dict.items():
@@ -763,6 +788,7 @@ class LaunchBoxParser:
             self._build_search_index_for_cache(new_cache)
             self._load_or_build_vector_index_for_cache(new_cache)
             self._publish_state(new_cache, platforms, genres, xml_files_parsed, last_updated, True, "disk")
+            self._cache_repair_stats = repair_stats
 
             # Calculate file size for logging
             file_size_mb = os.path.getsize(self.PARSER_CACHE_FILE) / (1024 * 1024)
@@ -1083,6 +1109,7 @@ class LaunchBoxParser:
             "loaded_from_disk": loaded_from_disk,
             **cache_file_info,
             "cache_max_age_days": self.PARSER_CACHE_MAX_AGE_DAYS,
+            **self._cache_repair_stats,
         }
 
 
