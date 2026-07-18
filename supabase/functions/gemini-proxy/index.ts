@@ -25,6 +25,11 @@ interface GeminiRequest {
             name?: string;
             input?: unknown;
             content?: string | unknown;  // tool_result content
+            source?: {
+                type?: string;
+                media_type?: string;
+                data?: string;
+            };
         }>
     }>;
     max_tokens?: number;
@@ -33,11 +38,17 @@ interface GeminiRequest {
     system?: string;
     tools?: ClaudeTool[];
     grounding?: boolean;
+    response_mime_type?: string;
 }
 
 interface GeminiContent {
     role: string;
-    parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> }; functionResponse?: { name: string; response: { content: unknown } } }>;
+    parts: Array<{
+        text?: string;
+        inlineData?: { mimeType: string; data: string };
+        functionCall?: { name: string; args: Record<string, unknown> };
+        functionResponse?: { name: string; response: { content: unknown } };
+    }>;
 }
 
 interface GeminiFunctionDeclaration {
@@ -71,7 +82,7 @@ Deno.serve(async (req) => {
         return new Response('ok', { headers: corsHeaders });
     }
 
-    const authError = await authenticateRequest(req);
+    const authError = await authenticateRequest(req, "ai");
     if (authError) {
         return authError;
     }
@@ -142,6 +153,13 @@ Deno.serve(async (req) => {
                     for (const block of msg.content) {
                         if (block.type === 'text' && block.text) {
                             parts.push({ text: block.text });
+                        } else if (block.type === 'image' && block.source?.data) {
+                            parts.push({
+                                inlineData: {
+                                    mimeType: block.source.media_type || 'image/png',
+                                    data: block.source.data,
+                                }
+                            });
                         } else if (block.type === 'tool_use') {
                             // Claude tool_use block - convert to Gemini functionCall
                             // Also track the mapping from id -> name for tool_result resolution
@@ -187,6 +205,7 @@ Deno.serve(async (req) => {
                     // A part is meaningful if it has: text with content, or a function call/response
                     const hasMeaningfulContent = parts.some(p =>
                         (p.text && p.text.trim().length > 0) ||
+                        p.inlineData ||
                         p.functionCall ||
                         p.functionResponse
                     );
@@ -229,6 +248,10 @@ Deno.serve(async (req) => {
                 temperature: body.temperature ?? 0.7,
             }
         };
+
+        if (body.response_mime_type) {
+            (geminiRequest.generationConfig as Record<string, unknown>).responseMimeType = body.response_mime_type;
+        }
 
         // Add system instruction if provided
         if (systemInstruction) {

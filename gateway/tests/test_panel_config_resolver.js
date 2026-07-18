@@ -32,8 +32,8 @@ const { resolvePanelConfig, invalidateAllCache } = await import(
 function mockFetchOk(rows) {
   _fetchResponse = {
     ok: true,
-    json: async () => rows,
-    text: async () => JSON.stringify(rows),
+    json: async () => ({ config: rows[0] || null }),
+    text: async () => JSON.stringify({ config: rows[0] || null }),
   };
 }
 
@@ -69,19 +69,24 @@ beforeEach(() => {
   invalidateAllCache();
   // Set required env vars
   origEnv.SUPABASE_URL = process.env.SUPABASE_URL;
-  origEnv.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  origEnv.SUPABASE_PUBLISHABLE_KEY = process.env.SUPABASE_PUBLISHABLE_KEY;
   origEnv.SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
+  origEnv.AA_SERVICE_TOKEN = process.env.AA_SERVICE_TOKEN;
+  origEnv.AA_DEVICE_ID = process.env.AA_DEVICE_ID;
   origEnv.GEMINI_MODEL = process.env.GEMINI_MODEL;
   process.env.SUPABASE_URL = 'https://test.supabase.co';
-  process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
-  process.env.SUPABASE_ANON_KEY = TEST_ANON_JWT;
+  process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+  process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
+  process.env.AA_DEVICE_ID = 'cabinet-under-test';
   process.env.GEMINI_MODEL = GEMINI_MODEL_UNDER_TEST;
 });
 
 afterEach(() => {
   restoreEnvVar('SUPABASE_URL', origEnv.SUPABASE_URL);
-  restoreEnvVar('SUPABASE_SERVICE_ROLE_KEY', origEnv.SUPABASE_SERVICE_ROLE_KEY);
+  restoreEnvVar('SUPABASE_PUBLISHABLE_KEY', origEnv.SUPABASE_PUBLISHABLE_KEY);
   restoreEnvVar('SUPABASE_ANON_KEY', origEnv.SUPABASE_ANON_KEY);
+  restoreEnvVar('AA_SERVICE_TOKEN', origEnv.AA_SERVICE_TOKEN);
+  restoreEnvVar('AA_DEVICE_ID', origEnv.AA_DEVICE_ID);
   restoreEnvVar('GEMINI_MODEL', origEnv.GEMINI_MODEL);
 });
 
@@ -105,7 +110,7 @@ describe('resolvePanelConfig', () => {
     assert.equal(result.source, 'supabase');
     assert.equal(_fetchCalls.length, 1, 'should make exactly 1 fetch call');
     // Verify URL doesn't contain secrets
-    assert.ok(!_fetchCalls[0].url.includes('sb_secret_test_key'), 'URL must not contain service key');
+    assert.ok(!_fetchCalls[0].url.includes('sb_publishable_test_key'), 'URL must not contain API key');
   });
 
   it('returns enabled=false when panel_config has enabled=false', async () => {
@@ -189,8 +194,11 @@ describe('resolvePanelConfig', () => {
     const result = await resolvePanelConfig('lora', 'cab-123');
 
     assert.equal(result.provider, 'anthropic');
-    // Verify the query includes cabinet_id filter
-    assert.ok(_fetchCalls[0].url.includes('cab-123'));
+    assert.ok(_fetchCalls[0].url.endsWith('/functions/v1/cabinet-api'));
+    assert.deepEqual(JSON.parse(_fetchCalls[0].opts.body), {
+      action: 'panel_config',
+      panel: 'lora',
+    });
   });
 
   it('resolves Anthropic provider correctly', async () => {
@@ -208,7 +216,7 @@ describe('resolvePanelConfig', () => {
     assert.equal(result.source, 'supabase');
   });
 
-  it('uses the service key bearer for panel_config REST reads', async () => {
+  it('uses scoped cabinet headers for panel_config reads', async () => {
     mockFetchOk([{
       provider: 'anthropic',
       model: LORA_PRODUCTION_MODEL_UNDER_TEST,
@@ -218,8 +226,9 @@ describe('resolvePanelConfig', () => {
 
     await resolvePanelConfig('lora', null);
 
-    assert.equal(_fetchCalls[0].opts.headers.Authorization, 'Bearer sb_secret_test_key');
-    assert.equal(_fetchCalls[0].opts.headers.apikey, 'sb_secret_test_key');
+    assert.equal(_fetchCalls[0].opts.headers.Authorization, undefined);
+    assert.equal(_fetchCalls[0].opts.headers.apikey, 'sb_publishable_test_key');
+    assert.equal(_fetchCalls[0].opts.headers['x-device-token'], 'scoped-device-token');
   });
 
   it('never logs secrets in console output', async () => {

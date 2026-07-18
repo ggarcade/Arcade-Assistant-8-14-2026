@@ -184,23 +184,41 @@ class HiscoreWatcher:
                 )
                 return None
             
-            # Parse output: RANK|SCORE|NAME (NAME optional)
+            # hi2txt column order varies by game (for example, Tempest emits
+            # RANK|NAME|SCORE). Prefer its header and retain the legacy order
+            # only when no usable header is present.
             parsed_at = datetime.now().isoformat()
             entries = []
             bad_line_count = 0
+            column_indexes = {"rank": 0, "score": 1, "name": 2}
             for idx, line in enumerate(result.stdout.strip().split('\n')):
-                if not line or line.startswith("RANK|"):
+                if not line:
                     continue
                 parts = [part.strip() for part in line.split('|')]
-                if len(parts) >= 2:
+                normalized_parts = [part.upper() for part in parts]
+                if "RANK" in normalized_parts and "SCORE" in normalized_parts:
+                    column_indexes = {
+                        "rank": normalized_parts.index("RANK"),
+                        "score": normalized_parts.index("SCORE"),
+                        "name": (
+                            normalized_parts.index("NAME")
+                            if "NAME" in normalized_parts
+                            else -1
+                        ),
+                    }
+                    continue
+
+                required_index = max(column_indexes["rank"], column_indexes["score"])
+                if len(parts) > required_index:
                     try:
-                        rank_text = parts[0]
+                        rank_text = parts[column_indexes["rank"]]
                         rank_digits = ''.join(ch for ch in rank_text if ch.isdigit())
                         rank = int(rank_digits) if rank_digits else (idx + 1)
-                        name = parts[2] if len(parts) >= 3 else "???"
+                        name_index = column_indexes["name"]
+                        name = parts[name_index] if 0 <= name_index < len(parts) else "???"
                         entries.append({
                             "rank": rank,
-                            "score": int(parts[1]),
+                            "score": int(parts[column_indexes["score"]]),
                             "name": name or "???",
                             "rom": hi_file.stem,
                             "game_name": hi_file.stem,  # Could look up friendly name
@@ -1021,6 +1039,13 @@ class HiscoreWatcher:
             "output_file": str(self.output_path),
             "parse_failure_count": self._parse_failure_count,
             "parse_failures_by_rom": dict(self._parse_failures_by_rom),
+            "lua_watcher": {
+                "running": bool(self._lua_thread and self._lua_thread.is_alive()),
+                "output_file": str(self._lua_scores_path) if self._lua_scores_path else None,
+                "output_exists": bool(self._lua_scores_path and self._lua_scores_path.exists()),
+                "initialized": self._lua_initialized,
+                "poll_interval": self._lua_poll_interval,
+            },
         }
 
 

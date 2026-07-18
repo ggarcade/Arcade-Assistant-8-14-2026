@@ -32,13 +32,16 @@ import {
   runLEDRollCall,
   flashLEDCalibration,
   applyGameProfileBinding,
+  rememberLEDDesignForGame,
   previewGameProfileBinding,
   applyLEDChannels,
   previewLEDChannels,
   deleteLEDChannelMapping,
   runLEDPattern,
+  stopLEDEffects,
   refreshLEDHardware,
   getLEDStatus,
+  getRuntimeState,
   getLEDEngineHealth,
   getLEDOwnershipStatus,
   getLEDDeviceDoctorStatus,
@@ -83,9 +86,99 @@ const BLINKY_PERSONA = {
 //  Utility functions (preserved from stability pass)
 // ═══════════════════════════════════════════════════════════════════════
 
+const HARDWARE_SOLID_COLOR_OPTIONS = [
+  { id: 'red', hex: '#FF0000', label: 'Red' },
+  { id: 'orange', hex: '#FF7F00', label: 'Orange' },
+  { id: 'amber', hex: '#FFC000', label: 'Amber' },
+  { id: 'yellow', hex: '#FFFF00', label: 'Yellow' },
+  { id: 'green', hex: '#00FF00', label: 'Green' },
+  { id: 'cyan', hex: '#00FFFF', label: 'Cyan' },
+  { id: 'blue', hex: '#0000FF', label: 'Blue' },
+  { id: 'purple', hex: '#8000FF', label: 'Purple' },
+  { id: 'magenta', hex: '#FF00FF', label: 'Magenta' },
+  { id: 'white', hex: '#FFFFFF', label: 'White' },
+]
+
+const SOFT_PALETTE_TO_HARDWARE_SOLID = {
+  '#ef4444': '#FF0000',
+  '#f97316': '#FF7F00',
+  '#f59e0b': '#FFC000',
+  '#eab308': '#FFFF00',
+  '#84cc16': '#80FF00',
+  '#22c55e': '#00FF00',
+  '#06b6d4': '#00FFFF',
+  '#3b82f6': '#0000FF',
+  '#9333ea': '#8000FF',
+  '#ec4899': '#FF00FF',
+  '#ffffff': '#FFFFFF',
+}
+
+const normalizeHardwareSolidColor = (color) => {
+  const value = String(color || '#00FFFF').trim()
+  return SOFT_PALETTE_TO_HARDWARE_SOLID[value.toLowerCase()] || value
+}
+
+const RUNTIME_GAME_BINDING_MAX_AGE_MS = 2 * 60 * 60 * 1000
+const GENERIC_DESIGN_PROFILE_NAMES = new Set(['operator-layout', 'operator_layout', 'profile', 'default'])
+
+const sanitizeProfileSegment = (value, fallback = 'game') => {
+  const cleaned = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  return cleaned || fallback
+}
+
+const buildGameDesignProfileName = (game, requestedName) => {
+  const title = sanitizeProfileSegment(game?.title || game?.game_title || 'game')
+  const platform = sanitizeProfileSegment(game?.platform || game?.system_id || '', '')
+  const id = sanitizeProfileSegment(game?.id || game?.game_id || '', '').slice(0, 8)
+  const explicit = String(requestedName || '').trim()
+  const explicitSegment = sanitizeProfileSegment(explicit, '')
+  if (
+    explicit &&
+    !GENERIC_DESIGN_PROFILE_NAMES.has(explicit.toLowerCase()) &&
+    (explicitSegment.includes(title) || (id && explicitSegment.includes(id)))
+  ) {
+    return explicit
+  }
+  return ['led', platform, title, id, 'design'].filter(Boolean).join('_')
+}
+
+const runtimeStateToGame = (runtimeState = {}) => {
+  const gameId = runtimeState.game_id || runtimeState.launchbox_game_id
+  const title = runtimeState.game_title || runtimeState.title
+  if (runtimeState.mode !== 'in_game' || !gameId || !title) {
+    return { game: null, reason: 'No current LaunchBox game is active. Select a game first.' }
+  }
+
+  const updatedAt = Date.parse(runtimeState.last_updated || '')
+  if (Number.isFinite(updatedAt) && Date.now() - updatedAt > RUNTIME_GAME_BINDING_MAX_AGE_MS) {
+    return { game: null, reason: 'Current LaunchBox game state is stale. Select the game before remembering this design.' }
+  }
+
+  return {
+    game: {
+      id: String(gameId),
+      title: String(title),
+      platform: runtimeState.platform || runtimeState.system_id || 'Unknown',
+      rom_name: runtimeState.rom_name || runtimeState.game_rom || null,
+    },
+    reason: null,
+  }
+}
+
+const TOP_PANEL_LOGICAL_IDS = new Set(['mouse.left', 'mouse.right', 'aux.1', 'aux.2'])
+
 const buildButtons = (colors, playerCount) => {
   const buttons = {}
   Object.entries(colors || {}).forEach(([key, value]) => {
+    const normalizedKey = key.toLowerCase()
+    if (TOP_PANEL_LOGICAL_IDS.has(normalizedKey) && typeof value === 'string' && value) {
+      buttons[normalizedKey] = { color: value }
+      return
+    }
     const match = /^p(\d+)\./i.exec(key)
     if (!match || typeof value !== 'string' || !value) return
     if (playerCount <= 2 && Number(match[1]) > 2) return
@@ -150,6 +243,17 @@ const describeHardware = (connection, production = {}) => {
   const logicalChannelCapacity = registry.logical_channel_capacity ?? null
   const physicalBoardCount = registry.physical_board_count ?? null
   const shimStatus = registry.shim_status || 'unknown'
+  const commercialStatus = connection.commercialStatus || connection.runtimeStatus?.commercial_ledblinky || connection.hardwareStatus?.commercial_ledblinky || {}
+  const commercialReady = Boolean(
+    connection.commercialPhysicalReady ||
+    ((commercialStatus.available || commercialStatus.process_running || commercialStatus.is_running) && physicalBoardCount > 0)
+  )
+  const commercialRunning = Boolean(connection.commercialProcessRunning || commercialStatus.process_running || commercialStatus.is_running)
+  const exportReady = Boolean(
+    production.exportStatus?.ready ||
+    production.applianceReadiness?.ledblinky_export?.status?.ready ||
+    production.applianceReadiness?.ledblinky_export?.validation?.valid
+  )
   const lastError =
     connection.hardwareStatus?.backend_error ||
     connection.engineDiagnostics?.last_error ||
@@ -163,12 +267,14 @@ const describeHardware = (connection, production = {}) => {
     }
   }
 
-  if (production.productionOperational) {
+  if (production.productionOperational || commercialReady) {
     const boardCount = production.applianceReadiness?.ledwiz?.board_count ?? 'known'
+    const activeGame = commercialStatus.current_game ? ` Current game lighting: ${commercialStatus.current_game}.` : ''
+    const lastCommand = commercialStatus.last_command ? ` Last LEDBlinky command: ${commercialStatus.last_command}.` : ''
     return {
-      label: 'LEDBlinky Live',
+      label: commercialStatus.game_lighting_active ? 'LEDBlinky Active' : 'LEDBlinky Live',
       color: '#22c55e',
-      detail: `Commercial LEDBlinky is running with ${boardCount} detected LED-Wiz board${boardCount === 1 ? '' : 's'} and a valid LEDBlinkyInputMap.xml. Physical roll-call remains the final output proof.`
+      detail: `Commercial LEDBlinky is ${commercialRunning ? 'running' : 'available'} with ${boardCount} detected LED-Wiz board${boardCount === 1 ? '' : 's'}${exportReady ? ' and a valid LEDBlinkyInputMap.xml' : ''}. Arcade Assistant direct HID output may still report simulation, but normal game lighting is using commercial LEDBlinky.${activeGame}${lastCommand} Physical roll-call remains the final output proof.`
     }
   }
 
@@ -266,8 +372,9 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         </div>
         <p style={{ color: '#9ca3af', fontSize: '13px', margin: 0, lineHeight: 1.6 }}>
           Start calibration from the controls above to begin the guided LED orientation wizard.
-          The wizard blinks each LED output in sequence; press the lit cabinet control to map it.
-          If cabinet input is unavailable, you can still click the matching screen control as a fallback.
+          The wizard blinks each LED output in sequence. Click the matching control on the GUI panel map to record it.
+          For an RGB button, click that same GUI control three times as its red, green, and blue channels flash.
+          When the trackball lights, click the Trackball target three times in the same RGB order.
         </p>
       </div>
     )
@@ -279,12 +386,15 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         <span>🎯</span><span>Wiring Wizard Active</span>
       </div>
       <div style={{ color: '#d1d5db', fontSize: '14px', marginBottom: '12px' }}>
-        Output {wizardState.currentPort || '?'} of {wizardState.totalPorts || '?'}; press the lit cabinet control.
+        Board {wizardState.currentBoardIndex || '?'} port {wizardState.currentLocalPort || '?'} is flashing.
+        Click its matching control on the GUI panel map.
       </div>
       <div style={{ color: '#9ca3af', fontSize: '12px', marginBottom: '10px' }}>
-        {wizardState.inputListenerActive
-          ? (wizardState.inputListenerMessage || 'Cabinet input capture is live. On-screen click fallback remains available.')
-          : (wizardState.inputListenerMessage || 'Cabinet input capture is unavailable. Use the on-screen control fallback.')}
+        GUI selection mode is active. Controller input is intentionally kept separate from LED calibration.
+        RGB buttons are recorded in red, green, then blue order by clicking the same GUI control three times.
+      </div>
+      <div style={{ color: '#fbbf24', fontSize: '12px', marginBottom: '12px', fontWeight: 600 }}>
+        No light? This output will auto-skip in {wizardState.autoSkipSeconds ?? 15} seconds.
       </div>
       {wizardState.inputSourceWarning && (
         <div style={{ marginBottom: '12px', color: '#fca5a5', fontSize: '12px' }}>
@@ -340,6 +450,9 @@ export default function LEDBlinkyPanel() {
   const [isPreviewing, setIsPreviewing] = useState(false)
   const [isApplying, setIsApplying] = useState(false)
   const [isRunningEffect, setIsRunningEffect] = useState(false)
+  const [isApplyingSolidColor, setIsApplyingSolidColor] = useState(false)
+  const [isStoppingEffects, setIsStoppingEffects] = useState(false)
+  const [isRememberingGameDesign, setIsRememberingGameDesign] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
   const lastSpokenPort = useRef(0)
 
@@ -499,6 +612,10 @@ export default function LEDBlinkyPanel() {
     () => buildButtons(editorColors, playerCount),
     [editorColors, playerCount]
   )
+  const solidColorOptions = useMemo(
+    () => HARDWARE_SOLID_COLOR_OPTIONS,
+    []
+  )
 
   // ─── Derived Status ─────────────────────────────────────────────────
   const productionOperational = Boolean(
@@ -510,10 +627,19 @@ export default function LEDBlinkyPanel() {
       && (exportStatus?.ready || applianceReadiness?.ledblinky_export?.status?.ready)
     )
   )
+  const commercialOperational = Boolean(
+    connection.commercialPhysicalReady
+    && (
+      connection.commercialProcessRunning
+      || connection.commercialLightingActive
+      || exportStatus?.ready
+      || applianceReadiness?.ledblinky_export?.status?.ready
+    )
+  )
 
-  const currentStatus = connection.connectionStatus === 'connected'
-    ? 'connected'
-    : productionOperational
+  const currentStatus = productionOperational || commercialOperational
+    ? 'commercial'
+    : connection.connectionStatus === 'connected'
       ? 'connected'
     : connection.hardwareStatus?.backend_error
       ? 'error'
@@ -525,7 +651,8 @@ export default function LEDBlinkyPanel() {
   const hardwareSummary = useMemo(() => describeHardware(connection, {
     applianceReadiness,
     productionOperational,
-  }), [applianceReadiness, connection, productionOperational])
+    exportStatus,
+  }), [applianceReadiness, connection, exportStatus, productionOperational])
   const currentProfileSummary = useMemo(() => summarizePreview(profilePreview), [profilePreview])
 
   const blinkyContextAssembler = useCallback(() => assembleBlinkyContext({
@@ -640,9 +767,14 @@ export default function LEDBlinkyPanel() {
     isActive: panel.mode === 'calibration',
     currentPort: panel.wizard.currentPort,
     totalPorts: panel.wizard.totalPorts,
+    currentDeviceId: panel.wizard.currentDeviceId,
+    currentLocalPort: panel.wizard.currentLocalPort,
+    currentBoardIndex: panel.wizard.currentBoardIndex,
+    boardCount: panel.wizard.boardCount,
     mappedCount: panel.wizard.mappedCount,
     skippedCount: panel.wizard.skippedCount,
     progressPercent: panel.wizard.progressPercent,
+    autoSkipSeconds: panel.wizard.autoSkipSeconds,
     isLoading: panel.wizard.isLoading,
     inputListenerActive: panel.wizard.inputListenerActive,
     inputListenerMessage: panel.wizard.inputListenerMessage,
@@ -787,6 +919,97 @@ export default function LEDBlinkyPanel() {
     }
   }, [buildPayload, loadProfiles, previewSignature, showToast])
 
+  const resolveDesignTargetGame = useCallback(async () => {
+    if (gameBindings.selectedGame?.id) {
+      return {
+        id: gameBindings.selectedGame.id,
+        title: gameBindings.selectedGame.title || 'Unknown',
+        platform: gameBindings.selectedGame.platform || 'Unknown',
+        rom_name: gameBindings.selectedGame.rom_name || gameBindings.selectedGame.rom || null,
+      }
+    }
+
+    const runtimeState = await getRuntimeState()
+    const { game, reason } = runtimeStateToGame(runtimeState)
+    if (!game) {
+      throw new Error(reason || 'No game target is available for this LED design.')
+    }
+    return game
+  }, [gameBindings.selectedGame])
+
+  const buildRememberGameDesignRequest = useCallback((targetGame, { dryRun = false } = {}) => {
+    if (Object.keys(currentButtons).length === 0) {
+      throw new Error('No LED colors are available to remember for a game.')
+    }
+    const resolvedProfileName = buildGameDesignProfileName(targetGame, profileName)
+    return {
+      gameId: targetGame.id,
+      profile: {
+        profile_name: resolvedProfileName,
+        scope: 'game',
+        game: targetGame.title,
+        dry_run: dryRun,
+        metadata: {
+          source: 'led-blinky-designer',
+          layout_players: playerCount,
+          target_game_id: targetGame.id,
+          target_game_title: targetGame.title,
+          target_platform: targetGame.platform || 'Unknown',
+          target_rom: targetGame.rom_name || null,
+        },
+        buttons: currentButtons,
+      },
+    }
+  }, [currentButtons, playerCount, profileName])
+
+  const rememberCurrentDesignForGame = useCallback(async ({ dryRun = false, options = {}, quiet = false, throwOnError = false } = {}) => {
+    setIsRememberingGameDesign(true)
+    try {
+      const targetGame = await resolveDesignTargetGame()
+      const request = buildRememberGameDesignRequest(targetGame, { dryRun })
+      const result = await rememberLEDDesignForGame(request, options)
+      setProfileName(result?.profile_name || request.profile.profile_name)
+      setSelectedStoredProfile(result?.profile_name || request.profile.profile_name)
+      setProfilePreview(result?.preview || null)
+      setPreviewSignature(null)
+      setBackupPath(result?.profile_backup_path || result?.binding_backup_path || null)
+      if (!dryRun) {
+        await Promise.all([
+          loadProfiles(),
+          gameBindings.loadGameBindings?.(),
+        ])
+        gameBindings.setSelectedGameProfileName?.(result?.profile_name || request.profile.profile_name)
+      }
+      if (!quiet) {
+        showToast(
+          result?.message || (dryRun ? `Previewed LED design for ${targetGame.title}` : `Remembered LED design for ${targetGame.title}`),
+          'success'
+        )
+      }
+      return { result, targetGame, request }
+    } catch (err) {
+      const missingButtons = err?.detail?.missing_buttons
+      const message = Array.isArray(missingButtons) && missingButtons.length > 0
+        ? `Cannot remember this design yet. Missing LED mappings: ${missingButtons.join(', ')}`
+        : err?.error || err?.detail || err?.message || 'Failed to remember LED design for game'
+      if (!quiet) {
+        showToast(message, 'error')
+      }
+      if (throwOnError) {
+        throw new Error(typeof message === 'string' ? message : 'Failed to remember LED design for game')
+      }
+      return null
+    } finally {
+      setIsRememberingGameDesign(false)
+    }
+  }, [
+    buildRememberGameDesignRequest,
+    gameBindings,
+    loadProfiles,
+    resolveDesignTargetGame,
+    showToast,
+  ])
+
   const runSafeTest = useCallback(async () => {
     setIsTesting(true)
     try {
@@ -799,17 +1022,85 @@ export default function LEDBlinkyPanel() {
     }
   }, [connection.simulationMode, showToast])
 
+  const applySolidColor = useCallback(async (color, { selectEffect = true } = {}) => {
+    const nextColor = normalizeHardwareSolidColor(color)
+    panel.design.setSelectedColor(nextColor)
+    if (selectEffect) {
+      setTestEffect('solid')
+    }
+    setIsApplyingSolidColor(true)
+    try {
+      const result = await testLED({
+        effect: 'solid',
+        durationMs: 1500,
+        color: nextColor,
+      })
+      if (result?.effect === 'solid' && result?.animation) {
+        showToast(
+          'Solid color is still using the old animation route. Restart Arcade Assistant/backend.',
+          'error'
+        )
+        return result
+      }
+      showToast(
+        result?.message || `Solid color applied: ${nextColor}`,
+        connection.simulationMode ? 'warning' : 'success'
+      )
+      return result
+    } catch (err) {
+      showToast(err?.error || err?.detail || err?.message || 'Failed to apply solid color', 'error')
+      return null
+    } finally {
+      setIsApplyingSolidColor(false)
+    }
+  }, [connection.simulationMode, panel.design, showToast])
+
   const runSelectedEffect = useCallback(async () => {
+    if (testEffect === 'solid') {
+      await applySolidColor(panel.design.selectedColor || '#00E5FF', { selectEffect: false })
+      return
+    }
     setIsRunningEffect(true)
     try {
-      const result = await testLED({ effect: testEffect, durationMs: 1500 })
+      const result = await testLED({
+        effect: testEffect,
+        durationMs: 1500,
+        color: panel.design.selectedColor || '#00E5FF',
+      })
       showToast(result?.message || `Effect queued: ${testEffect}`, connection.simulationMode ? 'warning' : 'success')
     } catch (err) {
       showToast(err?.error || err?.detail || err?.message || 'Failed to run LED effect', 'error')
     } finally {
       setIsRunningEffect(false)
     }
-  }, [connection.simulationMode, showToast, testEffect])
+  }, [applySolidColor, connection.simulationMode, panel.design.selectedColor, showToast, testEffect])
+
+  const handlePaletteColorSelect = useCallback((color) => {
+    if (panel.mode === 'design') {
+      panel.design.setSelectedColor(normalizeHardwareSolidColor(color))
+      return
+    }
+    if (testEffect === 'solid') {
+      applySolidColor(color, { selectEffect: false })
+      return
+    }
+    panel.design.setSelectedColor(normalizeHardwareSolidColor(color))
+  }, [applySolidColor, panel.design, panel.mode, testEffect])
+
+  const stopAllEffects = useCallback(async () => {
+    setIsStoppingEffects(true)
+    try {
+      const result = await stopLEDEffects()
+      showToast(
+        result?.warning || result?.message || 'Effects stopped and all LED outputs cleared.',
+        result?.warning ? 'warning' : 'success'
+      )
+    } catch (err) {
+      showToast(err?.error || err?.detail || err?.message || 'Failed to stop LED effects', 'error')
+    } finally {
+      setIsStoppingEffects(false)
+    }
+  }, [showToast])
 
   // Dispatch capability_action calls from the EngineeringBaySidebar (Blinky's prompt
   // emits {capabilityId, action, payload}). Turn mode is forwarded so the backend
@@ -1021,6 +1312,35 @@ export default function LEDBlinkyPanel() {
         return { role: 'system', message: data?.message || 'Game-profile binding applied.' }
       }
     }
+    if (capabilityId === 'led.design.remember_game') {
+      if (actionName === 'preview') {
+        const { result, targetGame } = await rememberCurrentDesignForGame({
+          dryRun: true,
+          options: confirmedWriteOptions,
+          quiet: true,
+          throwOnError: true,
+        })
+        return {
+          role: 'system',
+          message: result?.message || `LED design preview ready for ${targetGame.title}. Review before applying.`,
+        }
+      }
+      if (actionName === 'apply') {
+        if (mode === 'voice' && !voiceConfirmed) {
+          return { role: 'system', message: 'Voice mode needs a second confirmation before remembering this game lighting.' }
+        }
+        const { result, targetGame } = await rememberCurrentDesignForGame({
+          dryRun: false,
+          options: confirmedWriteOptions,
+          quiet: true,
+          throwOnError: true,
+        })
+        return {
+          role: 'system',
+          message: result?.message || `Remembered LED design for ${targetGame.title}.`,
+        }
+      }
+    }
     if (capabilityId === 'led.blinky_export.sync') {
       if (actionName === 'read' || actionName === 'preview') {
         const data = await getLEDBlinkyExportStatus()
@@ -1056,7 +1376,7 @@ export default function LEDBlinkyPanel() {
     }
 
     throw new Error(`Unsupported Blinky capability action: ${capabilityId || 'missing capability'}`)
-  }, [buildPayload])
+  }, [buildPayload, rememberCurrentDesignForGame])
 
   const shouldAutoExecuteBlinkyCapability = useCallback((action) => {
     if (action?.type !== 'blinky_capability_action') return false
@@ -1207,7 +1527,7 @@ export default function LEDBlinkyPanel() {
     } finally {
       setIsLoadingChannels(false)
     }
-  }, [panel])
+  }, [panel.loadChannelMappings])
 
   const handleSelectChannel = useCallback((entry) => {
     setChannelSelection({
@@ -1275,6 +1595,14 @@ export default function LEDBlinkyPanel() {
   const handleWizardMapButton = useCallback((buttonKey) => {
     if (buttonKey === 'skip') {
       panel.skipPort()
+      return
+    }
+    if (buttonKey === 'trackball') {
+      panel.handleTrackballClick()
+      return
+    }
+    if (/^(mouse\.(left|right)|aux\.[12])$/i.test(buttonKey)) {
+      panel.handleLogicalButtonClick(buttonKey.toLowerCase())
       return
     }
     const match = /^p(\d+)\.(.+)$/i.exec(buttonKey)
@@ -1396,13 +1724,20 @@ export default function LEDBlinkyPanel() {
     const port = panel.wizard.currentPort
     if (port && port !== lastSpokenPort.current) {
       lastSpokenPort.current = port
+      const boardPhrase = panel.wizard.boardCount > 1
+        ? ` LED-Wiz board ${panel.wizard.currentBoardIndex}, port ${panel.wizard.currentLocalPort}.`
+        : ''
       speakAsBlinky(
         port === 1
-          ? `Calibration started. Output 1 of ${panel.wizard.totalPorts}. Press the lit cabinet control now. If cabinet capture fails, use the on-screen fallback.`
-          : `Output ${port} of ${panel.wizard.totalPorts}. Press the lit cabinet control now.`
-      )
+          ? `Calibration started. Output 1. Total outputs: ${panel.wizard.totalPorts}.${boardPhrase} Find the flashing cabinet control, then click that control on the GUI panel map. If the trackball lights, click Trackball. If no light appears, I will advance automatically after fifteen seconds.`
+          : `Output ${port}. Total outputs: ${panel.wizard.totalPorts}.${boardPhrase} Find the flashing cabinet control, then click that control on the GUI panel map. If the trackball lights, click Trackball. If no light appears, I will advance automatically after fifteen seconds.`,
+        { allowRapidRepeat: true }
+      ).catch((error) => {
+        panel.wizard.setVoiceWarning?.(`Voice guidance unavailable: ${error.message}`)
+        showToast(`Voice guidance unavailable: ${error.message}`, 'warning')
+      })
     }
-  }, [panel.mode, panel.wizard.currentPort, panel.wizard.totalPorts])
+  }, [panel.mode, panel.wizard.boardCount, panel.wizard.currentBoardIndex, panel.wizard.currentLocalPort, panel.wizard.currentPort, panel.wizard.totalPorts, showToast])
 
   // Hidden advanced tabs stay inert by default; channel data only loads when
   // the deferred tab surface is explicitly enabled and active.
@@ -1513,9 +1848,45 @@ export default function LEDBlinkyPanel() {
                 <option value="solid">Solid</option>
               </select>
             </div>
+            <div className="led-panel__control-group led-panel__solid-colors" aria-label="Solid color live output">
+              <span className="led-panel__control-label">Solid Color:</span>
+              <div className="led-panel__solid-swatches">
+                {solidColorOptions.map((color) => {
+                  const active = testEffect === 'solid'
+                    && (panel.design.selectedColor || '').toLowerCase() === color.hex.toLowerCase()
+                  return (
+                    <button
+                      key={color.id}
+                      type="button"
+                      className={`led-panel__solid-swatch ${active ? 'led-panel__solid-swatch--active' : ''}`}
+                      style={{ backgroundColor: color.hex }}
+                      title={`Apply ${color.label || color.hex}`}
+                      aria-label={`Apply solid color ${color.label || color.hex}`}
+                      onClick={() => applySolidColor(color.hex)}
+                      disabled={isApplyingSolidColor}
+                    />
+                  )
+                })}
+              </div>
+              <span className="led-panel__solid-status">
+                {isApplyingSolidColor ? 'Applying...' : testEffect === 'solid' ? 'Live' : 'Click to apply'}
+              </span>
+            </div>
             <div className="led-panel__control-group">
-              <button className="led-panel__preset-btn" onClick={runSelectedEffect} disabled={isRunningEffect}>
-                {isRunningEffect ? 'Running...' : 'Run Effect'}
+              <button
+                className="led-panel__preset-btn"
+                onClick={runSelectedEffect}
+                disabled={isRunningEffect || isApplyingSolidColor}
+              >
+                {isRunningEffect || isApplyingSolidColor ? testEffect === 'solid' ? 'Applying...' : 'Running...' : 'Run Effect'}
+              </button>
+              <button
+                className="led-panel__preset-btn"
+                onClick={stopAllEffects}
+                disabled={isStoppingEffects}
+                style={{ borderColor: '#ef4444', color: '#fecaca' }}
+              >
+                {isStoppingEffects ? 'Stopping...' : 'Stop Effects'}
               </button>
             </div>
             <div className="led-panel__control-group">
@@ -1543,7 +1914,8 @@ export default function LEDBlinkyPanel() {
             <div className="led-panel__calibration-bar">
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, width: '100%' }}>
                 <span className="led-panel__calibration-text">
-                  Port {panel.wizard.currentPort} of {panel.wizard.totalPorts}
+                  Output {panel.wizard.currentPort} of {panel.wizard.totalPorts}
+                  {panel.wizard.boardCount > 1 && ` | Board ${panel.wizard.currentBoardIndex}, port ${panel.wizard.currentLocalPort}`}
                 </span>
                 <div className="led-panel__calibration-progress" style={{ flex: 1 }}>
                   <div
@@ -1556,9 +1928,8 @@ export default function LEDBlinkyPanel() {
                 </span>
               </div>
               <div style={{ marginTop: 8, fontSize: 11, opacity: 0.82 }}>
-                {panel.wizard.inputListenerActive
-                  ? 'Listening for cabinet input. Press the lit control.'
-                  : 'Cabinet input listener is unavailable. Use the on-screen fallback.'}
+                GUI selection mode: find the flashing cabinet control, then click its matching control below.
+                {' '}No selection advances automatically in {panel.wizard.autoSkipSeconds ?? 15}s.
               </div>
             </div>
           )}
@@ -1570,6 +1941,8 @@ export default function LEDBlinkyPanel() {
             mode={panel.mode}
             blinkingButton={null}
             onButtonClick={panel.handleButtonClick}
+            onTrackballClick={panel.handleTrackballClick}
+            onAuxiliaryControlClick={panel.handleLogicalButtonClick}
           />
 
           {/* ─── ColorPalette (visible in design mode) ────── */}
@@ -1577,15 +1950,17 @@ export default function LEDBlinkyPanel() {
             <ColorPalette
               colors={panel.design.PALETTE_COLORS}
               selectedColor={panel.design.selectedColor}
-              onColorSelect={panel.design.setSelectedColor}
+              onColorSelect={handlePaletteColorSelect}
               onFillAll={() => panel.design.fillAll(playerCount)}
               onClearAll={panel.design.clearAll}
               onSaveProfile={panel.design.saveProfile}
               onLoadProfile={panel.design.loadProfile}
               onDeleteProfile={panel.design.deleteProfile}
+              onRememberGameDesign={() => rememberCurrentDesignForGame()}
               profileNames={panel.design.profileNames}
               activeProfileName={panel.design.activeProfileName}
               hasChanges={panel.design.hasChanges}
+              isRememberingGameDesign={isRememberingGameDesign}
             />
           )}
 
@@ -1801,6 +2176,11 @@ export default function LEDBlinkyPanel() {
                 mappingForm={mappingForm}
                 currentActiveButtons={currentButtons}
                 toggleLED={toggleLED}
+                finishCalibration={panel.toggleCalibration}
+                cancelCalibration={async () => {
+                  await panel.wizard.cancelWizard()
+                  panel.enterIdle()
+                }}
               />
             )}
 

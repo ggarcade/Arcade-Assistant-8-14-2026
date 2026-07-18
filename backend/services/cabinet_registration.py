@@ -2,8 +2,8 @@
 Cabinet self-registration service for Supabase fleet management.
 
 Handles automatic cabinet registration on startup:
-- Loads or provisions device identity under A:\.aa
-- Registers with Supabase via upsert
+- Loads the canonical identity under AA_IDENTITY_ROOT/.aa
+- Resolves the existing hardware-matched cabinet row without rewriting its ID
 - Checks approval status (informational only, never blocks)
 
 All operations are best-effort and non-blocking.
@@ -26,6 +26,7 @@ RELATED_CABINET_TABLES = (
     "cabinet_telemetry",
     "cabinet_game_score",
     "command_queue",
+    "panel_config",
 )
 
 
@@ -101,46 +102,6 @@ def _related_row_count(admin, cabinet_id: str) -> int:
     return total
 
 
-def _promote_legacy_row(admin, legacy_row: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
-    legacy_id = str(legacy_row.get("id") or "").strip()
-    if not legacy_id:
-        raise RuntimeError("Legacy cabinet row is missing id")
-
-    dependent_rows = _related_row_count(admin, legacy_id)
-    if dependent_rows:
-        raise RuntimeError(
-            f"Legacy cabinet row {legacy_id} has {dependent_rows} dependent rows and cannot be promoted automatically"
-        )
-
-    admin.table("cabinet").update(payload).eq("id", legacy_id).execute()
-    promoted = _fetch_first_match(
-        admin,
-        (
-            ("id", payload["id"]),
-            ("cabinet_id", payload["cabinet_id"]),
-            ("device_id", payload["device_id"]),
-        ),
-    )
-    if promoted:
-        return promoted
-
-    # Fallback: drive the same promotion through the serial unique key if direct update
-    # did not materialize the new identity row.
-    admin.table("cabinet").upsert(payload, on_conflict="serial").execute()
-    promoted = _fetch_first_match(
-        admin,
-        (
-            ("id", payload["id"]),
-            ("cabinet_id", payload["cabinet_id"]),
-            ("device_id", payload["device_id"]),
-        ),
-    )
-    if promoted:
-        return promoted
-
-    raise RuntimeError("Cabinet promotion completed without a resolvable canonical row")
-
-
 def _refresh_legacy_row(admin, legacy_row: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
     legacy_id = str(legacy_row.get("id") or "").strip()
     if not legacy_id:
@@ -149,7 +110,7 @@ def _refresh_legacy_row(admin, legacy_row: Dict[str, Any], payload: Dict[str, An
     update_payload = {
         key: value
         for key, value in payload.items()
-        if key not in {"id", "cabinet_id", "device_id", "serial"}
+        if key not in {"id", "cabinet_id", "device_id", "serial", "mac_address"}
     }
     if update_payload:
         admin.table("cabinet").update(update_payload).eq("id", legacy_id).execute()
@@ -179,10 +140,7 @@ def ensure_cabinet_row(identity: Dict[str, str]) -> Dict[str, Any]:
         ),
     )
     if exact_match:
-        admin.table("cabinet").update(payload).eq("id", exact_match["id"]).execute()
-        refreshed = _fetch_first_match(admin, (("id", device_id), ("cabinet_id", device_id), ("device_id", device_id)))
-        if refreshed:
-            return refreshed
+        return _refresh_legacy_row(admin, exact_match, payload)
 
     legacy_match = _fetch_first_match(
         admin,
@@ -194,20 +152,14 @@ def ensure_cabinet_row(identity: Dict[str, str]) -> Dict[str, Any]:
     if legacy_match and str(legacy_match.get("id") or "").strip() != device_id:
         legacy_id = str(legacy_match.get("id") or "").strip()
         dependent_rows = _related_row_count(admin, legacy_id)
-        if dependent_rows:
-            logger.warning(
-                "Using existing legacy cabinet row %s for local device id %s because it has %s dependent rows",
-                legacy_id,
-                device_id,
-                dependent_rows,
-            )
-            return _refresh_legacy_row(admin, legacy_match, payload)
-        logger.info(
-            "Promoting legacy cabinet row %s to canonical device id %s",
-            legacy_match.get("id"),
+        logger.warning(
+            "Preserving hardware-matched cabinet row %s for local device id %s (%s dependent rows); "
+            "cabinet primary keys are never promoted automatically",
+            legacy_id,
             device_id,
+            dependent_rows,
         )
-        return _promote_legacy_row(admin, legacy_match, payload)
+        return _refresh_legacy_row(admin, legacy_match, payload)
 
     admin.table("cabinet").upsert(payload, on_conflict="id").execute()
     refreshed = _fetch_first_match(admin, (("id", device_id), ("cabinet_id", device_id), ("device_id", device_id)))
@@ -237,40 +189,17 @@ def auto_register_cabinet() -> Dict[str, Any]:
         logger.info("Cabinet MAC address: %s", mac_address or '<unavailable>')
 
         try:
-            row = ensure_cabinet_row(identity)
-            logger.info("Device registered/updated in Supabase: %s", row.get("id") or device_id)
+            from backend.services.cabinet_api_client import post_cabinet_action
+
+            response = post_cabinet_action("status", timeout=15)
+            row = response.get("cabinet") or {}
             result['success'] = True
             result['status'] = row.get('status', 'unknown')
-
+            logger.info("Scoped cabinet credential verified for device: %s", device_id)
         except Exception as e:
             error_msg = str(e)
-            logger.warning("Supabase registration failed (non-fatal): %s", error_msg)
+            logger.warning("Cabinet credential verification failed (non-fatal): %s", error_msg)
             result['error'] = error_msg
-
-        try:
-            from backend.services.supabase_client import get_client
-            sb = get_client()
-            admin = sb._get_client(admin=True)
-
-            status_row = _fetch_first_match(
-                admin,
-                (
-                    ('id', device_id),
-                    ('cabinet_id', device_id),
-                    ('device_id', device_id),
-                ),
-            )
-
-            if status_row:
-                device_status = status_row.get('status', 'unknown')
-                result['status'] = device_status
-                logger.info("Device status: %s", device_status)
-            else:
-                result['status'] = 'not_found'
-                logger.info("Device not found in Supabase (may be first registration)")
-
-        except Exception as e:
-            logger.warning("Failed to check device status (non-fatal): %s", e)
             result['status'] = 'check_failed'
 
         return result

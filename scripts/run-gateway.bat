@@ -23,4 +23,4 @@ if not defined NODE_ENV (
     set "NODE_ENV=production"
 )
 
-node server.js
+"%AA_REPO_ROOT%\.venv\Scripts\python.exe" "%AA_REPO_ROOT%\scripts\run_gateway_with_vault.py"

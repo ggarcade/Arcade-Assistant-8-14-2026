@@ -149,6 +149,10 @@ LOGICAL_TO_CONTROL = {
     "p4.b4": "P4_BUTTON4", "p4.button4": "P4_BUTTON4",
     "p4.start": "START4",
     "p4.coin": "COIN4",
+    "mouse.left": "MOUSE_LEFT",
+    "mouse.right": "MOUSE_RIGHT",
+    "aux.1": "AUX_1",
+    "aux.2": "AUX_2",
 }
 
 CONTROL_TO_LOGICAL = {v: k for k, v in LOGICAL_TO_CONTROL.items()}
@@ -160,6 +164,17 @@ TRACKBALL_RGB_TYPES = {
 }
 TRACKBALL_LABEL = "TRACKBALL"
 DEFAULT_CONTROLLER_TYPE = "0"
+SUPPORTED_CONTROLLER_PORT_RANGES = {
+    "0": range(1, 33),
+    "1": range(1, 17),
+    "2": range(1, 65),
+}
+SPECIAL_LOGICAL_LABELS = {
+    "mouse.left": "Mouse Left",
+    "mouse.right": "Mouse Right",
+    "aux.1": "Aux 1",
+    "aux.2": "Aux 2",
+}
 
 DEFAULT_INPUT_CODES = {
     "P1_BUTTON1": "|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1",
@@ -194,6 +209,10 @@ DEFAULT_INPUT_CODES = {
     "P4_BUTTON4": "|JOYCODE_4_BUTTON4",
     "START4": "|JOYCODE_4_START",
     "COIN4": "|JOYCODE_4_SELECT",
+    "MOUSE_LEFT": "|MOUSECODE_1_BUTTON1",
+    "MOUSE_RIGHT": "|MOUSECODE_1_BUTTON2",
+    "AUX_1": "|KEYCODE_F1",
+    "AUX_2": "|KEYCODE_F2",
     "CONTROL_TRACKBALL": "TRACKBALL",
 }
 
@@ -342,7 +361,12 @@ class LEDBlinkyTranslator:
     def get_logical_label(cls, logical_id: str) -> str:
         """Generate a human-readable label from a logical ID."""
 
-        parts = logical_id.lower().split(".")
+        base_id, _component = cls._split_rgb_component(logical_id)
+        special_label = SPECIAL_LOGICAL_LABELS.get(base_id.lower())
+        if special_label:
+            return special_label
+
+        parts = base_id.lower().split(".")
         if len(parts) != 2:
             return logical_id
 
@@ -363,7 +387,19 @@ class LEDBlinkyTranslator:
         rgb_type = TRACKBALL_RGB_TYPES.get(logical_id)
         if rgb_type:
             return TRACKBALL_LABEL, rgb_type
-        return cls.get_logical_label(logical_id), "S"
+        base_id, component = cls._split_rgb_component(logical_id)
+        if component:
+            return cls.get_logical_label(base_id), component[0].upper()
+        return cls.get_logical_label(base_id), "S"
+
+    @staticmethod
+    def _split_rgb_component(logical_id: str) -> tuple[str, Optional[str]]:
+        value = str(logical_id or "").strip().lower()
+        for component in ("red", "green", "blue"):
+            suffix = f".{component}"
+            if value.endswith(suffix):
+                return value[: -len(suffix)], component
+        return value, None
 
     @classmethod
     def _normalize_controller_id(cls, raw_device_id: str, fallback_id: int) -> str:
@@ -403,7 +439,8 @@ class LEDBlinkyTranslator:
         if logical_id in TRACKBALL_RGB_TYPES:
             return vendor_input_codes.get("CONTROL_TRACKBALL") or DEFAULT_INPUT_CODES["CONTROL_TRACKBALL"]
 
-        control_name = LOGICAL_TO_CONTROL.get(logical_id)
+        base_id, _component = cls._split_rgb_component(logical_id)
+        control_name = LOGICAL_TO_CONTROL.get(base_id)
         if not control_name:
             return None
         return vendor_input_codes.get(control_name) or DEFAULT_INPUT_CODES.get(control_name)
@@ -411,8 +448,18 @@ class LEDBlinkyTranslator:
     @classmethod
     def _normalized_entries(cls, channels: Dict[str, Any]) -> List[Dict[str, Any]]:
         entries: List[Dict[str, Any]] = []
+        rgb_bases = {
+            cls._split_rgb_component(str(logical_id))[0]
+            for logical_id in channels
+            if cls._split_rgb_component(str(logical_id))[1]
+        }
         for logical_id, entry in channels.items():
             if not isinstance(entry, dict):
+                continue
+            normalized_logical = str(logical_id).strip().lower()
+            base_id, component = cls._split_rgb_component(normalized_logical)
+            if not component and base_id in rgb_bases:
+                # Prefer the calibrated RGB triplet over stale scalar seed rows.
                 continue
             try:
                 channel = int(entry.get("channel"))
@@ -421,14 +468,16 @@ class LEDBlinkyTranslator:
             if channel < 1:
                 continue
             device_id = str(entry.get("device_id") or "ledwiz_0").strip() or "ledwiz_0"
+            fallback_id = len(entries) + 1
             entries.append(
                 {
-                    "logical_id": str(logical_id).strip().lower(),
+                    "logical_id": normalized_logical,
                     "device_id": device_id,
+                    "controller_id": cls._normalize_controller_id(device_id, fallback_id),
                     "channel": channel,
                 }
             )
-        return sorted(entries, key=lambda item: (item["channel"], item["logical_id"]))
+        return sorted(entries, key=lambda item: (int(item["controller_id"]), item["channel"], item["logical_id"]))
 
     @classmethod
     def translate(cls, drive_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -469,12 +518,12 @@ class LEDBlinkyTranslator:
         grouped_entries: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
 
         for entry in entries:
-            grouped_entries.setdefault(entry["device_id"], []).append(entry)
+            grouped_entries.setdefault(entry["controller_id"], []).append(entry)
 
-        for fallback_id, (raw_device_id, controller_entries) in enumerate(grouped_entries.items(), start=1):
+        for controller_id, controller_entries in grouped_entries.items():
             controller_elem = ET.SubElement(root, "ledController")
             controller_elem.set("type", DEFAULT_CONTROLLER_TYPE)
-            controller_elem.set("id", cls._normalize_controller_id(raw_device_id, fallback_id))
+            controller_elem.set("id", controller_id)
 
             for entry in controller_entries:
                 logical_id = entry["logical_id"]
@@ -593,6 +642,59 @@ class LEDBlinkyTranslator:
                     "source_json_path": str(json_path),
                     "source_json_exists": json_path.exists(),
                 }
+            for controller in controllers:
+                controller_type = controller.get("type", "")
+                controller_id = controller.get("id", "")
+                if controller_type not in SUPPORTED_CONTROLLER_PORT_RANGES:
+                    return {
+                        "valid": False,
+                        "error": f"Unsupported LEDBlinky controller type: {controller_type or '<missing>'}",
+                        "path": str(xml_path),
+                        "source_json_path": str(json_path),
+                        "source_json_exists": json_path.exists(),
+                    }
+                try:
+                    parsed_controller_id = int(controller_id)
+                except (TypeError, ValueError):
+                    return {
+                        "valid": False,
+                        "error": f"Invalid LEDBlinky controller id: {controller_id or '<missing>'}",
+                        "path": str(xml_path),
+                        "source_json_path": str(json_path),
+                        "source_json_exists": json_path.exists(),
+                    }
+                if parsed_controller_id < 1:
+                    return {
+                        "valid": False,
+                        "error": f"Invalid LEDBlinky controller id: {controller_id}",
+                        "path": str(xml_path),
+                        "source_json_path": str(json_path),
+                        "source_json_exists": json_path.exists(),
+                    }
+                valid_ports = SUPPORTED_CONTROLLER_PORT_RANGES[controller_type]
+                for port in controller.findall("port"):
+                    port_number = port.get("number", "")
+                    try:
+                        parsed_port_number = int(port_number)
+                    except (TypeError, ValueError):
+                        return {
+                            "valid": False,
+                            "error": f"Invalid LEDBlinky port number: {port_number or '<missing>'}",
+                            "path": str(xml_path),
+                            "source_json_path": str(json_path),
+                            "source_json_exists": json_path.exists(),
+                        }
+                    if parsed_port_number not in valid_ports:
+                        return {
+                            "valid": False,
+                            "error": (
+                                f"Invalid LEDBlinky {controller_type} port number: "
+                                f"{parsed_port_number}"
+                            ),
+                            "path": str(xml_path),
+                            "source_json_path": str(json_path),
+                            "source_json_exists": json_path.exists(),
+                        }
             return {
                 "valid": True,
                 "path": str(xml_path),

@@ -30,6 +30,10 @@ const IDLE_COLORS = (() => {
         colors[`p${player}.start`] = utilColor
         colors[`p${player}.coin`] = utilColor
     }
+    colors['mouse.left'] = '#06b6d4'
+    colors['mouse.right'] = '#06b6d4'
+    colors['aux.1'] = utilColor
+    colors['aux.2'] = utilColor
     return colors
 })()
 
@@ -134,15 +138,23 @@ export default function useLEDPanelState({ showToast }) {
     }, [mode])
 
     // ─── Button click dispatcher (mode-aware) ────────────────────────
-    const handleButtonClick = useCallback((player, buttonId) => {
+    const handleLogicalButtonClick = useCallback((logicalId) => {
         if (mode === 'calibration') {
-            // Map the blinking port to this button via wizard
-            wizard.confirmButton(player, buttonId)
+            wizard.confirmLogicalId(logicalId, `Output ${wizard.currentPort} mapped by GUI selection ${logicalId}`)
         } else if (mode === 'design') {
-            // Paint with selected brush color
-            design.paintButton(player, buttonId)
+            design.paintLogicalButton(logicalId)
         }
     }, [mode, wizard, design])
+
+    const handleButtonClick = useCallback((player, buttonId) => {
+        handleLogicalButtonClick(`p${player}.${buttonId}`)
+    }, [handleLogicalButtonClick])
+
+    const handleTrackballClick = useCallback(() => {
+        if (mode === 'calibration') {
+            wizard.confirmTrackball()
+        }
+    }, [mode, wizard])
 
     // ─── Skip port (calibration only) ────────────────────────────────
     const skipPort = useCallback(() => {
@@ -200,7 +212,9 @@ export default function useLEDPanelState({ showToast }) {
                     text:
                         connectionStatus === 'connected'
                             ? 'Connected'
-                            : connectionStatus === 'simulated'
+                            : connectionStatus === 'commercial'
+                                ? 'LEDBlinky Live'
+                                : connectionStatus === 'simulated'
                                 ? 'Simulation Mode'
                                 : connectionStatus === 'error'
                                     ? 'LED Service Error'
@@ -240,6 +254,8 @@ export default function useLEDPanelState({ showToast }) {
 
         // Handlers
         handleButtonClick,
+        handleLogicalButtonClick,
+        handleTrackballClick,
         skipPort,
         playPreset,
         getStatusBadge,

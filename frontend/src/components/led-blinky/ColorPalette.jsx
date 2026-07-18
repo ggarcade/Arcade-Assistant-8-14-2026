@@ -15,9 +15,11 @@ const ColorPalette = ({
     onSaveProfile,
     onLoadProfile,
     onDeleteProfile,
+    onRememberGameDesign,
     profileNames = [],
     activeProfileName,
     hasChanges,
+    isRememberingGameDesign = false,
 }) => {
     const [showProfileMenu, setShowProfileMenu] = useState(false)
     const [newProfileName, setNewProfileName] = useState('')
@@ -70,6 +72,16 @@ const ColorPalette = ({
                 >
                     Clear
                 </button>
+                {onRememberGameDesign && (
+                    <button
+                        className="color-palette__action-btn color-palette__action-btn--remember"
+                        onClick={onRememberGameDesign}
+                        disabled={!hasChanges || isRememberingGameDesign}
+                        title="Save this layout as a backend profile and bind it to the selected or current game"
+                    >
+                        {isRememberingGameDesign ? 'Remembering...' : 'Remember Game'}
+                    </button>
+                )}
 
                 <div className="color-palette__profile-menu">
                     <button

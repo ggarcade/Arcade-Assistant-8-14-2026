@@ -76,11 +76,7 @@ class LEDDeviceDoctorService:
 
     async def status(self) -> Dict[str, Any]:
         """Return a read-only diagnosis of the LED-Wiz/LEDBlinky stack."""
-        hid_boards, direct_boards, pnp_boards = await asyncio.gather(
-            self._detect_hid_boards(),
-            self._detect_direct_boards(),
-            self._detect_pnp_boards(),
-        )
+        hid_boards, direct_boards, pnp_boards = await self._detect_board_sources()
         merged_boards = self._merge_boards(hid_boards, direct_boards, pnp_boards)
         shim = self._shim_snapshot()
         commercial = self._commercial_snapshot()
@@ -131,6 +127,21 @@ class LEDDeviceDoctorService:
             "layers": layers,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+
+    async def detect_boards(self) -> List[LEDWizBoard]:
+        """Return deduplicated physical LED-Wiz boards without running repair checks."""
+        sources = await self._detect_board_sources()
+        return self._merge_boards(*sources)
+
+    async def _detect_board_sources(
+        self,
+    ) -> tuple[List[LEDWizBoard], List[LEDWizBoard], List[LEDWizBoard]]:
+        detected = await asyncio.gather(
+            self._detect_hid_boards(),
+            self._detect_direct_boards(),
+            self._detect_pnp_boards(),
+        )
+        return detected[0], detected[1], detected[2]
 
     async def repair(self) -> Dict[str, Any]:
         """Run one user-requested high-confidence LEDBlinky repair attempt."""

@@ -61,7 +61,8 @@ function mergeDevices(...deviceLists) {
   return Array.from(merged.values());
 }
 
-function deriveHardwareStatus({ connectedDeviceCount, logicalDeviceCount, simulationMode, engineRunning, engineMode }) {
+function deriveHardwareStatus({ commercialPhysicalReady, connectedDeviceCount, logicalDeviceCount, simulationMode, engineRunning, engineMode }) {
+  if (commercialPhysicalReady) return 'commercial_ledblinky_ready';
   if (logicalDeviceCount > 0 && !simulationMode) return 'logical_ledwiz_ready';
   if (connectedDeviceCount > 0 && !simulationMode) return 'connected';
   if (connectedDeviceCount > 0) return 'detected';
@@ -104,10 +105,24 @@ export async function assembleBlinkyContext(snapshot = {}) {
   const effectiveExportStatus = snapshot.exportStatus || effectiveApplianceReadiness?.ledblinky_export?.status || null;
   const effectiveChannelState = snapshot.channelState || channelState || {};
   const gatewayConnectionStatus = snapshot.connectionStatus || 'unknown';
+  const commercialStatus = runtimeStatus?.commercial_ledblinky || status?.commercial_ledblinky || {};
+  const commercialRunning = Boolean(commercialStatus.process_running || commercialStatus.is_running);
+  const runtimePhysicalBoardCount = runtimeStatus?.registry?.physical_board_count ?? effectiveEngineHealth?.physical_board_count ?? 0;
+  const runtimeDiscoveryCount = Array.isArray(runtimeStatus?.registry?.discovery)
+    ? runtimeStatus.registry.discovery.length
+    : Array.isArray(effectiveEngineHealth?.discovered_devices)
+      ? effectiveEngineHealth.discovered_devices.length
+      : 0;
+  const commercialPhysicalReady = Boolean(
+    (commercialStatus.available || commercialRunning) &&
+    (runtimePhysicalBoardCount > 0 || runtimeDiscoveryCount > 0)
+  );
   const simulationMode = Boolean(
-    snapshot.simulationMode ||
-    runtimeStatus?.registry?.simulation_mode ||
-    effectiveEngineHealth?.simulation_mode
+    !commercialPhysicalReady && (
+      snapshot.simulationMode ||
+      runtimeStatus?.registry?.simulation_mode ||
+      effectiveEngineHealth?.simulation_mode
+    )
   );
   const engineMode = effectiveEngineHealth?.mode || runtimeStatus?.engine?.mode || 'unknown';
   const engineRunning = Boolean(effectiveEngineHealth?.running || runtimeStatus?.engine?.running);
@@ -120,6 +135,7 @@ export async function assembleBlinkyContext(snapshot = {}) {
   const shimStatus = runtimeStatus?.registry?.shim_status ?? effectiveEngineHealth?.shim_status ?? 'unknown';
   const shimAvailable = runtimeStatus?.registry?.shim_available ?? effectiveEngineHealth?.shim_available ?? null;
   const hardwareStatus = deriveHardwareStatus({
+    commercialPhysicalReady,
     connectedDeviceCount,
     logicalDeviceCount,
     simulationMode,
@@ -143,6 +159,8 @@ export async function assembleBlinkyContext(snapshot = {}) {
         controlSummary,
         panelStatus: snapshot.currentStatus || gatewayConnectionStatus,
         simulationMode,
+        commercialPhysicalReady,
+        commercialRunning,
         wsClientCount: snapshot.wsConnectionCount ?? effectiveEngineHealth?.ws_client_count ?? null,
       },
       hardware: {
@@ -176,6 +194,13 @@ export async function assembleBlinkyContext(snapshot = {}) {
         registryCount: registryDevices.length,
         devices: liveDevices.slice(0, 8).map(compactDevice),
         registryMessage: snapshot.registryMessage || runtimeStatus?.registry?.message || null,
+        commercialStatus: {
+          available: commercialStatus.available ?? null,
+          running: commercialRunning,
+          gameLightingActive: commercialStatus.game_lighting_active ?? null,
+          currentGame: commercialStatus.current_game || null,
+          lastCommand: commercialStatus.last_command || null,
+        },
       },
       engine: {
         running: engineRunning,

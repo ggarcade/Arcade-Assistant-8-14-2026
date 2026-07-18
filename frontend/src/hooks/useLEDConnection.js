@@ -26,7 +26,9 @@ export function useLEDConnection({ showToast }) {
 
     const wsManagerRef = useRef(null)
 
-    const runtimeStatus = hardwareStatus?.runtime || null
+    // /status returns the runtime object directly on current cabinets; older
+    // builds nested it under `runtime`. Support both shapes.
+    const runtimeStatus = hardwareStatus?.runtime || hardwareStatus || null
 
     const registryDevices = useMemo(() => {
         if (runtimeStatus?.registry && Array.isArray(runtimeStatus.registry.all_devices)) {
@@ -63,9 +65,27 @@ export function useLEDConnection({ showToast }) {
         return []
     }, [deviceSnapshot, runtimeStatus])
 
+    const commercialStatus = runtimeStatus?.commercial_ledblinky || hardwareStatus?.commercial_ledblinky || null
+    const physicalBoardCount = Number(
+        runtimeStatus?.registry?.physical_board_count ?? engineDiagnostics?.physical_board_count ?? 0
+    ) || 0
+    const discoveredPhysicalBoardCount = Array.isArray(runtimeStatus?.registry?.discovery)
+        ? runtimeStatus.registry.discovery.length
+        : Array.isArray(engineDiagnostics?.discovered_devices)
+            ? engineDiagnostics.discovered_devices.length
+            : 0
+    const commercialProcessRunning = Boolean(commercialStatus?.process_running || commercialStatus?.is_running)
+    const commercialLightingActive = Boolean(commercialStatus?.game_lighting_active || commercialStatus?.current_game)
+    const commercialPhysicalReady = Boolean(
+        (commercialStatus?.available || commercialProcessRunning) &&
+        (physicalBoardCount > 0 || discoveredPhysicalBoardCount > 0)
+    )
+
     const simulationMode = Boolean(
-        runtimeStatus?.registry?.simulation_mode ||
-        (engineDiagnostics ? engineDiagnostics.simulation_mode : false)
+        !commercialPhysicalReady && (
+            runtimeStatus?.registry?.simulation_mode ||
+            (engineDiagnostics ? engineDiagnostics.simulation_mode : false)
+        )
     )
 
     const wsConnectionCount =
@@ -174,6 +194,10 @@ export function useLEDConnection({ showToast }) {
         isRefreshingStatus,
         engineHealth,
         ownershipStatus,
+        commercialStatus,
+        commercialPhysicalReady,
+        commercialProcessRunning,
+        commercialLightingActive,
         // Derived
         runtimeStatus,
         registryDevices,

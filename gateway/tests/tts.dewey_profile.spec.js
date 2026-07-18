@@ -8,6 +8,9 @@ let originalElevenLabsKey;
 let originalSupabaseUrl;
 let originalSupabaseRoleKey;
 let originalSupabaseAnonKey;
+let originalSupabasePublishableKey;
+let originalDeviceToken;
+let originalDeviceId;
 let originalVoiceEnv = {};
 
 const personaVoiceProfiles = [
@@ -36,6 +39,9 @@ beforeAll(async () => {
   originalSupabaseUrl = process.env.SUPABASE_URL;
   originalSupabaseRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   originalSupabaseAnonKey = process.env.SUPABASE_ANON_KEY;
+  originalSupabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
+  originalDeviceToken = process.env.AA_SERVICE_TOKEN;
+  originalDeviceId = process.env.AA_DEVICE_ID;
   originalVoiceEnv = Object.fromEntries(
     personaVoiceProfiles.map(([, envName]) => [envName, process.env[envName]])
   );
@@ -63,6 +69,12 @@ afterAll(() => {
   else process.env.SUPABASE_SERVICE_ROLE_KEY = originalSupabaseRoleKey;
   if (originalSupabaseAnonKey === undefined) delete process.env.SUPABASE_ANON_KEY;
   else process.env.SUPABASE_ANON_KEY = originalSupabaseAnonKey;
+  if (originalSupabasePublishableKey === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+  else process.env.SUPABASE_PUBLISHABLE_KEY = originalSupabasePublishableKey;
+  if (originalDeviceToken === undefined) delete process.env.AA_SERVICE_TOKEN;
+  else process.env.AA_SERVICE_TOKEN = originalDeviceToken;
+  if (originalDeviceId === undefined) delete process.env.AA_DEVICE_ID;
+  else process.env.AA_DEVICE_ID = originalDeviceId;
   for (const [, envName] of personaVoiceProfiles) {
     if (originalVoiceEnv[envName] === undefined) delete process.env[envName];
     else process.env[envName] = originalVoiceEnv[envName];
@@ -95,15 +107,12 @@ describe('TTS voice profiles', () => {
     expect(capturedFetch.url).toBe('https://api.elevenlabs.io/v1/text-to-speech/t0A4EWIngExKpUqW6AWI');
   });
 
-  it('uses apikey plus anon bearer for Supabase TTS when the service key is opaque', async () => {
+  it('uses publishable key plus scoped cabinet headers for Supabase TTS', async () => {
     delete process.env.ELEVENLABS_API_KEY;
     process.env.SUPABASE_URL = 'https://example.supabase.co';
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
-    process.env.SUPABASE_ANON_KEY = [
-      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
-      'eyJyb2xlIjoiYW5vbiJ9',
-      'signature'
-    ].join('.');
+    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+    process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
+    process.env.AA_DEVICE_ID = 'cabinet-under-test';
     process.env.DEWEY_VOICE_ID = 'dewey-test-voice-id';
 
     const app = await createTestApp('deweySupabaseOpaqueKey');
@@ -114,8 +123,9 @@ describe('TTS voice profiles', () => {
 
     expect(response.status).toBe(200);
     expect(capturedFetch.url).toBe('https://example.supabase.co/functions/v1/elevenlabs-proxy');
-    expect(capturedFetch.init.headers.apikey).toBe('sb_secret_test_key');
-    expect(capturedFetch.init.headers.Authorization).toBe(`Bearer ${process.env.SUPABASE_ANON_KEY}`);
+    expect(capturedFetch.init.headers.apikey).toBe('sb_publishable_test_key');
+    expect(capturedFetch.init.headers.Authorization).toBeUndefined();
+    expect(capturedFetch.init.headers['x-device-token']).toBe('scoped-device-token');
 
     const body = JSON.parse(capturedFetch.init.body);
     expect(body.voice_id).toBe('dewey-test-voice-id');

@@ -2039,9 +2039,8 @@ async def _ensure_controller_config_for_game(http_request: Request, game: Any) -
         if is_mame_platform:
             try:
                 from ..services.mame_config_generator import generate_mame_config
+                from ..services.mame_config_targets import write_mame_default_cfg_targets
                 from ..services.emulator_registry import get_key_mapping_rules
-
-                mame_cfg_path = Path(drive_root) / "Emulators" / "MAME" / "cfg" / "default.cfg"
 
                 # Fetch MAME key mapping rules via the shared accessor (F-03).
                 # These translate canonical control keys into MAME port names and
@@ -2052,20 +2051,25 @@ async def _ensure_controller_config_for_game(http_request: Request, game: Any) -
                 # Generate the config XML with controls.json mappings
                 xml_content = generate_mame_config(controls_data)
                 
-                # Ensure directory exists
-                mame_cfg_path.parent.mkdir(parents=True, exist_ok=True)
-                
-                # Write the config
-                with open(mame_cfg_path, "w", encoding="utf-8") as f:
-                    f.write(xml_content)
-                
-                logger.info("Generated MAME config for '%s' (profile=%s) at %s", 
-                           game_title, profile_key, mame_cfg_path)
-                result["configs_generated"].append({
-                    "emulator": "mame",
-                    "path": str(mame_cfg_path),
-                    "profile": profile_key
-                })
+                # Direct launch and older library records can select different
+                # installed MAME copies, so both must load Chuck's same mapping.
+                written_targets = write_mame_default_cfg_targets(
+                    Path(drive_root),
+                    xml_content,
+                )
+
+                logger.info(
+                    "Generated MAME config for '%s' (profile=%s) at %s",
+                    game_title,
+                    profile_key,
+                    ", ".join(str(path) for path in written_targets),
+                )
+                for target_path in written_targets:
+                    result["configs_generated"].append({
+                        "emulator": "mame",
+                        "path": str(target_path),
+                        "profile": profile_key,
+                    })
             except Exception as e:
                 logger.warning("MAME config generation failed: %s", e)
         
@@ -3658,19 +3662,16 @@ async def launch_game(
     if panel == "pegasus":
         policy_mode = "direct_only"
         logger.info(f"[PEGASUS] Direct-to-emulator launch for '{game.title}' (platform={game.platform})")
-    # LaunchBox LoRa should behave like native LaunchBox for standard titles,
-    # but direct-adapter arcade platforms should bypass plugin-first because
-    # the plugin can stop at the LaunchBox shell instead of the selected game.
+    # LoRa owns the direct per-platform launch route. LaunchBox supplies her
+    # catalog metadata/artwork only; putting its plugin in the runtime chain
+    # adds startup latency and can stop at the LaunchBox shell.
     elif panel == "launchbox":
-        if _launchbox_prefers_direct(game):
-            policy_mode = "direct_only"
-            logger.info(
-                "[LaunchBox] Preferring direct launch for '%s' (platform=%s)",
-                game.title,
-                game.platform,
-            )
-        else:
-            policy_mode = "plugin_first"
+        policy_mode = "direct_only"
+        logger.info(
+            "[LaunchBox] Direct-to-emulator launch for '%s' (platform=%s)",
+            game.title,
+            game.platform,
+        )
 
     # Policy-based forced launch method (per-game/platform/title overrides)
     try:

@@ -18,22 +18,23 @@ import { useState, useCallback, useMemo } from 'react'
 
 // ─── Curated arcade color palette ────────────────────────────────────
 export const PALETTE_COLORS = [
-    { id: 'red', hex: '#ef4444', label: 'Red' },
-    { id: 'orange', hex: '#f97316', label: 'Orange' },
-    { id: 'amber', hex: '#f59e0b', label: 'Amber' },
-    { id: 'yellow', hex: '#eab308', label: 'Yellow' },
-    { id: 'lime', hex: '#84cc16', label: 'Lime' },
-    { id: 'green', hex: '#22c55e', label: 'Green' },
-    { id: 'cyan', hex: '#06b6d4', label: 'Cyan' },
-    { id: 'blue', hex: '#3b82f6', label: 'Blue' },
-    { id: 'purple', hex: '#9333ea', label: 'Purple' },
-    { id: 'pink', hex: '#ec4899', label: 'Pink' },
-    { id: 'white', hex: '#ffffff', label: 'White' },
-    { id: 'off', hex: '#1a1a2e', label: 'Off' },
+    { id: 'red', hex: '#FF0000', label: 'Red' },
+    { id: 'orange', hex: '#FF7F00', label: 'Orange' },
+    { id: 'amber', hex: '#FFC000', label: 'Amber' },
+    { id: 'yellow', hex: '#FFFF00', label: 'Yellow' },
+    { id: 'lime', hex: '#80FF00', label: 'Lime' },
+    { id: 'green', hex: '#00FF00', label: 'Green' },
+    { id: 'cyan', hex: '#00FFFF', label: 'Cyan' },
+    { id: 'blue', hex: '#0000FF', label: 'Blue' },
+    { id: 'purple', hex: '#8000FF', label: 'Purple' },
+    { id: 'pink', hex: '#FF00FF', label: 'Pink' },
+    { id: 'white', hex: '#FFFFFF', label: 'White' },
+    { id: 'off', hex: '#000000', label: 'Off' },
 ]
 
 // ─── Local storage key for saved profiles ────────────────────────────
 const STORAGE_KEY = 'aa_led_design_profiles'
+const TOP_PANEL_LOGICAL_IDS = ['mouse.left', 'mouse.right', 'aux.1', 'aux.2']
 
 /**
  * Load saved profiles from localStorage
@@ -69,13 +70,18 @@ export default function useDesignMode({ showToast }) {
     const [activeProfileName, setActiveProfileName] = useState(null)
 
     // ─── Paint a button with selected color ──────────────────────────
-    const paintButton = useCallback((player, buttonId) => {
-        const key = `p${player}.${buttonId}`
+    const paintLogicalButton = useCallback((logicalId) => {
+        const key = String(logicalId || '').trim().toLowerCase()
+        if (!key) return
         setCustomColors(prev => ({
             ...prev,
             [key]: selectedColor,
         }))
     }, [selectedColor])
+
+    const paintButton = useCallback((player, buttonId) => {
+        paintLogicalButton(`p${player}.${buttonId}`)
+    }, [paintLogicalButton])
 
     // ─── Clear all custom colors ─────────────────────────────────────
     const clearAll = useCallback(() => {
@@ -105,6 +111,9 @@ export default function useDesignMode({ showToast }) {
             filled[`p${p}.start`] = selectedColor
             filled[`p${p}.coin`] = selectedColor
         }
+        TOP_PANEL_LOGICAL_IDS.forEach(logicalId => {
+            filled[logicalId] = selectedColor
+        })
         setCustomColors(filled)
         showToast('All buttons filled', 'success')
     }, [selectedColor, showToast])
@@ -158,6 +167,7 @@ export default function useDesignMode({ showToast }) {
         // Button colors
         customColors,
         paintButton,
+        paintLogicalButton,
         clearAll,
         fillAll,
         replaceCustomColors,

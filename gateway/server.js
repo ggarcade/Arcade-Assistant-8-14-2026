@@ -137,18 +137,20 @@ function mountDeweyResolver(app, configuredRoot, options = {}) {
   let deweyResolveRoutes = null;
   let deweyResolveError = null;
   let deweyResolveStarting = false;
+  let deweyResolvePromise = null;
   const startedAt = Date.now();
 
   const startDeweyResolver = () => {
-    if (deweyResolveRoutes || deweyResolveError || deweyResolveStarting) {
-      return;
-    }
+    if (deweyResolveRoutes) return Promise.resolve();
+    if (deweyResolveError) return Promise.reject(new Error(deweyResolveError));
+    if (deweyResolvePromise) return deweyResolvePromise;
     deweyResolveStarting = true;
 
     // WHY: Dewey image resolution depends on a large LaunchBox media index.
     // Initialize it only when Dewey resolve is actually requested; otherwise
     // LoRa, health checks, voice, and launch recovery inherit the indexing hold.
-    void (async () => {
+    // The first resolver request awaits this shared promise so it is not lost.
+    deweyResolvePromise = (async () => {
       try {
         const [{ default: routes }, { initIndex }] = await Promise.all([
           import('./routes/deweyResolve.js'),
@@ -160,11 +162,15 @@ function mountDeweyResolver(app, configuredRoot, options = {}) {
       } catch (err) {
         deweyResolveError = err?.message || String(err);
         console.warn('[Gateway] Dewey media resolver unavailable:', deweyResolveError);
+        throw err;
+      } finally {
+        deweyResolveStarting = false;
       }
     })();
+    return deweyResolvePromise;
   };
 
-  app.use('/api/dewey/resolve', (req, res, next) => {
+  app.use('/api/dewey/resolve', async (req, res, next) => {
     if (deweyResolveRoutes) {
       deweyResolveRoutes(req, res, next);
       return;
@@ -175,10 +181,18 @@ function mountDeweyResolver(app, configuredRoot, options = {}) {
       });
       return;
     }
-    startDeweyResolver();
-    sendDeweyResolverUnavailable(res, 'Dewey media resolver initializing', {
-      status: 'initializing',
-      elapsed_ms: Date.now() - startedAt
+    try {
+      await startDeweyResolver();
+      if (deweyResolveRoutes) {
+        deweyResolveRoutes(req, res, next);
+        return;
+      }
+    } catch {
+      // The structured unavailable response below owns the public error detail.
+    }
+    sendDeweyResolverUnavailable(res, 'Dewey media resolver unavailable', {
+      detail: deweyResolveError || 'Resolver initialization did not complete',
+      elapsed_ms: Date.now() - startedAt,
     });
   });
 }

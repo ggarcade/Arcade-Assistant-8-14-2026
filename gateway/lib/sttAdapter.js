@@ -7,6 +7,7 @@
  * Safety: AI_CALL, READ_ONLY. This adapter must not persist audio or transcripts.
  */
 import { Blob } from 'buffer'
+import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from './supabaseProxyAuth.js'
 
 const DEFAULT_OPENAI_TRANSCRIPTION_URL = 'https://api.openai.com/v1/audio/transcriptions'
 const DEFAULT_STT_PROVIDER = 'openai'
@@ -30,28 +31,9 @@ function normalizeProvider(provider) {
   return value || DEFAULT_STT_PROVIDER
 }
 
-function getSupabaseServiceKey() {
-  return process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || ''
-}
-
 function getDirectOpenAiApiKey() {
   const key = process.env.WHISPER_API_KEY || process.env.OPENAI_API_KEY || ''
   return hasConfiguredValue(key) ? key : ''
-}
-
-function isJwtLikeKey(value) {
-  const token = String(value || '').trim()
-  if (!token.startsWith('eyJ')) return false
-  return token.split('.').length === 3
-}
-
-function getSupabaseAnonJwt() {
-  const anonKey = process.env.SUPABASE_ANON_KEY || ''
-  return isJwtLikeKey(anonKey) ? anonKey : ''
-}
-
-function isSupabaseInvalidJwtError(status, text) {
-  return status === 401 && /invalid\s+jwt|jwt\s+invalid|missing\s+authorization/i.test(String(text || ''))
 }
 
 function classifyProviderError(status, message, providerCode) {
@@ -67,14 +49,10 @@ export function getSttConfig() {
   const model = process.env.STT_MODEL || process.env.WHISPER_MODEL || DEFAULT_STT_MODEL
   const proxyFunction =
     process.env.STT_PROXY_FUNCTION || process.env.STT_SUPABASE_FUNCTION || DEFAULT_STT_PROXY_FUNCTION
-  const supabaseServiceKey = getSupabaseServiceKey()
-  const supabaseAnonJwt = getSupabaseAnonJwt()
-  const supabaseAuthMode = isJwtLikeKey(supabaseServiceKey) ? 'bearer_jwt' : 'apikey_with_anon_bearer'
-  const hasSupabaseBearer = supabaseAuthMode === 'bearer_jwt' || !!supabaseAnonJwt
   const useSupabaseProxy = (
     provider === 'openai' &&
     !truthyEnv(process.env.STT_FORCE_DIRECT) &&
-    !!(process.env.SUPABASE_URL && supabaseServiceKey && hasSupabaseBearer)
+    hasSupabaseProxyAuthConfig()
   )
 
   return {
@@ -82,10 +60,7 @@ export function getSttConfig() {
     model,
     proxyFunction,
     useSupabaseProxy,
-    supabaseAuthMode,
     supabaseUrl: process.env.SUPABASE_URL || '',
-    supabaseServiceKey,
-    supabaseAnonJwt,
     directApiKey: getDirectOpenAiApiKey(),
     openAiTranscriptionUrl:
       process.env.STT_OPENAI_TRANSCRIPTION_URL ||
@@ -150,22 +125,9 @@ async function transcribeWithOpenAi({ audioBuffer, mimeType, requestId, logger, 
 
   let res
   if (config.useSupabaseProxy) {
-    const headers = {
-      'Content-Type': 'application/json'
-    }
-    if (config.supabaseAuthMode === 'bearer_jwt') {
-      headers.Authorization = `Bearer ${config.supabaseServiceKey}`
-    } else {
-      // Supabase's newer sb_secret_* keys are opaque API keys. The Edge
-      // Functions gateway still requires an Authorization header, so use the
-      // public anon JWT there and keep the secret in apikey.
-      headers.apikey = config.supabaseServiceKey
-      headers.Authorization = `Bearer ${config.supabaseAnonJwt}`
-    }
-
     res = await fetch(url, {
       method: 'POST',
-      headers,
+      headers: buildSupabaseProxyHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         file: audioBuffer.toString('base64'),
         filename: fileName,
@@ -190,26 +152,6 @@ async function transcribeWithOpenAi({ audioBuffer, mimeType, requestId, logger, 
 
   if (!res.ok) {
     const errText = await safeText(res)
-    if (config.useSupabaseProxy && config.directApiKey && isSupabaseInvalidJwtError(res.status, errText)) {
-      logger.warn?.('[STT Adapter] Supabase STT proxy rejected credentials; retrying direct OpenAI transcription', {
-        requestId,
-        provider: config.provider,
-        status: res.status,
-        proxyFunction: config.proxyFunction,
-        supabaseAuthMode: config.supabaseAuthMode
-      })
-      return transcribeWithOpenAi({
-        audioBuffer,
-        mimeType,
-        requestId,
-        logger,
-        config: {
-          ...config,
-          useSupabaseProxy: false
-        }
-      })
-    }
-
     const providerError = parseJsonObject(errText)
     const message =
       providerError?.error ||

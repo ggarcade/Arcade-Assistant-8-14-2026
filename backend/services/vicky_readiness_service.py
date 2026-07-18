@@ -230,7 +230,12 @@ class VickyReadinessService:
         frontend_available = _nested(context, "tts", "available")
         if frontend_available is None:
             frontend_available = _nested(context, "tier1", "tts", "available")
-        configured = bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_SERVICE_KEY"))
+        configured = bool(
+            os.getenv("SUPABASE_URL")
+            and (os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY"))
+            and (os.getenv("AA_DEVICE_TOKEN") or os.getenv("AA_SERVICE_TOKEN"))
+            and (os.getenv("AA_DEVICE_ID") or os.getenv("AA_CABINET_ID"))
+        )
         if frontend_available is False or not configured:
             status = "warning"
             summary = "TTS is not fully configured; Vicky may answer in text only."
@@ -354,7 +359,7 @@ class VickyReadinessService:
 
     def _issues_from_evidence(self, item: Dict[str, Any]) -> List[Dict[str, str]]:
         status = item.get("status")
-        if status not in {"error", "warning"}:
+        if status not in {"error", "warning", "unknown"}:
             return []
         severity = "critical" if status == "error" else "warning"
         return [{

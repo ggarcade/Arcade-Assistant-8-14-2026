@@ -481,19 +481,12 @@ def _read_top_score_from_supabase(device_id: str) -> Optional[Dict[str, Any]]:
         return None
 
     try:
-        sb = get_supabase_client()
-        client = sb._get_client(admin=bool(getattr(sb, "service_key", None)))  # type: ignore[attr-defined]
-        result = (
-            client.table("cabinet_game_score")
-            .select("player,score,game_title,achieved_at")
-            .eq("cabinet_id", device_id)
-            .order("score", desc=True)
-            .limit(1)
-            .execute()
-        )
-        rows = result.data or []
-        if rows:
-            return rows[0]
+        from backend.services.cabinet_api_client import post_cabinet_action
+
+        result = post_cabinet_action("score_top")
+        row = result.get("score")
+        if isinstance(row, dict):
+            return row
     except Exception as exc:
         logger.warning("top_score_supabase_failed", error=str(exc), device_id=device_id)
 
@@ -5109,6 +5102,21 @@ async def get_sam_mame_readiness(
         )
     except Exception as e:
         logger.error("mame_readiness_failed", error=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/mame/plugin-status")
+async def get_mame_plugin_status(request: Request):
+    """Return read-only AA live-score plugin evidence for both MAME variants."""
+    try:
+        from ..services.mame_score_plugin import audit_mame_score_plugins
+
+        return await asyncio.to_thread(
+            audit_mame_score_plugins,
+            _request_drive_root(request),
+        )
+    except Exception as e:
+        logger.error("mame_plugin_status_failed", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 

@@ -503,7 +503,10 @@ class ControllerAIService:
     def health(self) -> Dict[str, Any]:
         """Return AI readiness diagnostics."""
         provider_configured = bool(
-            os.getenv("ANTHROPIC_API_KEY") or os.getenv("CLAUDE_API_KEY")
+            os.getenv("SUPABASE_URL")
+            and (os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY"))
+            and (os.getenv("AA_DEVICE_TOKEN") or os.getenv("AA_SERVICE_TOKEN"))
+            and (os.getenv("AA_DEVICE_ID") or os.getenv("AA_CABINET_ID"))
         )
         detection_ready = self._detection_service is not None
         diagnostics_ready = self._diagnostics_service is not None

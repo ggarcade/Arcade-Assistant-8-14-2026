@@ -62,6 +62,7 @@ const LiveLEDPreview = ({
                         toggleLED(player, button)
                     }
                 }}
+                onAuxiliaryControlClick={wizardState?.isActive ? handleWizardMapButton : undefined}
             />
         </div>
     </div>

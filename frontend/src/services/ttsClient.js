@@ -194,6 +194,16 @@ async function readTtsErrorPayload(response) {
 }
 
 async function speakWithBrowserFallbackOrThrow(text, options, failureCode, failureMessage, cause) {
+  // Blinky calibration must use the configured persona voice. A generic
+  // Windows/SAPI fallback sounds like a different operator and caused the
+  // owner to follow guidance from an untrusted robotic voice.
+  if (options?.voice_profile === 'blinky') {
+    throw createTTSFailure(
+      failureCode,
+      `${failureMessage}; Blinky browser voice fallback is disabled`,
+      cause
+    )
+  }
   const fallback = speakWithBrowserVoice(text, options)
   if (!fallback) {
     throw createTTSFailure(failureCode, `${failureMessage}; browser speech fallback unavailable`, cause)
@@ -1526,9 +1536,10 @@ export function speakAsSam(text) {
 /**
  * Speak with LED Blinky's custom voice
  * @param {string} text - Text to speak
+ * @param {object} options - Standard speech options
  */
-export function speakAsBlinky(text) {
-  return speak(text, { voice_profile: 'blinky' })
+export function speakAsBlinky(text, options = {}) {
+  return speak(text, { ...options, voice_profile: 'blinky' })
 }
 
 /**

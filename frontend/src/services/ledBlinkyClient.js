@@ -123,6 +123,16 @@ export async function getLEDStatus() {
   return await res.json()
 }
 
+export async function getRuntimeState() {
+  const res = await fetch('/api/local/runtime/state', {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false })
+  })
+
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to load runtime state' }))
+  return await res.json()
+}
+
 export async function refreshLEDHardware() {
   const res = await fetch(`${BASE}/refresh`, {
     method: 'POST',
@@ -166,6 +176,26 @@ export async function runLEDPattern(pattern, params = {}) {
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to run pattern' }))
   return await res.json()
+}
+
+export async function stopLEDEffects() {
+  const res = await fetch(`${BLINKY_BASE}/effects/stop`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config' }),
+    body: JSON.stringify({})
+  })
+  const payload = await res.json().catch(() => ({}))
+
+  if (!res.ok || payload?.success === false) {
+    if (payload?.detail && !payload.error) {
+      throw { ...payload, error: payload.detail }
+    }
+    throw payload?.error || payload?.message
+      ? payload
+      : { error: 'Failed to stop LED effects' }
+  }
+
+  return payload
 }
 
 export async function setLEDBrightness(level) {
@@ -236,6 +266,17 @@ export async function applyGameProfileBinding({ gameId, profileName }, options =
   })
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to bind LED profile' }))
+  return await res.json()
+}
+
+export async function rememberLEDDesignForGame({ gameId, profile }, options = {}) {
+  const res = await fetch(`${BASE}/design/remember-game`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
+    body: JSON.stringify({ game_id: gameId, profile })
+  })
+
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to remember LED design for game' }))
   return await res.json()
 }
 

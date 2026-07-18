@@ -17,6 +17,7 @@ def _mame_game():
         id="dkong",
         title="Donkey Kong",
         platform="Arcade MAME",
+        genre="Platform",
         application_path="C:/Roms/MAME/dkong.zip",
     )
 

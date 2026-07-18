@@ -3,19 +3,18 @@
  *
  * Flow:
  * 1. Backend blinks LED output N.
- * 2. Operator presses the lit cabinet control.
- * 3. Backend Chuck input detection reports the logical control.
- * 4. LED wizard records logical control -> output N.
- * 5. Finish writes configs/ledblinky/led_channels.json and exports LEDBlinkyInputMap.xml.
+ * 2. Operator clicks the matching control on the GUI panel map.
+ * 3. LED wizard records logical control -> output N.
+ * 4. Finish writes configs/ledblinky/led_channels.json and exports LEDBlinkyInputMap.xml.
  *
- * Screen-click fallback remains available when live cabinet input is unavailable.
+ * LED calibration intentionally does not capture controller input. LED-Wiz is
+ * output-only here, keeping LED mapping isolated from Controller Chuck.
  */
 import { useState, useCallback, useEffect, useRef } from 'react'
 import { getGatewayUrl } from '../services/gateway'
 import { buildStandardHeaders } from '../utils/identity'
 
-const INPUT_OWNER = 'led-blinky-calibration'
-const INPUT_POLL_INTERVAL_MS = 180
+const UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS = 15
 
 const getApiBase = () => {
     if (typeof window === 'undefined' || !window.location) return getGatewayUrl()
@@ -46,17 +45,32 @@ export const CABINET_BUTTONS = {
     }
 }
 
-export const TOTAL_CABINET_BUTTONS = Object.values(CABINET_BUTTONS).reduce((sum, p) => sum + p.total, 0)
+export const TOP_PANEL_CONTROLS = [
+    { id: 'mouse.left', label: 'Mouse Left' },
+    { id: 'mouse.right', label: 'Mouse Right' },
+    { id: 'aux.1', label: 'Aux 1' },
+    { id: 'aux.2', label: 'Aux 2' },
+]
+
+export const TOTAL_CABINET_BUTTONS = Object.values(CABINET_BUTTONS).reduce((sum, p) => sum + p.total, 0) + TOP_PANEL_CONTROLS.length
 
 export const toLogicalId = (player, button) => {
     const btn = String(button || '').trim().toLowerCase()
     return `p${player}.${btn}`
 }
 
+export const isTopPanelLogicalId = (logicalId) => (
+    TOP_PANEL_CONTROLS.some(control => control.id === String(logicalId || '').trim().toLowerCase())
+)
+
 export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
     const [isActive, setIsActive] = useState(false)
     const [currentPort, setCurrentPort] = useState(1)
     const [totalPorts, setTotalPorts] = useState(TOTAL_CABINET_BUTTONS)
+    const [currentDeviceId, setCurrentDeviceId] = useState('ledwiz_0')
+    const [currentLocalPort, setCurrentLocalPort] = useState(1)
+    const [currentBoardIndex, setCurrentBoardIndex] = useState(1)
+    const [boardCount, setBoardCount] = useState(1)
     const [mappedCount, setMappedCount] = useState(0)
     const [skippedCount, setSkippedCount] = useState(0)
     const [isLoading, setIsLoading] = useState(false)
@@ -64,14 +78,8 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
     const [token, setToken] = useState(null)
     const [lastPreview, setLastPreview] = useState(null)
     const [lastFinish, setLastFinish] = useState(null)
-    const [lastDetectedInput, setLastDetectedInput] = useState(null)
-    const [inputListenerActive, setInputListenerActive] = useState(false)
-    const [inputListenerMessage, setInputListenerMessage] = useState('')
-    const [inputSourceWarning, setInputSourceWarning] = useState('')
-
+    const [autoSkipSeconds, setAutoSkipSeconds] = useState(UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS)
     const confirmingRef = useRef(false)
-    const lastInputSignatureRef = useRef('')
-    const pollTimerRef = useRef(null)
 
     const requestJson = useCallback(async (path, { method = 'POST', scope = 'config', body } = {}) => {
         const response = await fetch(`${getApiBase()}${path}`, {
@@ -94,29 +102,6 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         return await response.json()
     }, [])
 
-    const stopInputPolling = useCallback(() => {
-        if (pollTimerRef.current) {
-            clearInterval(pollTimerRef.current)
-            pollTimerRef.current = null
-        }
-    }, [])
-
-    const stopInputListener = useCallback(async ({ silent = false } = {}) => {
-        stopInputPolling()
-        try {
-            await requestJson('/api/local/controller/input/stop', {
-                scope: 'state',
-                body: { owner: INPUT_OWNER }
-            })
-        } catch (err) {
-            if (!silent) {
-                console.warn('[LEDBlinky] Failed to stop cabinet input listener:', err)
-            }
-        } finally {
-            setInputListenerActive(false)
-        }
-    }, [requestJson, stopInputPolling])
-
     const confirmLogicalId = useCallback(async (logicalId, description) => {
         if (confirmingRef.current || !isActive || !logicalId) return null
 
@@ -133,15 +118,20 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             })
 
             setCurrentPort(data.current_port || currentPort + 1)
+            setCurrentDeviceId(data.current_device_id || currentDeviceId)
+            setCurrentLocalPort(data.current_local_port || currentLocalPort)
+            setCurrentBoardIndex(data.current_board_index || currentBoardIndex)
+            setBoardCount(data.board_count || boardCount)
             setMappedCount(data.mapped_count || mappedCount + 1)
-            setInputSourceWarning('')
 
             if (data.status === 'complete') {
                 setIsActive(false)
-                await stopInputListener({ silent: true })
                 onToast(`Calibration complete. Mapped ${data.mapped_count} controls.`, 'success')
             } else {
-                onToast(`Mapped ${logicalId} to output ${currentPort}`, 'info')
+                const component = data.color_component
+                    ? `${data.color_component.charAt(0).toUpperCase()}${data.color_component.slice(1)}`
+                    : 'Color'
+                onToast(`${component} channel: ${logicalId} mapped to output ${currentPort}`, 'success')
             }
 
             return data
@@ -155,102 +145,35 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
                 confirmingRef.current = false
             }, 300)
         }
-    }, [currentPort, isActive, mappedCount, onToast, requestJson, stopInputListener])
-
-    const pollLatestInput = useCallback(async () => {
-        if (!isActive || confirmingRef.current) return
-
-        try {
-            const data = await requestJson('/api/local/controller/input/latest', {
-                method: 'GET',
-                scope: 'state'
-            })
-
-            const event = data?.event
-            if (data?.status !== 'detected' || !event) return
-
-            const signature = `${event.timestamp || ''}:${event.keycode || ''}:${event.control_key || ''}`
-            if (!signature || signature === lastInputSignatureRef.current) return
-            lastInputSignatureRef.current = signature
-            setLastDetectedInput(event)
-
-            if (event.source_matches_cabinet === false) {
-                const warning = event.source_warning || 'Input came from a different source than the cabinet encoder.'
-                setInputSourceWarning(warning)
-                onToast(warning, 'warning')
-                return
-            }
-
-            const logicalId = String(event.control_key || '').trim().toLowerCase()
-            if (!logicalId || logicalId === 'unmapped') {
-                const warning = 'Input detected, but Controller Chuck does not have a logical control name for it yet.'
-                setInputSourceWarning(warning)
-                onToast(warning, 'warning')
-                return
-            }
-
-            const label = logicalId.replace(/^p(\d+)\./i, 'P$1 ').replace(/button/ig, 'Button ')
-            onToast(`Cabinet input detected: ${label}`, 'success')
-            await confirmLogicalId(logicalId, `Output ${currentPort} mapped by cabinet input ${logicalId}`)
-        } catch (err) {
-            console.debug('[LEDBlinky] Cabinet input poll failed:', err)
-        }
-    }, [confirmLogicalId, currentPort, isActive, onToast, requestJson])
-
-    const startInputListener = useCallback(async () => {
-        lastInputSignatureRef.current = ''
-        setLastDetectedInput(null)
-        setInputSourceWarning('')
-
-        const data = await requestJson('/api/local/controller/input/start', {
-            scope: 'state',
-            body: {
-                owner: INPUT_OWNER,
-                learn_mode: true
-            }
-        })
-
-        setInputListenerActive(data?.status === 'listening')
-        setInputListenerMessage(data?.message || 'Cabinet input listener active.')
-        stopInputPolling()
-        pollTimerRef.current = setInterval(() => {
-            pollLatestInput().catch(() => {})
-        }, INPUT_POLL_INTERVAL_MS)
-        return data
-    }, [pollLatestInput, requestJson, stopInputPolling])
+    }, [boardCount, currentBoardIndex, currentDeviceId, currentLocalPort, currentPort, isActive, mappedCount, onToast, requestJson])
 
     const startWizard = useCallback(async (config = {}) => {
         setIsLoading(true)
         setError(null)
         setLastPreview(null)
         setLastFinish(null)
-        setLastDetectedInput(null)
-        setInputSourceWarning('')
 
         try {
             const data = await requestJson('/api/local/led/calibrate/wizard/start', {
                 body: {
-                    total_ports: config.totalPorts || TOTAL_CABINET_BUTTONS,
                     player_count: config.playerCount || 4,
-                    device_id: config.deviceId || 'ledwiz_0'
+                    auto_detect: config.autoDetect !== false,
+                    ...(config.totalPorts ? { total_ports: config.totalPorts } : {}),
+                    ...(config.deviceId ? { device_id: config.deviceId } : {})
                 }
             })
 
             setIsActive(true)
             setCurrentPort(data.current_port || 1)
             setTotalPorts(data.total_ports || TOTAL_CABINET_BUTTONS)
+            setCurrentDeviceId(data.current_device_id || 'ledwiz_0')
+            setCurrentLocalPort(data.current_local_port || 1)
+            setCurrentBoardIndex(data.current_board_index || 1)
+            setBoardCount(data.board_count || 1)
             setMappedCount(0)
             setSkippedCount(0)
             setToken(data.token)
-            try {
-                await startInputListener()
-                onToast('Calibration started. Press the lit cabinet control. Screen-click fallback is still available.', 'success')
-            } catch (listenerErr) {
-                setInputListenerActive(false)
-                setInputListenerMessage(listenerErr.message)
-                onToast(`Calibration started, but live cabinet input is unavailable: ${listenerErr.message}`, 'warning')
-                onToast('Use the on-screen control fallback if needed.', 'info')
-            }
+            onToast('Calibration started. Click the matching control on the GUI panel map.', 'success')
             return data
         } catch (err) {
             setError(err.message)
@@ -259,26 +182,31 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         } finally {
             setIsLoading(false)
         }
-    }, [onToast, requestJson, startInputListener])
+    }, [onToast, requestJson])
 
     const confirmButton = useCallback(async (player, button) => {
         const logicalId = toLogicalId(player, button)
-        return confirmLogicalId(logicalId, `Output ${currentPort} mapped by screen fallback ${logicalId}`)
+        return confirmLogicalId(logicalId, `Output ${currentPort} mapped by GUI selection ${logicalId}`)
     }, [confirmLogicalId, currentPort])
+
+    const confirmTrackball = useCallback(async () => (
+        confirmLogicalId('trackball', `Output ${currentPort} mapped by GUI selection trackball`)
+    ), [confirmLogicalId, currentPort])
 
     const skipPort = useCallback(async () => {
         setIsLoading(true)
         setError(null)
-        setInputSourceWarning('')
-
         try {
             const data = await requestJson('/api/local/led/calibrate/wizard/skip')
             setCurrentPort(data.current_port || currentPort + 1)
+            setCurrentDeviceId(data.current_device_id || currentDeviceId)
+            setCurrentLocalPort(data.current_local_port || currentLocalPort)
+            setCurrentBoardIndex(data.current_board_index || currentBoardIndex)
+            setBoardCount(data.board_count || boardCount)
             setSkippedCount(data.skipped_count || skippedCount + 1)
 
             if (data.status === 'complete') {
                 setIsActive(false)
-                await stopInputListener({ silent: true })
                 onToast('Calibration complete.', 'success')
             } else {
                 onToast(`Skipped output ${currentPort}`, 'warning')
@@ -292,7 +220,28 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         } finally {
             setIsLoading(false)
         }
-    }, [currentPort, onToast, requestJson, skippedCount, stopInputListener])
+    }, [boardCount, currentBoardIndex, currentDeviceId, currentLocalPort, currentPort, onToast, requestJson, skippedCount])
+
+    useEffect(() => {
+        if (!isActive || isLoading) return undefined
+
+        setAutoSkipSeconds(UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS)
+        const startedAt = Date.now()
+        const interval = setInterval(() => {
+            const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000)
+            setAutoSkipSeconds(Math.max(0, UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS - elapsedSeconds))
+        }, 250)
+        const timer = setTimeout(() => {
+            if (confirmingRef.current) return
+            onToast(`No GUI control selected for output ${currentPort}; advancing automatically.`, 'warning')
+            skipPort().catch(() => {})
+        }, UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS * 1000)
+
+        return () => {
+            clearInterval(interval)
+            clearTimeout(timer)
+        }
+    }, [currentPort, isActive, isLoading, onToast, skipPort])
 
     const previewWizard = useCallback(async () => {
         setIsLoading(true)
@@ -320,7 +269,6 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setIsActive(false)
             setLastFinish(data)
             setLastPreview(data.preview ? { preview: data.preview } : null)
-            await stopInputListener({ silent: true })
 
             if (data.export?.success) {
                 onToast(`Mapped ${data.mapped_count} controls and updated LEDBlinkyInputMap.xml.`, 'success')
@@ -338,7 +286,7 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         } finally {
             setIsLoading(false)
         }
-    }, [onToast, requestJson, stopInputListener])
+    }, [onToast, requestJson])
 
     const cancelWizard = useCallback(async () => {
         setIsLoading(true)
@@ -346,15 +294,12 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
 
         try {
             await requestJson('/api/local/led/calibrate/wizard/cancel')
-            await stopInputListener({ silent: true })
             setIsActive(false)
             setCurrentPort(1)
             setMappedCount(0)
             setSkippedCount(0)
             setLastPreview(null)
             setLastFinish(null)
-            setLastDetectedInput(null)
-            setInputSourceWarning('')
             onToast('Calibration cancelled', 'info')
             return { status: 'cancelled' }
         } catch (err) {
@@ -365,7 +310,7 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         } finally {
             setIsLoading(false)
         }
-    }, [onToast, requestJson, stopInputListener])
+    }, [onToast, requestJson])
 
     const refreshStatus = useCallback(async () => {
         try {
@@ -376,6 +321,10 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setIsActive(data.is_active)
             setCurrentPort(data.current_port)
             setTotalPorts(data.total_ports)
+            setCurrentDeviceId(data.current_device_id)
+            setCurrentLocalPort(data.current_local_port)
+            setCurrentBoardIndex(data.current_board_index)
+            setBoardCount(data.board_count)
             setMappedCount(data.mapped_count)
             setSkippedCount(data.skipped_count)
             return data
@@ -389,34 +338,38 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         ? Math.round((currentPort - 1) / totalPorts * 100)
         : 0
 
-    useEffect(() => () => {
-        stopInputListener({ silent: true }).catch(() => {})
-    }, [stopInputListener])
-
     return {
         isActive,
         currentPort,
         totalPorts,
+        currentDeviceId,
+        currentLocalPort,
+        currentBoardIndex,
+        boardCount,
         mappedCount,
         skippedCount,
         progressPercent,
+        autoSkipSeconds,
         isLoading,
         error,
         token,
         lastPreview,
         lastFinish,
-        lastDetectedInput,
-        inputListenerActive,
-        inputListenerMessage,
-        inputSourceWarning,
+        lastDetectedInput: null,
+        inputListenerActive: false,
+        inputListenerMessage: 'GUI selection mode; controller input is intentionally not captured.',
+        inputSourceWarning: '',
         startWizard,
+        confirmLogicalId,
         confirmButton,
+        confirmTrackball,
         skipPort,
         previewWizard,
         finishWizard,
         cancelWizard,
         refreshStatus,
         CABINET_BUTTONS,
+        TOP_PANEL_CONTROLS,
         TOTAL_CABINET_BUTTONS
     }
 }

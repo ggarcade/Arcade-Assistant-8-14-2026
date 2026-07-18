@@ -206,29 +206,51 @@ def test_supabase_proxy_functions_restrict_cors_and_call_auth_guard():
         assert "Access-Control-Allow-Origin': '*'" not in text
         assert '"Access-Control-Allow-Origin": "*"' not in text
 
-    function_dirs = [
+    scoped_function_dirs = [
         "anthropic-proxy",
         "elevenlabs-proxy",
         "gemini-proxy",
-        "sign_url",
+        "whisper-proxy",
     ]
 
-    for function_dir in function_dirs:
+    for function_dir in scoped_function_dirs:
         text = (REPO_ROOT / "supabase" / "functions" / function_dir / "index.ts").read_text(
             encoding="utf-8"
         )
         assert "authenticateRequest" in text
-        assert "await authenticateRequest(req)" in text
+        assert "authenticateRequest(req," in text
+        assert '"ai"' in text or "'ai'" in text
+
+    sign_url_text = (
+        REPO_ROOT / "supabase" / "functions" / "sign_url" / "index.ts"
+    ).read_text(encoding="utf-8")
+    assert "await authenticateRequest(req)" in sign_url_text
+
+    for function_dir in ["grok-proxy", "openai-proxy"]:
+        text = (REPO_ROOT / "supabase" / "functions" / function_dir / "index.ts").read_text(
+            encoding="utf-8"
+        )
+        assert "validateAndResolveRequest(req," in text
+
+    panel_config_text = (
+        REPO_ROOT / "supabase" / "functions" / "_shared" / "panel_config.ts"
+    ).read_text(encoding="utf-8")
+    assert "authenticateDevice(req)" in panel_config_text
+    assert 'auth.scopes.includes("ai")' in panel_config_text
 
 
-def test_shared_edge_auth_requires_bearer_device_and_trusted_credentials():
+def test_shared_edge_auth_requires_scoped_device_credentials():
     text = (REPO_ROOT / "supabase" / "functions" / "_shared" / "auth.ts").read_text(
         encoding="utf-8"
     )
 
-    assert "Missing Authorization bearer token" in text
-    assert "Missing x-device-id" in text
-    assert "Invalid edge proxy credentials" in text
+    assert 'req.headers.get("apikey")' in text
+    assert 'req.headers.get("x-device-id")' in text
+    assert 'req.headers.get("x-device-token")' in text
+    assert "publishableKeyAccepted(apiKey)" in text
+    assert '.from("cabinet_credentials")' in text
+    assert '.eq("token_hash", tokenHash)' in text
+    assert "Credential scope denied" in text
     assert "AA_EDGE_RATE_LIMIT_PER_MINUTE" in text
     assert "http://127.0.0.1:8787" in text
 
@@ -275,6 +297,16 @@ def test_start_script_launches_dewey_overlay_sidecar():
     assert "dewey-overlay.log" in text
     assert "Dewey Electron overlay !DEWEY_OVERLAY_STATUS!" in text
     assert "Dewey Electron overlay is launched separately" not in text
+
+
+def test_start_script_waits_for_library_and_warms_dewey_artwork():
+    text = (REPO_ROOT / "start-aa.bat").read_text(encoding="utf-8", errors="ignore")
+
+    assert "call :wait_for_backend_ready 900" in text
+    assert "if ($health.ready -eq $true)" in text
+    assert "call :warm_dewey_resolver 120" in text
+    assert "http://127.0.0.1:8787/api/dewey/resolve" in text
+    assert "$result.found -eq $true" in text
 
 
 def test_dewey_overlay_wrapper_fails_loud_and_logs_console_proof():

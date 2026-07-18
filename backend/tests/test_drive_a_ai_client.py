@@ -56,30 +56,36 @@ class FakeSupabase:
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", LEGACY_SERVICE_JWT)
-    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "scoped-device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-under-test")
     monkeypatch.setattr(
         SecureAIClient,
         "_get_cabinet_id",
         lambda self: "cabinet-under-test",
     )
+    monkeypatch.setattr("backend.services.drive_a_ai_client._send_telemetry", lambda *args, **kwargs: None)
     SecureAIClient._panel_config_cache = {}
+    SecureAIClient._panel_config_cache_expiry = {}
     return SecureAIClient()
 
 
-def test_proxy_headers_use_legacy_service_jwt(client):
+def test_proxy_headers_use_publishable_key_and_device_token(client):
     headers = client._proxy_headers()
 
-    assert headers["Authorization"] == f"Bearer {LEGACY_SERVICE_JWT}"
-    assert headers["apikey"] == LEGACY_SERVICE_JWT
+    assert "Authorization" not in headers
+    assert headers["apikey"] == "sb_publishable_test_key"
     assert headers["Content-Type"] == "application/json"
     assert headers["x-device-id"] == "cabinet-under-test"
+    assert headers["x-device-token"] == "scoped-device-token"
 
 
-def test_proxy_headers_use_opaque_service_key_with_anon_bearer(monkeypatch):
+def test_proxy_headers_accept_legacy_anon_as_publishable_key(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", OPAQUE_SERVICE_KEY)
     monkeypatch.setenv("SUPABASE_ANON_KEY", SUPABASE_ANON_JWT)
+    monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "scoped-device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-under-test")
     monkeypatch.setattr(
         SecureAIClient,
         "_get_cabinet_id",
@@ -88,58 +94,51 @@ def test_proxy_headers_use_opaque_service_key_with_anon_bearer(monkeypatch):
 
     headers = SecureAIClient()._proxy_headers()
 
-    assert headers["Authorization"] == f"Bearer {SUPABASE_ANON_JWT}"
-    assert headers["apikey"] == OPAQUE_SERVICE_KEY
+    assert "Authorization" not in headers
+    assert headers["apikey"] == SUPABASE_ANON_JWT
     assert headers["Content-Type"] == "application/json"
     assert headers["x-device-id"] == "cabinet-under-test"
 
 
-def test_proxy_headers_reject_opaque_service_key_without_anon_jwt(monkeypatch):
+def test_client_rejects_missing_device_token(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", OPAQUE_SERVICE_KEY)
-    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+    monkeypatch.delenv("AA_SERVICE_TOKEN", raising=False)
+    monkeypatch.delenv("AA_DEVICE_TOKEN", raising=False)
     monkeypatch.setattr(
         SecureAIClient,
         "_get_cabinet_id",
         lambda self: "cabinet-under-test",
     )
 
-    with pytest.raises(ValueError, match="opaque service keys require SUPABASE_ANON_KEY"):
-        SecureAIClient()._proxy_headers()
+    with pytest.raises(ValueError, match="scoped cabinet token"):
+        SecureAIClient()
 
 
 def test_resolver_returns_cabinet_override_when_present(client):
-    fake_supabase = FakeSupabase(
-        [[{"panel": "dewey", "cabinet_id": "cab-1", "provider": "openai", "enabled": True}]]
+    client._query_panel_config = Mock(
+        return_value={"panel": "dewey", "cabinet_id": "cab-1", "provider": "openai", "enabled": True}
     )
-    client._supabase_client = fake_supabase
 
     resolved = client._resolve_panel_config("dewey", "cab-1")
 
     assert resolved["provider"] == "openai"
-    assert len(fake_supabase.query_log) == 1
-    assert ("eq", "cabinet_id", "cab-1") in fake_supabase.query_log[0]
+    client._query_panel_config.assert_called_once_with("dewey", "cab-1")
 
 
 def test_resolver_falls_back_to_fleet_default_when_no_override(client):
-    fake_supabase = FakeSupabase(
-        [
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}],
-        ]
+    client._query_panel_config = Mock(
+        return_value={"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}
     )
-    client._supabase_client = fake_supabase
 
     resolved = client._resolve_panel_config("dewey", "cab-2")
 
     assert resolved["provider"] == "gemini"
-    assert len(fake_supabase.query_log) == 2
-    assert ("is_", "cabinet_id", "null") in fake_supabase.query_log[1]
+    client._query_panel_config.assert_called_once_with("dewey", "cab-2")
 
 
 def test_resolver_uses_dewey_local_fallback_when_neither_exists(client):
-    fake_supabase = FakeSupabase([[], []])
-    client._supabase_client = fake_supabase
+    client._query_panel_config = Mock(return_value=None)
 
     resolved = client._resolve_panel_config("dewey", "cab-3")
 
@@ -148,53 +147,64 @@ def test_resolver_uses_dewey_local_fallback_when_neither_exists(client):
         "model": GEMINI_MODEL,
         "enabled": True,
     }
-    assert len(fake_supabase.query_log) == 2
+    client._query_panel_config.assert_called_once_with("dewey", "cab-3")
 
 
 def test_resolver_raises_panel_config_not_found_for_non_dewey_panel(client):
-    fake_supabase = FakeSupabase([[], []])
-    client._supabase_client = fake_supabase
+    client._query_panel_config = Mock(return_value=None)
 
     with pytest.raises(PanelConfigNotFound):
         client._resolve_panel_config("wiz", "cab-3")
 
-    assert len(fake_supabase.query_log) == 2
+    client._query_panel_config.assert_called_once_with("wiz", "cab-3")
 
 
 def test_resolver_caches_result(client):
-    fake_supabase = FakeSupabase(
-        [
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}],
-        ]
+    client._query_panel_config = Mock(
+        return_value={"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}
     )
-    client._supabase_client = fake_supabase
 
     first = client._resolve_panel_config("dewey", "cab-4")
     second = client._resolve_panel_config("dewey", "cab-4")
 
     assert first == second
-    assert len(fake_supabase.query_log) == 2
+    assert client._query_panel_config.call_count == 1
 
 
 def test_resolver_invalidate_cache_forces_requery(client):
-    fake_supabase = FakeSupabase(
-        [
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}],
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "openai", "enabled": True}],
+    client._query_panel_config = Mock(
+        side_effect=[
+            {"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True},
+            {"panel": "dewey", "cabinet_id": None, "provider": "openai", "enabled": True},
         ]
     )
-    client._supabase_client = fake_supabase
 
     first = client._resolve_panel_config("dewey", "cab-5")
-    client.invalidate_cache("dewey", None)
+    client.invalidate_cache("dewey", "cab-5")
     second = client._resolve_panel_config("dewey", "cab-5")
 
     assert first["provider"] == "gemini"
     assert second["provider"] == "openai"
-    assert len(fake_supabase.query_log) == 4
+    assert client._query_panel_config.call_count == 2
+
+
+def test_resolver_requeries_after_ttl_expires(client, monkeypatch):
+    client._query_panel_config = Mock(
+        side_effect=[
+            {"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True},
+            {"panel": "dewey", "cabinet_id": None, "provider": "openai", "enabled": True},
+        ]
+    )
+    now = [100.0]
+    monkeypatch.setattr("backend.services.drive_a_ai_client.time.monotonic", lambda: now[0])
+
+    first = client._resolve_panel_config("dewey", "cab-ttl")
+    now[0] += client.PANEL_CONFIG_CACHE_TTL_SECONDS + 1
+    second = client._resolve_panel_config("dewey", "cab-ttl")
+
+    assert first["provider"] == "gemini"
+    assert second["provider"] == "openai"
+    assert client._query_panel_config.call_count == 2
 
 
 def test_call_ai_raises_panel_disabled_when_enabled_false(client):
@@ -250,21 +260,24 @@ def test_call_ai_passes_resolved_model_to_proxy(client, monkeypatch):
     )
 
     assert captured["url"].endswith("/functions/v1/gemini-proxy")
-    assert captured["headers"]["Authorization"] == f"Bearer {LEGACY_SERVICE_JWT}"
-    assert captured["headers"]["apikey"] == LEGACY_SERVICE_JWT
+    assert "Authorization" not in captured["headers"]
+    assert captured["headers"]["apikey"] == "sb_publishable_test_key"
+    assert captured["headers"]["x-device-token"] == "scoped-device-token"
     assert captured["json"]["model"] == GEMINI_MODEL
     assert result["model"] == GEMINI_MODEL
 
 
-def test_call_ai_sends_opaque_service_key_as_apikey(monkeypatch):
+def test_call_ai_sends_publishable_key_and_device_token(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", OPAQUE_SERVICE_KEY)
-    monkeypatch.setenv("SUPABASE_ANON_KEY", SUPABASE_ANON_JWT)
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "scoped-device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-under-test")
     monkeypatch.setattr(
         SecureAIClient,
         "_get_cabinet_id",
         lambda self: "cabinet-under-test",
     )
+    monkeypatch.setattr("backend.services.drive_a_ai_client._send_telemetry", lambda *args, **kwargs: None)
     client = SecureAIClient()
     client._resolve_panel_config = Mock(
         return_value={
@@ -299,8 +312,9 @@ def test_call_ai_sends_opaque_service_key_as_apikey(monkeypatch):
     )
 
     assert captured["url"].endswith("/functions/v1/gemini-proxy")
-    assert captured["headers"]["Authorization"] == f"Bearer {SUPABASE_ANON_JWT}"
-    assert captured["headers"]["apikey"] == OPAQUE_SERVICE_KEY
+    assert "Authorization" not in captured["headers"]
+    assert captured["headers"]["apikey"] == "sb_publishable_test_key"
+    assert captured["headers"]["x-device-token"] == "scoped-device-token"
     assert result["model"] == GEMINI_MODEL
 
 
@@ -362,6 +376,53 @@ def test_call_ai_retries_fallback_provider_on_rate_limit(client, monkeypatch):
     assert calls[1][1]["model"] == "claude-3-5-haiku-20241022"
     assert result["provider"] == "anthropic"
     assert result["model"] == "claude-3-5-haiku-20241022"
+
+
+def test_call_ai_retries_panel_fallback_on_anthropic_overload(client, monkeypatch):
+    client._resolve_panel_config = Mock(
+        return_value={
+            "panel": "chuck",
+            "provider": "anthropic",
+            "model": "claude-sonnet-5",
+            "fallback_provider": "gemini",
+            "fallback_model": GEMINI_MODEL,
+            "enabled": True,
+        }
+    )
+
+    calls = []
+
+    class Response:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self.ok = status_code == 200
+            self._payload = payload
+            self.text = "overloaded" if status_code == 529 else "ok"
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if not self.ok:
+                raise requests.HTTPError(str(self.status_code))
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(url)
+        if url.endswith("/anthropic-proxy"):
+            return Response(529, {"error": "overloaded"})
+        return Response(200, {"provider": "gemini", "model": GEMINI_MODEL, "text": "ok"})
+
+    monkeypatch.setattr("backend.services.drive_a_ai_client.requests.post", fake_post)
+
+    result = client.call_ai(
+        panel="chuck",
+        messages=[{"role": "user", "content": "hello"}],
+        cabinet_id="cab-1",
+    )
+
+    assert calls[0].endswith("/anthropic-proxy")
+    assert calls[1].endswith("/gemini-proxy")
+    assert result["provider"] == "gemini"
 
 
 def test_call_ai_retries_anthropic_without_deprecated_temperature(client, monkeypatch):
@@ -482,6 +543,7 @@ def test_call_ai_omits_noncanonical_fallback_model_label(client, monkeypatch):
 
 
 def test_call_ai_uses_emergency_anthropic_proxy_when_panel_fallback_exhausted(client, monkeypatch):
+    monkeypatch.setenv("AA_AI_ANTHROPIC_PROXY_FALLBACK", "1")
     monkeypatch.setenv("AA_AI_ANTHROPIC_FALLBACK_MODEL", "claude-sonnet-4-test")
     client._resolve_panel_config = Mock(
         return_value={
@@ -545,6 +607,7 @@ def test_call_ai_uses_emergency_anthropic_proxy_when_panel_fallback_exhausted(cl
 
 def test_call_ai_uses_direct_openai_fallback_when_proxy_quota_exhausted(client, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+    monkeypatch.setenv("AA_AI_DIRECT_OPENAI_FALLBACK", "1")
     monkeypatch.setenv("AA_AI_DIRECT_OPENAI_MODEL", "gpt-test-fallback")
     monkeypatch.setenv("AA_AI_ANTHROPIC_PROXY_FALLBACK", "0")
     client._resolve_panel_config = Mock(
@@ -612,3 +675,52 @@ def test_call_ai_uses_direct_openai_fallback_when_proxy_quota_exhausted(client, 
     assert result["model"] == "gpt-test-fallback"
     assert result["text"] == "direct fallback ok"
     assert result["direct_fallback"] is True
+
+
+def test_local_fallback_uses_cabinet_safe_model_and_bounded_context(client, monkeypatch, tmp_path):
+    knowledge_dir = tmp_path / "local-ai" / "knowledge"
+    knowledge_dir.mkdir(parents=True)
+    (knowledge_dir / "controller_chuck.prompt").write_text("P" * 9000, encoding="utf-8")
+    (knowledge_dir / "chuck_knowledge.md").write_text("K" * 9000, encoding="utf-8")
+    monkeypatch.setattr(
+        "backend.services.drive_a_ai_client.get_drive_root",
+        lambda **kwargs: tmp_path,
+    )
+    monkeypatch.setattr(client, "_local_ai_activation_valid", lambda cabinet_id: True)
+    monkeypatch.setenv("AA_OLLAMA_PERSONA_MAX_CHARS", "6000")
+    captured = {}
+
+    class LocalResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "message": {"content": "Chuck local fallback is ready."},
+                "prompt_eval_count": 100,
+                "eval_count": 7,
+            }
+
+    def fake_post(url, json, timeout):
+        captured.update({"url": url, "json": json, "timeout": timeout})
+        return LocalResponse()
+
+    monkeypatch.setattr("backend.services.drive_a_ai_client.requests.post", fake_post)
+
+    result = client._call_ollama_local_fallback(
+        panel="chuck",
+        cabinet_id="cabinet-under-test",
+        payload_messages=[{"role": "user", "content": "Can you help?"}],
+        system_text=None,
+        max_tokens=1000,
+        temperature=0.2,
+    )
+
+    assert captured["json"]["model"] == "gemma3:4b"
+    assert captured["json"]["options"]["num_ctx"] == 2048
+    assert captured["json"]["options"]["num_predict"] == 256
+    assert len(captured["json"]["messages"][0]["content"]) <= 6000
+    assert captured["timeout"] == 180.0
+    assert result["provider"] == "local_ollama"
+    assert result["model"] == "local:gemma3:4b"
+    assert result["local_fallback"] is True

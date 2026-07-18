@@ -1,10 +1,10 @@
 param (
     [Parameter(Mandatory = $true)]
     [string]$BackupSourcePath, # Folder containing 'library', 'Metadata', 'ExtensionsData'
-    [string]$SourceDriveLetter
+    [string]$SourceDriveLetter,
+    [string]$TargetDriveRoot
 )
 
-$TargetRoot = "A:\Playnite"
 $RequiredFolders = @("library", "Metadata", "ExtensionsData")
 
 if (-not $SourceDriveLetter) {
@@ -20,6 +20,16 @@ if (-not $SourceDriveLetter) {
 if ($SourceDriveLetter.Length -eq 2 -and $SourceDriveLetter[1] -eq ":") {
     $SourceDriveLetter = "$SourceDriveLetter\"
 }
+
+if (-not $TargetDriveRoot) {
+    $TargetDriveRoot = $env:AA_DRIVE_ROOT
+}
+
+if (-not $TargetDriveRoot) {
+    throw "TargetDriveRoot is required. Pass it explicitly or set AA_DRIVE_ROOT before running the restore."
+}
+
+$TargetRoot = Join-Path $TargetDriveRoot "Playnite"
 
 # 14 Arcade and 24 Console directories to verify
 $ArcadeDirs = @("MAME", "Model 2", "Model 3", "Taito Type X", "Atomiswave", "Naomi", "Naomi 2", "Sega Hikaru", "Sega Lindbergh", "Sega Nu", "Nesica", "Teknoparrot", "Konami PC", "Sammy Atomiswave")

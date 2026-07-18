@@ -19,7 +19,9 @@ const CalibrationTab = ({
     ArcadePanelPreview,
     mappingForm,
     currentActiveButtons,
-    toggleLED
+    toggleLED,
+    finishCalibration,
+    cancelCalibration
 }) => (
     <div style={{
         padding: '24px',
@@ -34,14 +36,8 @@ const CalibrationTab = ({
                 onStateChange={setWizardState}
                 numPlayers={cabinetPlayerCount}
                 onMapButton={handleWizardMapButton}
-                onComplete={() => {
-                    setWizardState(prev => ({ ...prev, isActive: false }))
-                    showToast('LED mappings saved successfully.', 'success')
-                }}
-                onCancel={() => {
-                    setWizardState(prev => ({ ...prev, isActive: false }))
-                    showToast('Calibration cancelled', 'info')
-                }}
+                onComplete={finishCalibration}
+                onCancel={cancelCalibration}
             />
 
             <div style={{
@@ -75,7 +71,7 @@ const CalibrationTab = ({
                     color: wizardState.isActive ? '#10b981' : '#9333ea',
                     marginBottom: '16px'
                 }}>
-                    {wizardState.isActive ? 'Press Lit Cabinet Control to Map' : 'Arcade Panel Preview'}
+                    {wizardState.isActive ? 'Click the Matching GUI Control' : 'Arcade Panel Preview'}
                 </div>
 
                 {wizardState.isActive && (
@@ -89,7 +85,7 @@ const CalibrationTab = ({
                         fontSize: '14px',
                         fontWeight: '600'
                     }}>
-                        Press the lit cabinet control. If cabinet capture is unavailable, click the matching screen control here.
+                        Find the flashing control, then click that same control here. For RGB, click it once for red, again for green, and again for blue. The next output advances automatically.
                     </div>
                 )}
 
@@ -106,6 +102,8 @@ const CalibrationTab = ({
                             toggleLED(player, button)
                         }
                     }}
+                    onTrackballClick={wizardState.isActive ? () => handleWizardMapButton('trackball') : undefined}
+                    onAuxiliaryControlClick={wizardState.isActive ? handleWizardMapButton : undefined}
                 />
             </div>
         </div>

@@ -1,8 +1,8 @@
 """LED Blinky output-first calibration wizard.
 
 The wizard blinks one LED output at a time. The operator identifies the
-physical LED by clicking its logical control on the screen map. Encoder input,
-button-press detection, and cabinet control services are not part of this flow.
+physical LED using cabinet input or the screen map. Global LEDBlinky output
+numbers are translated to the correct LED-Wiz board and local channel.
 """
 
 from __future__ import annotations
@@ -26,16 +26,19 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DEVICE_ID = "ledwiz_0"
 DEFAULT_TOTAL_OUTPUTS = 96
+PORTS_PER_LED_WIZ = 32
 DEFAULT_PLAYER_COUNT = 4
 DEFAULT_BLINK_INTENSITY = 48
 DEFAULT_BLINK_MS = 400
 DEFAULT_BLINK_GAP_SECONDS = 0.3
+RGB_COMPONENTS = ("red", "green", "blue")
 
 
 class LEDMappingEntry(BaseModel):
     """One learned logical-to-output assignment."""
 
     logical_id: str
+    color_component: str
     channel: int
     device_id: str = DEFAULT_DEVICE_ID
     description: str = ""
@@ -51,6 +54,8 @@ class CalibrationSession(BaseModel):
     total_ports: int = DEFAULT_TOTAL_OUTPUTS
     player_count: int = DEFAULT_PLAYER_COUNT
     device_id: str = DEFAULT_DEVICE_ID
+    device_ids: List[str] = Field(default_factory=list)
+    ports_per_device: int = PORTS_PER_LED_WIZ
     mappings: Dict[str, LEDMappingEntry] = Field(default_factory=dict)
     started_at: str = ""
     skipped_ports: List[int] = Field(default_factory=list)
@@ -67,6 +72,10 @@ class CalibrationStatus(BaseModel):
     skipped_count: int
     progress_percent: float
     device_id: str = DEFAULT_DEVICE_ID
+    current_device_id: str = DEFAULT_DEVICE_ID
+    current_local_port: int = 1
+    current_board_index: int = 1
+    board_count: int = 1
     duplicate_reassignments: List[Dict[str, Any]] = Field(default_factory=list)
 
 
@@ -115,8 +124,9 @@ class LEDCalibrationService:
     def _document_from_session(cls, service: LEDChannelMappingService) -> Dict[str, Any]:
         document = service.load_document()
         for entry in cls._session.mappings.values():
+            storage_id = f"{entry.logical_id}.{entry.color_component}"
             document = service.set_mapping(
-                entry.logical_id,
+                storage_id,
                 entry.device_id,
                 entry.channel,
                 document=document,
@@ -167,6 +177,9 @@ class LEDCalibrationService:
             if cls._session.total_ports > 0
             else 0
         )
+        current_device_id, current_local_port, current_board_index = cls._output_address(
+            min(cls._session.current_port, cls._session.total_ports)
+        )
         return CalibrationStatus(
             is_active=cls._session.is_active,
             current_port=cls._session.current_port,
@@ -175,6 +188,10 @@ class LEDCalibrationService:
             skipped_count=len(cls._session.skipped_ports),
             progress_percent=progress,
             device_id=cls._session.device_id,
+            current_device_id=current_device_id,
+            current_local_port=current_local_port,
+            current_board_index=current_board_index,
+            board_count=max(1, len(cls._session.device_ids)),
             duplicate_reassignments=list(cls._session.duplicate_reassignments),
         )
 
@@ -184,12 +201,23 @@ class LEDCalibrationService:
         total_ports: int = DEFAULT_TOTAL_OUTPUTS,
         player_count: int = DEFAULT_PLAYER_COUNT,
         device_id: str = DEFAULT_DEVICE_ID,
+        device_ids: Optional[List[str]] = None,
+        ports_per_device: int = PORTS_PER_LED_WIZ,
     ) -> CalibrationSession:
         """Start a new output-first calibration wizard session."""
 
         bounded_total = max(1, min(int(total_ports), 256))
         bounded_players = max(1, min(int(player_count), 4))
         clean_device_id = str(device_id or DEFAULT_DEVICE_ID).strip() or DEFAULT_DEVICE_ID
+        clean_device_ids = [
+            str(value).strip()
+            for value in (device_ids or [])
+            if str(value).strip()
+        ]
+        bounded_ports_per_device = max(1, min(int(ports_per_device), 256))
+        if clean_device_ids:
+            bounded_total = min(bounded_total, len(clean_device_ids) * bounded_ports_per_device)
+            clean_device_id = clean_device_ids[0]
 
         await cls._stop_blinking()
         cls._session = CalibrationSession(
@@ -199,6 +227,8 @@ class LEDCalibrationService:
             total_ports=bounded_total,
             player_count=bounded_players,
             device_id=clean_device_id,
+            device_ids=clean_device_ids,
+            ports_per_device=bounded_ports_per_device,
             mappings={},
             started_at=datetime.now().isoformat(),
             skipped_ports=[],
@@ -206,10 +236,10 @@ class LEDCalibrationService:
         )
 
         logger.info(
-            "[Calibration] Started LED output wizard: outputs=%s players=%s device=%s",
+            "[Calibration] Started LED output wizard: outputs=%s players=%s devices=%s",
             bounded_total,
             bounded_players,
-            clean_device_id,
+            clean_device_ids or [clean_device_id],
         )
         await cls._start_blinking(1)
         return cls._session
@@ -232,32 +262,35 @@ class LEDCalibrationService:
 
         port = int(cls._session.current_port)
         port_key = str(port)
+        device_id, local_port, board_index = cls._output_address(port)
 
-        prior_port: Optional[str] = None
-        for mapped_port, entry in list(cls._session.mappings.items()):
-            if entry.logical_id == normalized_logical and mapped_port != port_key:
-                prior_port = mapped_port
-                cls._session.mappings.pop(mapped_port, None)
-                break
-
-        if prior_port is not None:
-            cls._session.duplicate_reassignments.append(
-                {
-                    "logical_id": normalized_logical,
-                    "from_channel": int(prior_port),
-                    "to_channel": port,
-                    "message": f"{normalized_logical} reassigned from output {prior_port} to output {port}",
-                }
-            )
+        existing_components = [
+            entry.color_component
+            for entry in cls._session.mappings.values()
+            if entry.logical_id == normalized_logical
+        ]
+        if len(existing_components) >= len(RGB_COMPONENTS):
+            raise ValueError(f"{normalized_logical} already has red, green, and blue outputs mapped")
+        color_component = RGB_COMPONENTS[len(existing_components)]
 
         cls._session.mappings[port_key] = LEDMappingEntry(
             logical_id=normalized_logical,
-            channel=port,
-            device_id=cls._session.device_id,
-            description=description or f"Output {port} mapped by LED learn mode",
+            color_component=color_component,
+            channel=local_port,
+            device_id=device_id,
+            description=description or (
+                f"Output {port} mapped to LED-Wiz board {board_index}, port {local_port}"
+            ),
         )
 
-        logger.info("[Calibration] Output %s -> %s", port, normalized_logical)
+        logger.info(
+            "[Calibration] Output %s (%s channel %s) -> %s.%s",
+            port,
+            device_id,
+            local_port,
+            normalized_logical,
+            color_component,
+        )
         await cls._advance_or_finish(request=request)
         return cls._session
 
@@ -369,10 +402,24 @@ class LEDCalibrationService:
     async def cancel(cls) -> dict:
         """Cancel the active calibration session without writing files."""
 
+        discarded_mappings = len(cls._session.mappings)
+        discarded_skips = len(cls._session.skipped_ports)
         await cls._stop_blinking()
-        cls._session.is_active = False
-        logger.info("[Calibration] Session cancelled")
-        return {"status": "cancelled"}
+        cls._session = CalibrationSession()
+        logger.info(
+            "[Calibration] Session cancelled and reset: discarded_mappings=%s discarded_skips=%s",
+            discarded_mappings,
+            discarded_skips,
+        )
+        return {
+            "status": "cancelled",
+            "reset": True,
+            "current_port": 1,
+            "mapped_count": 0,
+            "skipped_count": 0,
+            "discarded_mappings": discarded_mappings,
+            "discarded_skips": discarded_skips,
+        }
 
     @classmethod
     def update_multiplier(cls, value: float):
@@ -392,6 +439,19 @@ class LEDCalibrationService:
             await cls.finish(request=request)
             return
         await cls._start_blinking(cls._session.current_port)
+
+    @classmethod
+    def _output_address(cls, global_port: int) -> tuple[str, int, int]:
+        """Resolve a 1-based LEDBlinky output to controller ID and local port."""
+
+        port = max(1, int(global_port))
+        if not cls._session.device_ids:
+            return cls._session.device_id, port, 1
+
+        ports_per_device = max(1, int(cls._session.ports_per_device))
+        board_offset = min((port - 1) // ports_per_device, len(cls._session.device_ids) - 1)
+        local_port = ((port - 1) % ports_per_device) + 1
+        return cls._session.device_ids[board_offset], local_port, board_offset + 1
 
     @classmethod
     async def _start_blinking(cls, port: int):
@@ -425,12 +485,22 @@ class LEDCalibrationService:
         """Continuously pulse one output until the wizard advances or stops."""
 
         try:
+            _device_id, local_port, board_index = cls._output_address(port)
             while True:
-                await BlinkyService.flash_port(
-                    port=port,
+                result = await BlinkyService.flash_port(
+                    port=local_port,
                     intensity=DEFAULT_BLINK_INTENSITY,
                     duration_ms=DEFAULT_BLINK_MS,
+                    controller_id=board_index,
                 )
+                if not result.get("success"):
+                    logger.error(
+                        "[Calibration] LEDBlinky rejected board %s port %s: %s",
+                        board_index,
+                        local_port,
+                        result.get("message") or "unknown command failure",
+                    )
+                    return
                 await asyncio.sleep(DEFAULT_BLINK_GAP_SECONDS)
         except asyncio.CancelledError:
             pass

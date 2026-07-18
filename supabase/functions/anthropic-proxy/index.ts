@@ -18,7 +18,7 @@ Deno.serve(async (req) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  const authError = await authenticateRequest(req);
+  const authError = await authenticateRequest(req, "ai");
   if (authError) {
     return authError;
   }

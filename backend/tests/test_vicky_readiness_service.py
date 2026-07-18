@@ -40,7 +40,9 @@ def _write_ready_profile(root: Path) -> None:
 
 def test_vicky_readiness_reports_ready_when_voice_and_profile_truth_are_available(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "service-key")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-1")
     _write_ready_profile(tmp_path)
 
     readiness = VickyReadinessService().build(
@@ -56,7 +58,9 @@ def test_vicky_readiness_reports_ready_when_voice_and_profile_truth_are_availabl
 
 def test_vicky_readiness_blocks_when_speech_socket_is_down(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "service-key")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-1")
     _write_ready_profile(tmp_path)
 
     readiness = VickyReadinessService().build(
@@ -71,7 +75,9 @@ def test_vicky_readiness_blocks_when_speech_socket_is_down(tmp_path, monkeypatch
 
 def test_vicky_readiness_degrades_for_missing_consent_and_guest_fallback(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "service-key")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-1")
 
     readiness = VickyReadinessService().build(
         tmp_path,
@@ -85,7 +91,9 @@ def test_vicky_readiness_degrades_for_missing_consent_and_guest_fallback(tmp_pat
 
 def test_vicky_diagnosis_returns_one_highest_impact_issue(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "service-key")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-1")
     _write_ready_profile(tmp_path)
 
     diagnosis = VickyReadinessService().diagnose(
@@ -97,3 +105,17 @@ def test_vicky_diagnosis_returns_one_highest_impact_issue(tmp_path, monkeypatch)
     assert diagnosis["issue"]["id"] == "voice.stt"
     assert diagnosis["issue_count"] == 1
     assert diagnosis["readiness"]["status"] == "blocked"
+
+
+def test_vicky_readiness_degrades_when_browser_voice_state_is_unreported(tmp_path, monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-1")
+    _write_ready_profile(tmp_path)
+
+    readiness = VickyReadinessService().build(tmp_path)
+
+    assert readiness["status"] == "degraded"
+    assert any("microphone permission has not been reported" in warning.lower() for warning in readiness["warnings"])
+    assert any("socket state has not been reported" in warning.lower() for warning in readiness["warnings"])

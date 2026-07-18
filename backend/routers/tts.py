@@ -15,6 +15,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/voice", tags=["tts"])
@@ -29,39 +31,11 @@ def _has_value(value: Optional[str]) -> bool:
     return bool(normalized) and normalized.lower() != "placeholder-boot-only"
 
 
-def _looks_like_jwt(value: Optional[str]) -> bool:
-    token = str(value or "").strip()
-    return token.startswith("eyJ") and len(token.split(".")) == 3
-
-
 def _supabase_proxy_headers(device_id: Optional[str] = None) -> dict:
-    service_key = (
-        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        or os.getenv("SUPABASE_SERVICE_KEY")
-        or ""
-    )
-    anon_key = os.getenv("SUPABASE_ANON_KEY") or ""
-    if not _has_value(service_key):
-        raise HTTPException(
-            status_code=501,
-            detail="TTS not configured (missing Supabase service key)",
-        )
-    bearer_key = service_key if _looks_like_jwt(service_key) else anon_key
-    if not _looks_like_jwt(bearer_key):
-        raise HTTPException(
-            status_code=501,
-            detail="TTS not configured (opaque service key requires SUPABASE_ANON_KEY)",
-        )
-    return {
-        "Authorization": f"Bearer {bearer_key}",
-        "apikey": service_key,
-        "Content-Type": "application/json",
-        **(
-            {"x-device-id": device_id.strip()}
-            if device_id and device_id.strip()
-            else {"x-device-id": os.getenv("AA_DEVICE_ID") or "unknown-cabinet"}
-        ),
-    }
+    try:
+        return build_supabase_proxy_headers({"Content-Type": "application/json"})
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail="TTS scoped proxy is not configured") from exc
 
 
 def _get_voice_profiles() -> dict:
@@ -115,7 +89,7 @@ async def text_to_speech(request: Request, payload: TTSRequest):
         resolved_voice_id = DEFAULT_VOICE
 
     # eleven_turbo_v2 is ~2x faster than eleven_monolingual_v1
-    model_id = payload.model_id or "eleven_turbo_v2"
+    model_id = payload.model_id or "eleven_flash_v2_5"
 
     # Build request to Supabase Edge Function
     proxy_url = f"{supabase_url}/functions/v1/elevenlabs-proxy"

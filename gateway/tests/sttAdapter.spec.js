@@ -13,14 +13,6 @@ async function importAdapter() {
   return import(`../lib/sttAdapter.js?test=${Date.now()}-${Math.random()}`);
 }
 
-function fakeAnonJwt() {
-  return [
-    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
-    'eyJyb2xlIjoiYW5vbiJ9',
-    'signature'
-  ].join('.');
-}
-
 describe('STT adapter Supabase auth handling', () => {
   let originalFetch;
 
@@ -30,6 +22,9 @@ describe('STT adapter Supabase auth handling', () => {
     process.env.STT_PROVIDER = 'openai';
     process.env.STT_MODEL = 'whisper-1';
     process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+    process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
+    process.env.AA_DEVICE_ID = 'cabinet-under-test';
     delete process.env.SUPABASE_ANON_KEY;
     delete process.env.STT_FORCE_DIRECT;
     delete process.env.WHISPER_API_KEY;
@@ -42,16 +37,13 @@ describe('STT adapter Supabase auth handling', () => {
     restoreEnv();
   });
 
-  it('uses apikey plus anon bearer for new Supabase opaque secret keys', async () => {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
-    process.env.SUPABASE_ANON_KEY = fakeAnonJwt();
+  it('uses publishable key plus scoped cabinet headers', async () => {
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ text: 'hello dewey' }), { status: 200 }));
 
     const { getSttConfig, transcribeAudio } = await importAdapter();
     const config = getSttConfig();
 
     expect(config.useSupabaseProxy).toBe(true);
-    expect(config.supabaseAuthMode).toBe('apikey_with_anon_bearer');
 
     const text = await transcribeAudio({
       audioBuffer: Buffer.from('fake audio'),
@@ -61,60 +53,13 @@ describe('STT adapter Supabase auth handling', () => {
 
     expect(text).toBe('hello dewey');
     const [, init] = global.fetch.mock.calls[0];
-    expect(init.headers.apikey).toBe('sb_secret_test_key');
-    expect(init.headers.Authorization).toBe(`Bearer ${process.env.SUPABASE_ANON_KEY}`);
+    expect(init.headers.apikey).toBe('sb_publishable_test_key');
+    expect(init.headers.Authorization).toBeUndefined();
+    expect(init.headers['x-device-id']).toBe('cabinet-under-test');
+    expect(init.headers['x-device-token']).toBe('scoped-device-token');
   });
 
-  it('keeps Authorization bearer for legacy Supabase JWT service keys', async () => {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = [
-      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
-      'eyJyb2xlIjoic2VydmljZV9yb2xlIn0',
-      'signature'
-    ].join('.');
-    global.fetch = jest.fn(async () => new Response(JSON.stringify({ text: 'legacy ok' }), { status: 200 }));
-
-    const { getSttConfig, transcribeAudio } = await importAdapter();
-    const config = getSttConfig();
-
-    expect(config.useSupabaseProxy).toBe(true);
-    expect(config.supabaseAuthMode).toBe('bearer_jwt');
-
-    await transcribeAudio({
-      audioBuffer: Buffer.from('fake audio'),
-      requestId: 'stt-jwt-key',
-      logger: silentLogger()
-    });
-
-    const [, init] = global.fetch.mock.calls[0];
-    expect(init.headers.Authorization).toContain('Bearer eyJhbGci');
-    expect(init.headers.apikey).toBeUndefined();
-  });
-
-  it('falls back to direct OpenAI STT when Supabase proxy rejects credentials as invalid JWT', async () => {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
-    process.env.SUPABASE_ANON_KEY = fakeAnonJwt();
-    process.env.OPENAI_API_KEY = 'sk-test-openai-key';
-    global.fetch = jest.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ message: 'Invalid JWT' }), { status: 401 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ text: 'fallback transcript' }), { status: 200 }));
-
-    const { transcribeAudio } = await importAdapter();
-    const text = await transcribeAudio({
-      audioBuffer: Buffer.from('fake audio'),
-      requestId: 'stt-fallback',
-      logger: silentLogger()
-    });
-
-    expect(text).toBe('fallback transcript');
-    expect(global.fetch).toHaveBeenCalledTimes(2);
-    expect(String(global.fetch.mock.calls[0][0])).toBe('https://example.supabase.co/functions/v1/whisper-proxy');
-    expect(String(global.fetch.mock.calls[1][0])).toBe('https://api.openai.com/v1/audio/transcriptions');
-    expect(global.fetch.mock.calls[1][1].headers.Authorization).toBe('Bearer sk-test-openai-key');
-  });
-
-  it('classifies unrecoverable Supabase invalid JWT as NOT_AUTHORIZED', async () => {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
-    process.env.SUPABASE_ANON_KEY = fakeAnonJwt();
+  it('classifies rejected scoped credentials as NOT_AUTHORIZED', async () => {
     global.fetch = jest.fn(async () => new Response(JSON.stringify({ message: 'Invalid JWT' }), { status: 401 }));
 
     const { transcribeAudio } = await importAdapter();
@@ -130,7 +75,7 @@ describe('STT adapter Supabase auth handling', () => {
   });
 
   it('does not treat placeholder OpenAI keys as a direct STT fallback', async () => {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
+    delete process.env.AA_SERVICE_TOKEN;
     process.env.OPENAI_API_KEY = 'placeholder-boot-only';
 
     const { getSttConfig, transcribeAudio } = await importAdapter();

@@ -16,12 +16,19 @@ import crypto from 'crypto';
 // ── Configuration ──────────────────────────────────────────────────────────────
 
 const OLLAMA_HOST = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
-const PRIMARY_MODEL = 'gemma4:12b';
-const LIGHTWEIGHT_MODEL = 'gemma4:e4b';
-const OLLAMA_TIMEOUT_MS = 30000;
+const PRIMARY_MODEL = process.env.AA_OLLAMA_PRIMARY_MODEL || 'gemma3:4b';
+const LIGHTWEIGHT_MODEL = process.env.AA_OLLAMA_LIGHTWEIGHT_MODEL || 'gemma3:4b';
+const OLLAMA_TIMEOUT_MS = Number.parseInt(process.env.OLLAMA_TIMEOUT_MS || '180000', 10);
+const OLLAMA_CONTEXT_TOKENS = Number.parseInt(process.env.AA_OLLAMA_CONTEXT_TOKENS || '2048', 10);
+const OLLAMA_PERSONA_MAX_CHARS = Number.parseInt(process.env.AA_OLLAMA_PERSONA_MAX_CHARS || '6000', 10);
+const OLLAMA_MAX_RESPONSE_TOKENS = 256;
 
 // Panels that support offline fallback
-const OFFLINE_PANELS = new Set(['controller', 'console_wizard', 'led-blinky']);
+const OFFLINE_PANELS = new Set([
+  'chuck', 'controller',
+  'wiz', 'console_wizard',
+  'blinky', 'led-blinky',
+]);
 
 // Panels that require internet — shown a graceful decline message
 const ONLINE_ONLY_PANELS = new Set([
@@ -30,8 +37,11 @@ const ONLINE_ONLY_PANELS = new Set([
 
 // Persona knowledge mapping: panel_id -> { prompt, knowledge }
 const PERSONA_FILES = {
+  'chuck':          { prompt: 'controller_chuck.prompt', knowledge: 'chuck_knowledge.md' },
   'controller':     { prompt: 'controller_chuck.prompt', knowledge: 'chuck_knowledge.md' },
+  'wiz':            { prompt: 'controller_wizard.prompt', knowledge: 'wiz_knowledge.md' },
   'console_wizard': { prompt: 'controller_wizard.prompt', knowledge: 'wiz_knowledge.md' },
+  'blinky':         { prompt: 'blinky.prompt', knowledge: 'blinky_knowledge.md' },
   'led-blinky':     { prompt: 'blinky.prompt', knowledge: 'blinky_knowledge.md' }
 };
 
@@ -52,26 +62,34 @@ function loadPersonaKnowledge(panel) {
     const driveRoot = process.env.AA_DRIVE_ROOT || process.cwd();
     const knowledgeDir = path.join(driveRoot, 'local-ai', 'knowledge');
     
-    let systemPrompt = '';
+    let prompt = '';
+    let knowledge = '';
     
     // Load the .prompt file
     const promptPath = path.join(knowledgeDir, files.prompt);
     if (fs.existsSync(promptPath)) {
-      systemPrompt = fs.readFileSync(promptPath, 'utf-8');
+      prompt = fs.readFileSync(promptPath, 'utf-8').trim();
     }
     
     // Append knowledge context
     const knowledgePath = path.join(knowledgeDir, files.knowledge);
     if (fs.existsSync(knowledgePath)) {
-      const knowledge = fs.readFileSync(knowledgePath, 'utf-8');
-      systemPrompt += '\n\n--- KNOWLEDGE BASE ---\n' + knowledge;
+      knowledge = fs.readFileSync(knowledgePath, 'utf-8').trim();
     }
 
-    // Add offline mode notice
-    systemPrompt += '\n\n--- OFFLINE MODE ---\n' +
+    const offlineNotice =
+      '--- OFFLINE MODE ---\n' +
       'You are running locally without internet. You can help with diagnostics and guidance, ' +
       'but cannot write files, apply configurations, or access cloud services. ' +
       'Do NOT mention Ollama, Gemma, AI models, or technical backend details to the user.';
+    const contentBudget = Math.max(1600, OLLAMA_PERSONA_MAX_CHARS - offlineNotice.length - 4);
+    const promptBudget = Math.floor(contentBudget * 0.7);
+    const knowledgeBudget = contentBudget - promptBudget;
+    const systemPrompt = [
+      prompt.slice(0, promptBudget),
+      knowledge ? `--- KNOWLEDGE BASE ---\n${knowledge.slice(0, knowledgeBudget)}` : '',
+      offlineNotice,
+    ].filter(Boolean).join('\n\n').slice(0, OLLAMA_PERSONA_MAX_CHARS);
 
     _knowledgeCache.set(panel, systemPrompt);
     console.log(`[ollama] Loaded persona knowledge for "${panel}" (${systemPrompt.length} chars)`);
@@ -108,10 +126,20 @@ function checkActivation() {
       return null;
     }
 
-    // Note: Full HMAC verification requires the server secret.
-    // For now, we trust the token structure. The Edge Function that
-    // creates it signs with the secret, and the heartbeat writes it.
-    // A future enhancement could embed a public key for local verification.
+    const secret = process.env.AA_DEVICE_TOKEN || process.env.AA_SERVICE_TOKEN || '';
+    if (!secret) {
+      console.warn('[ollama] Scoped cabinet token unavailable for activation verification');
+      return null;
+    }
+    const expected = crypto
+      .createHmac('sha256', secret)
+      .update(`${token.cabinet_id}|${token.activated_at}`)
+      .digest('hex');
+    const supplied = String(token.signature);
+    if (expected.length !== supplied.length || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(supplied))) {
+      console.warn('[ollama] Activation signature is invalid');
+      return null;
+    }
     
     return token;
   } catch (err) {
@@ -231,11 +259,14 @@ export default async function ollamaChat({ messages, system, temperature, max_to
     model,
     messages: ollamaMessages,
     stream: false,
-    options: {}
+    keep_alive: process.env.AA_OLLAMA_KEEP_ALIVE || '5m',
+    options: {
+      num_ctx: Math.max(512, OLLAMA_CONTEXT_TOKENS),
+      num_predict: Math.min(max_tokens || OLLAMA_MAX_RESPONSE_TOKENS, OLLAMA_MAX_RESPONSE_TOKENS),
+    }
   };
 
   if (temperature !== undefined) body.options.temperature = temperature;
-  if (max_tokens) body.options.num_predict = max_tokens;
 
   // Disable Gemma 4 thinking mode — we want direct responses, not internal reasoning
   body.think = false;

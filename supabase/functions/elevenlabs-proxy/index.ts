@@ -17,7 +17,7 @@ Deno.serve(async (req) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  const authError = await authenticateRequest(req);
+  const authError = await authenticateRequest(req, "ai");
   if (authError) {
     return authError;
   }
@@ -70,7 +70,7 @@ Deno.serve(async (req) => {
 
     // Default voice ID (Adam) if not specified
     const voiceId = body.voice_id || "pNInz6obpgDQGcFmaJgB";
-    const modelId = body.model_id || "eleven_monolingual_v1";
+    const modelId = body.model_id || "eleven_flash_v2_5";
 
     // Prepare ElevenLabs API request
     const elevenLabsRequest = {

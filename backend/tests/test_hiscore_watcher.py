@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from backend.services.hiscore_watcher import HiscoreWatcher
 from backend.services.scorekeeper.score_write_contract import restore_scorekeeper_snapshot
@@ -190,6 +191,33 @@ def test_mame_watcher_reports_missing_hiscore_dirs(tmp_path):
     assert len(status["dirs_configured"]) == 4
     assert status["dirs_watched"] == []
     assert len(status["dirs_missing"]) == 4
+
+
+def test_mame_watcher_honors_hi2txt_header_column_order(tmp_path, monkeypatch):
+    watcher = HiscoreWatcher(str(tmp_path))
+    watcher.hi2txt_path.parent.mkdir(parents=True, exist_ok=True)
+    watcher.hi2txt_path.write_bytes(b"")
+    hi_file = tmp_path / "tempest.hi"
+    hi_file.write_bytes(b"fake-hi")
+
+    outputs = [
+        ("RANK|NAME|SCORE\n1|EJD|10101\n2||9462", "EJD", 10101),
+        ("RANK|SCORE|NAME\n1|5555|AAA", "AAA", 5555),
+    ]
+    for output, expected_name, expected_score in outputs:
+        monkeypatch.setattr(
+            "backend.services.hiscore_watcher.subprocess.run",
+            lambda *args, _output=output, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout=_output,
+                stderr="",
+            ),
+        )
+
+        parsed = watcher._parse_hi_file(hi_file)
+
+        assert parsed["entries"][0]["name"] == expected_name
+        assert parsed["entries"][0]["score"] == expected_score
 
 
 def test_extract_for_rom_updates_one_game_and_triggers_rating_bridge(tmp_path, monkeypatch):

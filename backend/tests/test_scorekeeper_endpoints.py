@@ -1660,26 +1660,21 @@ class TestTopScoreEndpoint:
         mock_request.state.device_id = "cabinet-123"
         mock_request.app.state.drive_root = tmp_path
 
-        mock_query = MagicMock()
-        mock_query.eq.return_value = mock_query
-        mock_query.order.return_value = mock_query
-        mock_query.limit.return_value = mock_query
-        mock_query.execute.return_value = Mock(data=[{
-            "player": "DAD",
-            "score": 600000,
-            "game_title": "Pac-Man",
-            "achieved_at": "2026-03-15T12:34:56Z",
-        }])
-
-        mock_client = MagicMock()
-        mock_client.table.return_value.select.return_value = mock_query
-        mock_supabase = Mock()
-        mock_supabase._get_client.return_value = mock_client
-        mock_supabase.service_key = "service-key"
-
-        with patch("backend.routers.scorekeeper.get_supabase_client", return_value=mock_supabase):
+        scoped_response = {
+            "score": {
+                "player": "DAD",
+                "score": 600000,
+                "game_title": "Pac-Man",
+                "achieved_at": "2026-03-15T12:34:56Z",
+            }
+        }
+        with patch(
+            "backend.services.cabinet_api_client.post_cabinet_action",
+            return_value=scoped_response,
+        ) as post_action:
             result = await get_top_score(mock_request)
 
+        post_action.assert_called_once_with("score_top")
         assert result == {
             "score": 600000,
             "player": "DAD",

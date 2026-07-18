@@ -27,15 +27,16 @@ describe('Supabase proxy auth headers', () => {
   });
 
   it('adds cabinet identity when AA_DEVICE_ID is configured', async () => {
-    process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_test_key';
-    process.env.SUPABASE_ANON_KEY = fakeAnonJwt();
+    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+    process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
     process.env.AA_DEVICE_ID = 'cabinet-under-test';
 
     const { buildSupabaseProxyHeaders } = await importAuth();
     const headers = buildSupabaseProxyHeaders({ 'content-type': 'application/json' });
 
-    expect(headers.apikey).toBe('sb_secret_test_key');
-    expect(headers.Authorization).toBe(`Bearer ${process.env.SUPABASE_ANON_KEY}`);
+    expect(headers.apikey).toBe('sb_publishable_test_key');
+    expect(headers.Authorization).toBeUndefined();
     expect(headers['x-device-id']).toBe('cabinet-under-test');
+    expect(headers['x-device-token']).toBe('scoped-device-token');
   });
 });

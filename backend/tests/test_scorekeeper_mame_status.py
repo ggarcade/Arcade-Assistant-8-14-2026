@@ -65,6 +65,14 @@ def test_mame_readiness_consolidates_sam_truth(tmp_path, monkeypatch):
     assert data["matrix"]["requested"]["rom"] == "1942"
     assert len(data["missing_dirs"]) == 4
     assert data["live"]["synced_rom_count"] == 0
+    assert data["live"]["fresh"] is False
+    assert data["live"]["status"] == "not_installed"
+    assert data["plugin"]["all_ready"] is False
+    assert data["status"] == "degraded"
+    assert any(
+        warning.startswith("No automatic MAME capture row")
+        for warning in data["warnings"]
+    )
 
 
 def test_mame_status_exposes_missing_hiscore_dirs(tmp_path, monkeypatch):

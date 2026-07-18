@@ -28,8 +28,8 @@ const deweyElectronMainSource = fs.readFileSync(
 
 describe('Dewey panel A1 contracts', () => {
   it('uses the balanced voice capture cadence', () => {
-    expect(deweyPanelSource).toContain('silenceDurationMs: 1500');
-    expect(deweyPanelSource).toContain('minSpeechMs: 500');
+    expect(deweyPanelSource).toContain('silenceDurationMs: 1200');
+    expect(deweyPanelSource).toContain('minSpeechMs: 350');
     expect(deweyPanelSource).toContain('chunkIntervalMs: 250');
   });
 

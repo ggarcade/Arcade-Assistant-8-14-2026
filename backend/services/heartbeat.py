@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Optional
 
 from backend.constants.drive_root import get_drive_root
-from backend.services.cabinet_registration import ensure_cabinet_row, load_device_identity
+from backend.services.cabinet_api_client import post_cabinet_action
+from backend.services.cabinet_registration import load_device_identity
 from backend.services.network_identity import get_cabinet_ip
 
 logger = logging.getLogger(__name__)
@@ -34,10 +35,6 @@ HEARTBEAT_INTERVAL = 30
 # Cache the result after the first success. After MAX_CABINET_FAILURES
 # consecutive failures, suppress retries for CABINET_BACKOFF_SECONDS.
 _cached_cabinet_id: Optional[str] = None
-_cabinet_failures: int = 0
-_cabinet_suppressed_until: float = 0.0
-MAX_CABINET_FAILURES = 3
-CABINET_BACKOFF_SECONDS = 900  # 15 minutes
 
 
 def _ensure_local_ai_activated(device_id: str) -> None:
@@ -56,10 +53,6 @@ def _ensure_local_ai_activated(device_id: str) -> None:
         activation_dir = Path(drive_root) / "local-ai" / "activation"
         activation_file = activation_dir / ".activated"
 
-        # Skip if already activated
-        if activation_file.exists():
-            return
-
         # Skip if local-ai directory doesn't exist (no Ollama installed)
         if not (Path(drive_root) / "local-ai").exists():
             return
@@ -67,12 +60,27 @@ def _ensure_local_ai_activated(device_id: str) -> None:
         # Generate activation token
         activated_at = datetime.now(timezone.utc).isoformat()
 
-        # Sign with HMAC-SHA256 using Supabase service role key as secret
-        # This prevents someone from creating a fake .activated file
-        secret = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+        # Sign with the scoped per-cabinet token. Elevated Supabase credentials
+        # must never be present on a portable cabinet drive.
+        secret = os.getenv("AA_SERVICE_TOKEN", "") or os.getenv("AA_DEVICE_TOKEN", "")
         if not secret:
-            logger.warning("Cannot activate local AI: SUPABASE_SERVICE_ROLE_KEY not set")
+            logger.warning("Cannot activate local AI: scoped cabinet credential is not available")
             return
+
+        if activation_file.exists():
+            try:
+                existing = json.loads(activation_file.read_text(encoding="utf-8"))
+                existing_message = f"{existing.get('cabinet_id', '')}|{existing.get('activated_at', '')}"
+                expected = hmac.new(
+                    secret.encode("utf-8"),
+                    existing_message.encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                if hmac.compare_digest(expected, str(existing.get("signature") or "")):
+                    return
+                logger.warning("Replacing invalid local AI activation signature")
+            except Exception:
+                logger.warning("Replacing unreadable local AI activation token")
 
         message = f"{device_id}|{activated_at}"
         signature = hmac.new(
@@ -103,33 +111,34 @@ def _ensure_local_ai_activated(device_id: str) -> None:
 
 
 async def _build_panel_summary() -> dict:
-    try:
-        from backend.services.cabinet_overview_service import CabinetOverviewService
+    """Return transport-safe status without probing cabinet hardware.
 
-        overview = await CabinetOverviewService().build(get_drive_root(context="heartbeat_panel_summary"))
-        validation = overview.get("validation_summary") or {}
-        return {
-            "overall_status": overview.get("overall_status") or overview.get("status") or "unknown",
-            "counts": validation.get("counts") or {},
-            "physical_validation_unknown_panels": validation.get("physical_validation_unknown_panels") or [],
-        }
-    except Exception as exc:
-        logger.debug("Panel summary unavailable for heartbeat: %s", exc)
-        return {
-            "overall_status": "unknown",
-            "error": str(exc),
-        }
+    The cabinet overview and release-readiness endpoints own the expensive
+    nine-panel scan. Running that scan in every heartbeat repeatedly touched
+    USB/controller hardware and could delay the cloud online pulse.
+    """
+    return {
+        "overall_status": "unknown",
+        "source": "heartbeat_transport",
+        "detail": "Panel readiness is evaluated by the cabinet overview endpoint.",
+    }
 
 
 def _get_cached_cabinet_id(identity: dict) -> Optional[str]:
-    """Return cached cabinet id, or attempt to resolve it.
+    """Return the canonical identity verified during registration.
 
-    After MAX_CABINET_FAILURES consecutive failures, stops retrying for
-    CABINET_BACKOFF_SECONDS and returns None so the caller can fall back
-    to the local device_id.
     """
-    global _cached_cabinet_id, _cabinet_failures, _cabinet_suppressed_until
-    import time
+    global _cached_cabinet_id
+    if _cached_cabinet_id:
+        return _cached_cabinet_id
+    device_id = str(identity.get("device_id") or "").strip()
+    if not device_id:
+        return None
+    _cached_cabinet_id = device_id
+    return device_id
+
+    """Removed legacy direct-registration retry path:
+
 
     # Already resolved — return immediately
     if _cached_cabinet_id:
@@ -167,6 +176,7 @@ def _get_cached_cabinet_id(identity: dict) -> Optional[str]:
                 CABINET_BACKOFF_SECONDS // 60,
             )
         return None
+    """
 
 
 async def send_heartbeat() -> bool:
@@ -183,15 +193,12 @@ async def send_heartbeat() -> bool:
             logger.warning("No device_id available for heartbeat")
             return False
 
-        # Use cached cabinet id to avoid repeated Supabase round trips.
-        # Falls back to local device_id so heartbeats still go out even
-        # when cabinet row resolution is suppressed.
+        # Use the resolved remote cabinet id. Never fall back to a local ID:
+        # that previously generated a foreign-key failure every 30 seconds.
         remote_cabinet_id = _get_cached_cabinet_id(identity)
         if not remote_cabinet_id:
-            remote_cabinet_id = device_id
-
-        from backend.services.supabase_client import get_client
-        sb = get_client()
+            logger.warning("Heartbeat skipped: canonical remote cabinet identity is unresolved")
+            return False
 
         try:
             import psutil
@@ -201,7 +208,6 @@ async def send_heartbeat() -> bool:
             cpu = 0.0
             ram = 0.0
 
-        heartbeat_time = datetime.now(timezone.utc).isoformat()
         payload = {
             "cpu_usage": cpu,
             "memory_usage": ram,
@@ -226,38 +232,21 @@ async def send_heartbeat() -> bool:
         payload["panel_summary"] = await _build_panel_summary()
 
         data = {
-            "cabinet_id": remote_cabinet_id,
-            "observed_at": heartbeat_time,
             "status": "online",
             "cpu_usage": cpu,
             "memory_usage": ram,
             "payload": payload,
+            "ip_address": cabinet_ip,
+            "hostname": identity.get("device_name", ""),
         }
         if disk_usage is not None:
             data["disk_usage"] = disk_usage
         if version:
             data["version"] = version
 
-        admin = sb._get_client(admin=True)
-        admin.table('cabinet_heartbeat').insert(data).execute()
-
-        try:
-            admin.table('cabinet').update({
-                'last_seen': heartbeat_time,
-                'last_seen_at': heartbeat_time,
-                'status': 'online',
-                'ip_address': cabinet_ip
-            }).eq('id', remote_cabinet_id).execute()
-        except Exception:
-            try:
-                admin.table('cabinet').update({
-                    'last_seen': heartbeat_time,
-                    'last_seen_at': heartbeat_time,
-                    'status': 'online',
-                    'ip_address': cabinet_ip
-                }).eq('cabinet_id', remote_cabinet_id).execute()
-            except Exception:
-                pass
+        # post_cabinet_action uses requests. Keep its bounded network wait off
+        # FastAPI's event loop so a slow cloud response cannot stall the UI.
+        await asyncio.to_thread(post_cabinet_action, "heartbeat", data)
 
         logger.debug("Heartbeat sent for device %s remote_cabinet_id=%s", device_id, remote_cabinet_id)
 

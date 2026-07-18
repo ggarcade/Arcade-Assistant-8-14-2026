@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import asyncio
 
 
 def _fresh_manager(monkeypatch):
@@ -76,6 +77,60 @@ async def test_game_stop_no_active_game_does_not_run_vendor_command(monkeypatch)
     assert calls == []
 
 
+async def test_stop_effects_sends_all_off_even_when_animation_stop_times_out(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0):
+        calls.append(args)
+        if args == ("11",):
+            return False, "Timeout"
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.stop_effects()
+
+    assert result["success"] is True
+    assert result["cleared"] is True
+    assert result["animation"]["success"] is False
+    assert result["warning"] == "Animation stop reported Timeout, but all-off was sent to the LED-Wiz outputs."
+    assert [call[0] for call in calls] == ["14", "11", "14"]
+
+
+async def test_mapped_solid_color_uses_board_qualified_rgb_outputs(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0):
+        calls.append((args, timeout))
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.set_mapped_solid_color(
+        "#8040ff",
+        {
+            "p1.button1": {"device_id": "1", "channel": 99},
+            "p1.button1.red": {"device_id": "ledwiz_0", "channel": 1},
+            "p1.button1.green": {"device_id": "ledwiz_0", "channel": 2},
+            "p1.button1.blue": {"device_id": "ledwiz_0", "channel": 3},
+            "aux.1.blue": {"device_id": "ledwiz_2", "channel": 9},
+        },
+    )
+
+    assert result["success"] is True
+    assert result["event"] == "solid_color"
+    assert result["mapped_outputs"] == 4
+    assert result["controllers"] == [1, 3]
+    assert calls == [
+        (
+            ("14", "LW,1,1,24|LW,1,2,12|LW,1,3,48|LW,3,9,48"),
+            10.0,
+        )
+    ]
+
+
 async def test_pid_tracked_game_exit_calls_blinky_game_stop(monkeypatch):
     from backend.services import game_lifecycle as lifecycle
     from backend.services.game_lifecycle import GameLifecycleService, TrackedGame
@@ -135,3 +190,60 @@ async def test_pid_tracked_game_exit_calls_blinky_game_stop(monkeypatch):
 
     assert fake_arbiter.released == [lifecycle.LEDPriority.GAME]
     assert fake_blinky.stop_calls == 1
+
+
+async def test_track_game_launches_blinky_when_process_running_but_manager_flag_false(monkeypatch):
+    from backend.services import game_lifecycle as lifecycle
+    from backend.services.game_lifecycle import GameLifecycleService
+
+    launched = []
+    tasks = []
+    original_create_task = asyncio.create_task
+
+    class FakeArbiter:
+        async def claim(self, *_args, **_kwargs):
+            return None
+
+        def set_fire_callback(self, _callback):
+            return None
+
+    class FakeBlinky:
+        _is_running = False
+        is_available = True
+
+        def get_status(self):
+            return {"process_running": True, "is_running": True}
+
+        async def game_launch(self, rom, emulator):
+            launched.append((rom, emulator))
+            return {"success": True, "event": "game_launch"}
+
+    class FakeTrackingService:
+        def record_launch(self, _event):
+            return {"session_id": "session-test"}
+
+    def capture_task(coro):
+        task = original_create_task(coro)
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(lifecycle.asyncio, "create_task", capture_task)
+    monkeypatch.setattr(lifecycle, "get_led_arbiter", lambda: FakeArbiter())
+    monkeypatch.setattr(lifecycle.BlinkyProcessManager, "get_instance", staticmethod(lambda: FakeBlinky()))
+    monkeypatch.setattr(lifecycle, "get_drive_root", lambda context=None: Path("W:/Arcade Assistant Master Build"))
+    monkeypatch.setattr(lifecycle, "get_score_tracking_service", lambda _root: FakeTrackingService())
+
+    service = GameLifecycleService()
+    service._led_callback_registered = True
+    service.track_game(
+        game_id="sf2",
+        game_title="Street Fighter II",
+        platform="Arcade MAME",
+        pid=12345,
+        emulator="MAME",
+        rom_name="sf2",
+    )
+
+    await asyncio.gather(*tasks)
+
+    assert launched == [("sf2", "MAME")]

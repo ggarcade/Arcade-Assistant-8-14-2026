@@ -30,7 +30,12 @@ from backend.services.cabinet_overview_service import CabinetOverviewService
 from backend.services.controller_shared import reject_voice_write
 from backend.services.doc_readiness_service import DocReadinessService
 from backend.services.emulator_detector import EmulatorDetector
+from backend.services.launchbox_emulator_inventory import (
+    classify_emulator_definitions,
+    collect_visible_emulator_usage,
+)
 from backend.services.launchbox_plugin_client import get_plugin_client
+from backend.services.prime_time_readiness import PrimeTimeProofLedger
 from backend.services.system_health import health_service
 
 
@@ -366,37 +371,48 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         emulator_defs = list((emulator_config.emulators or {}).values())
 
         if emulator_defs:
-            valid_count = 0
-            missing_titles: List[str] = []
-            for emulator in emulator_defs:
-                resolved = _resolve_emulator_path(emulator, drive_root, launchbox_root)
-                if resolved is not None and resolved.exists():
-                    valid_count += 1
-                else:
-                    missing_titles.append(emulator.title or emulator.id)
-
-            total_count = len(emulator_defs)
-            missing_count = total_count - valid_count
-            status = "ok" if missing_count == 0 else "warning" if valid_count > 0 else "error"
-            detail = (
-                (
-                    "LaunchBox inventory includes emulator definitions that are not installed on this cabinet. "
-                    f"Validated subset remains usable; missing examples: {', '.join(_trim_names(missing_titles))}."
-                )
-                if missing_titles
-                else "Every configured emulator executable resolved successfully."
+            usage = collect_visible_emulator_usage(launchbox_root / "Data" / "Platforms")
+            inventory = classify_emulator_definitions(
+                emulator_defs,
+                usage,
+                lambda emulator: _resolve_emulator_path(emulator, drive_root, launchbox_root),
             )
+            valid_count = inventory["active_valid_count"]
+            total_count = inventory["active_configured_count"]
+            missing_count = inventory["active_missing_count"]
+            missing_titles = [item["title"] for item in inventory["active_missing"]]
+            unknown_ids = inventory["active_unknown_ids"]
+            status = inventory["status"]
+            detail_parts = []
+            if missing_titles:
+                detail_parts.append(f"Missing active paths: {', '.join(_trim_names(missing_titles))}.")
+            if unknown_ids:
+                detail_parts.append(
+                    f"{len(unknown_ids)} active emulator reference(s) have no Emulators.xml definition."
+                )
+            if inventory["dormant_configured_count"]:
+                detail_parts.append(
+                    f"{inventory['dormant_configured_count']} dormant donor definitions are tracked separately."
+                )
+            if not detail_parts:
+                detail_parts.append("Every emulator used by a visible, non-broken game resolved successfully.")
             emulators_check = _check_payload(
                 status,
-                f"{valid_count}/{total_count} configured emulator paths validated.",
-                detail,
+                f"{valid_count}/{total_count} active emulator paths validated.",
+                " ".join(detail_parts),
                 configured_count=total_count,
                 valid_count=valid_count,
                 missing_count=missing_count,
                 missing_examples=_trim_names(missing_titles),
+                active_reference_count=inventory["active_reference_count"],
+                unknown_active_ids=unknown_ids,
+                dormant_configured_count=inventory["dormant_configured_count"],
+                dormant_missing_count=inventory["dormant_missing_count"],
+                dormant_missing_examples=inventory["dormant_missing_examples"],
+                inventory_errors=inventory["inventory_errors"],
                 path=_dependency_path_label(emulators_root, drive_root),
-                coverage_scope="launchbox_inventory",
-                required_for_v1="partial",
+                coverage_scope="visible_non_broken_games",
+                required_for_v1=True,
             )
         elif emulators_root.exists():
             emulators_check = _check_payload(
@@ -618,7 +634,12 @@ def _has_openai_stt_credentials() -> bool:
     return bool(
         os.getenv("OPENAI_API_KEY")
         or os.getenv("WHISPER_API_KEY")
-        or (os.getenv("SUPABASE_URL") and (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SERVICE_KEY")))
+        or (
+            os.getenv("SUPABASE_URL")
+            and (os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY"))
+            and (os.getenv("AA_DEVICE_TOKEN") or os.getenv("AA_SERVICE_TOKEN"))
+            and (os.getenv("AA_DEVICE_ID") or os.getenv("AA_CABINET_ID"))
+        )
     )
 
 
@@ -805,6 +826,51 @@ async def health_cabinet_overview(request: Request):
         doc_readiness=doc_readiness,
         app_state=request.app.state,
     )
+
+
+def _prime_time_ledger(request: Request) -> PrimeTimeProofLedger:
+    return PrimeTimeProofLedger(get_aa_root().parent, request.app.state.drive_root)
+
+
+@router.get("/proofs")
+async def health_proofs(request: Request):
+    ledger = _prime_time_ledger(request)
+    return {"context": ledger.context(), **ledger.load(), "path": str(ledger.path)}
+
+
+@router.post("/proofs")
+async def health_record_proof(request: Request, payload: Dict[str, Any] = Body(...)):
+    _require_mutation_headers(request)
+    if request.headers.get("x-confirm-physical", "").strip().lower() != "true":
+        raise HTTPException(status_code=400, detail="x-confirm-physical=true required")
+    ledger = _prime_time_ledger(request)
+    context = ledger.context()
+    if request.headers.get("x-device-id") != context["cabinet_id"]:
+        raise HTTPException(status_code=409, detail="x-device-id does not match this cabinet")
+    try:
+        receipt = ledger.record(
+            panel=str(payload.get("panel") or ""),
+            test_id=str(payload.get("test_id") or ""),
+            passed=payload.get("passed") is True,
+            performed_by=str(payload.get("performed_by") or ""),
+            notes=str(payload.get("notes") or ""),
+            evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"recorded": True, "receipt": receipt}
+
+
+@router.get("/release-readiness")
+async def health_release_readiness(request: Request):
+    drive_root: Path = request.app.state.drive_root
+    doc_readiness = await build_doc_readiness_payload(request)
+    overview = await CabinetOverviewService().build(
+        drive_root,
+        doc_readiness=doc_readiness,
+        app_state=request.app.state,
+    )
+    return _prime_time_ledger(request).report(overview)
 
 
 @router.get("/performance")

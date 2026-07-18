@@ -427,6 +427,16 @@ BLINKY_CAPABILITY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "safetyStatus": "preview_then_chat_confirm",
         "actions": _writable_actions(),
     },
+    "led.design.remember_game": {
+        "capabilityId": "led.design.remember_game",
+        "name": "Remember current LED designer layout for a game",
+        "access": "writable",
+        "ownerGem": "Blinky",
+        "routeOwner": "led_router",
+        "targetHint": "POST /api/local/led/design/remember-game",
+        "safetyStatus": "preview_then_chat_confirm",
+        "actions": _writable_actions(),
+    },
 }
 
 # Route-only capabilities (Blinky never owns these, but recognizes the lane for handoff)

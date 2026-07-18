@@ -44,3 +44,16 @@ def test_voice_profile_defaults_match_demo_personas(monkeypatch):
         "doc": "onwK4e9ZLuTAKqWW03F9",
         "sam": "nPczCjzI2devNBz1zQrb",
     }
+
+
+def test_tts_proxy_headers_use_scoped_cabinet_auth(monkeypatch):
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "scoped-device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-under-test")
+
+    headers = tts._supabase_proxy_headers("browser-spoofed-id")
+
+    assert headers["apikey"] == "sb_publishable_test"
+    assert headers["x-device-id"] == "cabinet-under-test"
+    assert headers["x-device-token"] == "scoped-device-token"
+    assert "Authorization" not in headers

@@ -254,7 +254,7 @@ if errorlevel 1 exit /b 1
 echo [INFO] Arcade Assistant window hosted by Electron sidecar (no browser tab).
 
 if not defined AA_BACKEND_RUNNING (
-    call :wait_for_http "http://127.0.0.1:8000/health" "FastAPI backend" 180 15
+    call :wait_for_backend_ready 900
     if errorlevel 1 (
         echo [WARN] FastAPI backend is still warming up. LoRa features may be delayed.
     )
@@ -265,6 +265,12 @@ if not defined AA_BACKEND_RUNNING (
     )
 ) else (
     echo [OK] Backend and gateway already warm - skipping health waits.
+)
+
+call :warm_dewey_resolver 120
+if errorlevel 1 (
+    echo [WARN] Dewey artwork resolver did not complete its startup proof.
+    echo        Text chat remains available, but artwork requests may still be warming up.
 )
 
 if /I "%AA_MARQUEE_ENABLED%"=="0" (
@@ -422,6 +428,52 @@ if errorlevel 1 (
 )
 
 echo [OK] !WAIT_LABEL! is ready.
+exit /b 0
+
+:wait_for_backend_ready
+set "BACKEND_READY_TIMEOUT=%~1"
+if not defined BACKEND_READY_TIMEOUT set "BACKEND_READY_TIMEOUT=900"
+
+echo [INFO] Waiting for FastAPI backend library readiness...
+"%AA_POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$deadline = (Get-Date).AddSeconds(!BACKEND_READY_TIMEOUT!);" ^
+    "while ((Get-Date) -lt $deadline) {" ^
+    "  try {" ^
+    "    $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 15;" ^
+    "    if ($health.ready -eq $true) { exit 0 }" ^
+    "  } catch {}" ^
+    "  Start-Sleep -Seconds 2" ^
+    "}" ^
+    "exit 1"
+
+if errorlevel 1 (
+    echo [ERROR] FastAPI backend library did not become ready within !BACKEND_READY_TIMEOUT! seconds.
+    exit /b 1
+)
+
+echo [OK] FastAPI backend library is ready.
+exit /b 0
+
+:warm_dewey_resolver
+set "DEWEY_RESOLVER_TIMEOUT=%~1"
+if not defined DEWEY_RESOLVER_TIMEOUT set "DEWEY_RESOLVER_TIMEOUT=120"
+
+echo [INFO] Warming Dewey LaunchBox artwork resolver...
+"%AA_POWERSHELL_EXE%" -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$headers = @{ 'x-device-id' = '!AA_DEVICE_ID!'; 'x-scope' = 'state'; 'x-panel' = 'dewey'; 'Content-Type' = 'application/json' };" ^
+    "$body = @{ message = 'Show me a Pac-Man arcade cabinet.' } | ConvertTo-Json -Compress;" ^
+    "try {" ^
+    "  $result = Invoke-RestMethod -Uri 'http://127.0.0.1:8787/api/dewey/resolve' -Method Post -Headers $headers -Body $body -TimeoutSec !DEWEY_RESOLVER_TIMEOUT!;" ^
+    "  if ($result.found -eq $true -and @($result.images).Count -gt 0) { exit 0 }" ^
+    "} catch {}" ^
+    "exit 1"
+
+if errorlevel 1 (
+    echo [ERROR] Dewey artwork resolver startup proof failed.
+    exit /b 1
+)
+
+echo [OK] Dewey artwork resolver is ready.
 exit /b 0
 
 :wait_for_launcher_agent

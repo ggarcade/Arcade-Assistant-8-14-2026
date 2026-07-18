@@ -24,6 +24,54 @@ def test_parse_gemini_description_reads_first_text_part():
     assert service._parse_gemini_description(response) == "I can see Pac-Man moving through a maze."
 
 
+def test_parse_gemini_description_reads_scoped_proxy_content():
+    response = {
+        "content": [
+            {"type": "text", "text": "  Scoped vision is online.  "},
+        ]
+    }
+
+    assert service._parse_gemini_description(response) == "Scoped vision is online."
+
+
+def test_proxy_payload_preserves_multimodal_and_json_settings():
+    payload = service._proxy_payload_from_gemini_request(
+        {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": "Identify this image."},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": "ZmFrZS1pbWFnZQ==",
+                            }
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 8192,
+                "responseMimeType": "application/json",
+            },
+        }
+    )
+
+    assert payload["model"] == service.GEMINI_MODEL
+    assert payload["temperature"] == 0.0
+    assert payload["max_tokens"] == 8192
+    assert payload["response_mime_type"] == "application/json"
+    assert payload["messages"][0]["content"][1] == {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/jpeg",
+            "data": "ZmFrZS1pbWFnZQ==",
+        },
+    }
+
+
 def test_parse_reference_identification_reads_required_json_fields():
     result = service._parse_reference_identification(
         json.dumps(
@@ -382,7 +430,7 @@ async def test_text_artwork_verification_missing_api_key_no_match(monkeypatch):
 
     assert result["verified_path"] is None
     assert result["confidence"] == 0.0
-    assert "Gemini API key" in result["reasoning"]
+    assert "scoped Gemini proxy authentication" in result["reasoning"]
 
 
 async def test_text_artwork_verification_no_candidates_no_match(monkeypatch, tmp_path):

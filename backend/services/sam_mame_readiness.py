@@ -7,6 +7,7 @@ places. This payload is read-only and safe to inject into chat context.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -20,6 +21,7 @@ def build_sam_mame_readiness(drive_root: Path, rom_name: Optional[str] = None) -
         load_mame_supported_games,
         normalize_rom_name,
     )
+    from backend.services.mame_score_plugin import audit_mame_score_plugins
 
     drive_root = Path(drive_root)
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -44,6 +46,7 @@ def build_sam_mame_readiness(drive_root: Path, rom_name: Optional[str] = None) -
         }
 
     matrix = load_mame_supported_games()
+    plugin_status = audit_mame_score_plugins(drive_root)
     matrix_by_rom = matrix.get("by_rom", {}) if isinstance(matrix, dict) else {}
     normalized_rom = normalize_rom_name(rom_name) if rom_name else None
     matrix_row = None
@@ -71,6 +74,10 @@ def build_sam_mame_readiness(drive_root: Path, rom_name: Optional[str] = None) -
         warnings.append("hi2txt.exe is missing, so .hi parsing cannot run automatically.")
     if matrix_errors:
         warnings.append("The MAME supported-game matrix reported load errors.")
+    if not plugin_status.get("all_ready"):
+        warnings.append(
+            "Arcade Assistant live-score plugin is not ready in every MAME installation."
+        )
 
     requested = None
     if normalized_rom:
@@ -86,12 +93,6 @@ def build_sam_mame_readiness(drive_root: Path, rom_name: Optional[str] = None) -
             ),
         }
 
-    status = "ready"
-    if blockers:
-        status = "blocked"
-    elif warnings:
-        status = "degraded"
-
     # Derive truthful counts from the capability map — SAM-4.
     all_rows = matrix.get("rows", []) if isinstance(matrix, dict) else []
     proven_count = sum(
@@ -104,6 +105,60 @@ def build_sam_mame_readiness(drive_root: Path, rom_name: Optional[str] = None) -
     partial_count = sum(1 for r in all_rows if isinstance(r, dict) and r.get("v1_status") == "partial")
     unproven_count = sum(1 for r in all_rows if isinstance(r, dict) and r.get("v1_status") in {"unproven", "unsupported"})
     mapped_count = len(all_rows)
+    if proven_count <= 0:
+        warnings.append("No automatic MAME capture row has completed cabinet proof.")
+
+    status = "ready"
+    if blockers:
+        status = "blocked"
+    elif warnings:
+        status = "degraded"
+
+    lua_status = watcher_status.get("lua_watcher") or {}
+    live_file = Path(
+        lua_status.get("output_file")
+        or drive_root / ".aa" / "state" / "scorekeeper" / "mame_live_score.json"
+    )
+    live_payload: Dict[str, Any] = {}
+    live_age_seconds: Optional[float] = None
+    live_score: Optional[int] = None
+    if live_file.exists():
+        try:
+            live_payload = json.loads(live_file.read_text(encoding="utf-8"))
+            live_score = int(live_payload.get("score"))
+            raw_timestamp = str(live_payload.get("timestamp") or "").strip()
+            if raw_timestamp:
+                parsed_timestamp = datetime.fromisoformat(raw_timestamp.replace("Z", "+00:00"))
+                if parsed_timestamp.tzinfo is None:
+                    parsed_timestamp = parsed_timestamp.replace(tzinfo=timezone.utc)
+                live_age_seconds = max(
+                    0.0,
+                    (datetime.now(timezone.utc) - parsed_timestamp).total_seconds(),
+                )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            live_payload = {}
+            live_score = None
+
+    lua_watcher_running = bool(lua_status.get("running"))
+    live_fresh = bool(
+        plugin_status.get("all_ready")
+        and lua_watcher_running
+        and live_score is not None
+        and live_score > 0
+        and live_age_seconds is not None
+        and live_age_seconds <= 10
+    )
+    live_capture_status = (
+        "not_installed"
+        if not plugin_status.get("all_ready")
+        else "watcher_offline"
+        if not lua_watcher_running
+        else "waiting_for_game"
+        if not live_file.exists()
+        else "live"
+        if live_fresh
+        else "stale_or_waiting"
+    )
 
     if status == "blocked":
         summary = "MAME score capture is blocked; manual score entry remains available."
@@ -148,9 +203,18 @@ def build_sam_mame_readiness(drive_root: Path, rom_name: Optional[str] = None) -
             "requested": requested,
         },
         "live": {
-            "fresh": bool(watcher_status.get("running") and synced_rom_count >= 0),
+            "status": live_capture_status,
+            "fresh": live_fresh,
+            "plugin_ready": bool(plugin_status.get("all_ready")),
+            "watcher_running": lua_watcher_running,
+            "output_file": str(live_file),
+            "output_exists": live_file.exists(),
+            "age_seconds": round(live_age_seconds, 1) if live_age_seconds is not None else None,
+            "rom": live_payload.get("rom") if live_payload else None,
+            "score": live_score if live_score is not None and live_score > 0 else None,
             "synced_rom_count": synced_rom_count,
             "synced_score_count": synced_score_count,
         },
+        "plugin": plugin_status,
         "manual_fallback": True,
     }

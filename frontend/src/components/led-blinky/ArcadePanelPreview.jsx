@@ -58,6 +58,16 @@ const BUTTON_POSITIONS = {
     }
 }
 
+const AUXILIARY_POSITIONS = {
+    'mouse.left': { cx: 32, cy: 62, label: 'ML', title: 'Mouse Left' },
+    'mouse.right': { cx: 32, cy: 104, label: 'MR', title: 'Mouse Right' },
+    'aux.1': { cx: 32, cy: 146, label: 'A1', title: 'Aux 1' },
+    'aux.2': { cx: 32, cy: 188, label: 'A2', title: 'Aux 2' },
+}
+const TOP_PANEL_IDS = new Set(Object.keys(AUXILIARY_POSITIONS))
+const CONTENT_OFFSET_X = 52
+const VIEWBOX_WIDTH = 650
+
 // Parse hex color to RGB components
 const hexToRgb = (hex) => {
     const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex)
@@ -74,7 +84,7 @@ const getGlowId = (color) => `glow-${color.replace('#', '')}`
 /**
  * Single LED button with glow effect
  */
-const LEDButton = ({ cx, cy, color = '#333', label, isActive = true, radius = 22, onClick }) => {
+const LEDButton = ({ cx, cy, color = '#333', label, title, isActive = true, radius = 22, onClick }) => {
     const rgb = hexToRgb(color)
     const glowColor = isActive ? color : '#222'
     const fillColor = isActive ? color : '#1a1a1a'
@@ -82,9 +92,16 @@ const LEDButton = ({ cx, cy, color = '#333', label, isActive = true, radius = 22
 
     return (
         <g
+            role={onClick ? 'button' : undefined}
+            tabIndex={onClick ? 0 : undefined}
             style={{ cursor: onClick ? 'pointer' : 'default' }}
             onClick={onClick}
+            onKeyDown={onClick ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') onClick()
+            } : undefined}
         >
+            {title && <title>{title}</title>}
+
             {/* Outer ring (plastic bezel) */}
             <circle
                 cx={cx}
@@ -149,6 +166,8 @@ export default function ArcadePanelPreview({
     mappingForm = {},
     activeButtons = new Set(),
     onButtonClick,
+    onTrackballClick,
+    onAuxiliaryControlClick,
     showLabels = true,
     playerCount = 4  // Changed from twoPlayer to playerCount
 }) {
@@ -158,16 +177,27 @@ export default function ArcadePanelPreview({
 
         // Parse mapping form keys like "p1_button1" → { player: 1, button: 1, color: "#FF0000" }
         Object.entries(mappingForm).forEach(([key, color]) => {
+            const colorValue = typeof color === 'string' ? color : color?.color
+            if (!colorValue) return
+            const normalizedKey = key.replace(/_/g, '.').toLowerCase()
+            if (TOP_PANEL_IDS.has(normalizedKey)) {
+                colors[normalizedKey] = colorValue
+                return
+            }
+            if (/^p\d+\.(button\d+|start|coin)$/i.test(normalizedKey)) {
+                colors[normalizedKey] = colorValue
+                return
+            }
             const match = key.match(/^p(\d+)_button(\d+)$/i)
             if (match) {
                 const [, player, button] = match
-                colors[`p${player}.button${button}`] = color
+                colors[`p${player}.button${button}`] = colorValue
             }
             // Also support start/coin format
             const startCoinMatch = key.match(/^p(\d+)_(start|coin)$/i)
             if (startCoinMatch) {
                 const [, player, control] = startCoinMatch
-                colors[`p${player}.${control.toLowerCase()}`] = color
+                colors[`p${player}.${control.toLowerCase()}`] = colorValue
             }
         })
 
@@ -194,8 +224,29 @@ export default function ArcadePanelPreview({
         })
     }
 
+    const renderAuxiliaryControls = () => {
+        return Object.entries(AUXILIARY_POSITIONS).map(([logicalKey, pos]) => {
+            const color = buttonColors[logicalKey] || (logicalKey.startsWith('mouse.') ? '#06b6d4' : '#f59e0b')
+            const isActive = !activeButtons.size || activeButtons.has(logicalKey)
+
+            return (
+                <LEDButton
+                    key={logicalKey}
+                    cx={pos.cx}
+                    cy={pos.cy}
+                    color={color}
+                    label={showLabels ? pos.label : ''}
+                    title={pos.title}
+                    radius={14}
+                    isActive={isActive}
+                    onClick={onAuxiliaryControlClick ? () => onAuxiliaryControlClick(logicalKey) : undefined}
+                />
+            )
+        })
+    }
+
     // Calculate viewBox height based on player count
-    const viewBoxHeight = playerCount > 2 ? 300 : 180
+    const viewBoxHeight = playerCount > 2 ? 300 : 220
     const panelHeight = viewBoxHeight - 10
 
     // Player colors
@@ -214,15 +265,15 @@ export default function ArcadePanelPreview({
             border: '1px solid #333'
         }}>
             <svg
-                viewBox={`0 0 590 ${viewBoxHeight}`}
+                viewBox={`0 0 ${VIEWBOX_WIDTH} ${viewBoxHeight}`}
                 width="100%"
                 height="auto"
-                style={{ maxWidth: '600px', display: 'block', margin: '0 auto' }}
+                style={{ maxWidth: '660px', display: 'block', margin: '0 auto' }}
             >
                 {/* Panel background */}
                 <rect
                     x="5" y="5"
-                    width="580" height={panelHeight}
+                    width={VIEWBOX_WIDTH - 10} height={panelHeight}
                     rx="12" ry="12"
                     fill="linear-gradient(180deg, #1a1a1a 0%, #0d0d0d 100%)"
                     stroke="#2a2a2a"
@@ -232,12 +283,15 @@ export default function ArcadePanelPreview({
                 {/* Control panel surface texture */}
                 <rect
                     x="10" y="10"
-                    width="570" height={panelHeight - 10}
+                    width={VIEWBOX_WIDTH - 20} height={panelHeight - 10}
                     rx="8" ry="8"
                     fill="url(#panelGradient)"
                     opacity="0.9"
                 />
 
+                {renderAuxiliaryControls()}
+
+                <g transform={`translate(${CONTENT_OFFSET_X} 0)`}>
                 {/* Player labels */}
                 {showLabels && (
                     <>
@@ -274,6 +328,33 @@ export default function ArcadePanelPreview({
                 {/* Player 4 buttons */}
                 {playerCount >= 4 && renderPlayerButtons(4, BUTTON_POSITIONS.p4)}
 
+                {/* Trackball is an explicit calibration target, not controller input. */}
+                <g
+                    role={onTrackballClick ? 'button' : undefined}
+                    onClick={onTrackballClick}
+                    style={{ cursor: onTrackballClick ? 'pointer' : 'default' }}
+                >
+                    <circle
+                        cx="295"
+                        cy={playerCount > 2 ? 145 : 105}
+                        r="34"
+                        fill="#0a1520"
+                        stroke={onTrackballClick ? '#fbbf24' : '#0ea5e9'}
+                        strokeWidth={onTrackballClick ? 4 : 3}
+                    />
+                    <text
+                        x="295"
+                        y={playerCount > 2 ? 149 : 109}
+                        textAnchor="middle"
+                        fill={onTrackballClick ? '#fbbf24' : '#0ea5e9'}
+                        fontSize="10"
+                        fontWeight="bold"
+                    >
+                        TRACKBALL
+                    </text>
+                </g>
+                </g>
+
                 {/* Gradients and effects */}
                 <defs>
                     <linearGradient id="panelGradient" x1="0%" y1="0%" x2="0%" y2="100%">
@@ -296,6 +377,8 @@ export default function ArcadePanelPreview({
                 <span>ST = Start</span>
                 <span>CO = Coin</span>
                 <span>1-8 = Action Buttons</span>
+                <span>ML/MR = Mouse</span>
+                <span>A1/A2 = Aux</span>
             </div>
         </div>
     )

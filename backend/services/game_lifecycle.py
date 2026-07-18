@@ -193,7 +193,14 @@ class GameLifecycleService:
 
         try:
             blinky = BlinkyProcessManager.get_instance()
-            if getattr(blinky, "_is_running", False) and rom_name:
+            blinky_status = blinky.get_status() if hasattr(blinky, "get_status") else {}
+            commercial_ready = bool(
+                getattr(blinky, "_is_running", False)
+                or blinky_status.get("process_running")
+                or blinky_status.get("is_running")
+                or getattr(blinky, "is_available", False)
+            )
+            if commercial_ready and rom_name:
                 asyncio.create_task(blinky.game_launch(rom_name, emulator or "MAME"))
         except Exception as e:
             logger.warning(f"[LED] LEDBlinky game_launch failed: {e}")

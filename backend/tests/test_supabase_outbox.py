@@ -3,34 +3,17 @@ import json
 from backend.services.supabase_client import SupabaseClient
 
 
-class FakeInsert:
-    def __init__(self, row, should_fail):
-        self.row = row
-        self.should_fail = should_fail
-
-    def execute(self):
-        if self.should_fail(self.row):
-            raise RuntimeError(f"upload rejected for {self.row.get('game_id', 'unknown')}")
-        return object()
-
-
-class FakeScoreTable:
+class FakeCabinetAPI:
     def __init__(self, should_fail):
         self.should_fail = should_fail
         self.inserted = []
 
-    def insert(self, row):
+    def post(self, action, row):
+        assert action == "score_insert"
         self.inserted.append(row)
-        return FakeInsert(row, self.should_fail)
-
-
-class FakeSupabase:
-    def __init__(self, should_fail):
-        self.score_table = FakeScoreTable(should_fail)
-
-    def table(self, name):
-        assert name == "cabinet_game_score"
-        return self.score_table
+        if self.should_fail(row):
+            raise RuntimeError(f"upload rejected for {row.get('game_id', 'unknown')}")
+        return {"accepted": True}
 
 
 def _client_with_outbox(tmp_path, monkeypatch, rows):
@@ -55,13 +38,13 @@ def test_flush_outbox_keeps_all_score_rows_when_uploads_fail(tmp_path, monkeypat
         {"game_id": "galaga", "game_title": "Galaga", "score": 900, "timestamp": "2026-06-09T10:05:00Z"},
     ]
     client, scores_path = _client_with_outbox(tmp_path, monkeypatch, rows)
-    fake = FakeSupabase(lambda _row: True)
-    monkeypatch.setattr(client, "_get_client", lambda admin=False: fake)
+    fake = FakeCabinetAPI(lambda _row: True)
+    monkeypatch.setattr("backend.services.cabinet_api_client.post_cabinet_action", fake.post)
 
     client.flush_outbox()
 
     assert _read_jsonl(scores_path) == rows
-    assert [row["game_id"] for row in fake.score_table.inserted] == ["pacman", "galaga"]
+    assert [row["game_id"] for row in fake.inserted] == ["pacman", "galaga"]
     assert "Failed to flush score outbox row" in caplog.text
     assert "Score outbox flush kept 2 failed row(s) for retry" in caplog.text
 
@@ -72,13 +55,13 @@ def test_flush_outbox_removes_score_file_when_all_rows_succeed(tmp_path, monkeyp
         {"game_id": "galaga", "game_title": "Galaga", "score": 900, "timestamp": "2026-06-09T10:05:00Z"},
     ]
     client, scores_path = _client_with_outbox(tmp_path, monkeypatch, rows)
-    fake = FakeSupabase(lambda _row: False)
-    monkeypatch.setattr(client, "_get_client", lambda admin=False: fake)
+    fake = FakeCabinetAPI(lambda _row: False)
+    monkeypatch.setattr("backend.services.cabinet_api_client.post_cabinet_action", fake.post)
 
     client.flush_outbox()
 
     assert not scores_path.exists()
-    assert [row["game_id"] for row in fake.score_table.inserted] == ["pacman", "galaga"]
+    assert [row["game_id"] for row in fake.inserted] == ["pacman", "galaga"]
 
 
 def test_flush_outbox_retains_only_failed_score_rows(tmp_path, monkeypatch):
@@ -88,13 +71,13 @@ def test_flush_outbox_retains_only_failed_score_rows(tmp_path, monkeypatch):
         {"game_id": "dkong", "game_title": "Donkey Kong", "score": 500, "timestamp": "2026-06-09T10:10:00Z"},
     ]
     client, scores_path = _client_with_outbox(tmp_path, monkeypatch, rows)
-    fake = FakeSupabase(lambda row: row["game_id"] == "galaga")
-    monkeypatch.setattr(client, "_get_client", lambda admin=False: fake)
+    fake = FakeCabinetAPI(lambda row: row["game_id"] == "galaga")
+    monkeypatch.setattr("backend.services.cabinet_api_client.post_cabinet_action", fake.post)
 
     client.flush_outbox()
 
     assert _read_jsonl(scores_path) == [rows[1]]
-    assert [row["game_id"] for row in fake.score_table.inserted] == ["pacman", "galaga", "dkong"]
+    assert [row["game_id"] for row in fake.inserted] == ["pacman", "galaga", "dkong"]
 
 
 def test_flush_outbox_discards_malformed_score_line_without_retrying_it(tmp_path, monkeypatch, caplog):
@@ -104,11 +87,17 @@ def test_flush_outbox_discards_malformed_score_line_without_retrying_it(tmp_path
     scores_path.parent.mkdir(parents=True, exist_ok=True)
     good_row = {"game_id": "pacman", "game_title": "Pac-Man", "score": 1200, "timestamp": "2026-06-09T10:00:00Z"}
     scores_path.write_text("{not-json}\n" + json.dumps(good_row) + "\n", encoding="utf-8")
-    fake = FakeSupabase(lambda _row: False)
-    monkeypatch.setattr(client, "_get_client", lambda admin=False: fake)
+    fake = FakeCabinetAPI(lambda _row: False)
+    monkeypatch.setattr("backend.services.cabinet_api_client.post_cabinet_action", fake.post)
 
     client.flush_outbox()
 
     assert not scores_path.exists()
-    assert fake.score_table.inserted == [good_row]
+    assert fake.inserted == [{
+        "game_id": "pacman",
+        "player": "Unknown",
+        "score": 1200,
+        "game_title": "Pac-Man",
+        "source": "outbox",
+    }]
     assert "Discarding malformed score outbox line" in caplog.text

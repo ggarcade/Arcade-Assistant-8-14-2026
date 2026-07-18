@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from backend.models.game import Game
 from backend.services.launcher import GameLauncher
+from backend.constants.drive_root import expand_runtime_placeholders
 
 
 def test_build_emulator_command_expands_runtime_placeholders(monkeypatch, tmp_path):
@@ -69,3 +70,15 @@ def test_build_emulator_command_uses_emulator_level_command_line_when_mapping_is
     assert "--from-emulator" in command
     assert str(launchbox_root / "Core") in command
     assert command[-1] == str(tmp_path / "roms" / "tron.zip")
+
+
+def test_expand_runtime_placeholders_rehomes_stale_identity_state(monkeypatch, tmp_path):
+    identity_root = tmp_path / "Arcade Assistant Local"
+    monkeypatch.setenv("AA_IDENTITY_ROOT", str(identity_root))
+
+    expanded = expand_runtime_placeholders(
+        r'-f --appendconfig "W:\Arcade Assistant Master Build\Arcade Assistant Local\.aa\state\wiz\canonical_configs\nes.cfg"'
+    )
+
+    assert str(identity_root / ".aa" / "state" / "wiz" / "canonical_configs" / "nes.cfg") in expanded
+    assert "Arcade Assistant Master Build" not in expanded

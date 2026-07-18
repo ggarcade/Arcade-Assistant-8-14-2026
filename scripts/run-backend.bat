@@ -29,6 +29,9 @@ if not exist "%AA_BACKEND_LOG_DIR%" (
     mkdir "%AA_BACKEND_LOG_DIR%" >nul 2>&1
 )
 
+:: Bound backend.log before opening it for append. Keep five 10 MB generations.
+"%AA_REPO_ROOT%\.venv\Scripts\python.exe" "%AA_REPO_ROOT%\scripts\rotate_log.py" "%AA_BACKEND_LOG%" --max-bytes 10485760 --backups 5 >nul 2>&1
+
 :: Prefer explicit PowerShell path for reliability
 set POWERSHELL_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe
 if not exist "%POWERSHELL_EXE%" set POWERSHELL_EXE=powershell

@@ -9,8 +9,8 @@ instead of duplicating AA_DRIVE_ROOT lookup logic.
 from __future__ import annotations
 
 import os
-import platform
 import re
+import platform
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -180,10 +180,28 @@ def require_drive_root(context: str = "") -> Path:
 
 
 def get_aa_root(drive_root: Optional[Path] = None) -> Path:
-    """Get the .aa directory path under the configured root."""
+    """Get the canonical .aa directory.
+
+    Callers historically passed ``AA_DRIVE_ROOT`` explicitly, which produced
+    ``W:\\.aa`` even when ``AA_IDENTITY_ROOT`` pointed at the repository. Keep
+    explicit temporary/test roots working, but map the configured cabinet drive
+    to the identity root so production state has one authority.
+    """
     if drive_root is not None:
-        return Path(drive_root) / ".aa"
+        configured_drive = get_drive_root_or_none()
+        if configured_drive is None or not paths_equivalent(drive_root, configured_drive):
+            return Path(drive_root) / ".aa"
     return get_identity_root() / ".aa"
+
+
+def get_legacy_aa_root() -> Optional[Path]:
+    """Return the former drive-level .aa root when it differs from canonical."""
+    drive_root = get_drive_root_or_none()
+    if drive_root is None:
+        return None
+    legacy_root = Path(drive_root) / ".aa"
+    canonical_root = get_aa_root()
+    return None if paths_equivalent(legacy_root, canonical_root) else legacy_root
 
 
 def get_aa_state(drive_root: Optional[Path] = None) -> Path:
@@ -360,10 +378,15 @@ def expand_runtime_placeholders(
         return value
 
     roots = get_runtime_roots(drive_root)
-    return (
+    expanded = (
         value.replace("${AA_DRIVE_ROOT}", str(roots["drive_root"]))
         .replace("${LAUNCHBOX_ROOT}", str(roots["launchbox"]))
+        .replace("${AA_IDENTITY_ROOT}", str(get_identity_root()))
     )
+    legacy_identity = re.compile(
+        r"(?i)[A-Z]:\\[^\"']*?Arcade Assistant Local(?=\\\.aa\\)"
+    )
+    return legacy_identity.sub(lambda _match: str(get_identity_root()), expanded)
 
 
 def relativize_runtime_path(path: Path, drive_root: Optional[Path] = None) -> Path:

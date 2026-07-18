@@ -193,6 +193,15 @@ def test_chat_mode_allows_game_profile_apply():
     )
 
 
+def test_chat_mode_allows_remember_game_design_apply():
+    enforce_capability_action(
+        capability_id="led.design.remember_game",
+        action="apply",
+        mode="chat",
+        session_audience="master_prep",
+    )
+
+
 def test_readable_capability_rejects_writes():
     with pytest.raises(BlinkyCapabilityFault) as exc_info:
         enforce_capability_action(
@@ -259,6 +268,7 @@ def test_capability_tier_summary_has_four_classes():
     assert "route_only" in tiers
     assert "diagnostic_evidence" in tiers
     assert "led.profile.apply" in tiers["writable"]
+    assert "led.design.remember_game" in tiers["writable"]
     assert "led.device_doctor.repair" in tiers["writable"]
     assert "led.blinky_export.sync" in tiers["writable"]
     assert "led.test_pattern" in tiers["ephemeral"]

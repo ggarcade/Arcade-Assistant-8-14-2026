@@ -133,7 +133,7 @@ def _warning(kind: str, summary: str, *, owner_panel: str = "Doc", evidence: Opt
 class CabinetOverviewService:
     """Build the read-only nine-panel cabinet overview."""
 
-    def __init__(self, *, panel_timeout_seconds: float = 1.25):
+    def __init__(self, *, panel_timeout_seconds: float = 10.0):
         self.panel_timeout_seconds = panel_timeout_seconds
 
     async def build(
@@ -721,6 +721,11 @@ class CabinetOverviewService:
             warnings.append("LEDBlinkyInputMap.xml is missing.")
         elif not export_validation.get("valid"):
             warnings.append("LEDBlinkyInputMap.xml exists but does not validate.")
+        elif int(export_validation.get("controller_count") or 0) < board_count:
+            warnings.append(
+                "LEDBlinkyInputMap.xml does not cover every detected LED-Wiz board; "
+                "run the board-aware calibration wizard."
+            )
 
         status = "ready"
         if blockers:

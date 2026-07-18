@@ -2,6 +2,7 @@ from fastapi import FastAPI, Request, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import os
+import re
 import sys
 import platform
 import uvicorn
@@ -85,6 +86,42 @@ class _HealthProbeAccessFilter(_logging.Filter):
 _HEALTH_PROBE_ACCESS_FILTER = _HealthProbeAccessFilter()
 
 
+class _SensitiveValueFilter(_logging.Filter):
+    """Redact credentials before any handler formats or persists a record."""
+
+    _PATTERNS = (
+        re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+        re.compile(r"sb_secret_[A-Za-z0-9_-]+"),
+        re.compile(r"(?i)(apikey=)[^&\s\"']+"),
+        re.compile(r'(?i)(\"access_token\"\s*:\s*\")[^\"]+'),
+        re.compile(r"(?i)(authorization:\s*bearer\s+)[^\s,;]+"),
+    )
+
+    @classmethod
+    def redact(cls, message: str) -> str:
+        redacted = message
+        for index, pattern in enumerate(cls._PATTERNS):
+            if index in {2, 3, 4}:
+                redacted = pattern.sub(r"\1[REDACTED]", redacted)
+            else:
+                redacted = pattern.sub("[REDACTED]", redacted)
+        return redacted
+
+    def filter(self, record: "_logging.LogRecord") -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        redacted = self.redact(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+_SENSITIVE_VALUE_FILTER = _SensitiveValueFilter()
+
+
 def _install_health_probe_access_filter() -> None:
     access_logger = _logging.getLogger("uvicorn.access")
     existing_logger_filters = tuple(access_logger.filters)
@@ -98,7 +135,19 @@ def _install_health_probe_access_filter() -> None:
         handler.addFilter(_HEALTH_PROBE_ACCESS_FILTER)
 
 
+def _install_sensitive_value_filter() -> None:
+    logger_names = ("", "uvicorn", "uvicorn.access", "uvicorn.error", "realtime")
+    for logger_name in logger_names:
+        target_logger = _logging.getLogger(logger_name)
+        if not any(isinstance(item, _SensitiveValueFilter) for item in target_logger.filters):
+            target_logger.addFilter(_SENSITIVE_VALUE_FILTER)
+        for handler in tuple(target_logger.handlers):
+            if not any(isinstance(item, _SensitiveValueFilter) for item in handler.filters):
+                handler.addFilter(_SENSITIVE_VALUE_FILTER)
+
+
 _install_health_probe_access_filter()
+_install_sensitive_value_filter()
 
 
 CABINET_REGISTRATION_TIMEOUT_SECONDS: int = 15
@@ -439,6 +488,33 @@ async def _initialize_scorekeeper_services(app: FastAPI) -> None:
 
         state_dir = drive_root / ".aa" / "state" / "scorekeeper"
         state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from backend.services.mame_score_plugin import ensure_mame_score_plugins
+
+            plugin_status = await asyncio.to_thread(
+                ensure_mame_score_plugins,
+                drive_root,
+            )
+            app.state.sam_mame_plugin_status = plugin_status
+            if plugin_status.get("all_ready"):
+                print(
+                    "MAME live-score plugin ready in "
+                    f"{plugin_status.get('ready_count', 0)} installation(s)"
+                )
+            else:
+                print(
+                    "WARNING: MAME live-score plugin provisioning incomplete: "
+                    f"{plugin_status.get('ready_count', 0)}/"
+                    f"{plugin_status.get('installation_count', 0)} ready"
+                )
+        except Exception as e:
+            app.state.sam_mame_plugin_status = {
+                "status": "degraded",
+                "all_ready": False,
+                "error": str(e),
+            }
+            print(f"WARNING: MAME live-score plugin provisioning failed: {e}")
+
         launches_file = state_dir / "launches.jsonl"
         initialize_session_manager(state_dir)
         initialize_leaderboard_service(launches_file)
@@ -816,27 +892,12 @@ async def _start_cabinet_registration_and_heartbeat(app: FastAPI) -> None:
 
 
 def _start_panel_config_sync(app: FastAPI) -> None:
-    try:
-        from backend.services.drive_a_ai_client import SecureAIClient
-        from backend.services.panel_config_sync import PanelConfigSync
-
-        panel_config_sync = PanelConfigSync(SecureAIClient())
-        sync_started = panel_config_sync.start()
-        app.state.panel_config_sync = panel_config_sync
-        if sync_started:
-            logger.info("panel_config sync listener startup complete")
-            print("Panel config sync listener started")
-        else:
-            logger.warning("panel_config sync listener degraded; cache invalidation listener not active")
-            print("WARNING: Panel config sync listener unavailable; continuing startup")
-    except Exception as sync_err:
-        app.state.panel_config_sync = None
-        logger.warning(
-            "panel_config sync listener failed to start; continuing backend startup: %s",
-            sync_err,
-            exc_info=True,
-        )
-        print(f"WARNING: Panel config sync listener not started: {sync_err}")
+    # panel_config is not in the Realtime publication. The old listener retried
+    # forever and logged its connection JWT. SecureAIClient now uses a bounded
+    # TTL cache, so no cabinet-side subscription is required.
+    app.state.panel_config_sync = None
+    logger.info("panel_config Realtime disabled; using bounded TTL resolution")
+    print("Panel config TTL cache ready (Realtime disabled)")
 
 
 async def _run_dewey_maintenance_background(app: FastAPI) -> None:
@@ -1071,6 +1132,7 @@ async def lifespan(app: FastAPI):
     sys.stdout.flush()
 
     _install_health_probe_access_filter()
+    _install_sensitive_value_filter()
     _initialize_readiness_state(app)
     app.state._deferred_startup_task = asyncio.create_task(_run_startup_warmup(app))
     print("FastAPI backend serving while startup warmup runs", flush=True)

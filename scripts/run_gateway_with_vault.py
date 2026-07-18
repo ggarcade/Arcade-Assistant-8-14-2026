@@ -1,0 +1,23 @@
+"""Load the machine-bound cabinet vault, then launch the Node gateway."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(repo_root))
+
+    from secrets_loader import load_secrets
+
+    load_secrets()
+    gateway_root = repo_root / "gateway"
+    return subprocess.call(["node", "server.js"], cwd=gateway_root, env=os.environ.copy())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

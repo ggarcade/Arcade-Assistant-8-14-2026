@@ -359,13 +359,17 @@ class SupabaseClient:
 
                 return True
 
-            # Immediate insert
-            # Insert into cabinet_telemetry
-            # Using admin client to bypass RLS if strict
-            admin = self._get_client(admin=True)
-            insert_result = admin.table('cabinet_telemetry').insert(entry.to_dict()).execute()
+            from backend.services.cabinet_api_client import post_cabinet_action
+
+            row = entry.to_dict()
+            post_cabinet_action("telemetry", {
+                "level": row["level"],
+                "message": row["message"],
+                "payload": row["payload"],
+                "panel": row["panel"],
+            })
             logger.debug(f"Telemetry sent for cabinet {device_id}: {code}")
-            return bool(insert_result.data)
+            return True
 
         except Exception as e:
             logger.error(f"Failed to send telemetry: {e}")
@@ -383,12 +387,19 @@ class SupabaseClient:
                 return True
 
             try:
-                client = self._get_client(admin=True)
-                result = client.table('cabinet_telemetry').insert(self._telemetry_buffer).execute()
+                from backend.services.cabinet_api_client import post_cabinet_action
+
+                for row in self._telemetry_buffer:
+                    post_cabinet_action("telemetry", {
+                        "level": row["level"],
+                        "message": row["message"],
+                        "payload": row["payload"],
+                        "panel": row["panel"],
+                    })
                 count = len(self._telemetry_buffer)
                 self._telemetry_buffer.clear()
                 logger.info(f"Flushed {count} telemetry entries")
-                return bool(result.data)
+                return True
             except Exception as e:
                 logger.error(f"Failed to flush telemetry buffer: {e}")
                 # Spool to outbox for later retry
@@ -615,14 +626,18 @@ class SupabaseClient:
                 meta=metadata,
             )
 
-            client = self._get_client()
-            result = client.table('cabinet_game_score').insert(entry.to_dict()).execute()
+            from backend.services.cabinet_api_client import post_cabinet_action
 
-            if result.data:
-                logger.info(f"Score recorded: {player} - {score} on {game_title or game_id}")
-                return True
-
-            return False
+            row = entry.to_dict()
+            post_cabinet_action("score_insert", {
+                "game_id": game_id,
+                "player": row["player"],
+                "score": row["score"],
+                "game_title": row.get("game_title") or game_id,
+                "source": row.get("source") or "backend",
+            })
+            logger.info(f"Score recorded: {player} - {score} on {game_title or game_id}")
+            return True
 
         except Exception as e:
             logger.error(f"Failed to insert score: {e}")
@@ -652,11 +667,7 @@ class SupabaseClient:
 
     def flush_outbox(self) -> None:
         """Attempt to flush offline spooled telemetry/scores from outbox."""
-        try:
-            client = self._get_client(admin=True)
-        except Exception:
-            # No client available
-            return
+        from backend.services.cabinet_api_client import post_cabinet_action
 
         # Flush telemetry
         tele_path = self._outbox_dir / 'telemetry.jsonl'
@@ -664,9 +675,23 @@ class SupabaseClient:
             try:
                 lines = tele_path.read_text(encoding='utf-8').splitlines()
                 if lines:
-                    rows = [json.loads(l) for l in lines if l.strip()]
-                    if rows:
-                        client.table('cabinet_telemetry').insert(rows).execute()
+                    failed_rows = []
+                    for line in lines:
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        try:
+                            post_cabinet_action("telemetry", {
+                                "level": row.get("level") or "INFO",
+                                "message": row.get("message") or "outbox telemetry",
+                                "payload": row.get("payload") or {},
+                                "panel": row.get("panel") or "system",
+                            })
+                        except Exception:
+                            failed_rows.append(line)
+                    if failed_rows:
+                        tele_path.write_text("\n".join(failed_rows) + "\n", encoding="utf-8")
+                    else:
                         tele_path.unlink(missing_ok=True)
             except Exception:
                 # Keep file for next attempt
@@ -711,7 +736,13 @@ class SupabaseClient:
                             f"timestamp={row.get('timestamp') or row.get('created_at') or 'unknown'}"
                         )
                         try:
-                            client.table('cabinet_game_score').insert(row).execute()
+                            post_cabinet_action("score_insert", {
+                                "game_id": row.get("game_id") or "unknown",
+                                "player": row.get("player") or "Unknown",
+                                "score": row.get("score", 0),
+                                "game_title": row.get("game_title") or row.get("game_id") or "Unknown",
+                                "source": row.get("source") or "outbox",
+                            })
                             successful_rows += 1
                         except Exception as e:
                             logger.exception(

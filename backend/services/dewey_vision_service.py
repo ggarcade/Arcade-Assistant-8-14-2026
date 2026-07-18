@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from backend.constants.drive_root import get_drive_root_or_none
-from backend.services.ai_config import GEMINI_ENDPOINT
+from backend.services.ai_config import GEMINI_ENDPOINT, GEMINI_MODEL
+from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
 
 try:
     import mss
@@ -142,6 +143,21 @@ def _gemini_api_key() -> str:
     return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 
 
+def _gemini_proxy_url() -> str:
+    supabase_url = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    return f"{supabase_url}/functions/v1/gemini-proxy" if supabase_url else ""
+
+
+def _gemini_proxy_available() -> bool:
+    if not _gemini_proxy_url():
+        return False
+    try:
+        build_supabase_proxy_headers()
+        return True
+    except RuntimeError:
+        return False
+
+
 def capture_game_screen(screenshot_dir: Optional[Path] = None) -> Optional[Path]:
     """Capture the cabinet game display for a single Dewey look request."""
     if not MSS_AVAILABLE:
@@ -244,6 +260,15 @@ Use a confidence number from 0.0 to 1.0. If the image is unclear, use null for u
 
 
 def _parse_gemini_description(response: Dict[str, Any]) -> str:
+    # Supabase gemini-proxy normalizes responses to Claude-compatible content.
+    proxy_content = response.get("content") if isinstance(response, dict) else None
+    if isinstance(proxy_content, list):
+        for part in proxy_content:
+            if isinstance(part, dict):
+                text = str(part.get("text") or "").strip()
+                if text:
+                    return text
+
     candidates = response.get("candidates") if isinstance(response, dict) else None
     if not candidates:
         logger.warning("panel=dewey vision_gemini_empty_candidates")
@@ -264,6 +289,75 @@ def _parse_gemini_description(response: Dict[str, Any]) -> str:
 
     logger.warning("panel=dewey vision_gemini_no_text_part")
     return ""
+
+
+def _proxy_payload_from_gemini_request(request_body: Dict[str, Any]) -> Dict[str, Any]:
+    messages = []
+    for content in request_body.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        blocks = []
+        for part in content.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("text"):
+                blocks.append({"type": "text", "text": str(part["text"])})
+                continue
+            inline_data = part.get("inline_data") or part.get("inlineData")
+            if isinstance(inline_data, dict) and inline_data.get("data"):
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": str(
+                                inline_data.get("mime_type")
+                                or inline_data.get("mimeType")
+                                or "image/png"
+                            ),
+                            "data": str(inline_data["data"]),
+                        },
+                    }
+                )
+        if blocks:
+            role = "assistant" if content.get("role") == "model" else "user"
+            messages.append({"role": role, "content": blocks})
+
+    generation_config = request_body.get("generationConfig") or {}
+    payload: Dict[str, Any] = {
+        "messages": messages,
+        "model": GEMINI_MODEL,
+        "max_tokens": generation_config.get("maxOutputTokens", DEWEY_VISION_MAX_TOKENS),
+        "temperature": generation_config.get("temperature", DEWEY_VISION_TEMPERATURE),
+    }
+    response_mime_type = generation_config.get("responseMimeType")
+    if response_mime_type:
+        payload["response_mime_type"] = response_mime_type
+    return payload
+
+
+async def _post_gemini_vision_request(
+    request_body: Dict[str, Any],
+    api_key: str,
+) -> Dict[str, Any]:
+    async with httpx.AsyncClient(timeout=DEWEY_VISION_TIMEOUT_S) as client:
+        if api_key:
+            response = await client.post(
+                f"{GEMINI_ENDPOINT}?key={api_key}",
+                json=request_body,
+                headers={"Content-Type": "application/json"},
+            )
+        else:
+            response = await client.post(
+                _gemini_proxy_url(),
+                json=_proxy_payload_from_gemini_request(request_body),
+                headers=build_supabase_proxy_headers({"Content-Type": "application/json"}),
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Gemini vision returned a non-object response")
+        return payload
 
 
 def _strip_json_fence(text: str) -> str:
@@ -628,14 +722,7 @@ async def _call_gemini_vision(
         },
     }
 
-    async with httpx.AsyncClient(timeout=DEWEY_VISION_TIMEOUT_S) as client:
-        response = await client.post(
-            f"{GEMINI_ENDPOINT}?key={api_key}",
-            json=request_body,
-            headers={"Content-Type": "application/json"},
-        )
-        response.raise_for_status()
-        return _parse_gemini_description(response.json())
+    return _parse_gemini_description(await _post_gemini_vision_request(request_body, api_key))
 
 
 async def _call_gemini_reference_vision(
@@ -669,17 +756,10 @@ async def _call_gemini_reference_vision(
         },
     }
 
-    async with httpx.AsyncClient(timeout=DEWEY_VISION_TIMEOUT_S) as client:
-        response = await client.post(
-            f"{GEMINI_ENDPOINT}?key={api_key}",
-            json=request_body,
-            headers={"Content-Type": "application/json"},
-        )
-        response.raise_for_status()
-        text = _parse_gemini_description(response.json())
-        if not text:
-            raise ValueError("Gemini reference identification returned no text")
-        return _parse_reference_identification(text)
+    text = _parse_gemini_description(await _post_gemini_vision_request(request_body, api_key))
+    if not text:
+        raise ValueError("Gemini reference identification returned no text")
+    return _parse_reference_identification(text)
 
 
 async def _call_gemini_artwork_verification(
@@ -727,17 +807,10 @@ async def _call_gemini_artwork_verification(
         },
     }
 
-    async with httpx.AsyncClient(timeout=DEWEY_VISION_TIMEOUT_S) as client:
-        response = await client.post(
-            f"{GEMINI_ENDPOINT}?key={api_key}",
-            json=request_body,
-            headers={"Content-Type": "application/json"},
-        )
-        response.raise_for_status()
-        text = _parse_gemini_description(response.json())
-        if not text:
-            raise ValueError("Gemini artwork verification returned no text")
-        return _parse_artwork_verification(text, candidates)
+    text = _parse_gemini_description(await _post_gemini_vision_request(request_body, api_key))
+    if not text:
+        raise ValueError("Gemini artwork verification returned no text")
+    return _parse_artwork_verification(text, candidates)
 
 
 async def _call_gemini_text_artwork_verification(
@@ -789,17 +862,10 @@ async def _call_gemini_text_artwork_verification(
         },
     }
 
-    async with httpx.AsyncClient(timeout=DEWEY_VISION_TIMEOUT_S) as client:
-        response = await client.post(
-            f"{GEMINI_ENDPOINT}?key={api_key}",
-            json=request_body,
-            headers={"Content-Type": "application/json"},
-        )
-        response.raise_for_status()
-        text = _parse_gemini_description(response.json())
-        if not text:
-            raise ValueError("Gemini text artwork verification returned no text")
-        return _parse_artwork_verification(text, candidates)
+    text = _parse_gemini_description(await _post_gemini_vision_request(request_body, api_key))
+    if not text:
+        raise ValueError("Gemini text artwork verification returned no text")
+    return _parse_artwork_verification(text, candidates)
 
 
 def _delete_ephemeral_capture(image_path: Optional[Path]) -> None:
@@ -825,8 +891,8 @@ async def _vision_pipeline(
         return _deflection_result()
 
     api_key = _gemini_api_key()
-    if not api_key:
-        logger.error("panel=dewey vision_unavailable reason=gemini_api_key_missing")
+    if not api_key and not _gemini_proxy_available():
+        logger.error("panel=dewey vision_unavailable reason=gemini_proxy_auth_missing")
         return _deflection_result()
 
     captured_path = capture_game_screen()
@@ -901,8 +967,8 @@ async def identify_reference_image_result(
         return _reference_image_deflection_result()
 
     api_key = _gemini_api_key()
-    if not api_key:
-        logger.error("panel=dewey reference_image_unavailable reason=gemini_api_key_missing")
+    if not api_key and not _gemini_proxy_available():
+        logger.error("panel=dewey reference_image_unavailable reason=gemini_proxy_auth_missing")
         return _reference_image_deflection_result()
 
     try:
@@ -945,9 +1011,9 @@ async def verify_artwork_candidates(reference_image_base64: str, candidate_paths
         return _artwork_verification_no_match("Vision verification is unavailable because httpx is missing.")
 
     api_key = _gemini_api_key()
-    if not api_key:
-        logger.error("panel=dewey artwork_verification_unavailable reason=gemini_api_key_missing")
-        return _artwork_verification_no_match("Vision verification is unavailable because the Gemini API key is missing.")
+    if not api_key and not _gemini_proxy_available():
+        logger.error("panel=dewey artwork_verification_unavailable reason=gemini_proxy_auth_missing")
+        return _artwork_verification_no_match("Vision verification is unavailable because scoped Gemini proxy authentication is missing.")
 
     try:
         reference_image, reference_mime_type = _prepare_reference_image_payload(reference_image_base64)
@@ -1001,9 +1067,9 @@ async def verify_artwork_request_candidates(
         return _artwork_verification_no_match("Vision verification is unavailable because httpx is missing.")
 
     api_key = _gemini_api_key()
-    if not api_key:
-        logger.error("panel=dewey text_artwork_verification_unavailable reason=gemini_api_key_missing")
-        return _artwork_verification_no_match("Vision verification is unavailable because the Gemini API key is missing.")
+    if not api_key and not _gemini_proxy_available():
+        logger.error("panel=dewey text_artwork_verification_unavailable reason=gemini_proxy_auth_missing")
+        return _artwork_verification_no_match("Vision verification is unavailable because scoped Gemini proxy authentication is missing.")
 
     candidates = _load_artwork_candidate_parts(candidate_paths)
     if not candidates:

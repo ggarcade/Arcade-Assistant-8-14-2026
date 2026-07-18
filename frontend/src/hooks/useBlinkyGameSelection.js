@@ -97,8 +97,6 @@ const toGamePayload = (gameOrRom, emulator = 'MAME') => {
     const fallbackIdentity =
         game.rom ||
         game.romName ||
-        game.gameId ||
-        game.id ||
         game.title
     const rom = romFromPath(pathCandidate) || romFromPath(fallbackIdentity)
 

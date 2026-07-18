@@ -63,3 +63,32 @@ def test_lua_output_path_uses_placeholder_token():
         "init.lua does not contain the placeholder token — "
         "it may have been reverted to a hardcoded path"
     )
+
+
+def test_lua_plugin_maps_cabinet_pacman_parent_rom():
+    """The cabinet launches puckman, so the pacman parent must have a live map."""
+
+    lua_source = _INIT_LUA.read_text(encoding="utf-8")
+    assert "puckman = {" in lua_source
+
+
+def test_lua_plugin_waits_for_mame_machine_start():
+    """Plugin initialization must not query manager.machine during early load."""
+
+    lua_source = _INIT_LUA.read_text(encoding="utf-8")
+    startplugin = lua_source.split("function exports.startplugin()", 1)[1]
+
+    assert "emu.add_machine_reset_notifier(function()" in startplugin
+    assert "emu.add_machine_frame_notifier(function()" in startplugin
+    assert "initialize_score_tracking()" in startplugin
+    assert "poll_score()" in startplugin
+
+
+def test_lua_plugin_baselines_first_ram_sample_without_publishing():
+    """Attract-mode RAM at boot must not be reported as a live player score."""
+
+    lua_source = _INIT_LUA.read_text(encoding="utf-8")
+
+    assert "if last_score == nil then" in lua_source
+    assert "last_score = score\n        return" in lua_source
+    assert "last_poll_time = now" in lua_source

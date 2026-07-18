@@ -71,7 +71,14 @@ const BUTTON_LAYOUTS = {
 }
 
 // ─── Single LED Button ───────────────────────────────────────────────
-function LEDButton({ color = '#333', label, isActive = true, isBlinking = false, isUtil = false, onClick, style }) {
+const AUXILIARY_CONTROLS = [
+    { id: 'mouse.left', label: 'ML', title: 'Mouse Left', color: '#06b6d4' },
+    { id: 'mouse.right', label: 'MR', title: 'Mouse Right', color: '#06b6d4' },
+    { id: 'aux.1', label: 'A1', title: 'Aux 1', color: '#f59e0b' },
+    { id: 'aux.2', label: 'A2', title: 'Aux 2', color: '#f59e0b' },
+]
+
+function LEDButton({ color = '#333', label, title, isActive = true, isBlinking = false, isUtil = false, onClick, style }) {
     const radius = isUtil ? 16 : 22
     const glowColor = isActive ? color : '#222'
     const fillColor = isActive ? color : '#1a1a1a'
@@ -79,7 +86,14 @@ function LEDButton({ color = '#333', label, isActive = true, isBlinking = false,
     return (
         <div
             className={`led-btn ${isBlinking ? 'led-btn--blinking' : ''} ${isUtil ? 'led-btn--util' : ''}`}
+            role={onClick ? 'button' : undefined}
+            tabIndex={onClick ? 0 : undefined}
+            title={title}
+            aria-label={title || label}
             onClick={onClick}
+            onKeyDown={onClick ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') onClick()
+            } : undefined}
             style={{
                 width: radius * 2 + 8,
                 height: radius * 2 + 8,
@@ -147,9 +161,50 @@ function LEDButton({ color = '#333', label, isActive = true, isBlinking = false,
 }
 
 // ─── Trackball ───────────────────────────────────────────────────────
-function Trackball() {
+// Auxiliary top-panel controls.
+function AuxiliaryControls({ buttonColors, blinkingButton, mode, showP3P4, onAuxiliaryControlClick }) {
+    const isClickable = mode === 'calibration' || mode === 'design'
+
     return (
         <div
+            className="auxiliary-control-stack"
+            aria-label="Top panel controls"
+            style={{
+                position: 'absolute',
+                left: 28,
+                top: showP3P4 ? 30 : 22,
+                zIndex: 2,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+            }}
+        >
+            {AUXILIARY_CONTROLS.map(control => (
+                <LEDButton
+                    key={control.id}
+                    color={buttonColors[control.id] || control.color}
+                    label={control.label}
+                    title={control.title}
+                    isActive={true}
+                    isUtil={true}
+                    isBlinking={mode === 'calibration' && blinkingButton === control.id}
+                    onClick={isClickable && onAuxiliaryControlClick ? () => onAuxiliaryControlClick(control.id) : undefined}
+                />
+            ))}
+        </div>
+    )
+}
+
+// Central trackball target.
+function Trackball({ onClick, calibrationActive = false }) {
+    return (
+        <div
+            role={onClick ? 'button' : undefined}
+            tabIndex={onClick ? 0 : undefined}
+            onClick={onClick}
+            onKeyDown={onClick ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') onClick()
+            } : undefined}
             style={{
                 width: 120,
                 height: 120,
@@ -160,6 +215,8 @@ function Trackball() {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                cursor: onClick ? 'pointer' : 'default',
+                outline: calibrationActive ? '3px solid #fbbf24' : 'none',
             }}
         >
             <span
@@ -172,7 +229,7 @@ function Trackball() {
                     opacity: 0.7,
                 }}
             >
-                TRACK
+                {calibrationActive ? 'CLICK TRACKBALL' : 'TRACK'}
             </span>
         </div>
     )
@@ -263,6 +320,8 @@ export default function ButtonVisualizer({
     mode = 'idle',         // idle | active | calibration | design
     blinkingButton = null, // e.g. "p1.button3" — for calibration mode
     onButtonClick,         // (player, buttonId) => void
+    onTrackballClick,
+    onAuxiliaryControlClick,
 }) {
     const showP3P4 = playerCount > 2
 
@@ -271,10 +330,11 @@ export default function ButtonVisualizer({
         const colors = {}
         Object.entries(buttonColors).forEach(([key, color]) => {
             // Support both formats: "p1.button1" and "p1_button1"
-            const dotKey = key.replace(/_/g, '.')
-            const underKey = key.replace(/\./g, '_')
+            const dotKey = key.replace(/_/g, '.').toLowerCase()
             // Normalize to dot format
-            if (key.includes('_')) {
+            if (AUXILIARY_CONTROLS.some(control => control.id === dotKey)) {
+                colors[dotKey] = color
+            } else if (key.includes('_')) {
                 const match = key.match(/^p(\d+)_(.+)$/i)
                 if (match) colors[`p${match[1]}.${match[2]}`] = color
             } else {
@@ -306,6 +366,14 @@ export default function ButtonVisualizer({
                 }}
             />
 
+            <AuxiliaryControls
+                buttonColors={resolvedColors}
+                blinkingButton={blinkingButton}
+                mode={mode}
+                showP3P4={showP3P4}
+                onAuxiliaryControlClick={onAuxiliaryControlClick}
+            />
+
             {/* Layout grid */}
             <div
                 style={{
@@ -317,6 +385,7 @@ export default function ButtonVisualizer({
                     alignItems: 'center',
                     justifyItems: 'center',
                     minHeight: showP3P4 ? 360 : 200,
+                    paddingLeft: showP3P4 ? 84 : 72,
                 }}
             >
                 {/* Row 1: P3 / Trackball / P4 (only if 4-player) */}
@@ -330,7 +399,7 @@ export default function ButtonVisualizer({
                             mode={mode}
                             onButtonClick={onButtonClick}
                         />
-                        <Trackball />
+                        <Trackball onClick={mode === 'calibration' ? onTrackballClick : undefined} calibrationActive={mode === 'calibration'} />
                         <PlayerGroup
                             player={4}
                             layout={BUTTON_LAYOUTS.p4}
@@ -351,7 +420,7 @@ export default function ButtonVisualizer({
                     mode={mode}
                     onButtonClick={onButtonClick}
                 />
-                {!showP3P4 && <Trackball />}
+                {!showP3P4 && <Trackball onClick={mode === 'calibration' ? onTrackballClick : undefined} calibrationActive={mode === 'calibration'} />}
                 {showP3P4 && <div />} {/* Empty center cell for 4P */}
                 <PlayerGroup
                     player={2}

@@ -16,9 +16,10 @@ import asyncio
 import logging
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
@@ -69,6 +70,63 @@ def _stamp_runtime_state_from_lifecycle(request: Request, partial: Dict[str, Any
 # ============================================================================
 
 
+_LAUNCHBOX_GUID_RE = re.compile(
+    r"^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$"
+)
+
+
+def _clean_game_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip().strip('"').strip("'").strip()
+    return text or None
+
+
+def _first_payload_text(values: Dict[str, Any], *keys: str) -> Optional[str]:
+    for key in keys:
+        text = _clean_game_text(values.get(key))
+        if text:
+            return text
+    return None
+
+
+def _looks_like_launchbox_guid(value: Any) -> bool:
+    text = _clean_game_text(value)
+    return bool(text and _LAUNCHBOX_GUID_RE.fullmatch(text))
+
+
+def _normalize_rom_alias(value: Any) -> Optional[str]:
+    text = _clean_game_text(value)
+    if not text:
+        return None
+    try:
+        path = PureWindowsPath(text.replace("/", "\\"))
+        return (path.stem if path.suffix else path.name).strip() or text
+    except Exception:
+        return text
+
+
+def _normalize_ledblinky_emulator(emulator: Any, platform: Any = None) -> Optional[str]:
+    platform_text = _clean_game_text(platform)
+    emulator_text = _clean_game_text(emulator)
+    platform_lower = (platform_text or "").lower()
+    if "mame" in platform_lower or platform_lower in {"arcade", "arcade mame"}:
+        return "MAME"
+    if emulator_text:
+        if "mame" in emulator_text.lower():
+            return "MAME"
+        return emulator_text
+    return platform_text or "MAME"
+
+
+def _rom_alias_from_launchbox_game(game: Any) -> Optional[str]:
+    for attr in ("rom_path", "application_path"):
+        rom_alias = _normalize_rom_alias(getattr(game, attr, None))
+        if rom_alias:
+            return rom_alias
+    return None
+
+
 class GameStartRequest(BaseModel):
     """Payload sent by Playnite or LaunchBox when a game starts."""
     game_name: Optional[str] = Field(None, description="Name of the game being launched")
@@ -89,19 +147,73 @@ class GameStartRequest(BaseModel):
         if not isinstance(values, dict):
             return values
 
-        game_name = values.get("game_name")
-        title = values.get("title")
+        normalized = dict(values)
+        if not _clean_game_text(normalized.get("game_name")):
+            game_name_alias = _first_payload_text(
+                normalized,
+                "game_name",
+                "gameName",
+                "gameTitle",
+                "title",
+                "name",
+            )
+            if game_name_alias:
+                normalized["game_name"] = game_name_alias
+        if not _clean_game_text(normalized.get("title")):
+            title_alias = _first_payload_text(normalized, "title", "gameTitle", "game_name", "gameName", "name")
+            if title_alias:
+                normalized["title"] = title_alias
+        if not _clean_game_text(normalized.get("game_id")):
+            game_id_alias = _first_payload_text(normalized, "game_id", "gameId", "launchbox_game_id", "id")
+            if game_id_alias:
+                normalized["game_id"] = game_id_alias
+        if not _clean_game_text(normalized.get("rom_name")):
+            rom_alias = _first_payload_text(
+                normalized,
+                "rom_name",
+                "romName",
+                "game_rom",
+                "rom",
+                "applicationPath",
+                "application_path",
+                "rom_path",
+                "path",
+            )
+            if rom_alias:
+                normalized["rom_name"] = rom_alias
+        if not _clean_game_text(normalized.get("platform")):
+            platform_alias = _first_payload_text(
+                normalized,
+                "platform",
+                "platformName",
+                "system_id",
+                "systemId",
+                "system",
+            )
+            if platform_alias:
+                normalized["platform"] = platform_alias
+        if not _clean_game_text(normalized.get("emulator")):
+            emulator_alias = _first_payload_text(
+                normalized,
+                "emulator",
+                "emulatorName",
+                "emulator_name",
+                "emulatorId",
+                "emulator_id",
+            )
+            if emulator_alias:
+                normalized["emulator"] = emulator_alias
+
+        game_name = normalized.get("game_name")
+        title = normalized.get("title")
         has_game_name = isinstance(game_name, str) and bool(game_name.strip())
         has_title = isinstance(title, str) and bool(title.strip())
         # WHY(RUNTIME-1b R1): empty names stamp lies into runtime_state.json; reject them at the door.
         if not has_game_name and not has_title:
             raise ValueError("game_name or title is required")
-        if has_game_name:
-            return values
-
-        normalized = dict(values)
         # WHY(RUNTIME-1b R1): the installed plugin sends title, so alias it before FastAPI can 422 the start.
-        normalized["game_name"] = title
+        if not has_game_name:
+            normalized["game_name"] = title
         return normalized
 
 
@@ -291,11 +403,140 @@ async def _reset_leds_to_idle() -> str:
         return "hid_unavailable"
 
 
+async def _resolve_start_payload_context(payload: GameStartRequest) -> Dict[str, Any]:
+    """Fill missing launch fields from LaunchBox metadata before side effects."""
+    game_id = _clean_game_text(payload.game_id)
+    game_name = _clean_game_text(payload.game_name or payload.title)
+    platform = _clean_game_text(payload.platform)
+    emulator = _clean_game_text(payload.emulator)
+    rom_name = _normalize_rom_alias(payload.rom_name)
+    launchbox_game = None
+
+    lookup_game_id = game_id
+    if not lookup_game_id and _looks_like_launchbox_guid(rom_name):
+        lookup_game_id = rom_name
+
+    needs_launchbox_lookup = bool(
+        lookup_game_id
+        and (
+            not game_name
+            or not platform
+            or not rom_name
+            or _looks_like_launchbox_guid(rom_name)
+        )
+    )
+
+    if needs_launchbox_lookup:
+        try:
+            from backend.services.launchbox_parser import parser
+
+            launchbox_game = await asyncio.to_thread(parser.get_game_by_id, lookup_game_id)
+        except Exception as exc:
+            logger.warning("[GameStart] LaunchBox metadata lookup failed for %s: %s", lookup_game_id, exc)
+            launchbox_game = None
+
+    if launchbox_game is not None:
+        game_id = game_id or _clean_game_text(getattr(launchbox_game, "id", None))
+        game_name = game_name or _clean_game_text(getattr(launchbox_game, "title", None))
+        platform = platform or _clean_game_text(getattr(launchbox_game, "platform", None))
+        if not rom_name or _looks_like_launchbox_guid(rom_name):
+            rom_name = _rom_alias_from_launchbox_game(launchbox_game)
+        if not emulator:
+            emulator = _clean_game_text(getattr(launchbox_game, "emulator_id", None))
+
+    emulator = _normalize_ledblinky_emulator(emulator, platform)
+    return {
+        "game_name": game_name or "Unknown",
+        "game_id": game_id,
+        "rom_name": rom_name,
+        "platform": platform,
+        "emulator": emulator,
+        "launchbox_game": launchbox_game,
+    }
+
+
+async def _apply_bound_led_profile_for_start(request: Request, game_id: Optional[str]) -> Dict[str, Any]:
+    """Best-effort direct apply for Arcade Assistant game-bound LED designs."""
+    if not game_id:
+        return {"status": "skipped", "reason": "missing_game_id"}
+
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    drive_root = getattr(app_state, "drive_root", None) if app_state else None
+    if not drive_root:
+        return {"status": "skipped", "reason": "missing_drive_root"}
+    manifest = getattr(app_state, "manifest", {}) or {}
+
+    def _load_binding() -> Dict[str, Any]:
+        from backend.services.led_game_profiles import LEDGameProfileStore
+        from backend.services.led_mapping_service import LEDMappingService
+
+        store = LEDGameProfileStore(Path(drive_root), manifest)
+        binding = store.get_binding(game_id)
+        if not binding:
+            return {"status": "skipped", "reason": "no_binding", "game_id": game_id}
+        profile_name = binding.get("profile_name")
+        if not profile_name:
+            return {"status": "skipped", "reason": "binding_without_profile", "game_id": game_id}
+
+        service = LEDMappingService(Path(drive_root), manifest)
+        profile_doc = service.load_profile_document(profile_name)
+        preview_result = service.preview(profile_doc["document"])
+        write_result = service.apply(
+            profile_doc["document"],
+            dry_run=False,
+            backup_on_write=False,
+            preview=preview_result,
+        )
+        return {
+            "status": "applied",
+            "game_id": game_id,
+            "profile_name": profile_name,
+            "binding": binding,
+            "preview": preview_result.response,
+            "write_result": write_result,
+        }
+
+    try:
+        result = await asyncio.to_thread(_load_binding)
+    except Exception as exc:
+        logger.warning("[GameStart] LED profile binding apply failed for game_id=%s: %s", game_id, exc)
+        return {"status": "error", "game_id": game_id, "message": str(exc)}
+
+    if result.get("status") != "applied":
+        return result
+
+    try:
+        from backend.services.led_engine import get_led_engine
+
+        engine = get_led_engine(request.app.state)
+        await engine.apply_profile(result.get("preview", {}).get("resolved_buttons") or [])
+        result["runtime_engine"] = "applied"
+    except Exception as exc:
+        result["runtime_engine"] = f"error: {exc}"
+        logger.warning(
+            "[GameStart] Bound LED profile loaded but direct engine apply failed for game_id=%s: %s",
+            game_id,
+            exc,
+        )
+
+    logger.info(
+        "[GameStart] LED profile binding %s for game_id=%s profile=%s channels=%s engine=%s",
+        result.get("status"),
+        game_id,
+        result.get("profile_name"),
+        (result.get("preview") or {}).get("total_channels"),
+        result.get("runtime_engine"),
+    )
+    return result
+
+
 async def _call_ledblinky(
     animation_code: Optional[str] = None,
     rom_name: Optional[str] = None,
     cinema_tag: Optional[str] = None,
     genre: Optional[str] = None,
+    emulator: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> str:
     """Call LEDBlinky.exe with the given animation code.
     
@@ -319,10 +560,19 @@ async def _call_ledblinky(
         return "not_found"
     
     try:
-        resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
-        cmd = [str(LEDBLINKY_EXE), resolved_animation]
-        if rom_name:
-            cmd.append(rom_name)
+        resolved_rom = _normalize_rom_alias(rom_name)
+        if resolved_rom and not _looks_like_launchbox_guid(resolved_rom):
+            resolved_emulator = _normalize_ledblinky_emulator(emulator, platform)
+            resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
+            cmd = [str(LEDBLINKY_EXE), resolved_rom]
+            if resolved_emulator:
+                cmd.append(resolved_emulator)
+            command_kind = "game_start"
+        else:
+            resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
+            resolved_emulator = None
+            cmd = [str(LEDBLINKY_EXE), resolved_animation]
+            command_kind = "animation"
             
         logger.info(f"[LEDBlinky] Calling: {' '.join(cmd)}")
         
@@ -336,7 +586,13 @@ async def _call_ledblinky(
         )
         
         if result.returncode == 0:
-            logger.info(f"[LEDBlinky] Success: animation={resolved_animation} rom={rom_name}")
+            logger.info(
+                "[LEDBlinky] Success: command=%s animation=%s rom=%s emulator=%s",
+                command_kind,
+                resolved_animation,
+                resolved_rom,
+                resolved_emulator,
+            )
             return "ok"
         else:
             logger.warning(f"[LEDBlinky] Non-zero exit: {result.returncode} - {result.stderr}")
@@ -817,10 +1073,16 @@ async def game_start(payload: GameStartRequest, request: Request):
     """
     cinema_tag = _extract_cinema_tag(payload.tags)
     launch_genre = resolve_genre_key(tags=payload.tags, cinema_tag=cinema_tag)
+    context = await _resolve_start_payload_context(payload)
+    game_name = context["game_name"]
+    game_id = context["game_id"]
+    rom_name = context["rom_name"]
+    platform = context["platform"]
+    emulator = context["emulator"]
     
     logger.info(
-        f"[GameStart] {payload.game_name} | genre={launch_genre or 'default'} | tag={cinema_tag} | "
-        f"rom={payload.rom_name} | platform={payload.platform}"
+        f"[GameStart] {game_name} | genre={launch_genre or 'default'} | tag={cinema_tag} | "
+        f"rom={rom_name} | platform={platform} | emulator={emulator} | game_id={game_id}"
     )
     
     animation = resolve_animation_code(genre=launch_genre, tags=payload.tags, cinema_tag=cinema_tag)
@@ -829,21 +1091,29 @@ async def game_start(payload: GameStartRequest, request: Request):
     # If LEDBlinky fails, falls back to HID genre theme automatically
     blinky_status = await _call_ledblinky(
         animation,
-        payload.rom_name,
+        rom_name,
         cinema_tag=cinema_tag,
         genre=launch_genre,
+        emulator=emulator,
+        platform=platform,
     )
     
-    # Apply genre color theme to HID LEDs (cosmetic overlay, non-blocking)
-    theme_status = await _apply_genre_theme(cinema_tag)
+    binding_status = await _apply_bound_led_profile_for_start(request, game_id)
+    if binding_status.get("status") == "applied":
+        theme_status = "skipped_bound_profile"
+    elif rom_name:
+        theme_status = "skipped_rom_game_lighting"
+    else:
+        # Apply genre color theme to HID LEDs only when no ROM-specific route exists.
+        theme_status = await _apply_genre_theme(cinema_tag)
     
     # Bridge to score tracking pipeline (Break 1 fix)
     tracking_status = _bridge_track_game(
-        payload.game_name,
-        payload.rom_name,
-        payload.platform,
-        game_id=payload.game_id,
-        emulator=payload.emulator,
+        game_name,
+        rom_name,
+        platform,
+        game_id=game_id,
+        emulator=emulator,
         pid=payload.pid,
         source=payload.source,
         launch_method=payload.launch_method,
@@ -853,14 +1123,14 @@ async def game_start(payload: GameStartRequest, request: Request):
     
     # Bridge to session store (Break 5 fix) - fire-and-forget
     asyncio.create_task(
-        _bridge_update_session(payload.game_name, payload.rom_name, payload.platform)
+        _bridge_update_session(game_name, rom_name, platform)
     )
     asyncio.create_task(
         _push_marquee_game_state(
-            game_name=payload.game_name,
-            game_id=payload.game_id,
-            platform=payload.platform,
-            rom_name=payload.rom_name,
+            game_name=game_name,
+            game_id=game_id,
+            platform=platform,
+            rom_name=rom_name,
             source=payload.source,
         )
     )
@@ -871,9 +1141,15 @@ async def game_start(payload: GameStartRequest, request: Request):
         {
             "frontend": "launchbox",
             "mode": "in_game",
-            "game_title": payload.game_name,
-            "system_id": payload.platform,
-            "game_id": payload.game_id,
+            "game_title": game_name,
+            "system_id": platform,
+            "platform": platform,
+            "game_id": game_id,
+            "launchbox_game_id": game_id,
+            "rom_name": rom_name,
+            "game_rom": rom_name,
+            "emulator": emulator,
+            "launch_method": payload.launch_method,
         },
         "start",
     )
@@ -881,11 +1157,11 @@ async def game_start(payload: GameStartRequest, request: Request):
     return GameLifecycleResponse(
         success=True,
         event="game_start",
-        game_name=payload.game_name,
+        game_name=game_name,
         cinema_tag=cinema_tag,
         ledblinky_status=blinky_status,
         score_tracking=tracking_status,
-        message=f"Game started: {payload.game_name} [{cinema_tag or 'no tag'}]",
+        message=f"Game started: {game_name} [{cinema_tag or 'no tag'}] LED theme={theme_status} binding={binding_status.get('status')}",
     )
 
 
@@ -907,6 +1183,12 @@ async def game_stop(request: Request):
             "game_title": None,
             "game_id": None,
             "system_id": None,
+            "platform": None,
+            "launchbox_game_id": None,
+            "rom_name": None,
+            "game_rom": None,
+            "emulator": None,
+            "launch_method": None,
         },
         "stop",
     )

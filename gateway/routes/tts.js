@@ -1,7 +1,8 @@
 import express from 'express';
 import { errors } from '../lib/errors.js';
 import { Readable } from 'stream';
-import { DEFAULT_TTS_VOICE_ID, resolveVoiceId } from '../lib/ttsVoices.js';
+import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
+import { DEFAULT_TTS_VOICE_ID, getVoiceProfiles, resolveVoiceId } from '../lib/ttsVoices.js';
 
 const router = express.Router();
 
@@ -26,45 +27,9 @@ function hasElevenLabsApiKey() {
   return hasConfiguredValue(process.env.ELEVENLABS_API_KEY);
 }
 
-function getSupabaseServiceKey() {
-  return process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY || '';
-}
-
-function isJwtLikeKey(value) {
-  const token = String(value || '').trim();
-  return token.startsWith('eyJ') && token.split('.').length === 3;
-}
-
-function getSupabaseAnonJwt() {
-  const anonKey = process.env.SUPABASE_ANON_KEY || '';
-  return isJwtLikeKey(anonKey) ? anonKey : '';
-}
-
 function getSupabaseProxyAuth() {
-  const serviceKey = getSupabaseServiceKey();
-  if (!hasConfiguredValue(process.env.SUPABASE_URL) || !hasConfiguredValue(serviceKey)) {
-    return null;
-  }
-
-  if (isJwtLikeKey(serviceKey)) {
-    return {
-      mode: 'bearer_jwt',
-      headers: {
-        'Authorization': `Bearer ${serviceKey}`
-      }
-    };
-  }
-
-  const anonJwt = getSupabaseAnonJwt();
-  if (!anonJwt) return null;
-
-  return {
-    mode: 'apikey_with_anon_bearer',
-    headers: {
-      'apikey': serviceKey,
-      'Authorization': `Bearer ${anonJwt}`
-    }
-  };
+  if (!hasSupabaseProxyAuthConfig()) return null;
+  return { mode: 'scoped_device', headers: buildSupabaseProxyHeaders() };
 }
 
 function hasSupabaseTtsProxy() {
@@ -141,7 +106,7 @@ router.post('/tts', async (req, res) => {
 
   try {
     // Use turbo_v2_5 for lowest latency (faster response time)
-    const { text, voice_id, voice_profile, model_id = 'eleven_turbo_v2_5' } = req.body;
+    const { text, voice_id, voice_profile, model_id = 'eleven_flash_v2_5' } = req.body;
 
     if (!text || typeof text !== 'string') {
       return res.status(400).json({
@@ -182,8 +147,7 @@ router.post('/tts', async (req, res) => {
       apiUrl = `${process.env.SUPABASE_URL}/functions/v1/elevenlabs-proxy`;
       headers = {
         'Content-Type': 'application/json',
-        ...supabaseAuth.headers,
-        'x-device-id': String(deviceId || process.env.AA_DEVICE_ID || 'unknown-cabinet')
+        ...supabaseAuth.headers
       };
       body = {
         text,
@@ -305,9 +269,16 @@ router.post('/tts', async (req, res) => {
 
 // List available voices
 router.get('/voices', async (req, res) => {
-  // Guard: Return 501 if ELEVENLABS_API_KEY is not configured
-  if (!hasElevenLabsApiKey()) {
+  if (!hasElevenLabsApiKey() && !hasSupabaseTtsProxy()) {
     return res.status(501).json({ code: 'NOT_CONFIGURED', service: 'tts' });
+  }
+
+  if (!hasElevenLabsApiKey() && hasSupabaseTtsProxy()) {
+    const profiles = getVoiceProfiles();
+    return res.json({
+      source: 'configured_profiles',
+      voices: Object.entries(profiles).map(([profile, voice_id]) => ({ profile, voice_id })),
+    });
   }
 
   try {

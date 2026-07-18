@@ -13,16 +13,31 @@ test('Blinky capability actions are executable by the shared sidebar', () => {
   assert.match(panel, /autoExecuteCapabilityAction=\{shouldAutoExecuteBlinkyCapability\}/)
 })
 
-test('LED orientation wizard prefers cabinet input with screen fallback wording', () => {
+test('LED orientation wizard uses GUI selection without controller input capture', () => {
   const hook = read('../../../hooks/useLEDCalibrationWizard.js')
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const calibrationTab = read('../CalibrationTab.jsx')
+  const visualizer = read('../ButtonVisualizer.jsx')
+  const preview = read('../ArcadePanelPreview.jsx')
 
-  const combined = `${hook}\n${panel}\n${calibrationTab}`
-  assert.match(combined, /Press the lit cabinet control/i)
-  assert.match(combined, /on-screen fallback/i)
-  assert.match(combined, /\/api\/local\/controller\/input\/start/)
-  assert.match(combined, /\/api\/local\/controller\/input\/latest/)
+  const combined = `${hook}\n${panel}\n${calibrationTab}\n${visualizer}\n${preview}`
+  assert.match(combined, /click the matching control on the GUI panel map/i)
+  assert.match(combined, /intentionally does not capture controller input/i)
+  assert.doesNotMatch(combined, /\/api\/local\/controller\/input\/start/)
+  assert.doesNotMatch(combined, /\/api\/local\/controller\/input\/latest/)
+  assert.match(panel, /\}, \[panel\.loadChannelMappings\]\)/)
+  assert.match(hook, /UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS = 15/)
+  assert.match(combined, /auto-skip in/i)
+  assert.match(combined, /confirmTrackball/)
+  assert.match(combined, /onTrackballClick/)
+  assert.match(combined, /click the Trackball target three times/i)
+  assert.match(combined, /TOP_PANEL_CONTROLS/)
+  assert.match(combined, /mouse\.left/)
+  assert.match(combined, /mouse\.right/)
+  assert.match(combined, /aux\.1/)
+  assert.match(combined, /aux\.2/)
+  assert.match(combined, /onAuxiliaryControlClick/)
+  assert.match(combined, /handleLogicalButtonClick/)
 })
 
 test('LED Device Doctor is wired as a user-triggered repair flow', () => {
@@ -62,6 +77,76 @@ test('Blinky appliance actions use mounted local LED routes and one capability s
   assert.doesNotMatch(combined, /"endpoint"\s*:/)
   assert.doesNotMatch(combined, /"type"\s*:\s*"led_config_fix"/)
   assert.doesNotMatch(combined, /Allowed LED action-card endpoints/)
+})
+
+test('LED effects use a visible commercial stop backed by the canonical all-off route', () => {
+  const client = read('../../../services/ledBlinkyClient.js')
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const router = read('../../../../../backend/routers/led.py')
+  const service = read('../../../../../backend/services/blinky_service.py')
+
+  assert.match(client, /stopLEDEffects/)
+  assert.match(client, /BLINKY_BASE = '\/api\/local\/blinky'/)
+  assert.match(client, /BLINKY_BASE\}\/effects\/stop/)
+  assert.doesNotMatch(client, /\/blinky\/animation\/stop/)
+  assert.doesNotMatch(client, /\/blinky\/all-off/)
+  assert.match(panel, /Stop Effects/)
+  assert.match(panel, /color: panel\.design\.selectedColor/)
+  assert.match(panel, /result\?\.warning/)
+  assert.match(router, /@router\.post\("\/blinky\/effects\/stop"\)/)
+  assert.match(router, /@router\.post\("\/pattern\/clear"\)[\s\S]*stop_effects/)
+  assert.match(router, /effect == "solid"[\s\S]*set_mapped_solid_color/)
+  assert.match(service, /async def set_mapped_solid_color/)
+})
+
+test('Blinky solid color controls send live mapped output instead of brush-only edits', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const styles = read('../LEDBlinkyPanel.css')
+  const designMode = read('../../../hooks/useDesignMode.js')
+
+  assert.match(panel, /const \[isApplyingSolidColor, setIsApplyingSolidColor\] = useState\(false\)/)
+  assert.match(panel, /HARDWARE_SOLID_COLOR_OPTIONS/)
+  assert.match(panel, /hex: '#FF0000'/)
+  assert.match(panel, /'#ef4444': '#FF0000'/)
+  assert.match(panel, /normalizeHardwareSolidColor/)
+  assert.match(panel, /const applySolidColor = useCallback/)
+  assert.match(panel, /effect: 'solid'/)
+  assert.match(panel, /setTestEffect\('solid'\)/)
+  assert.match(panel, /Solid color is still using the old animation route/)
+  assert.match(panel, /led-panel__solid-swatches/)
+  assert.match(panel, /disabled=\{isRunningEffect \|\| isApplyingSolidColor\}/)
+  assert.match(panel, /onColorSelect=\{handlePaletteColorSelect\}/)
+  assert.match(panel, /if \(panel\.mode === 'design'\)[\s\S]*setSelectedColor\(normalizeHardwareSolidColor\(color\)\)[\s\S]*return[\s\S]*if \(testEffect === 'solid'\)/)
+  assert.match(panel, /\}, \[applySolidColor, panel\.design, panel\.mode, testEffect\]\)/)
+  assert.match(designMode, /id: 'red', hex: '#FF0000'/)
+  assert.match(designMode, /id: 'blue', hex: '#0000FF'/)
+  assert.match(designMode, /id: 'off', hex: '#000000'/)
+  assert.match(styles, /\.led-panel__solid-colors/)
+  assert.match(styles, /\.led-panel__solid-swatch--active/)
+})
+
+test('Blinky designer can remember painted layouts as game-bound profiles', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const palette = read('../ColorPalette.jsx')
+  const client = read('../../../services/ledBlinkyClient.js')
+  const router = read('../../../../../backend/routers/led.py')
+  const constitution = read('../../../../../backend/services/blinky_constitution.py')
+
+  assert.match(panel, /runtimeStateToGame/)
+  assert.match(panel, /buildGameDesignProfileName/)
+  assert.match(panel, /rememberCurrentDesignForGame/)
+  assert.match(panel, /rememberLEDDesignForGame/)
+  assert.match(panel, /getRuntimeState/)
+  assert.match(panel, /capabilityId === 'led\.design\.remember_game'/)
+  assert.match(panel, /onRememberGameDesign=\{\(\) => rememberCurrentDesignForGame\(\)\}/)
+  assert.match(palette, /Remember Game/)
+  assert.match(palette, /isRememberingGameDesign/)
+  assert.match(client, /\/api\/local\/runtime\/state/)
+  assert.match(client, /\$\{BASE\}\/design\/remember-game/)
+  assert.match(router, /class LEDDesignRememberGamePayload/)
+  assert.match(router, /@router\.post\("\/design\/remember-game"\)/)
+  assert.match(router, /remember_game_design_binding/)
+  assert.match(constitution, /led\.design\.remember_game/)
 })
 
 test('LED client exposes appliance readiness, export sync, and confirmed voice headers', () => {
@@ -104,9 +189,13 @@ test('Blinky panel separates software readiness from physical LED proof', () => 
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const hardwareTab = read('../HardwareTab.jsx')
   const context = read('../blinkyContextAssembler.js')
+  const connectionHook = read('../../../hooks/useLEDConnection.js')
 
-  const combined = `${panel}\n${hardwareTab}\n${context}`
+  const combined = `${panel}\n${hardwareTab}\n${context}\n${connectionHook}`
   assert.match(combined, /LED-Wiz Detected/)
+  assert.match(combined, /commercialPhysicalReady/)
+  assert.match(combined, /commercial_ledblinky_ready/)
+  assert.match(combined, /LEDBlinky Live/)
   assert.match(combined, /physical output proof remains pending downstairs/i)
   assert.match(combined, /Software Readiness \/ Physical Proof/)
   assert.match(combined, /physicalValidationStatus/)
@@ -150,4 +239,13 @@ test('Blinky voice confirmation is phrase-based and does not add keyboard shortc
   assert.doesNotMatch(combined, /addEventListener\(['"]key(?:down|up)/i)
   assert.doesNotMatch(combined, /accessKey\s*=/i)
   assert.doesNotMatch(combined, /\b(?:shortcut|hotkey|accelerator)\b/i)
+})
+
+test('Blinky game launch payload does not use LaunchBox id as rom fallback', () => {
+  const hook = read('../../../hooks/useBlinkyGameSelection.js')
+  const fallbackBlock = hook.match(/const fallbackIdentity =([\s\S]*?)const rom =/)?.[1] || ''
+
+  assert.match(hook, /gameId: cleanText\(game\.gameId \|\| game\.id\)/)
+  assert.doesNotMatch(fallbackBlock, /game\.gameId/)
+  assert.doesNotMatch(fallbackBlock, /game\.id/)
 })

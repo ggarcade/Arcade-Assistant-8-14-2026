@@ -1,10 +1,13 @@
+import asyncio
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.routers import game_lifecycle
+from backend.services import launchbox_parser
 
 
 def _client(drive_root=None):
@@ -41,6 +44,7 @@ def _patch_start_side_effects(monkeypatch):
     monkeypatch.setattr(game_lifecycle, "_bridge_track_game", lambda *args, **kwargs: "tracked")
     monkeypatch.setattr(game_lifecycle, "_bridge_update_session", fake_session_update)
     monkeypatch.setattr(game_lifecycle, "_push_marquee_game_state", fake_marquee_update)
+    monkeypatch.setattr(launchbox_parser.parser, "get_game_by_id", lambda _game_id: None)
 
 
 def _patch_stop_side_effects(monkeypatch):
@@ -103,6 +107,118 @@ def test_game_start_accepts_verbatim_plugin_title_payload_and_stamps_runtime_tru
     assert state["last_updated"]
 
 
+def test_game_start_accepts_launchbox_aliases_and_stamps_rom_truth(tmp_path, monkeypatch):
+    calls = []
+
+    async def fake_call_ledblinky(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "led_ok"
+
+    async def fake_session_update(*args, **kwargs):
+        return None
+
+    async def fake_marquee_update(*args, **kwargs):
+        return None
+
+    async def fake_binding(*args, **kwargs):
+        return {"status": "skipped"}
+
+    monkeypatch.setattr(game_lifecycle, "_call_ledblinky", fake_call_ledblinky)
+    monkeypatch.setattr(game_lifecycle, "_bridge_track_game", lambda *args, **kwargs: "tracked")
+    monkeypatch.setattr(game_lifecycle, "_bridge_update_session", fake_session_update)
+    monkeypatch.setattr(game_lifecycle, "_push_marquee_game_state", fake_marquee_update)
+    monkeypatch.setattr(game_lifecycle, "_apply_bound_led_profile_for_start", fake_binding)
+
+    response = _client(tmp_path).post(
+        "/api/game/start",
+        json={
+            "gameTitle": "Pac Man",
+            "gameId": "59979116-35d4-4384-95f9-4e07799696e6",
+            "system_id": "Arcade MAME",
+            "game_rom": r"W:\Roms\MAME\puckman.zip",
+            "emulatorName": "MAME",
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls[0][0][1] == "puckman"
+    assert calls[0][1]["emulator"] == "MAME"
+    state = _read_runtime_state(tmp_path)
+    assert state["game_id"] == "59979116-35d4-4384-95f9-4e07799696e6"
+    assert state["launchbox_game_id"] == "59979116-35d4-4384-95f9-4e07799696e6"
+    assert state["rom_name"] == "puckman"
+    assert state["game_rom"] == "puckman"
+    assert state["platform"] == "Arcade MAME"
+
+
+def test_game_start_recovers_missing_rom_from_launchbox_game_id(tmp_path, monkeypatch):
+    calls = []
+    game_id = "59979116-35d4-4384-95f9-4e07799696e6"
+
+    async def fake_call_ledblinky(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "led_ok"
+
+    async def fake_session_update(*args, **kwargs):
+        return None
+
+    async def fake_marquee_update(*args, **kwargs):
+        return None
+
+    async def fake_binding(*args, **kwargs):
+        return {"status": "skipped"}
+
+    game = SimpleNamespace(
+        id=game_id,
+        title="Pac Man",
+        platform="Arcade MAME",
+        rom_path=r"W:\Roms\MAME\puckman.zip",
+        application_path=r"W:\Roms\MAME\puckman.zip",
+        emulator_id="",
+    )
+    monkeypatch.setattr(launchbox_parser.parser, "get_game_by_id", lambda requested: game if requested == game_id else None)
+    monkeypatch.setattr(game_lifecycle, "_call_ledblinky", fake_call_ledblinky)
+    monkeypatch.setattr(game_lifecycle, "_bridge_track_game", lambda *args, **kwargs: "tracked")
+    monkeypatch.setattr(game_lifecycle, "_bridge_update_session", fake_session_update)
+    monkeypatch.setattr(game_lifecycle, "_push_marquee_game_state", fake_marquee_update)
+    monkeypatch.setattr(game_lifecycle, "_apply_bound_led_profile_for_start", fake_binding)
+
+    response = _client(tmp_path).post(
+        "/api/game/start",
+        json={"title": "Pac Man", "gameId": game_id, "platform": "Arcade MAME"},
+    )
+
+    assert response.status_code == 200
+    assert calls[0][0][1] == "puckman"
+    assert calls[0][1]["emulator"] == "MAME"
+    assert _read_runtime_state(tmp_path)["rom_name"] == "puckman"
+
+
+def test_call_ledblinky_game_start_uses_rom_as_first_argument(tmp_path, monkeypatch):
+    exe = tmp_path / "LEDBlinky.exe"
+    exe.write_text("", encoding="utf-8")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(game_lifecycle, "LEDBLINKY_EXE", exe)
+    monkeypatch.setattr(game_lifecycle.subprocess, "run", fake_run)
+
+    result = asyncio.run(
+        game_lifecycle._call_ledblinky(
+            "1",
+            r"W:\Roms\MAME\puckman.zip",
+            emulator="MAME",
+            platform="Arcade MAME",
+        )
+    )
+
+    assert result == "ok"
+    assert calls[0][0] == [str(exe), "puckman", "MAME"]
+
+
 def test_game_start_rejects_payload_without_game_name_or_title(tmp_path, monkeypatch):
     _patch_start_side_effects(monkeypatch)
     response = _client(tmp_path).post(
@@ -137,6 +253,12 @@ def test_game_stop_clears_runtime_contract_fields(tmp_path, monkeypatch):
                 "game_title": "Galaga",
                 "system_id": "Arcade",
                 "game_id": "arcade-galaga",
+                "platform": "Arcade",
+                "launchbox_game_id": "arcade-galaga",
+                "rom_name": "galaga",
+                "game_rom": "galaga",
+                "emulator": "MAME",
+                "launch_method": "plugin_event",
                 "last_updated": datetime.now(timezone.utc).isoformat(),
             }
         ),
@@ -151,6 +273,12 @@ def test_game_stop_clears_runtime_contract_fields(tmp_path, monkeypatch):
     assert state["game_title"] is None
     assert state["system_id"] is None
     assert state["game_id"] is None
+    assert state["platform"] is None
+    assert state["launchbox_game_id"] is None
+    assert state["rom_name"] is None
+    assert state["game_rom"] is None
+    assert state["emulator"] is None
+    assert state["launch_method"] is None
 
 
 def test_game_start_without_configured_drive_root_skips_runtime_stamp(monkeypatch, caplog):

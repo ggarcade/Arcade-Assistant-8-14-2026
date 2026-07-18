@@ -324,6 +324,22 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
         return f"JOYCODE_{js_num}_HAT1LEFT"
     if "DPAD_RIGHT" in code_upper or "POV_RIGHT" in code_upper:
         return f"JOYCODE_{js_num}_HAT1RIGHT"
+
+    # The Windows XInput listener names stick directions symbolically. Without
+    # these cases Chuck wrote BUTTON1 although the UI captured a direction.
+    xinput_stick_directions = {
+        "LEFT_STICK_UP": "YAXIS_UP_SWITCH",
+        "LEFT_STICK_DOWN": "YAXIS_DOWN_SWITCH",
+        "LEFT_STICK_LEFT": "XAXIS_LEFT_SWITCH",
+        "LEFT_STICK_RIGHT": "XAXIS_RIGHT_SWITCH",
+        "RIGHT_STICK_UP": "RYAXIS_UP_SWITCH",
+        "RIGHT_STICK_DOWN": "RYAXIS_DOWN_SWITCH",
+        "RIGHT_STICK_LEFT": "RXAXIS_LEFT_SWITCH",
+        "RIGHT_STICK_RIGHT": "RXAXIS_RIGHT_SWITCH",
+    }
+    for captured_direction, mame_direction in xinput_stick_directions.items():
+        if captured_direction in code_upper:
+            return f"JOYCODE_{js_num}_{mame_direction}"
     
     # Handle axis captures (AXIS_0-_JS0 = left stick left)
     if "AXIS_" in code_upper:
