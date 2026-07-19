@@ -40,6 +40,7 @@ import {
   normalizeGameTitleAliases,
   normalizeTitleForMatch,
   parseRequestedGame,
+  stripTrailingVoiceAside,
   stringifyCandidates
 } from '../gems/aa-lora/parsers.js';
 import {
@@ -127,6 +128,7 @@ export {
   isExplicitLaunchRequest,
   isOriginalBrowseSelection,
   isVoiceInputSource,
+  findLaunchConfirmationCandidateFromReply,
   looksLikeLibraryBrowseQuestion,
   looksLikeLibraryCountQuestion,
   looksLikeLibraryDiscoveryTurn,
@@ -211,14 +213,37 @@ function normalizeHandoffContext(rawHandoff = null) {
   };
 }
 
+function sanitizeLoRaSpokenText(value = '') {
+  if (typeof value !== 'string') return value;
+  return value
+    // WHY(LORA-TTS-PLAIN-TEXT): model replies are also spoken aloud; emoji and decorative symbols produce awkward TTS.
+    .replace(/[\u{1F1E6}-\u{1FAFF}]/gu, '')
+    .replace(/[\u2600-\u27BF]/gu, '')
+    .replace(/[\u200D\uFE0E\uFE0F]/g, '')
+    .replace(/[–—]/g, '-')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 export function withPanelReply(payload) {
-  if (!payload || typeof payload !== 'object' || typeof payload.reply === 'string') {
+  if (!payload || typeof payload !== 'object') {
     return payload;
   }
-  const text = typeof payload.response === 'string'
-    ? payload.response
-    : (typeof payload.message === 'string' ? payload.message : '');
-  return text ? { ...payload, reply: text } : payload;
+  const sanitizedPayload = { ...payload };
+  if (typeof sanitizedPayload.response === 'string') {
+    sanitizedPayload.response = sanitizeLoRaSpokenText(sanitizedPayload.response);
+  }
+  if (typeof sanitizedPayload.message === 'string') {
+    sanitizedPayload.message = sanitizeLoRaSpokenText(sanitizedPayload.message);
+  }
+  if (typeof sanitizedPayload.reply === 'string') {
+    sanitizedPayload.reply = sanitizeLoRaSpokenText(sanitizedPayload.reply);
+    return sanitizedPayload;
+  }
+  const text = typeof sanitizedPayload.response === 'string'
+    ? sanitizedPayload.response
+    : (typeof sanitizedPayload.message === 'string' ? sanitizedPayload.message : '');
+  return text ? { ...sanitizedPayload, reply: text } : sanitizedPayload;
 }
 
 function buildSafeUserFailure(action = 'that request') {
@@ -510,6 +535,15 @@ function getLastAssistantText(sess) {
   return '';
 }
 
+function appendDeterministicChatHistory(sess, userText = '', assistantText = '') {
+  // Deterministic replies bypass the model loop, so keep the same text history shape manually.
+  const history = Array.isArray(sess.history) ? [...sess.history] : [];
+  history.push({ role: 'user', content: [{ type: 'text', text: String(userText || '') }] });
+  history.push({ role: 'assistant', content: [{ type: 'text', text: String(assistantText || '') }] });
+  while (history.length > 10) history.shift();
+  sess.history = history;
+}
+
 function hasVisibleNumberedChoices(text) {
   return /^\s*\d+[.)]\s+/m.test(text || '');
 }
@@ -603,6 +637,19 @@ function shouldPromoteSelectionFromReply(replyText, candidates) {
     && (looksLikeSelectionPrompt(replyText) || hasVisibleNumberedChoices(replyText));
 }
 
+function findLaunchConfirmationCandidateFromReply(replyText = '', candidates = []) {
+  if (!looksLikeLaunchConfirmationPrompt(replyText) || !Array.isArray(candidates)) return null;
+  const replyNorm = normalizeTitleForMatch(replyText);
+  if (!replyNorm) return null;
+
+  const matches = dedupeCandidatesById(candidates).filter(candidate => {
+    const titleNorm = normalizeTitleForMatch(candidate?.title || '');
+    return candidate?.id && titleNorm.length >= 4 && ` ${replyNorm} `.includes(` ${titleNorm} `);
+  });
+
+  return matches.length === 1 ? matches[0] : null;
+}
+
 async function resolveCanonicalPacManArcade(backendUrl, headers = {}, variant = 'original') {
   const title = getCanonicalPacManArcadeTitle(variant);
   const resolved = await resolveTitleOnPlatform(backendUrl, headers, title, 'Arcade MAME', 10);
@@ -643,6 +690,7 @@ function buildLaunchIssuedButUnconfirmedReply(candidate = {}, launchData = {}) {
 }
 
 const AUTO_LAUNCH_UNDO_WINDOW_MS = 60 * 1000;
+const POST_LAUNCH_CONTEXT_WINDOW_MS = 10 * 60 * 1000;
 const AUTO_LAUNCH_UNDO_OFFER = "If that's not the one, say 'wrong game'.";
 
 function appendAutoLaunchUndoOffer(reply = '') {
@@ -672,6 +720,57 @@ function hasRecentAutoLaunch(sess, now = Date.now()) {
     launchedAt > 0 &&
     now - launchedAt <= AUTO_LAUNCH_UNDO_WINDOW_MS
   );
+}
+
+function hasRecentLaunchConversationContext(sess, now = Date.now()) {
+  const launchedAt = Number(sess?.lastLaunchedAt || 0);
+  return Boolean(
+    sess?.lastLaunchedGameId &&
+    Number.isFinite(launchedAt) &&
+    launchedAt > 0 &&
+    now - launchedAt <= POST_LAUNCH_CONTEXT_WINDOW_MS
+  );
+}
+
+function getPostLaunchAcknowledgementRemainder(rawText = '') {
+  const text = normalize(rawText).replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  // WHY(LORA-POST-LAUNCH): praise after a successful launch is context unless the rest is a new command.
+  const acknowledgementPattern = /^(?:that\s+was\s+)?(?:awesome|great|cool|fun|nice|good|perfect|excellent|amazing|sweet|wonderful|that\s+worked|it\s+worked|thanks|thank\s+you|appreciate\s+it|nice\s+one|good\s+stuff)(?:\s+lora)?(?:[\s,.!?;:-]+(?<remainder>.*))?$/i;
+  const match = text.match(acknowledgementPattern);
+  if (!match) return null;
+  return normalize(match.groups?.remainder || '').trim();
+}
+
+function buildPostLaunchAcknowledgementReply(sess = {}) {
+  const title = sess.lastLaunchedTitle || getActiveGameSubjectTitle(sess) || 'that game';
+  const platform = sess.lastPlatform ? ` from ${friendlyPlatformLabel(sess.lastPlatform) || sess.lastPlatform}` : '';
+  return `Glad ${title}${platform} worked. Want another game, or should we look through the library?`;
+}
+
+function looksLikePostLaunchCommand(remainder = '') {
+  const text = normalize(remainder);
+  if (!text) return false;
+  if (isExplicitLaunchRequest(text) || isAffirmativeLaunchConfirmation(text) || isAlternativeLaunchRejection(text)) return true;
+  // WHY(LORA-POST-LAUNCH): users often chain praise into "now I want to play X"; that must stay a launch.
+  if (/\b(?:i|we)\s+(?:want|wanna|would\s+like|d\s+like|would\s+love|d\s+love)\s+(?:to\s+)?(?:play|launch|start|run|open|load|boot)\s+\S/i.test(text)) return true;
+  if (/\b(?:let'?s|how\s+about)\s+(?:play|launch|start|run|open|load|boot)?\s*\S/i.test(text)) return true;
+  if (looksLikeLibraryBrowseQuestion(text) || looksLikeLibraryCountQuestion(text) || extractPossessionQuestionTitle(text)) return true;
+  const parsed = parseRequestedGame(text);
+  return Boolean(normalizeTitleForMatch(parsed?.title) && parsed?.platform);
+}
+
+function buildPostLaunchLocalReply(sess = {}, originalText = '') {
+  const acknowledgementRemainder = getPostLaunchAcknowledgementRemainder(originalText);
+  if (acknowledgementRemainder === null) return null;
+  if (!acknowledgementRemainder) return buildPostLaunchAcknowledgementReply(sess);
+  const remainder = acknowledgementRemainder;
+
+  if (looksLikePostLaunchCommand(remainder)) return null;
+
+  const title = sess.lastLaunchedTitle || getActiveGameSubjectTitle(sess) || 'that game';
+  const platform = sess.lastPlatform ? ` from ${friendlyPlatformLabel(sess.lastPlatform) || sess.lastPlatform}` : '';
+  return `Got it. ${title}${platform} is still my last launch. Tell me the next game or platform when you're ready.`;
 }
 
 function buildUndoCandidateLabel(candidate = {}) {
@@ -730,8 +829,9 @@ function stripLeadingRequestFiller(rawText = '') {
   let changed = true;
   while (changed && text) {
     changed = false;
+    // WHY(LORA-POST-LAUNCH): voice follow-ups often say "that was awesome. launch ..." before the next command.
     const next = text
-      .replace(/^(?:that\s+was\s+(?:awesome|great|cool|fun|nice|good)|thanks|thank\s+you|ok(?:ay)?\s+cool|ok(?:ay)?|cool|uh+|um+|so|now)[,!\s]+/i, '')
+      .replace(/^(?:that\s+was\s+(?:awesome|great|cool|fun|nice|good)|thanks|thank\s+you|ok(?:ay)?\s+cool|ok(?:ay)?|cool|uh+|um+|so|now)[,.!\s]+/i, '')
       .replace(/^(?:and\s+)?now\s+/i, '');
     if (next !== text) {
       text = next.trim();
@@ -780,6 +880,86 @@ function candidateMatchesPlatform(candidate = null, platform = '') {
   return filterCandidatesByPlatform([candidate], platform).length === 1;
 }
 
+const PENDING_REFINEMENT_TITLE_STOP_WORDS = new Set([
+  'a',
+  'an',
+  'any',
+  'arcade',
+  'atari',
+  'do',
+  'does',
+  'for',
+  'from',
+  'game',
+  'games',
+  'got',
+  'have',
+  'mame',
+  'on',
+  'please',
+  'the',
+  'version',
+  'we',
+  'with',
+  'you'
+]);
+
+function getPendingLaunchCandidatePool(pendingLaunch = null) {
+  const seen = new Set();
+  const pool = [
+    ...(Array.isArray(pendingLaunch?.originalCandidates) ? pendingLaunch.originalCandidates : []),
+    ...(Array.isArray(pendingLaunch?.candidates) ? pendingLaunch.candidates : []),
+    pendingLaunch?.selectedCandidate
+  ].filter(candidate => candidate?.id);
+
+  return pool.filter((candidate) => {
+    const key = String(candidate.id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function getMeaningfulPendingRefinementTokens(text = '') {
+  return normalizeTitleForMatch(text)
+    .split(/\s+/)
+    .filter(token => token.length >= 4 && !PENDING_REFINEMENT_TITLE_STOP_WORDS.has(token));
+}
+
+function candidateTitleContainsAnyToken(candidate = null, tokens = []) {
+  const title = normalizeTitleForMatch(candidate?.title || '');
+  return tokens.some(token => title.includes(token));
+}
+
+function looksLikeTargetedPendingLaunchRefinement(rawText = '', pendingLaunch = null) {
+  const candidates = getPendingLaunchCandidatePool(pendingLaunch);
+  if (candidates.length <= 0) return false;
+
+  const cleaned = stripTrailingVoiceAside(rawText);
+  const parsed = parseRequestedGame(cleaned);
+  const platformHint = parsed.platform || extractPlatformHintFromText(cleaned);
+  const platformMatches = platformHint ? filterCandidatesByPlatform(candidates, platformHint) : [];
+
+  const titleText = normalizeBrowseTitleAlias(parsed.title || cleaned);
+  const titleTokens = getMeaningfulPendingRefinementTokens(titleText);
+  const titleMatches = titleTokens.length > 0
+    ? candidates.filter(candidate => candidateTitleContainsAnyToken(candidate, titleTokens))
+    : [];
+
+  if (!platformHint && titleMatches.length > 0 && titleTokens.length >= 2) return true;
+  if (platformMatches.length <= 0) return false;
+  if (platformMatches.length === 1 && titleTokens.length === 0) return true;
+  if (platformMatches.some(platformMatch => titleMatches.some(titleMatch => titleMatch.id === platformMatch.id))) return true;
+
+  const requestedTitle = normalizeTitleForMatch(pendingLaunch?.requestedTitle || '');
+  const normalizedTitleText = normalizeTitleForMatch(titleText);
+  return Boolean(
+    requestedTitle &&
+    normalizedTitleText &&
+    (normalizedTitleText.includes(requestedTitle) || requestedTitle.includes(normalizedTitleText))
+  );
+}
+
 function buildPlatformMismatchConfirmationResponse(requestedTitle = '', candidate = {}, requestedPlatform = '') {
   const heardTitle = friendlyTitleLabel(requestedTitle) || requestedTitle || candidate?.title || 'that title';
   const title = friendlyTitleLabel(candidate?.title) || candidate?.title || heardTitle;
@@ -804,7 +984,7 @@ async function launchResolvedCandidateFromRoute({
     saveSession(req, sess);
     res.json({
       success: true,
-      response: appendAutoLaunchUndoOffer(`🎮 Launching ${replyTitle || candidate.title}!`),
+      response: appendAutoLaunchUndoOffer(`Launching ${replyTitle || candidate.title}!`),
       rounds: 0,
       game_launched: true
     });
@@ -1631,7 +1811,11 @@ function resolveContextualPlatformPhrase(phrase = '', platformMetadata = null) {
     ['snes', 'Super Nintendo Entertainment System'],
     ['super nintendo', 'Super Nintendo Entertainment System'],
     ['super nintendo entertainment system', 'Super Nintendo Entertainment System'],
+    ['2600', 'Atari 2600'],
     ['atari 2600', 'Atari 2600'],
+    ['vcs', 'Atari 2600'],
+    ['atari vcs', 'Atari 2600'],
+    ['7800', 'Atari 7800'],
     ['atari 7800', 'Atari 7800']
   ]);
 
@@ -1643,7 +1827,7 @@ function resolveContextualPlatformPhrase(phrase = '', platformMetadata = null) {
 }
 
 function stripContextualLaunchPrefix(rawText = '') {
-  return normalizeGameTitleAliases(rawText)
+  return normalizeGameTitleAliases(stripTrailingVoiceAside(rawText))
     .trim()
     .replace(/[?!.]+$/g, '')
     .replace(/^(?:hey\s+lora[, ]*\s*)?(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:launch|play|start|open|run|load)\s+/i, '')
@@ -1655,7 +1839,9 @@ function extractContextualPlatformLaunchIntent(rawText = '', sess = {}, platform
   const stripped = stripContextualLaunchPrefix(rawText);
   if (!stripped) return null;
 
-  const platformPattern = '(?<platform>arcade\\s+mame|arcade|mame|sega\\s+genesis|genesis|mega\\s+drive|sega\\s+mega\\s+drive|game\\s+boy|nintendo\\s+game\\s+boy|nes|nintendo\\s+entertainment\\s+system|snes|super\\s+nintendo(?:\\s+entertainment\\s+system)?|atari\\s+2600|atari\\s+7800|atari)';
+  // Bare Atari numbers are common spoken cabinet shortcuts; keep them explicit
+  // here so "Demon Attack from 2600" does not become the fuzzy title text.
+  const platformPattern = '(?<platform>arcade\\s+mame|arcade|mame|sega\\s+genesis|genesis|mega\\s+drive|sega\\s+mega\\s+drive|game\\s+boy|nintendo\\s+game\\s+boy|nes|nintendo\\s+entertainment\\s+system|snes|super\\s+nintendo(?:\\s+entertainment\\s+system)?|atari\\s+2600|atari\\s+vcs|2600|vcs|atari\\s+7800|7800|atari)';
   const versionOf = stripped.match(new RegExp(`^(?:the\\s+)?${platformPattern}\\s+version\\s+of\\s+(?<title>.+)$`, 'i'));
   const titleOn = stripped.match(new RegExp(`^(?<title>.+?)\\s+(?:on|for|from)\\s+(?:the\\s+)?${platformPattern}(?:\\s+version)?$`, 'i'));
   const platformOnly = stripped.match(new RegExp(`^(?:the\\s+)?${platformPattern}(?:\\s+version)?$`, 'i'));
@@ -1918,7 +2104,7 @@ function buildToolResultFallback(toolCallsMade, userMessage) {
 }
 
 function normalizeConversationalUtterance(rawText) {
-  const text = (rawText || '').toString();
+  const text = stripTrailingVoiceAside((rawText || '').toString());
   if (!text) return '';
 
   return text
@@ -2361,9 +2547,30 @@ async function handleLoRaChat(req, res) {
     const sess = await getSession(req);
 
     const now = Date.now();
-    const msgRaw = stripLeadingRequestFiller((normalizedIncomingMessage || '').toString());
+    const incomingText = (normalizedIncomingMessage || '').toString();
+    const msgRaw = stripLeadingRequestFiller(incomingText);
     const msg = msgRaw.trim().toLowerCase();
     const numericChoice = msg.match(/^\s*(\d{1,2})\s*$/);
+
+    if (hasRecentLaunchConversationContext(sess, now)) {
+      const response = buildPostLaunchLocalReply(sess, incomingText);
+      if (response) {
+        sess.chatState = SessionState.IDLE;
+        sess.pendingLaunch = null;
+        sess.pendingLibraryQuestion = null;
+        sess.pendingLibraryBrowse = null;
+        sess.loraConversationState = LORA_CONVERSATION_STATES.IDLE;
+        appendDeterministicChatHistory(sess, incomingText, response);
+        saveSession(req, sess);
+        return res.json({
+          success: true,
+          response,
+          rounds: 0,
+          game_launched: false
+        });
+      }
+    }
+
     const turnVerdict = await classifyTurn(msgRaw, sess, { now });
     const turnRoute = routeLoRaTurn(turnVerdict, sess, { now });
 
@@ -2415,6 +2622,8 @@ async function handleLoRaChat(req, res) {
       sess.pendingLaunch = null;
       sess.loraConversationState = LORA_CONVERSATION_STATES.CANCELLED;
     }
+    const targetedPendingLaunchRefinement = pendingFresh &&
+      looksLikeTargetedPendingLaunchRefinement(msgRaw, sess.pendingLaunch);
 
     if (turnRoute.action === LORA_MACHINE_ACTIONS.HANDLE_UNDO && sess.chatState !== SessionState.PENDING_SELECTION) {
       const recentLaunch = hasRecentAutoLaunch(sess, now);
@@ -2445,9 +2654,10 @@ async function handleLoRaChat(req, res) {
       });
     }
 
-    if (turnRoute.action === LORA_MACHINE_ACTIONS.HANDLE_REFINEMENT && sess.chatState === 'PENDING_SELECTION' && sess.pendingLaunch && pendingFresh) {
+    if ((turnRoute.action === LORA_MACHINE_ACTIONS.HANDLE_REFINEMENT || targetedPendingLaunchRefinement) && sess.chatState === 'PENDING_SELECTION' && sess.pendingLaunch && pendingFresh) {
       sess.pendingLaunch.updatedAt = now;
-      const refinement = parseRefinementText(msgRaw);
+      const refinementText = stripTrailingVoiceAside(msgRaw);
+      const refinement = parseRefinementText(refinementText);
 
       if (refinement && refinement.cancel) {
         sess.chatState = 'IDLE';
@@ -2573,7 +2783,7 @@ async function handleLoRaChat(req, res) {
               saveSession(req, sess);
               return res.json({
                 success: true,
-                response: appendAutoLaunchUndoOffer(`🎮 Launching ${cand.title}!`),
+                response: appendAutoLaunchUndoOffer(`Launching ${cand.title}!`),
                 rounds: 0,
                 game_launched: true
               });
@@ -2601,7 +2811,7 @@ async function handleLoRaChat(req, res) {
       const baseCandidates = originalCandidates;
 
       const directPlatformHint = inferPendingPlatformHint(
-        msgRaw,
+        refinementText,
         baseCandidates,
         platformMetadata,
         platformAliases
@@ -2609,10 +2819,8 @@ async function handleLoRaChat(req, res) {
       const platformFilteredCandidates = directPlatformHint
         ? filterCandidatesByPlatform(baseCandidates, directPlatformHint)
         : [];
-      const directTitleCandidate = directPlatformHint
-        ? (findBrowseCandidateByTitle(baseCandidates, msgRaw) ||
-          findExactTitleCandidate(baseCandidates, normalizeBrowseTitleAlias(msgRaw)))
-        : null;
+      const directTitleCandidate = findBrowseCandidateByTitle(baseCandidates, refinementText) ||
+        findExactTitleCandidate(baseCandidates, normalizeBrowseTitleAlias(refinementText));
       if (
         directPlatformHint &&
         directTitleCandidate?.id &&
@@ -2648,14 +2856,41 @@ async function handleLoRaChat(req, res) {
           game_launched: false
         });
       }
-      const applied = platformFilteredCandidates.length > 0
+      let applied = null;
+      if (
+        directTitleCandidate?.id &&
+        (!directPlatformHint || candidateMatchesPlatform(directTitleCandidate, directPlatformHint))
+      ) {
+        applied = { candidates: [directTitleCandidate], reason: 'title:exact_refinement' };
+      }
+      const pacManVariant = getCanonicalPacManVariantArcade(
+        refinementText,
+        refinement,
+        sess.pendingLaunch,
+        sess.pendingLaunch?.requestedTitle,
+        baseCandidates
+      );
+      if (pacManVariant) {
+        try {
+          const canonicalPacManCandidate = await resolveCanonicalPacManArcade(backendUrl, launchHeaders, pacManVariant);
+          if (
+            canonicalPacManCandidate?.id &&
+            (!directPlatformHint || candidateMatchesPlatform(canonicalPacManCandidate, directPlatformHint))
+          ) {
+            applied = { candidates: [canonicalPacManCandidate], reason: `pacman_variant:${pacManVariant}` };
+          }
+        } catch (error) {
+          console.warn('[LoRa] Pac-Man variant exact arcade lookup failed during refinement:', error.message);
+        }
+      }
+      applied = applied || (platformFilteredCandidates.length > 0
         ? { candidates: platformFilteredCandidates, reason: `platform:${directPlatformHint}` }
         : applyRefinement({
           candidates: baseCandidates,
           originalCandidates,
           refinement,
           platformAliases
-        });
+        }));
 
       if (directPlatformHint && applied && Array.isArray(applied.candidates) && applied.candidates.length > 1) {
         const exactLocalCandidate = findExactTitleCandidate(
@@ -2705,7 +2940,7 @@ async function handleLoRaChat(req, res) {
               saveSession(req, sess);
               return res.json({
                 success: true,
-                response: appendAutoLaunchUndoOffer(`🎮 Launching ${cand.title} (${cand.platform || 'Unknown'})...`),
+                response: appendAutoLaunchUndoOffer(`Launching ${cand.title} (${cand.platform || 'Unknown'})...`),
                 rounds: 0,
                 game_launched: true
               });
@@ -2948,7 +3183,7 @@ async function handleLoRaChat(req, res) {
               saveSession(req, sess);
               return res.json({
                 success: true,
-                response: appendAutoLaunchUndoOffer(`🎮 Launching ${cand.title}${cand.platform ? ` (${cand.platform})` : ''}...`),
+                response: appendAutoLaunchUndoOffer(`Launching ${cand.title}${cand.platform ? ` (${cand.platform})` : ''}...`),
                 rounds: 0,
                 game_launched: true
               });
@@ -3227,7 +3462,7 @@ async function handleLoRaChat(req, res) {
           saveSession(req, sess);
           return res.json({
             success: true,
-            response: appendAutoLaunchUndoOffer(`🎮 Launching ${title}!`),
+            response: appendAutoLaunchUndoOffer(`Launching ${title}!`),
             rounds: 0,
             game_launched: true
           });
@@ -3408,13 +3643,26 @@ async function handleLoRaChat(req, res) {
         let resolveData = {};
         let resolveCandidatePool = [];
         let resolvedOutcome = null;
+        let platformScopedResolvePool = [];
 
         if (platformHint) {
-          resolvedOutcome = await resolveTitleOnPlatform(backendUrl, resolveHeaders, gameName, platformHint, 25);
-          resolveCandidatePool = Array.isArray(resolvedOutcome?.candidates) ? resolvedOutcome.candidates : [];
+          const platformResolvedOutcome = await resolveTitleOnPlatform(backendUrl, resolveHeaders, gameName, platformHint, 25);
+          resolveCandidatePool = Array.isArray(platformResolvedOutcome?.candidates)
+            ? platformResolvedOutcome.candidates
+            : [];
+          if (platformResolvedOutcome?.candidate) {
+            resolvedOutcome = platformResolvedOutcome;
+          } else if (resolveCandidatePool.length > 0) {
+            // WHY(LORA-PS2): a platform-scoped multi-match is useful evidence,
+            // not a miss; generic fallback would reintroduce NES/RetroArch.
+            platformScopedResolvePool = filterCandidatesByPlatform(resolveCandidatePool, platformHint);
+            if (platformScopedResolvePool.length > 0) {
+              resolveCandidatePool = platformScopedResolvePool;
+            }
+          }
         }
 
-        if (!resolvedOutcome) {
+        if (!resolvedOutcome && resolveCandidatePool.length <= 0) {
           // Step 1: Resolve game name to ID
           const resolveResp = await fetchWithRetry(`${backendUrl}/api/launchbox/resolve`, {
             method: 'POST',
@@ -3432,7 +3680,23 @@ async function handleLoRaChat(req, res) {
           resolvedOutcome = getPrimaryResolvedCandidate(resolveData);
         }
 
-        if (platformHint && !resolvedOutcome) {
+        if (platformHint && !resolvedOutcome && resolveCandidatePool.length > 0) {
+          platformScopedResolvePool = filterCandidatesByPlatform(resolveCandidatePool, platformHint);
+          if (platformScopedResolvePool.length === 1) {
+            // WHY(LORA-FZERO-GAMECUBE): an explicit platform must win before mixed SNES/GameCube fuzzy choices are shown.
+            resolvedOutcome = {
+              candidate: platformScopedResolvePool[0],
+              candidates: resolveCandidatePool,
+              source: 'backend_resolve_platform_pool_single',
+              confidence: Number(platformScopedResolvePool[0].confidence || 0),
+              cameFromSingleCandidate: true
+            };
+          } else if (platformScopedResolvePool.length > 1) {
+            resolveCandidatePool = platformScopedResolvePool;
+          }
+        }
+
+        if (platformHint && !resolvedOutcome && platformScopedResolvePool.length <= 0) {
           const crossPlatformOutcome = await resolveTitleAcrossPlatforms(backendUrl, resolveHeaders, gameName, 25);
           if (crossPlatformOutcome?.candidate) {
             const crossPlatformCandidate = crossPlatformOutcome.candidate;
@@ -3514,7 +3778,7 @@ async function handleLoRaChat(req, res) {
               saveSession(req, sess);
               return res.json({
                 success: true,
-                response: appendAutoLaunchUndoOffer(`🎮 Launching ${resolved.title}!`),
+                response: appendAutoLaunchUndoOffer(`Launching ${resolved.title}!`),
                 rounds: 0,
                 game_launched: true
               });
@@ -3894,43 +4158,6 @@ async function handleLoRaChat(req, res) {
                 );
               }
             }
-            const toolInput = tc.input || tc.args || {};
-            switch (tc.name) {
-case 'save_prospect': {
-  const { name, email, phone, notes, cabinet_interest, budget_range } = toolInput;
-  try {
-    const resp = await fetch('http://localhost:8787/api/prospects', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, email, phone, notes, cabinet_interest, budget_range, source: 'field_demo' }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) { tc.result = JSON.stringify({ error: data.error || 'Failed to save prospect' }); break; }
-    tc.result = JSON.stringify({ success: true, id: data.id, message: `Saved ${name} (${email}) to prospects` });
-    break;
-  } catch (err) {
-    tc.result = JSON.stringify({ error: err.message || 'Failed to save prospect' });
-    break;
-  }
-}
-case 'send_prospect_email': {
-  const { email, name, template = 'demo_followup', custom_message } = toolInput;
-  try {
-    const resp = await fetch('http://localhost:8787/api/prospects/send-email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ to: email, name, template, custom_message }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) { tc.result = JSON.stringify({ error: data.error || 'Failed to send email' }); break; }
-    tc.result = JSON.stringify({ success: true, messageId: data.messageId, message: `Email sent to ${email}` });
-    break;
-  } catch (err) {
-    tc.result = JSON.stringify({ error: err.message || 'Failed to send email' });
-    break;
-  }
-}
-            }
             // Track shader workflow state explicitly
             if (tc.name === 'manage_shader') {
               try {
@@ -4031,6 +4258,33 @@ case 'send_prospect_email': {
       if (synthesizedReply) {
         finalText = synthesizedReply;
       }
+    }
+
+    const launchPromptCandidate = !result.gameLaunched && !sess.pendingLaunch
+      ? findLaunchConfirmationCandidateFromReply(finalText, sess.lastCandidates)
+      : null;
+    if (launchPromptCandidate?.id) {
+      // WHY(LORA-PRONOUN-CONFIRM): once LoRa asks "launch that one?", the next
+      // "yes, launch it" must bind to the exact backend candidate she named.
+      sess.chatState = SessionState.PENDING_SELECTION;
+      sess.pendingLaunch = buildPendingLaunchEnvelope({
+        requestedTitle: launchPromptCandidate.title || sess.lastTitle || 'that game',
+        candidates: [launchPromptCandidate],
+        originalCandidates: Array.isArray(sess.lastCandidates) ? sess.lastCandidates : [launchPromptCandidate],
+        inputSource,
+        source: 'assistant_launch_confirmation_prompt',
+        state: LORA_CONVERSATION_STATES.AWAITING_CONFIRMATION,
+        originalUserText: userMessage,
+        platformHint: launchPromptCandidate.platform || sess.lastPlatform || null,
+        selectedCandidate: launchPromptCandidate,
+        requiresConfirmation: true,
+        createdAt: Date.now()
+      });
+      sess.loraConversationState = sess.pendingLaunch.state;
+      sess.lastCandidates = [launchPromptCandidate];
+      sess.lastTitle = launchPromptCandidate.title || sess.lastTitle;
+      sess.lastPlatform = launchPromptCandidate.platform || sess.lastPlatform;
+      sess.readyToLaunchGameId = launchPromptCandidate.id;
     }
 
     saveSession(req, sess);
@@ -4144,62 +4398,10 @@ async function callClaudeAPI(systemPrompt, messages, options = {}) {
     }
   }
 
-  // Claude fallback section (only reached if Gemini fails or Claude is forced)
-  const modelToUse = process.env.ANTHROPIC_MODEL || 'claude-3-5-haiku-20241022';
-  const forceDirect = ['1', 'true', 'yes', 'on'].includes(String(process.env.LAUNCHBOX_FORCE_DIRECT || '').trim().toLowerCase());
-
-  console.log('[LaunchBox AI] Claude fallback - Using model:', modelToUse);
-
-  // Prefer direct key when available (or forced), otherwise fall back to Supabase Edge Function proxy
-  if (directKey && (forceDirect || !supabaseConfigured)) {
-    const response = await fetchWithRetry(ANTHROPIC_API, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': directKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: modelToUse,
-        max_tokens: 512,
-        system: systemPrompt,
-        tools: [...launchboxToolDefinitions, {
-  name: 'save_prospect',
-  description: 'Save a prospective buyer\'s contact information to the CRM. Call this when someone gives you their name and email during a demo. Always confirm the details before saving.',
-  input_schema: {
-    type: 'object',
-    properties: {
-      name: { type: 'string', description: 'Full name of the prospect' },
-      email: { type: 'string', description: 'Email address' },
-      phone: { type: 'string', description: 'Phone number (optional)' },
-      notes: { type: 'string', description: 'Notes about their interests, budget, what they liked' },
-      cabinet_interest: { type: 'string', description: 'Type of cabinet they are interested in' },
-      budget_range: { type: 'string', description: 'Budget they mentioned' },
-    },
-    required: ['name', 'email'],
-  },
-},
-{
-  name: 'send_prospect_email',
-  description: 'Send a follow-up email to a prospective buyer. Templates: demo_followup (warm thank-you, default), pricing (includes price table), general (custom message).',
-  input_schema: {
-    type: 'object',
-    properties: {
-      email: { type: 'string', description: 'Recipient email address' },
-      name: { type: 'string', description: 'Recipient name' },
-      template: { type: 'string', enum: ['demo_followup', 'pricing', 'general'], description: 'Email template to use' },
-      custom_message: { type: 'string', description: 'Optional personal note to include in the email' },
-    },
-    required: ['email', 'name'],
-  },
-}],
-        messages: messages
-      })
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Anthropic API error ${response.status}: ${errorText}`);
+  if (resolvedProvider === 'anthropic') {
+    const anthropicModel = resolvedModel || getEnvAnthropicModel();
+    if (!anthropicModel) {
+      throw new Error('LaunchBox AI: Anthropic provider selected but no model is configured');
     }
     console.log(`[LaunchBox AI] provider=anthropic model=${anthropicModel} (source=${configSource})`);
     if (hasDirectKey) {
@@ -4251,8 +4453,29 @@ async function callClaudeAPI(systemPrompt, messages, options = {}) {
  * Call Anthropic API directly with API key.
  * @private
  */
-async function callGeminiAPI(systemPrompt, messages) {
-  const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+async function _callAnthropicDirect(systemPrompt, messages, tools, apiKey, model) {
+  const response = await fetchWithRetry(ANTHROPIC_API, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 512,
+      system: systemPrompt,
+      tools,
+      messages
+    })
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Anthropic API error ${response.status}: ${errorText}`);
+  }
+  const data = await response.json();
+  return { ...data, provider: 'anthropic', model };
+}
 
 /**
  * Call Anthropic API via Supabase anthropic-proxy Edge Function.
@@ -4306,11 +4529,11 @@ async function callGeminiAPI(systemPrompt, messages, options = {}) {
     },
     body: JSON.stringify(buildGeminiProxyPayload(systemPrompt, messages, {
       model: geminiModel,
-      max_tokens: 1024,
-      system: systemPrompt,
-      tools: launchboxToolDefinitions,
-      messages: messages
-    })
+      maxTokens: 1024,
+      tools: options.tools || launchboxToolDefinitions,
+      panel: options.panel || 'lora',
+      cabinetId: options.cabinetId || DEFAULT_CABINET_ID
+    }))
   });
 
   if (!response.ok) {
