@@ -71,17 +71,15 @@ class DeviceRegistry:
             self._last_refresh = time.time()
 
     async def get(self, device_id: str) -> Optional[LEDDevice]:
-        if not self._devices:
-            await self.refresh()
-
         async with self._lock:
+            if not self._devices:
+                await self.refresh()
             return self._devices.get(device_id)
 
     async def get_default(self) -> LEDDevice:
-        if not self._devices:
-            await self.refresh()
-
         async with self._lock:
+            if not self._devices:
+                await self.refresh()
             # Return first device
             return next(iter(self._devices.values()))
 

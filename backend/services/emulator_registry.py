@@ -336,7 +336,7 @@ def _built_in_patterns() -> List[EmulatorPattern]:
             type="pcsx2",
             display_name="PCSX2",
             executable_patterns=["pcsx2.exe", "pcsx2-qt.exe"],
-            config_path_pattern="inis/PCSX2.ini",
+            config_path_pattern="~/Documents/PCSX2/inis/PCSX2.ini",  # PCSX2-qt uses user Documents
             config_format="ini",
             priority=40,
             key_mapping_rules=_pcsx2_mapping_rules(),
@@ -605,18 +605,3 @@ class EmulatorRegistry:
 
 # Expose a ready-to-use registry for callers that do not need custom wiring.
 default_registry = EmulatorRegistry()
-
-
-def get_key_mapping_rules(emulator_name: str) -> Dict[str, str]:
-    """Return the key_mapping_rules for a named emulator, or an empty dict.
-
-    These rules translate canonical control keys (for example ``p1.button1``)
-    into the binding key names a specific emulator expects (for example
-    ``P1_BUTTON1`` for MAME). Exposed as a module-level accessor so the config
-    generation pipeline can reach the per-emulator translation tables that were
-    previously populated but never read (V2 audit F-03). Generators do not
-    consume the rules yet; this wires the plumbing for a future multi-emulator
-    writer.
-    """
-    pattern = default_registry.get_pattern(emulator_name)
-    return pattern.key_mapping_rules if pattern else {}

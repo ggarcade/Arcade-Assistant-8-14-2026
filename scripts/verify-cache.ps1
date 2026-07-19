@@ -49,23 +49,15 @@ if (-not $NoStart) {
     Start-Sleep -Seconds 2
 }
 
-# D) Find glob pre-check line in logs. In -NoStart mode, the production
-# launcher may already own the backend and may not have created smoke log files.
-$backendLogPaths = @('logs\backend.out', 'logs\backend.err') | Where-Object { Test-Path $_ }
-$globLine = $null
-if ($backendLogPaths.Count -gt 0) {
-    $globLine = (Select-String -Path $backendLogPaths `
-                 -Pattern 'LaunchBox XML glob pre-check:' -ErrorAction SilentlyContinue |
-                 Select-Object -Last 1).Line
-}
+# D) Find glob pre-check line in logs
+$globLine = (Select-String -Path @('logs\backend.out','logs\backend.err') `
+             -Pattern 'LaunchBox XML glob pre-check:' -ErrorAction SilentlyContinue |
+             Select-Object -Last 1).Line
 if (-not $globLine) {
     Start-Sleep -Seconds 2
-    $backendLogPaths = @('logs\backend.out', 'logs\backend.err') | Where-Object { Test-Path $_ }
-    if ($backendLogPaths.Count -gt 0) {
-        $globLine = (Select-String -Path $backendLogPaths `
-                     -Pattern 'LaunchBox XML glob pre-check:' -ErrorAction SilentlyContinue |
-                     Select-Object -Last 1).Line
-    }
+    $globLine = (Select-String -Path @('logs\backend.out','logs\backend.err') `
+                 -Pattern 'LaunchBox XML glob pre-check:' -ErrorAction SilentlyContinue |
+                 Select-Object -Last 1).Line
 }
 $globN = $null
 if ($globLine -match 'files_found=(\d+)') { $globN = [int]$Matches[1] }

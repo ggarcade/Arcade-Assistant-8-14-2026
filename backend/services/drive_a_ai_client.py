@@ -4,22 +4,21 @@ Secure AI Client for Drive A - Arcade Assistant.
 This module routes cabinet-side AI calls through Supabase Edge Function proxies.
 """
 
-import hashlib
-import hmac
-import json
 import logging
 import os
 import threading
 import time
 import warnings
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from backend.constants.drive_root import get_aa_root, get_drive_root
-from backend.services.ai_config import GEMINI_HARDCODED_FALLBACK_MODEL, GEMINI_MODEL
-from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
+from backend.constants.drive_root import get_drive_root
+
+try:
+    from supabase import create_client
+except ImportError:  # pragma: no cover - exercised only when dependency is missing
+    create_client = None
 
 
 # Import telemetry function (try-except for standalone usage)
@@ -30,15 +29,16 @@ try:
 
     def _send_telemetry(cabinet_id, level, code, message, payload=None, panel="system"):
         try:
-            _supabase.send_telemetry(
-                cabinet_id,
-                level,
-                code,
-                message,
-                payload,
-                batch=False,
-                panel=panel,
+            from backend.services.supabase_client import TelemetryEntry
+
+            entry = TelemetryEntry(
+                cabinet_id=cabinet_id,
+                level=level,
+                code=code,
+                message=message,
+                payload=payload,
             )
+            _supabase.send_telemetry(entry)
         except Exception:
             pass  # Fire-and-forget
 except ImportError:
@@ -49,67 +49,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 _ALLOWED_PROVIDERS = {"gemini", "anthropic", "openai", "grok"}
-_RETRYABLE_PROXY_STATUSES = {429, 500, 502, 503, 504, 529}
-_DEWEY_PANEL_NAME = "dewey"
-# Dewey's local fallback mirrors ai_config so a panel_config outage cannot drift to a second Gemini default.
-_DEWEY_FALLBACK_MODEL = GEMINI_MODEL
-_DEFAULT_DEWEY_PANEL_CONFIG = {
-    "provider": "gemini",
-    "model": _DEWEY_FALLBACK_MODEL,
-    "enabled": True,
-}
-_LOCAL_FALLBACK_PANELS = {
-    "chuck": ("controller_chuck.prompt", "chuck_knowledge.md"),
-    "wiz": ("controller_wizard.prompt", "wiz_knowledge.md"),
-    "blinky": ("blinky.prompt", "blinky_knowledge.md"),
-}
-_DEFAULT_LOCAL_MODEL = "gemma3:4b"
-_DEFAULT_LOCAL_CONTEXT_TOKENS = 2048
-_DEFAULT_LOCAL_PERSONA_CHARS = 6000
-_DEFAULT_LOCAL_MAX_TOKENS = 256
-
-
-def _has_configured_value(value: Optional[str]) -> bool:
-    normalized = str(value or "").strip()
-    return bool(normalized) and normalized.lower() != "placeholder-boot-only"
-
-
-def _is_jwt_like_key(value: Optional[str]) -> bool:
-    token = str(value or "").strip()
-    return token.startswith("eyJ") and len(token.split(".")) == 3
-
-
-def _configured_secret(value: Optional[str]) -> str:
-    normalized = str(value or "").strip()
-    if not normalized or normalized.lower() == "placeholder-boot-only":
-        return ""
-    return normalized
-
-
-def _openai_direct_fallback_enabled() -> bool:
-    raw = str(os.getenv("AA_AI_DIRECT_OPENAI_FALLBACK", "0") or "").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
-
-
-def _openai_direct_model() -> str:
-    return (
-        str(os.getenv("AA_AI_DIRECT_OPENAI_MODEL") or "").strip()
-        or str(os.getenv("OPENAI_MODEL") or "").strip()
-        or "gpt-4o-mini"
-    )
-
-
-def _anthropic_proxy_fallback_enabled() -> bool:
-    raw = str(os.getenv("AA_AI_ANTHROPIC_PROXY_FALLBACK", "0") or "").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
-
-
-def _anthropic_proxy_fallback_model() -> str:
-    return (
-        str(os.getenv("AA_AI_ANTHROPIC_FALLBACK_MODEL") or "").strip()
-        or str(os.getenv("ANTHROPIC_MODEL") or "").strip()
-        or "claude-haiku-3.5-20241022"
-    )
 
 
 class PanelConfigNotFound(Exception):
@@ -140,30 +79,26 @@ class SecureAIClient:
     """
 
     _panel_config_cache: Dict[str, Dict[str, Any]] = {}
-    _panel_config_cache_expiry: Dict[str, float] = {}
     _cache_lock = threading.Lock()
-    PANEL_CONFIG_CACHE_TTL_SECONDS = 30.0
 
     def __init__(self):
         self.supabase_url = os.environ.get("SUPABASE_URL")
-        self.publishable_key = (
-            os.environ.get("SUPABASE_PUBLISHABLE_KEY")
-            or os.environ.get("SUPABASE_ANON_KEY")
+        self._service_role_key = (
+            os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+            or os.environ.get("SUPABASE_SERVICE_KEY")
         )
-        self.device_token = (
-            os.environ.get("AA_DEVICE_TOKEN")
-            or os.environ.get("AA_SERVICE_TOKEN")
-        )
+        self.anon_key = os.environ.get("SUPABASE_ANON_KEY")
+        self.service_key = self._service_role_key or self.anon_key
+        self.supabase_client_key = self._service_role_key or self.anon_key
+        self.supabase_request_key = self.anon_key or self.service_key
         self.cabinet_id = self._get_cabinet_id()
         self.tenant_id = os.environ.get("TENANT_ID", "gg_arcade")
+        self._supabase_client = None
 
-        if (
-            not _has_configured_value(self.supabase_url)
-            or not _has_configured_value(self.publishable_key)
-            or not _has_configured_value(self.device_token)
-        ):
+        if not self.supabase_url or not self.supabase_client_key or not self.supabase_request_key:
             raise ValueError(
-                "SUPABASE_URL, a publishable key, and a scoped cabinet token must be set"
+                "SUPABASE_URL and either SUPABASE_SERVICE_ROLE_KEY/SUPABASE_SERVICE_KEY "
+                "or SUPABASE_ANON_KEY must be set"
             )
 
     @classmethod
@@ -175,34 +110,28 @@ class SecureAIClient:
         cache_key = cls._cache_key(panel, cabinet_id)
         with cls._cache_lock:
             cls._panel_config_cache.pop(cache_key, None)
-            cls._panel_config_cache_expiry.pop(cache_key, None)
 
-    @classmethod
-    def _get_cached_panel_config(cls, cache_key: str) -> Optional[Dict[str, Any]]:
-        now = time.monotonic()
-        with cls._cache_lock:
-            expires_at = cls._panel_config_cache_expiry.get(cache_key, 0.0)
-            cached = cls._panel_config_cache.get(cache_key)
-            if cached is not None and expires_at > now:
-                return dict(cached)
-            cls._panel_config_cache.pop(cache_key, None)
-            cls._panel_config_cache_expiry.pop(cache_key, None)
-        return None
-
-    @classmethod
-    def _cache_panel_config(cls, cache_key: str, config: Dict[str, Any]) -> None:
-        with cls._cache_lock:
-            cls._panel_config_cache[cache_key] = dict(config)
-            cls._panel_config_cache_expiry[cache_key] = (
-                time.monotonic() + cls.PANEL_CONFIG_CACHE_TTL_SECONDS
-            )
+    def _get_supabase_client(self):
+        if self._supabase_client is not None:
+            return self._supabase_client
+        if create_client is None:
+            raise RuntimeError("supabase client is not installed")
+        self._supabase_client = create_client(self.supabase_url, self.supabase_client_key)
+        return self._supabase_client
 
     def _proxy_headers(self) -> Dict[str, str]:
-        return build_supabase_proxy_headers({"Content-Type": "application/json"})
+        return {
+            "Authorization": f"Bearer {self.supabase_request_key}",
+            "Content-Type": "application/json",
+            "apikey": self.supabase_request_key,
+        }
 
     def _get_cabinet_id(self) -> str:
-        """Read cabinet ID from the canonical identity root."""
-        device_id_path = os.path.join(str(get_aa_root()), "device_id.txt")
+        """Read cabinet ID from drive_root/.aa/device_id.txt."""
+        drive_root = get_drive_root(
+            allow_cwd_fallback=True, context="drive_a_ai_client cabinet id"
+        )
+        device_id_path = os.path.join(str(drive_root), ".aa", "device_id.txt")
         try:
             with open(device_id_path, "r", encoding="utf-8") as f:
                 return f.read().strip()
@@ -233,7 +162,6 @@ class SecureAIClient:
 
     @staticmethod
     def _proxy_model_name(model: Optional[str]) -> Optional[str]:
-        """Return a proxy-safe model name, or None when the value is unusable."""
         if not isinstance(model, str):
             return None
         candidate = model.strip()
@@ -241,319 +169,52 @@ class SecureAIClient:
             return None
         return candidate
 
-    @staticmethod
-    def _fallback_panel_config(panel: str) -> Optional[Dict[str, Any]]:
-        """Return the local Dewey fallback when remote panel_config is unavailable."""
-        if panel != _DEWEY_PANEL_NAME:
-            return None
-        if _DEWEY_FALLBACK_MODEL == GEMINI_HARDCODED_FALLBACK_MODEL and not (
-            os.getenv("GEMINI_MODEL") or ""
-        ).strip():
-            logger.warning(
-                "panel=%s using hardcoded model fallback=%s because panel_config and GEMINI_MODEL are unavailable",
-                panel,
-                _DEWEY_FALLBACK_MODEL,
-            )
-        return dict(_DEFAULT_DEWEY_PANEL_CONFIG)
-
     def _query_panel_config(
         self, panel: str, cabinet_id: Optional[str]
     ) -> Optional[Dict[str, Any]]:
-        response = requests.post(
-            f"{self.supabase_url}/functions/v1/cabinet-api",
-            headers=self._proxy_headers(),
-            json={"action": "panel_config", "panel": panel},
-            timeout=15,
-        )
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        payload = response.json()
-        config = payload.get("config") if isinstance(payload, dict) else None
-        return config if isinstance(config, dict) else None
+        query = self._get_supabase_client().table("panel_config").select("*").eq("panel", panel)
+        if cabinet_id is None:
+            query = query.is_("cabinet_id", "null")
+        else:
+            query = query.eq("cabinet_id", cabinet_id)
+
+        response = query.limit(1).execute()
+        data = getattr(response, "data", None) or []
+        return data[0] if data else None
 
     def _resolve_panel_config(self, panel: str, cabinet_id: str) -> Dict[str, Any]:
-        """Resolve panel_config from Supabase, with a local fallback for Dewey chat."""
         override_key = self._cache_key(panel, cabinet_id)
-        cached = self._get_cached_panel_config(override_key)
-        if cached is not None:
-            return cached
+        default_key = self._cache_key(panel, None)
+
+        with self._cache_lock:
+            cached = self._panel_config_cache.get(override_key)
+            if cached is not None:
+                return dict(cached)
+            cached_default = self._panel_config_cache.get(default_key)
+            if cached_default is not None:
+                return dict(cached_default)
 
         try:
             override = self._query_panel_config(panel, cabinet_id)
             if override:
-                self._cache_panel_config(override_key, override)
+                with self._cache_lock:
+                    self._panel_config_cache[override_key] = dict(override)
                 return dict(override)
+
+            fleet_default = self._query_panel_config(panel, None)
+            if fleet_default:
+                with self._cache_lock:
+                    self._panel_config_cache[default_key] = dict(fleet_default)
+                return dict(fleet_default)
         except Exception as exc:
             logger.exception(
                 "Failed resolving panel_config for panel=%s cabinet_id=%s",
                 panel,
                 cabinet_id,
             )
-            fallback_config = self._fallback_panel_config(panel)
-            if fallback_config is not None:
-                logger.warning(
-                    "Using local Dewey AI fallback config after panel_config lookup failure"
-                )
-                return fallback_config
             raise PanelConfigNotFound(panel, cabinet_id) from exc
 
-        fallback_config = self._fallback_panel_config(panel)
-        if fallback_config is not None:
-            logger.warning("Using local Dewey AI fallback config because no panel_config row was found")
-            return fallback_config
-
         raise PanelConfigNotFound(panel, cabinet_id)
-
-    @staticmethod
-    def _openai_message_content(content: Any) -> str:
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: List[str] = []
-            for block in content:
-                if isinstance(block, dict):
-                    text = block.get("text") or block.get("content")
-                    if isinstance(text, str) and text.strip():
-                        parts.append(text.strip())
-                elif isinstance(block, str) and block.strip():
-                    parts.append(block.strip())
-            return "\n".join(parts)
-        return str(content or "")
-
-    def _call_openai_direct_fallback(
-        self,
-        *,
-        panel: str,
-        cabinet_id: str,
-        payload_messages: List[Dict[str, Any]],
-        system_text: Optional[str],
-        max_tokens: Optional[int],
-        temperature: Optional[float],
-        tools: Optional[List[Dict[str, Any]]],
-    ) -> Tuple[Dict[str, Any], int]:
-        api_key = _configured_secret(os.getenv("OPENAI_API_KEY"))
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is not configured for direct fallback")
-
-        messages: List[Dict[str, str]] = []
-        if system_text:
-            messages.append({"role": "system", "content": system_text})
-        for msg in payload_messages:
-            role = str(msg.get("role") or "user").strip()
-            if role not in {"system", "user", "assistant", "tool"}:
-                role = "user"
-            content = self._openai_message_content(msg.get("content"))
-            if content.strip():
-                messages.append({"role": role, "content": content})
-
-        if not messages:
-            raise ValueError("direct OpenAI fallback has no non-empty messages")
-
-        direct_payload: Dict[str, Any] = {
-            "model": _openai_direct_model(),
-            "messages": messages,
-        }
-        if max_tokens is not None:
-            direct_payload["max_tokens"] = max_tokens
-        if temperature is not None:
-            direct_payload["temperature"] = temperature
-        if tools:
-            logger.warning(
-                "panel=%s direct OpenAI fallback omits tool declarations; proxy path already failed",
-                panel,
-            )
-
-        start_time = time.time()
-        response = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=direct_payload,
-            timeout=60,
-        )
-        latency_ms = int((time.time() - start_time) * 1000)
-        if not response.ok:
-            logger.error(
-                "panel=%s direct OpenAI fallback failed status=%s body=%s",
-                panel,
-                response.status_code,
-                response.text,
-            )
-            response.raise_for_status()
-
-        data = response.json()
-        text = ""
-        choices = data.get("choices")
-        if isinstance(choices, list) and choices:
-            message = choices[0].get("message") if isinstance(choices[0], dict) else None
-            if isinstance(message, dict):
-                text = str(message.get("content") or "").strip()
-
-        model = str(data.get("model") or direct_payload["model"]).strip()
-        logger.warning(
-            "panel=%s used direct OpenAI fallback model=%s after configured proxy failure",
-            panel,
-            model,
-        )
-        return (
-            {
-                "provider": "openai",
-                "model": model,
-                "text": text,
-                "response": text,
-                "usage": data.get("usage") or {},
-                "direct_fallback": True,
-                "panel": panel,
-                "cabinet_id": cabinet_id,
-            },
-            latency_ms,
-        )
-
-    def _local_ai_activation_valid(self, cabinet_id: str) -> bool:
-        secret = _configured_secret(
-            os.getenv("AA_DEVICE_TOKEN") or os.getenv("AA_SERVICE_TOKEN")
-        )
-        if not secret:
-            return False
-        activation_path = (
-            Path(get_drive_root(context="local AI activation"))
-            / "local-ai"
-            / "activation"
-            / ".activated"
-        )
-        try:
-            token = json.loads(activation_path.read_text(encoding="utf-8"))
-            if str(token.get("cabinet_id") or "") != cabinet_id:
-                return False
-            message = f"{token.get('cabinet_id', '')}|{token.get('activated_at', '')}"
-            expected = hmac.new(
-                secret.encode("utf-8"),
-                message.encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            return hmac.compare_digest(expected, str(token.get("signature") or ""))
-        except (OSError, ValueError, TypeError):
-            return False
-
-    def _local_ai_model(self) -> str:
-        try:
-            runtime_path = Path(get_aa_root()) / "state" / "runtime_state.json"
-            runtime_state = json.loads(runtime_path.read_text(encoding="utf-8"))
-            if runtime_state.get("mode") == "in_game":
-                return os.getenv("AA_OLLAMA_LIGHTWEIGHT_MODEL", _DEFAULT_LOCAL_MODEL)
-        except (OSError, ValueError, TypeError):
-            pass
-        return os.getenv("AA_OLLAMA_PRIMARY_MODEL", _DEFAULT_LOCAL_MODEL)
-
-    def _local_persona_system(self, panel: str, system_text: Optional[str]) -> str:
-        files = _LOCAL_FALLBACK_PANELS.get(panel)
-        if not files:
-            return system_text or ""
-        knowledge_dir = (
-            Path(get_drive_root(context="local AI knowledge")) / "local-ai" / "knowledge"
-        )
-        source_texts: List[str] = []
-        for file_name in files:
-            try:
-                text = (knowledge_dir / file_name).read_text(encoding="utf-8").strip()
-                if text:
-                    source_texts.append(text)
-            except OSError:
-                source_texts.append("")
-
-        offline_notice = (
-            "You are in offline guidance mode. Explain diagnostics, but do not claim "
-            "that you changed files or hardware. Do not mention model or backend details."
-        )
-        if not any(source_texts):
-            source_texts = [system_text or "", ""]
-
-        max_chars = max(
-            2000,
-            int(os.getenv("AA_OLLAMA_PERSONA_MAX_CHARS", str(_DEFAULT_LOCAL_PERSONA_CHARS))),
-        )
-        content_budget = max_chars - len(offline_notice) - 4
-        prompt_budget = int(content_budget * 0.7)
-        knowledge_budget = content_budget - prompt_budget
-        prompt = source_texts[0][:prompt_budget]
-        knowledge = (source_texts[1] if len(source_texts) > 1 else "")[:knowledge_budget]
-        return "\n\n".join(part for part in (prompt, knowledge, offline_notice) if part)
-
-    def _call_ollama_local_fallback(
-        self,
-        *,
-        panel: str,
-        cabinet_id: str,
-        payload_messages: List[Dict[str, Any]],
-        system_text: Optional[str],
-        max_tokens: Optional[int],
-        temperature: Optional[float],
-    ) -> Dict[str, Any]:
-        if panel not in _LOCAL_FALLBACK_PANELS:
-            raise RuntimeError(f"Local AI fallback is not enabled for panel={panel}")
-        if not self._local_ai_activation_valid(cabinet_id):
-            raise RuntimeError("Local AI activation is missing or invalid")
-
-        messages: List[Dict[str, str]] = []
-        local_system = self._local_persona_system(panel, system_text)
-        if local_system:
-            messages.append({"role": "system", "content": local_system})
-        for message in payload_messages:
-            role = str(message.get("role") or "user")
-            if role not in {"user", "assistant"}:
-                role = "user"
-            content = self._openai_message_content(message.get("content"))
-            if content.strip():
-                messages.append({"role": role, "content": content})
-
-        model = self._local_ai_model()
-        options: Dict[str, Any] = {
-            "num_ctx": max(
-                512,
-                int(os.getenv("AA_OLLAMA_CONTEXT_TOKENS", str(_DEFAULT_LOCAL_CONTEXT_TOKENS))),
-            ),
-            "num_predict": min(
-                max_tokens or _DEFAULT_LOCAL_MAX_TOKENS,
-                _DEFAULT_LOCAL_MAX_TOKENS,
-            ),
-        }
-        if temperature is not None:
-            options["temperature"] = temperature
-        response = requests.post(
-            f"{os.getenv('OLLAMA_HOST', 'http://127.0.0.1:11434').rstrip('/')}/api/chat",
-            json={
-                "model": model,
-                "messages": messages,
-                "stream": False,
-                "think": False,
-                "keep_alive": os.getenv("AA_OLLAMA_KEEP_ALIVE", "5m"),
-                "options": options,
-            },
-            timeout=float(os.getenv("AA_OLLAMA_TIMEOUT_SECONDS", "180")),
-        )
-        response.raise_for_status()
-        data = response.json()
-        text = str((data.get("message") or {}).get("content") or "").strip()
-        if not text:
-            raise RuntimeError("Local AI returned an empty response")
-        logger.warning("panel=%s used verified local AI fallback model=%s", panel, model)
-        return {
-            "provider": "local_ollama",
-            "model": f"local:{model}",
-            "content": [{"type": "text", "text": text}],
-            "text": text,
-            "response": text,
-            "usage": {
-                "input_tokens": data.get("prompt_eval_count", 0),
-                "output_tokens": data.get("eval_count", 0),
-            },
-            "local_fallback": True,
-            "panel": panel,
-            "cabinet_id": cabinet_id,
-        }
 
     def call_ai(
         self,
@@ -621,57 +282,9 @@ class SecureAIClient:
             latency_ms = int((time.time() - start_time) * 1000)
             return response, latency_ms
 
-        def _anthropic_temperature_deprecated(response: requests.Response) -> bool:
-            body = (response.text or "").lower()
-            return (
-                response.status_code == 400
-                and "temperature" in body
-                and "deprecated for this model" in body
-            )
-
-        def _retry_anthropic_without_temperature(
-            target_payload: Dict[str, Any],
-            target_response: requests.Response,
-            target_latency_ms: int,
-        ) -> Tuple[requests.Response, int, Dict[str, Any]]:
-            if "temperature" not in target_payload:
-                return target_response, target_latency_ms, target_payload
-            if not _anthropic_temperature_deprecated(target_response):
-                return target_response, target_latency_ms, target_payload
-
-            retry_payload = dict(target_payload)
-            retry_payload.pop("temperature", None)
-            logger.warning(
-                "Anthropic proxy rejected temperature for panel=%s model=%s; retrying once without temperature",
-                panel,
-                retry_payload.get("model") or "default",
-            )
-            # Sonnet 5 rejects temperature today; retrying once keeps Chuck online
-            # without hiding any other proxy failure or changing the configured model.
-            retry_response, retry_latency_ms = _post_to_proxy("anthropic", retry_payload)
-            return retry_response, retry_latency_ms, retry_payload
-
         active_provider = provider
         active_model = requested_model
-        try:
-            response, latency_ms = _post_to_proxy(active_provider, payload)
-        except requests.RequestException:
-            if panel in _LOCAL_FALLBACK_PANELS:
-                return self._call_ollama_local_fallback(
-                    panel=panel,
-                    cabinet_id=cabinet_id,
-                    payload_messages=payload_messages,
-                    system_text=system_text,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                )
-            raise
-        if active_provider == "anthropic":
-            response, latency_ms, payload = _retry_anthropic_without_temperature(
-                payload,
-                response,
-                latency_ms,
-            )
+        response, latency_ms = _post_to_proxy(active_provider, payload)
 
         if response.status_code == 404:
             try:
@@ -688,7 +301,7 @@ class SecureAIClient:
 
         if (
             not response.ok
-            and response.status_code in _RETRYABLE_PROXY_STATUSES
+            and response.status_code in {429, 500, 502, 503, 504}
             and fallback_provider in _ALLOWED_PROVIDERS
         ):
             fallback_payload = dict(payload)
@@ -709,14 +322,6 @@ class SecureAIClient:
             fallback_response, fallback_latency_ms = _post_to_proxy(
                 fallback_provider, fallback_payload
             )
-            if fallback_provider == "anthropic":
-                fallback_response, fallback_latency_ms, fallback_payload = (
-                    _retry_anthropic_without_temperature(
-                        fallback_payload,
-                        fallback_response,
-                        fallback_latency_ms,
-                    )
-                )
             if fallback_response.ok:
                 response = fallback_response
                 latency_ms = fallback_latency_ms
@@ -731,93 +336,7 @@ class SecureAIClient:
                     fallback_response.text,
                 )
 
-        if (
-            not response.ok
-            and response.status_code in _RETRYABLE_PROXY_STATUSES
-            and active_provider != "anthropic"
-            and _anthropic_proxy_fallback_enabled()
-        ):
-            emergency_payload = dict(payload)
-            emergency_payload["model"] = _anthropic_proxy_fallback_model()
-            logger.warning(
-                "AI proxy exhausted for panel=%s provider=%s status=%s; trying emergency Anthropic proxy model=%s",
-                panel,
-                active_provider,
-                response.status_code,
-                emergency_payload["model"],
-            )
-            emergency_response, emergency_latency_ms = _post_to_proxy(
-                "anthropic",
-                emergency_payload,
-            )
-            emergency_response, emergency_latency_ms, emergency_payload = (
-                _retry_anthropic_without_temperature(
-                    emergency_payload,
-                    emergency_response,
-                    emergency_latency_ms,
-                )
-            )
-            if emergency_response.ok:
-                response = emergency_response
-                latency_ms = emergency_latency_ms
-                active_provider = "anthropic"
-                active_model = emergency_payload["model"]
-            else:
-                logger.error(
-                    "AI emergency Anthropic proxy fallback failed for panel=%s status=%s body=%s",
-                    panel,
-                    emergency_response.status_code,
-                    emergency_response.text,
-                )
-
-        if (
-            not response.ok
-            and response.status_code in _RETRYABLE_PROXY_STATUSES
-            and active_provider != "openai"
-            and _openai_direct_fallback_enabled()
-            and _configured_secret(os.getenv("OPENAI_API_KEY"))
-        ):
-            logger.warning(
-                "AI proxy exhausted for panel=%s provider=%s status=%s; trying direct OpenAI fallback",
-                panel,
-                active_provider,
-                response.status_code,
-            )
-            result, latency_ms = self._call_openai_direct_fallback(
-                panel=panel,
-                cabinet_id=cabinet_id,
-                payload_messages=payload_messages,
-                system_text=system_text,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                tools=tools,
-            )
-            _send_telemetry(
-                cabinet_id,
-                "WARN",
-                "AI_DIRECT_FALLBACK",
-                f"openai {result.get('model', 'unknown')}: {latency_ms}ms",
-                {
-                    "provider": "openai",
-                    "model": result.get("model", "unknown"),
-                    "panel": panel,
-                    "latency_ms": latency_ms,
-                    "reason": f"{active_provider}_proxy_status_{response.status_code}",
-                },
-                panel,
-            )
-            return result
-
         if not response.ok:
-            if response.status_code in _RETRYABLE_PROXY_STATUSES and panel in _LOCAL_FALLBACK_PANELS:
-                return self._call_ollama_local_fallback(
-                    panel=panel,
-                    cabinet_id=cabinet_id,
-                    payload_messages=payload_messages,
-                    system_text=system_text,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                )
             logger.error(
                 "AI proxy request failed for panel=%s provider=%s status=%s body=%s",
                 panel,
@@ -833,16 +352,7 @@ class SecureAIClient:
 
         usage = result.get("usage", {}) or {}
         result_provider = result.get("provider", active_provider)
-        result_model = result.get("model")
-        if not isinstance(result_model, str) or not result_model.strip():
-            logger.warning(
-                "AI proxy response missing model for panel=%s provider=%s; telemetry reports model=unknown",
-                panel,
-                result_provider,
-            )
-            result_model = "unknown"
-        else:
-            result_model = result_model.strip()
+        result_model = result.get("model", active_model or resolved.get("model", "unknown"))
         _send_telemetry(
             cabinet_id,
             "INFO",
@@ -892,21 +402,55 @@ class SecureAIClient:
     def call_gemini(
         self,
         messages: List[Dict[str, str]],
-        model: str = GEMINI_MODEL,
+        model: str = "gemini-3.5-flash",
         max_tokens: int = 4096,
         temperature: float = 0.4,
         panel: Optional[str] = None,
-        tools: Optional[List[Dict[str, Any]]] = None,
+        use_data_store: bool = False
     ) -> Dict[str, Any]:
         """
         DEPRECATED: use call_ai(panel=...) instead.
 
         The model parameter is ignored. panel_config determines the provider/model.
         """
-        warnings.warn(
-            "call_gemini is deprecated, use call_ai(panel=...) instead",
-            DeprecationWarning,
-            stacklevel=2,
+        url = f"{self.supabase_url}/functions/v1/gemini-proxy"
+
+        # Extract system messages and convert to Gemini format
+        system_parts = []
+        gemini_messages = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                system_parts.append(content)
+            else:
+                # Gemini uses 'model' instead of 'assistant'
+                gemini_role = "model" if role == "assistant" else "user"
+                gemini_messages.append({"role": gemini_role, "content": content})
+
+        payload: Dict[str, Any] = {
+            "messages": gemini_messages,
+            "model": model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "cabinet_id": self.cabinet_id,
+            "tenant_id": self.tenant_id,
+            "panel": panel,
+            "use_data_store": use_data_store
+        }
+
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+
+        start_time = time.time()
+        response = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.service_key}",
+                "Content-Type": "application/json"
+            },
+            json=payload,
+            timeout=60
         )
         cabinet_id = os.environ.get("AA_DEVICE_ID") or self.cabinet_id or "unknown"
         return self.call_ai(
@@ -949,7 +493,7 @@ class SecureAIClient:
         self,
         text: str,
         voice_id: str = "EXAVITQu4vr4xnSDxMaL",
-        model_id: str = "eleven_flash_v2_5",
+        model_id: str = "eleven_monolingual_v1",
         voice_settings: Optional[Dict[str, float]] = None,
         panel: Optional[str] = None,
     ) -> bytes:
@@ -972,7 +516,10 @@ class SecureAIClient:
 
         response = requests.post(
             url,
-            headers=self._proxy_headers(),
+            headers={
+                "Authorization": f"Bearer {self.service_key}",
+                "Content-Type": "application/json",
+            },
             json=payload,
             timeout=60,
         )

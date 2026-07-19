@@ -24,11 +24,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import os
 import logging
-# WHY(WIZ-DUP, 2026-07-06): re is used by the ROM-stem normalizer at the
-# bottom of this module but was never imported, so the first laserdisc
-# launch on any cabinet raised NameError instead of launching. Found in the
-# 2026-07-01 litmus audit, verified still missing and fixed 2026-07-06.
-import re
 
 from backend.constants.a_drive_paths import LaunchBoxPaths
 from backend.constants.drive_root import resolve_runtime_path
@@ -280,7 +275,6 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
         "exe": str(exe),
         "args": args,
         "cwd": str(exe.parent),
-        "no_pipe": True,
         "adapter": "hypseus",
         "rom_name": rom_name,
         "framefile": str(framefile),

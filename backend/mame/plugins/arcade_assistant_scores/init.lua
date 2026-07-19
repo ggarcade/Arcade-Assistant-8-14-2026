@@ -1,12 +1,12 @@
 --[[
     ARCADE ASSISTANT LIVE SCORE BROADCASTER
     =========================================
-    Reads game scores from RAM and writes to mame_live_score.json
+    Reads game scores from RAM and writes to mame_scores.json
     for ScoreKeeper Sam to consume.
     
     Governance:
     - READ-ONLY on RAM (no writes)
-    - Writes JSON to sanctioned path: <scorekeeper state dir>/mame_live_score.json
+    - Writes JSON to sanctioned path: A:/.aa/state/scorekeeper/
     - Uses split-digit logic for BCD-encoded scores
     
     Supported Games:
@@ -24,9 +24,7 @@ exports.license = "MIT"
 exports.author = { name = "Arcade Assistant" }
 
 -- Configuration
--- The installer substitutes the real path at install time; the plugin must
--- never assume a drive letter (finding: A:\ fossil, diagnosis 2026-06-10).
-local OUTPUT_PATH = "__AA_SCOREKEEPER_STATE_DIR__/mame_scores.json"
+local OUTPUT_PATH = "A:/.aa/state/scorekeeper/mame_scores.json"
 local POLL_INTERVAL = 0.5  -- seconds between score reads
 local DEBUG = false
 
@@ -68,11 +66,6 @@ local SCORE_MAPS = {
         digits = 6,
         type = "bcd_split"
     },
-    puckman = {
-        p1_addr = 0x4E80,
-        digits = 6,
-        type = "bcd_split"
-    },
     mspacman = {
         p1_addr = 0x4E80,
         digits = 6,
@@ -96,12 +89,10 @@ local SCORE_MAPS = {
 
 -- State tracking
 local current_rom = nil
-local last_score = nil
-local last_poll_time = 0
+local last_score = 0
+local last_write_time = 0
 local cpu = nil
 local mem = nil
-local reset_subscription = nil
-local frame_subscription = nil
 
 -- Helper: Read BCD split digits (each byte = one digit 0-9)
 local function read_bcd_split(start_addr, num_digits)
@@ -209,19 +200,16 @@ local function write_score_json(score)
     end
 end
 
-local function initialize_score_tracking()
+-- Plugin callbacks
+function exports.startplugin()
+    print("[AA Scores] Arcade Assistant Score Broadcaster v1.0 starting...")
+    
     -- Get ROM name
     local machine = manager.machine
     if not machine then
-        print("[AA Scores] ERROR: No machine available after machine start")
+        print("[AA Scores] No machine available")
         return
     end
-
-    current_rom = nil
-    last_score = nil
-    last_poll_time = 0
-    cpu = nil
-    mem = nil
     
     current_rom = emu.romname()
     print("[AA Scores] ROM: " .. (current_rom or "unknown"))
@@ -249,53 +237,25 @@ local function initialize_score_tracking()
         print("[AA Scores] ERROR: Could not find program memory space")
         return
     end
-
-    print("[AA Scores] Score reader ready, polling every " .. POLL_INTERVAL .. "s")
-end
-
-local function poll_score()
-    if not mem then
-        return
-    end
-
-    -- Rate limit to POLL_INTERVAL
-    local now = os.clock()
-    if now - last_poll_time < POLL_INTERVAL then
-        return
-    end
-    last_poll_time = now
-
-    local score = read_current_score()
-    if score == nil then
-        return
-    end
-
-    -- RAM can contain attract-mode or initialization values when MAME starts.
-    -- Establish a baseline first; only a later score transition is live play.
-    if last_score == nil then
-        last_score = score
-        return
-    end
-
-    if score ~= last_score then
-        last_score = score
-        if score <= 0 then
+    
+    -- Register frame callback
+    emu.register_frame_done(function()
+        -- Rate limit to POLL_INTERVAL
+        local now = os.clock()
+        if now - last_write_time < POLL_INTERVAL then
             return
         end
-        write_score_json(score)
-    end
-end
-
--- MAME loads plugins before manager.machine is ready. Resolve the game and
--- memory only after the emulator announces that the machine has started.
-function exports.startplugin()
-    print("[AA Scores] Arcade Assistant Score Broadcaster v1.0 starting...")
-    reset_subscription = emu.add_machine_reset_notifier(function()
-        initialize_score_tracking()
+        
+        -- Read current score
+        local score = read_current_score()
+        if score and score ~= last_score and score > 0 then
+            last_score = score
+            last_write_time = now
+            write_score_json(score)
+        end
     end)
-    frame_subscription = emu.add_machine_frame_notifier(function()
-        poll_score()
-    end)
+    
+    print("[AA Scores] Frame callback registered, polling every " .. POLL_INTERVAL .. "s")
 end
 
 return exports

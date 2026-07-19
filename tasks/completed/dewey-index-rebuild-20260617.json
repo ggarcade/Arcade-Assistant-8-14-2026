@@ -1,0 +1,11 @@
+{
+  "task_id": "dewey-index-rebuild-20260617",
+  "type": "script",
+  "description": "Rebuild Dewey knowledge index with all 179 platforms (expanded from 46 after R: drive copy)",
+  "command": "node scripts/build-dewey-knowledge.cjs",
+  "cwd": "C:\\Users\\Dad's PC\\Desktop\\AI-Hub",
+  "log_file": "tasks/logs/dewey-index-rebuild-20260617.log",
+  "summary_file": "tasks/summaries/dewey-index-rebuild-20260617.md",
+  "on_error": "log_and_continue",
+  "needs_ai": false
+}

@@ -248,24 +248,3 @@ supabase/.temp/
 gateway/data/dewey_art_index.json
 backend/data/dewey_library_index_v1.json
 backend/data/dewey_library_index_nes_v1.json
-backend/data/dewey_knowledge_index.json
-backend/data/dewey_knowledge_base.xml
-backend/data/dewey_knowledge_search_cache.json
-
-# Large cache files (generated at runtime)
-backend/cache/launchbox_search_cache.json
-backend/cache/launchbox_parser_cache.json
-backend/cache/launchbox_vectors.npy
-
-# Agent working directory (large, not source)
-.aa/
-
-# UV cache
-.uv-cache/
-
-# Playwright MCP
-.playwright-mcp/
-
-# Frontend build dist (large, rebuilable) — override previous un-ignore
-# ponytail: if dist needs to travel with golden drive, un-ignore selectively
-frontend/dist/

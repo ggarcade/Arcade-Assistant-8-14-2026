@@ -119,37 +119,15 @@ class BoardCapabilities:
     supports_digital: bool = True
     name: str = "Generic Board"
 
-    # Identifier aliases: maps the strings detection and controls.json actually
-    # emit (product names, families, persisted board_type values) onto the
-    # canonical profile keys below. Without this the profiles were unreachable
-    # outside tests because real boards never used the bare keys (V2 audit F-14).
-    _PROFILE_ALIASES = {
-        "ipac2": "ipac2",
-        "ipac 2": "ipac2",
-        "i-pac2": "ipac2",
-        "i-pac 2": "ipac2",
-        "ultimarc i-pac2": "ipac2",
-        "ipac4": "ipac4",
-        "ipac 4": "ipac4",
-        "i-pac4": "ipac4",
-        "i-pac 4": "ipac4",
-        "ultimarc i-pac4": "ipac4",
-        "zerog": "zerog",
-        "zero delay": "zerog",
-        "zero-delay": "zerog",
-        "zero_delay": "zerog",
-    }
-
     @classmethod
     def from_board_type(cls, board_type: str) -> BoardCapabilities:
-        """Create capabilities from a board type / identifier string.
+        """Create capabilities from board type.
 
         Args:
-            board_type: Board type identifier (canonical key, product name, or
-                family — resolved through _PROFILE_ALIASES).
+            board_type: Board type identifier
 
         Returns:
-            BoardCapabilities instance (generic default when nothing matches).
+            BoardCapabilities instance
         """
         # Common arcade board profiles
         profiles = {
@@ -173,32 +151,7 @@ class BoardCapabilities:
                 name="Zero Delay",
             ),
         }
-        if not board_type:
-            return cls()
-        key = str(board_type).strip().lower()
-        key = cls._PROFILE_ALIASES.get(key, key)
-        return profiles.get(key, cls())
-
-    @classmethod
-    def from_board(cls, board: Optional[Dict[str, Any]]) -> "BoardCapabilities":
-        """Select a capability profile from a detected/persisted board dict.
-
-        Inspects the identifiers controls.json and detection populate
-        (product_name, name, family, board_type) and returns the first profile
-        that matches. Falls back to the generic board. This is the link between a
-        detected board and its real pin/button capacity (V2 audit F-14).
-        """
-        if not isinstance(board, dict):
-            return cls()
-        generic_name = cls().name
-        for field_name in ("product_name", "name", "family", "board_type"):
-            value = board.get(field_name)
-            if not value:
-                continue
-            caps = cls.from_board_type(str(value))
-            if caps.name != generic_name:
-                return caps
-        return cls()
+        return profiles.get(board_type.lower(), cls())
 
 
 class MappingService:
@@ -217,23 +170,6 @@ class MappingService:
         """
         self.capabilities = capabilities or BoardCapabilities()
         self.strict_validation = strict_validation
-
-    @classmethod
-    def for_board(
-        cls,
-        board: Optional[Dict[str, Any]],
-        strict_validation: bool = False,
-    ) -> "MappingService":
-        """Construct a service whose capabilities are derived from a board dict.
-
-        Convenience constructor so callers with a detected or persisted board
-        (the controls.json "board" block, or a detection result) get the matching
-        capability profile instead of the generic default (V2 audit F-14).
-        """
-        return cls(
-            capabilities=BoardCapabilities.from_board(board),
-            strict_validation=strict_validation,
-        )
 
     def validate_structure(self, mapping_data: Dict[str, Any]) -> ValidationResult:
         """Validate mapping structure and detect issues.
@@ -612,10 +548,7 @@ def validate_mapping_structure(mapping_data: Dict[str, Any]) -> Dict[str, Any]:
     Returns:
         Dictionary with valid, errors, warnings keys
     """
-    # F-14: derive the capability profile from the mapping's own board block so
-    # pin-count / button-capacity checks reflect the real hardware (I-PAC 2/4,
-    # Zero Delay) instead of always using the generic default.
-    service = MappingService.for_board(mapping_data.get("board"))
+    service = MappingService()
     result = service.validate_structure(mapping_data)
 
     return {

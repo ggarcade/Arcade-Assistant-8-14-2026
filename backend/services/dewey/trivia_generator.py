@@ -459,7 +459,7 @@ async def generate_trivia_with_ai(
     """
     if not ai_client:
         ai_client = SecureAIClient()
-    
+
     # Build prompt for AI using sanitized external RSS fields only.
     sanitized_headlines = sanitize_rss_headlines(headlines, limit=10)
     headlines_text = "\n".join(

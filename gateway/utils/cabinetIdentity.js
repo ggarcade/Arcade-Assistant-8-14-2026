@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { getAARoot, getIdentityRoot, resolveDriveRoot } from './driveDetection.js';
+import { resolveDriveRoot } from './driveDetection.js';
 
 export function resolveDriveRootInput(input) {
   return resolveDriveRoot(input, { allowProjectFallback: false });
@@ -16,10 +16,8 @@ function readJson(filePath) {
 
 export function loadCabinetIdentity(driveRootInput = process.env.AA_DRIVE_ROOT, env = process.env) {
   const driveRoot = resolveDriveRootInput(driveRootInput);
-  const identityRoot = getIdentityRoot();
-  const aaRoot = getAARoot();
-  const deviceIdPath = path.join(aaRoot, 'device_id.txt');
-  const cabinetManifestPath = path.join(aaRoot, 'cabinet_manifest.json');
+  const deviceIdPath = driveRoot ? path.join(driveRoot, '.aa', 'device_id.txt') : null;
+  const cabinetManifestPath = driveRoot ? path.join(driveRoot, '.aa', 'cabinet_manifest.json') : null;
 
   let deviceId = '';
   let source = 'unresolved';
@@ -50,7 +48,6 @@ export function loadCabinetIdentity(driveRootInput = process.env.AA_DRIVE_ROOT, 
     deviceSerial,
     source,
     driveRoot,
-    identityRoot,
     filesPresent: {
       device_id_txt: Boolean(deviceIdPath && fs.existsSync(deviceIdPath)),
       cabinet_manifest_json: Boolean(cabinetManifestPath && fs.existsSync(cabinetManifestPath)),

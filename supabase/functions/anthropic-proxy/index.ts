@@ -1,7 +1,13 @@
 // Arcade Assistant - Anthropic AI Proxy Edge Function
 // Proxies AI requests to Anthropic API using Supabase secrets
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { authenticateRequest, corsHeaders } from "../_shared/auth.ts";
+import { authenticateRequest, isRateLimited, unauthorizedResponse, rateLimitResponse } from "../_shared/auth.ts";
+
+// CORS headers — restricted to known Arcade Assistant origins
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',  // TODO: restrict to cabinet origins once fleet DNS is established
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-scope, x-device-id',
+};
 
 interface AnthropicRequest {
   messages: Array<{ role: string; content: unknown }>;
@@ -18,10 +24,21 @@ Deno.serve(async (req) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  const authError = await authenticateRequest(req, "ai");
-  if (authError) {
-    return authError;
+  // --- AUTH GATE: Verify caller identity ---
+  const auth = await authenticateRequest(req);
+  if (!auth.authenticated) {
+    console.warn(`[Anthropic Proxy] AUTH REJECTED: ${auth.error}`);
+    return unauthorizedResponse(corsHeaders, auth.error || undefined);
   }
+
+  // --- RATE LIMIT: 100 req/min per caller ---
+  const callerId = auth.deviceId || auth.userId || 'unknown';
+  if (isRateLimited(callerId)) {
+    console.warn(`[Anthropic Proxy] RATE LIMITED: ${callerId}`);
+    return rateLimitResponse(corsHeaders);
+  }
+
+  console.log(`[Anthropic Proxy] Authenticated caller: device=${auth.deviceId}, user=${auth.userId}`);
 
   try {
     // Get Anthropic API key from Supabase secrets

@@ -47,19 +47,6 @@ except ImportError:
 # Configure module logger
 logger = logging.getLogger(__name__)
 
-COMMAND_STATUS_ALIASES = {
-    "NEW": "pending",
-    "PENDING": "pending",
-    "PROCESSING": "processing",
-    "RUNNING": "processing",
-    "COMPLETED": "done",
-    "COMPLETE": "done",
-    "DONE": "done",
-    "FAILED": "failed",
-    "FAIL": "failed",
-    "ERROR": "failed",
-}
-
 
 # Type definitions for better code clarity
 @dataclass
@@ -70,7 +57,6 @@ class TelemetryEntry:
     code: str
     message: str
     payload: Optional[Dict[str, Any]] = None
-    panel: str = 'system'
     timestamp: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -86,7 +72,7 @@ class TelemetryEntry:
                 'code': self.code,
                 'tenant_id': os.getenv('AA_TENANT_ID', 'default')
             },
-            'panel': self.panel or 'system',
+            'panel': 'system', # Default panel
             'occurred_at': self.timestamp or datetime.now(timezone.utc).isoformat(), # Schema requires occurred_at
         }
 
@@ -333,9 +319,7 @@ class SupabaseClient:
         code: str,
         message: str,
         metadata: Optional[Dict[str, Any]] = None,
-        *,
-        batch: bool = True,
-        panel: str = 'system',
+        batch: bool = True
     ) -> bool:
         """Send telemetry to cabinet_telemetry (unified schema)."""
         try:
@@ -345,7 +329,6 @@ class SupabaseClient:
                 code=code,
                 message=message,
                 payload=metadata,
-                panel=panel,
             )
 
             if batch:
@@ -359,17 +342,13 @@ class SupabaseClient:
 
                 return True
 
-            from backend.services.cabinet_api_client import post_cabinet_action
-
-            row = entry.to_dict()
-            post_cabinet_action("telemetry", {
-                "level": row["level"],
-                "message": row["message"],
-                "payload": row["payload"],
-                "panel": row["panel"],
-            })
+            # Immediate insert
+            # Insert into cabinet_telemetry
+            # Using admin client to bypass RLS if strict
+            admin = self._get_client(admin=True)
+            insert_result = admin.table('cabinet_telemetry').insert(entry.to_dict()).execute()
             logger.debug(f"Telemetry sent for cabinet {device_id}: {code}")
-            return True
+            return bool(insert_result.data)
 
         except Exception as e:
             logger.error(f"Failed to send telemetry: {e}")
@@ -387,19 +366,12 @@ class SupabaseClient:
                 return True
 
             try:
-                from backend.services.cabinet_api_client import post_cabinet_action
-
-                for row in self._telemetry_buffer:
-                    post_cabinet_action("telemetry", {
-                        "level": row["level"],
-                        "message": row["message"],
-                        "payload": row["payload"],
-                        "panel": row["panel"],
-                    })
+                client = self._get_client()
+                result = client.table('cabinet_telemetry').insert(self._telemetry_buffer).execute()
                 count = len(self._telemetry_buffer)
                 self._telemetry_buffer.clear()
                 logger.info(f"Flushed {count} telemetry entries")
-                return True
+                return bool(result.data)
             except Exception as e:
                 logger.error(f"Failed to flush telemetry buffer: {e}")
                 # Spool to outbox for later retry
@@ -512,7 +484,7 @@ class SupabaseClient:
     @retry_on_failure(max_attempts=2, backoff_factor=0.5)
     def fetch_new_commands(self, device_id: str) -> Optional[List[Dict[str, Any]]]:
         """
-        Get pending Fleet Manager commands for a device.
+        Get pending commands for device with status='NEW'.
 
         Args:
             device_id: Unique device identifier
@@ -551,9 +523,7 @@ class SupabaseClient:
 
         Args:
             command_id: Unique command identifier
-            status: New command status. Canonical values are
-                'pending', 'processing', 'done', and 'failed'.
-                Legacy uppercase aliases are accepted.
+            status: New status ('PROCESSING', 'COMPLETED', 'FAILED')
             result: Optional execution result data
 
         Returns:
@@ -562,7 +532,13 @@ class SupabaseClient:
         try:
             client = self._get_client()
 
-            nstatus = COMMAND_STATUS_ALIASES.get(str(status).upper(), str(status).lower())
+            # Normalize statuses: PROCESSING->RUNNING, COMPLETED->DONE, FAILED->ERROR
+            norm = {
+                'PROCESSING': 'RUNNING',
+                'COMPLETED': 'DONE',
+                'FAILED': 'ERROR',
+            }
+            nstatus = norm.get(status.upper(), status)
 
             update_data = {
                 'status': nstatus,
@@ -626,18 +602,14 @@ class SupabaseClient:
                 meta=metadata,
             )
 
-            from backend.services.cabinet_api_client import post_cabinet_action
+            client = self._get_client()
+            result = client.table('cabinet_game_score').insert(entry.to_dict()).execute()
 
-            row = entry.to_dict()
-            post_cabinet_action("score_insert", {
-                "game_id": game_id,
-                "player": row["player"],
-                "score": row["score"],
-                "game_title": row.get("game_title") or game_id,
-                "source": row.get("source") or "backend",
-            })
-            logger.info(f"Score recorded: {player} - {score} on {game_title or game_id}")
-            return True
+            if result.data:
+                logger.info(f"Score recorded: {player} - {score} on {game_title or game_id}")
+                return True
+
+            return False
 
         except Exception as e:
             logger.error(f"Failed to insert score: {e}")
@@ -667,7 +639,11 @@ class SupabaseClient:
 
     def flush_outbox(self) -> None:
         """Attempt to flush offline spooled telemetry/scores from outbox."""
-        from backend.services.cabinet_api_client import post_cabinet_action
+        try:
+            client = self._get_client()
+        except Exception:
+            # No client available
+            return
 
         # Flush telemetry
         tele_path = self._outbox_dir / 'telemetry.jsonl'
@@ -675,23 +651,9 @@ class SupabaseClient:
             try:
                 lines = tele_path.read_text(encoding='utf-8').splitlines()
                 if lines:
-                    failed_rows = []
-                    for line in lines:
-                        if not line.strip():
-                            continue
-                        row = json.loads(line)
-                        try:
-                            post_cabinet_action("telemetry", {
-                                "level": row.get("level") or "INFO",
-                                "message": row.get("message") or "outbox telemetry",
-                                "payload": row.get("payload") or {},
-                                "panel": row.get("panel") or "system",
-                            })
-                        except Exception:
-                            failed_rows.append(line)
-                    if failed_rows:
-                        tele_path.write_text("\n".join(failed_rows) + "\n", encoding="utf-8")
-                    else:
+                    rows = [json.loads(l) for l in lines if l.strip()]
+                    if rows:
+                        client.table('cabinet_telemetry').insert(rows).execute()
                         tele_path.unlink(missing_ok=True)
             except Exception:
                 # Keep file for next attempt
@@ -702,68 +664,15 @@ class SupabaseClient:
             try:
                 lines = scores_path.read_text(encoding='utf-8').splitlines()
                 if lines:
-                    failed_lines: List[str] = []
-                    attempted_rows = 0
-                    successful_rows = 0
-                    for line_number, l in enumerate(lines, start=1):
-                        if not l.strip():
-                            continue
+                    for l in lines:
                         try:
                             row = json.loads(l)
-                        except json.JSONDecodeError as e:
-                            # Malformed JSONL is discarded so one bad line cannot wedge the score outbox forever.
-                            logger.error(
-                                "Discarding malformed score outbox line %s in %s: %s",
-                                line_number,
-                                scores_path,
-                                e,
-                            )
-                            continue
-                        if not isinstance(row, dict):
-                            # Non-object JSON cannot be uploaded as a score row and would wedge retries forever.
-                            logger.error(
-                                "Discarding malformed score outbox line %s in %s: expected object, got %s",
-                                line_number,
-                                scores_path,
-                                type(row).__name__,
-                            )
-                            continue
-
-                        attempted_rows += 1
-                        row_id = (
-                            f"game={row.get('game_title') or row.get('game_id') or 'unknown'} "
-                            f"score={row.get('score', 'unknown')} "
-                            f"timestamp={row.get('timestamp') or row.get('created_at') or 'unknown'}"
-                        )
-                        try:
-                            post_cabinet_action("score_insert", {
-                                "game_id": row.get("game_id") or "unknown",
-                                "player": row.get("player") or "Unknown",
-                                "score": row.get("score", 0),
-                                "game_title": row.get("game_title") or row.get("game_id") or "Unknown",
-                                "source": row.get("source") or "outbox",
-                            })
-                            successful_rows += 1
-                        except Exception as e:
-                            logger.exception(
-                                "Failed to flush score outbox row (%s): %s",
-                                row_id,
-                                e,
-                            )
-                            failed_lines.append(l)
-
-                    if failed_lines:
-                        scores_path.write_text("\n".join(failed_lines) + "\n", encoding='utf-8')
-                        logger.warning(
-                            "Score outbox flush kept %s failed row(s) for retry; %s/%s row(s) uploaded.",
-                            len(failed_lines),
-                            successful_rows,
-                            attempted_rows,
-                        )
-                    else:
-                        scores_path.unlink(missing_ok=True)
-            except OSError as e:
-                logger.error("Failed to read or update score outbox %s: %s", scores_path, e)
+                            client.table('cabinet_game_score').insert(row).execute()
+                        except Exception:
+                            pass
+                    scores_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def close(self) -> None:
         """Clean up resources and flush buffers."""
@@ -870,22 +779,11 @@ def send_telemetry(
     level: str,
     code: str,
     message: str,
-    metadata: Optional[Dict[str, Any]] = None,
-    *,
-    batch: bool = False,
-    panel: str = 'system',
+    metadata: Optional[Dict[str, Any]] = None
 ) -> bool:
     """Send telemetry log entry."""
     try:
-        return get_client().send_telemetry(
-            device_id,
-            level,
-            code,
-            message,
-            metadata,
-            batch=batch,
-            panel=panel,
-        )
+        return get_client().send_telemetry(device_id, level, code, message, metadata)
     except Exception as e:
         logger.error(f"Failed to send telemetry: {e}")
         return False

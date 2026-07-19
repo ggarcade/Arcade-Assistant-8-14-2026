@@ -203,14 +203,9 @@ export function isVoiceInputSource(inputSource = '') {
 }
 
 export function isAffirmativeLaunchConfirmation(message = '') {
-  const normalized = normalizeTitleForMatch(message);
-  if (!normalized) return false;
-  // WHY(LORA-PRONOUN-CONFIRM): voice users naturally say "yes, launch it, please";
-  // that must confirm an already launch-safe candidate, not become a search for "it".
-  return /^(?:yes|yeah|yep|correct|confirm|confirmed|thats right|that one|do it|please do|sure)$/.test(normalized) ||
-    /^(?:(?:just|please)\s+)?(?:launch|start|play)\s+(?:it|that|that one)(?:\s+please)?$/.test(normalized) ||
-    /^(?:yes|yeah|yep|sure)\s+(?:(?:please|just)\s+)?(?:launch|start|play)\s+(?:it|that|that one)(?:\s+please)?$/.test(normalized) ||
-    /^go ahead(?:\s+and)?(?:\s+(?:launch|start|play)\s+(?:it|that|that one))?$/.test(normalized);
+  return /^(?:yes|yeah|yep|correct|confirm|confirmed|that'?s right|that one|(?:just\s+)?launch it|(?:just\s+)?start it|(?:just\s+)?play it|do it|go ahead(?: and launch (?:it|that))?|please do|sure)\s*[.!?]?$/i.test(
+    String(message || '').trim()
+  );
 }
 
 export function isAlternativeLaunchRejection(message = '') {

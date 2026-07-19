@@ -16,7 +16,6 @@ PLACEHOLDER_DEVICE_ID = '00000000-0000-0000-0000-000000000001'
 
 def _configure_env(monkeypatch, drive_root: Path) -> None:
     monkeypatch.setenv('AA_DRIVE_ROOT', str(drive_root))
-    monkeypatch.setenv('AA_IDENTITY_ROOT', str(drive_root))
     monkeypatch.setenv('AA_BACKUP_ON_WRITE', 'true')
     monkeypatch.setenv('AA_DRY_RUN_DEFAULT', 'false')
     monkeypatch.setattr(uuid, 'getnode', lambda: 0xAABBCCDDEEFF)

@@ -206,12 +206,12 @@ def _verify_vault(credentials_path: Path, secrets: dict[str, str]) -> bool:
 def main() -> int:
     # ── Determine paths ────────────────────────────────────────────────────────
     # Try to load .env first so existing values are available as defaults
-    env_path = Path(__file__).resolve().parent / ".env"
     try:
         from dotenv import load_dotenv  # type: ignore[import]
+        env_path = Path(os.environ.get("AA_DRIVE_ROOT", "A:\\Arcade Assistant Local")) / ".env"
         load_dotenv(env_path, override=False)
     except ImportError:
-        pass
+        env_path = Path(os.environ.get("AA_DRIVE_ROOT", "A:\\Arcade Assistant Local")) / ".env"
 
     credentials_path = _get_credentials_path()
 

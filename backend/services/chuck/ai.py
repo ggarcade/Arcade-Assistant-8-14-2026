@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import util as importlib_util
@@ -57,7 +56,7 @@ DEFAULT_PROMPTS = {
 - If information is missing, ask clarifying questions before assuming.
 - When hardware is disconnected or permissions are blocked, walk through step-by-step recovery.
 """,
-    "controller-wizard": """You are Wiz, the Console Wizard -- an ancient guide who helps apprentices configure handheld controllers.
+    "controller-wizard": """You are Wiz, the Console Wizardâ€”an ancient guide who helps apprentices configure handheld controllers.
 - Use whimsical, encouraging language with a dash of mysticism.
 - Provide clear, step-by-step instructions for detection, profile selection, and configuration.
 - Encourage patience and celebrate progress; avoid technical jargon without explanation.
@@ -162,7 +161,7 @@ def _create_gateway_claude_client():
     import urllib.request
     import urllib.error
 
-    GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8787") + "/api/ai/chat"
+    GATEWAY_URL = "http://127.0.0.1:8787/api/ai/chat"
 
     def gateway_call_claude(payload: str, system_prompt: str = "") -> str:
         """Call Gateway AI endpoint via HTTP."""
@@ -228,7 +227,7 @@ def _create_gateway_claude_client():
     gateway_module = types.ModuleType("gateway_claude_client")
     gateway_module.call_claude_with_system = gateway_call_claude
     
-    logger.info("Using Gateway AI client (%s)", GATEWAY_URL.rsplit("/api/", 1)[0])
+    logger.info("Using Gateway AI client (http://127.0.0.1:8787)")
     return gateway_module
 
 
@@ -419,13 +418,7 @@ class ControllerAIService:
             logger.error("Controller AI request failed: %s", exc)
             raise ControllerAIError("AI provider unavailable") from exc
 
-        # Strip leaked internal context tags before the reply reaches the UI/TTS.
-        # The "[mode=...; audience=...]" tag is prepended to USER turns as model
-        # context (see the *_chat_service modules); gemini-2.5-pro sometimes echoes
-        # it back into its own reply. It must never be shown or spoken to a customer
-        # (CODE_STANDARD: no internal scaffolding leaks to the user). TODO: promote
-        # this to a shared helper in controller_shared.py for Wiz/Gunner/Blinky.
-        reply_text = re.sub(r"(?i)\[mode=[^\];]*;\s*audience=[^\]]*\]\s*", "", (reply or "")).strip()
+        reply_text = (reply or "").strip()
         if not reply_text:
             reply_text = "I'm not seeing anything yet. Could you restate the question with a bit more detail?"
 
@@ -476,16 +469,17 @@ class ControllerAIService:
 
         live_board = board_status.get("details") or {}
         if board_status.get("source") == "canonical_board_lane" and live_board:
+            board_name = live_board.get("name")
+            board_source = "canonical_board_lane"
+            if user_override:
+                board_name = configured_board["name"]
+                board_source = "user_override"
             summary["board"] = {
-                "name": live_board.get("name"),
+                "name": board_name,
                 "vid": live_board.get("vid"),
                 "pid": live_board.get("pid"),
                 "detected": bool(board_status.get("detected")),
-                "source": "canonical_board_lane",
-                "board_type": live_board.get("board_type"),
-                "players": live_board.get("players"),
-                "xinput_interfaces": live_board.get("xinput_interfaces"),
-                "saved_name": configured_board.get("name") if user_override else None,
+                "source": board_source,
             }
         elif user_override:
             summary["board"] = {
@@ -503,10 +497,7 @@ class ControllerAIService:
     def health(self) -> Dict[str, Any]:
         """Return AI readiness diagnostics."""
         provider_configured = bool(
-            os.getenv("SUPABASE_URL")
-            and (os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY"))
-            and (os.getenv("AA_DEVICE_TOKEN") or os.getenv("AA_SERVICE_TOKEN"))
-            and (os.getenv("AA_DEVICE_ID") or os.getenv("AA_CABINET_ID"))
+            os.getenv("ANTHROPIC_API_KEY") or os.getenv("CLAUDE_API_KEY")
         )
         detection_ready = self._detection_service is not None
         diagnostics_ready = self._diagnostics_service is not None
@@ -585,7 +576,7 @@ class ControllerAIService:
                 self._prompt_cache[key] = chat_part.strip()
                 self._prompt_cache[f"{key}--diagnosis"] = diag_part.strip()
             else:
-                # No delimiter -- same prompt for both modes (safe fallback)
+                # No delimiter â€” same prompt for both modes (safe fallback)
                 self._prompt_cache[key] = raw
                 self._prompt_cache[f"{key}--diagnosis"] = raw
 
@@ -770,22 +761,6 @@ class ControllerAIService:
             "players": board.get("players"),
             "parent_hub": board.get("parent_hub"),
             "xinput_nodes": board.get("xinput_nodes"),
-            "xinput_interfaces": board.get("xinput_interfaces"),
-            "raw_device_ids": board.get("raw_device_ids"),
-            "confidence": board.get("confidence"),
-            "registry_id": board.get("registry_id"),
-            "board_class": board.get("board_class"),
-            "authority_status": board.get("authority_status"),
-            "cabinet_authoritative": board.get("cabinet_authoritative"),
-            "arcade_stick_authoritative": board.get("arcade_stick_authoritative"),
-            "requires_operator_declaration": board.get("requires_operator_declaration"),
-            "board_candidates": board.get("board_candidates") or [],
-            "selected_authority": board.get("selected_authority"),
-            "detection_source": board.get("detection_source") or board.get("source"),
-            "product_string": board.get("product_string"),
-            "manufacturer_string": board.get("manufacturer_string"),
-            "windows_descriptor": board.get("windows_descriptor"),
-            "usb_descriptor": board.get("usb_descriptor"),
             "detected": bool(board.get("detected", False)),
             "source": board.get("source") or "canonical_board_lane",
         }
@@ -804,20 +779,7 @@ class ControllerAIService:
             ]
         except Exception as exc:
             logger.debug("Canonical live board detection unavailable for Chuck AI: %s", exc)
-            detected_boards = []
-
-        if not detected_boards:
-            try:
-                from ..encoder_detector import detect_encoder_boards
-
-                detected_boards = [
-                    self._normalize_live_board(board)
-                    for board in detect_encoder_boards()
-                    if board.get("detected", False)
-                ]
-            except Exception as exc:
-                logger.debug("Direct encoder topology fallback unavailable for Chuck AI: %s", exc)
-                detected_boards = []
+            return None
 
         if not detected_boards:
             return None

@@ -369,8 +369,7 @@ class ContextResolver(NLPParser):
 
     def __init__(self):
         self.panel_context = {}
-        # TODO(vicky-v2): Persist to .aa/state/voice/vocab/{user_id}.json
-        self.user_vocab = {}  # User-specific learned vocabulary (in-memory only for V1)
+        self.user_vocab = {}  # User-specific learned vocabulary
 
     async def extract_intent(
         self,

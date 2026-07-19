@@ -257,7 +257,7 @@ export async function handleRelaunch(ctx, session) {
             const title = session.lastLaunchedTitle || launchData.game_title || 'that game';
             return {
                 success: true,
-                response: `Launching ${title}!`,
+                response: `🎮 Launching ${title}!`,
                 rounds: 0,
                 game_launched: true
             };

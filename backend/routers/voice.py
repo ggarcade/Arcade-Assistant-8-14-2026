@@ -1,6 +1,6 @@
 """Voice Vicky router with lighting command endpoints."""
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends, Request
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional
@@ -12,7 +12,6 @@ from backend.services.supabase_client import send_telemetry as sb_send_telemetry
 
 from ..services.voice.service import VoiceService
 from ..services.voice.models import LightingIntent
-from ..services.policies import require_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -48,7 +47,6 @@ def get_voice_service() -> VoiceService:
 
 @router.post("/lighting-command")
 async def process_lighting_command_stream(
-    http_request: Request,
     request: LightingCommandRequest,
     service: VoiceService = Depends(get_voice_service)
 ):
@@ -57,17 +55,12 @@ async def process_lighting_command_stream(
 
     Returns Server-Sent Events with progress updates.
 
-    This is a temporary, non-persistent lighting lane routed through Vicky.
-    Persistent LED profiles, mappings, and config writes remain Blinky-owned.
-
     Example SSE responses:
     - data: {"status": "parsing", "transcript": "light P1 red"}
     - data: {"status": "parsed", "intent": {...}, "confidence": 0.9}
     - data: {"status": "applying", "target": "p1"}
     - data: {"status": "complete", "success": true, "tts_response": "..."}
     """
-    require_scope(http_request, "state")
-
     async def event_generator():
         try:
             async for update in service.process_lighting_command(

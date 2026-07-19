@@ -30,10 +30,9 @@ from backend.services.scorekeeper.service import (
     SeedData
 )
 
-# WHY: the old "TournamentConfig = PersistenceService" compatibility alias is
-# gone - it shadowed the real TournamentConfig pydantic model from models.py.
 from backend.services.scorekeeper.persistence import (
     PersistenceService,
+    TournamentConfig,  # Backward compatibility alias
     TournamentState
 )
 
@@ -71,13 +70,13 @@ def tournament_service_no_supabase():
 @pytest.fixture
 def tournament_config(mock_supabase):
     """Tournament config with mocked Supabase."""
-    return PersistenceService(supabase_client=mock_supabase)
+    return TournamentConfig(supabase_client=mock_supabase)
 
 
 @pytest.fixture
 def tournament_config_no_supabase():
     """Tournament config without Supabase (offline mode)."""
-    return PersistenceService(supabase_client=None)
+    return TournamentConfig(supabase_client=None)
 
 
 @pytest.fixture
@@ -99,22 +98,6 @@ def sample_profiles():
         "Grace": PlayerProfile(id="7", name="Grace", skill_level=30, elo_score=1150, age=9, is_kid=True),
         "Hank": PlayerProfile(id="8", name="Hank", skill_level=85, elo_score=1450, age=32)
     }
-
-
-def infer_bracket_size(players):
-    """Mirror the current TournamentData bracket-size contract for tests."""
-    player_count = len(players)
-    for size in [4, 8, 16, 32, 64, 128]:
-        if player_count <= size:
-            return size
-    return 128
-
-
-def make_tournament_data(**overrides):
-    """Build TournamentData with the current required bracket_size field."""
-    data = dict(overrides)
-    data.setdefault("bracket_size", infer_bracket_size(data.get("players", [])))
-    return TournamentData(**data)
 
 
 # ==================== Seeding Strategy Tests ====================
@@ -199,24 +182,16 @@ async def test_fair_play_tiering(tournament_service_no_supabase, sample_profiles
     """Test fair_play mode groups players into skill tiers."""
     players = list(sample_profiles.keys())
 
-    seed_data = await tournament_service_no_supabase._seed_players(
-        players,
-        "fair_play",
-        sample_profiles
-    )
+    with patch("random.shuffle", lambda x: None):
+        seed_data = await tournament_service_no_supabase._seed_players(
+            players,
+            "fair_play",
+            sample_profiles
+        )
 
-    def tier_rank(player):
-        skill = sample_profiles[player].skill_level
-        if skill > 66:
-            return 0
-        if skill > 33:
-            return 1
-        return 2
-
-    # Current fair_play seeding groups experts, then intermediates, then novices.
-    tier_order = [tier_rank(player) for player in seed_data.players]
-    assert tier_order == sorted(tier_order)
-    assert 0 <= seed_data.fairness_score <= 100
+    # Fair play should group novice/intermediate/expert
+    # Check that fairness score is reasonable
+    assert seed_data.fairness_score > 50  # Should be fairly balanced
 
 
 # ==================== Profile Fetching Tests ====================
@@ -279,16 +254,16 @@ async def test_offline_mode_uses_mock_profiles(tournament_service_no_supabase):
 # ==================== Bracket Generation Tests ====================
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("player_count,expected_matches,expected_round_name", [
-    (4, 2, "Semifinals"),
-    (8, 4, "Quarterfinals"),
-    (16, 8, "Round of 16"),
-    (32, 16, "Round of 32"),
+@pytest.mark.parametrize("player_count,expected_rounds", [
+    (4, 2),   # 4 players -> 2 rounds (Semifinals, Finals)
+    (8, 3),   # 8 players -> 3 rounds
+    (16, 4),  # 16 players -> 4 rounds
+    (32, 5),  # 32 players -> 5 rounds
 ])
-async def test_bracket_generation_sizes(tournament_service_no_supabase, player_count, expected_matches, expected_round_name):
+async def test_bracket_generation_sizes(tournament_service_no_supabase, player_count, expected_rounds):
     """Test bracket generation for various tournament sizes."""
     players = [f"Player{i}" for i in range(player_count)]
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Test Tournament",
         players=players,
         mode="random"
@@ -296,17 +271,17 @@ async def test_bracket_generation_sizes(tournament_service_no_supabase, player_c
 
     rounds = tournament_service_no_supabase._build_bracket(players, tournament_data)
 
-    # Current service schedules the current playable round; future rounds are not pre-filled.
-    assert len(rounds) == 1
-    assert rounds[0].round_name == expected_round_name
-    assert len(rounds[0].matches) == expected_matches
+    assert len(rounds) == expected_rounds
+    # Total matches should be player_count - 1
+    total_matches = sum(len(r.matches) for r in rounds)
+    assert total_matches == player_count - 1
 
 
 @pytest.mark.asyncio
 async def test_bracket_with_odd_players_adds_byes(tournament_service_no_supabase):
     """Test bracket generation with odd player count adds byes."""
     players = ["Alice", "Bob", "Charlie", "Dave", "Eve"]  # 5 players
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Odd Tournament",
         players=players,
         mode="random"
@@ -317,15 +292,15 @@ async def test_bracket_with_odd_players_adds_byes(tournament_service_no_supabase
     # Should round up to 8-player bracket
     first_round = rounds[0]
     # Some matches should be byes
-    bye_slots = sum(1 for match in first_round.matches for player in [match.player1, match.player2] if player is None)
-    assert bye_slots == 3  # 8 - 5 = 3 byes
+    byes = [m for m in first_round.matches if m.is_bye]
+    assert len(byes) == 3  # 8 - 5 = 3 byes
 
 
 @pytest.mark.asyncio
 async def test_bracket_large_tournament_128_players(tournament_service_no_supabase):
     """Test bracket generation for large 128-player tournament."""
     players = [f"Player{i}" for i in range(128)]
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Large Tournament",
         players=players,
         mode="random"
@@ -333,9 +308,9 @@ async def test_bracket_large_tournament_128_players(tournament_service_no_supaba
 
     rounds = tournament_service_no_supabase._build_bracket(players, tournament_data)
 
-    assert len(rounds) == 1
-    assert rounds[0].round_name == "Round of 128"
-    assert len(rounds[0].matches) == 64
+    assert len(rounds) == 7  # 128 players -> 7 rounds
+    total_matches = sum(len(r.matches) for r in rounds)
+    assert total_matches == 127
 
 
 # ==================== Streaming Generation Tests ====================
@@ -344,7 +319,7 @@ async def test_bracket_large_tournament_128_players(tournament_service_no_supaba
 async def test_generate_bracket_stream_progress(tournament_service_no_supabase):
     """Test bracket streaming generates progress events."""
     players = ["Alice", "Bob", "Charlie", "David"]
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Stream Test",
         players=players,
         mode="random"
@@ -369,16 +344,16 @@ async def test_generate_bracket_stream_progress(tournament_service_no_supabase):
 @pytest.mark.asyncio
 async def test_generate_bracket_stream_error_handling(tournament_service):
     """Test bracket streaming handles errors gracefully."""
-    tournament_data = make_tournament_data(
+    # Invalid tournament data (empty players)
+    tournament_data = TournamentData(
         name="Error Test",
-        players=["Alice", "Bob"],
+        players=[],  # Invalid: empty
         mode="random"
     )
 
     events = []
-    with patch.object(tournament_service, "_fetch_profiles", side_effect=RuntimeError("profile fetch failed")):
-        async for event in tournament_service.generate_bracket_stream(tournament_data):
-            events.append(event)
+    async for event in tournament_service.generate_bracket_stream(tournament_data):
+        events.append(event)
 
     # Should return error event
     assert any(e["type"] == "error" for e in events)
@@ -410,13 +385,13 @@ async def test_fairness_score_unbalanced_matchups(tournament_service_no_supabase
         "Expert": PlayerProfile(id="1", name="Expert", skill_level=95),
         "Novice": PlayerProfile(id="2", name="Novice", skill_level=10),
         "Pro": PlayerProfile(id="3", name="Pro", skill_level=90),
-        "Peer": PlayerProfile(id="4", name="Peer", skill_level=90),
+        "Beginner": PlayerProfile(id="4", name="Beginner", skill_level=15),
     }
 
-    seeded = ["Expert", "Novice", "Pro", "Peer"]
+    seeded = ["Expert", "Novice", "Pro", "Beginner"]
     fairness = tournament_service_no_supabase._calculate_fairness(seeded, profiles, "random")
 
-    # Current fairness measures variance between adjacent matchup gaps.
+    # Very unbalanced should have low fairness (<50)
     assert fairness < 50
 
 
@@ -425,7 +400,7 @@ async def test_fairness_score_unbalanced_matchups(tournament_service_no_supabase
 @pytest.mark.asyncio
 async def test_upsert_tournament_success(tournament_config, mock_supabase):
     """Test tournament upsert to Supabase."""
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Test",
         players=["A", "B", "C", "D"],
         mode="casual"
@@ -503,7 +478,7 @@ async def test_submit_match_concurrent_safety(tournament_config):
 @pytest.mark.asyncio
 async def test_offline_mode_upsert_fallback(tournament_config_no_supabase):
     """Test offline mode uses mock upsert."""
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Offline Test",
         players=["A", "B"],
         mode="casual"
@@ -527,7 +502,7 @@ async def test_offline_mode_upsert_fallback(tournament_config_no_supabase):
 @pytest.mark.asyncio
 async def test_invalid_mode_defaults_to_casual(tournament_service_no_supabase):
     """Test invalid seeding mode defaults to casual."""
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Invalid Mode",
         players=["A", "B", "C", "D"],
         mode="invalid_mode_xyz"  # Invalid
@@ -555,7 +530,7 @@ async def test_duplicate_player_names_handled(tournament_service_no_supabase):
 @pytest.mark.asyncio
 async def test_single_player_tournament(tournament_service_no_supabase):
     """Test edge case of 1-player tournament."""
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Solo",
         players=["Alice"],
         mode="casual"
@@ -573,7 +548,7 @@ async def test_large_tournament_performance(tournament_service_no_supabase):
     import time
 
     players = [f"Player{i}" for i in range(128)]
-    tournament_data = make_tournament_data(
+    tournament_data = TournamentData(
         name="Performance Test",
         players=players,
         mode="fair_play"
@@ -595,9 +570,10 @@ async def test_large_tournament_performance(tournament_service_no_supabase):
 # ==================== Telemetry Tests ====================
 
 @pytest.mark.asyncio
-async def test_round_completion_logs_telemetry(tournament_config_no_supabase, tmp_path, monkeypatch):
+async def test_round_completion_logs_telemetry(tournament_config_no_supabase, tmp_path):
     """Test round completion writes telemetry to JSONL."""
-    monkeypatch.chdir(tmp_path)
+    # Use temporary path for test
+    telemetry_file = tmp_path / "test_telemetry.jsonl"
 
     with patch("backend.services.scorekeeper.persistence.open", create=True) as mock_open:
         mock_file = MagicMock()

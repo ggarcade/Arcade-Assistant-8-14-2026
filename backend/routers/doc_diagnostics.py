@@ -92,10 +92,6 @@ def _remove_client(client_id: str) -> None:
 
 async def broadcast_health_event(event: dict) -> int:
     """Broadcast a health event to connected Doc clients."""
-    # TODO(panel-v2): proactive push alerts (audit Issue #8). Today this only
-    # reaches clients with an open Doc WebSocket; add a background monitor that
-    # pushes a toast/notification on threshold crossings (CPU/RAM/disk) even when
-    # the Doc panel is closed, so the canary sings without someone watching it.
     if not _ws_clients:
         return 0
 
@@ -519,8 +515,6 @@ def _build_alert_hardware_context(errors: List[str]) -> Dict[str, Any]:
     }
 
 
-# V1 voice safety: this router has read-only HTTP endpoints. The only Doc writes
-# live in health.py, where they are guarded after mutation-header validation.
 @router.get("/bio")
 async def get_bio() -> Dict[str, Any]:
     errors: List[str] = []
@@ -531,9 +525,6 @@ async def get_bio() -> Dict[str, Any]:
     return response
 
 
-# TODO(panel-v2): scope this endpoint (audit Issue #5). /api/doc/vitals exposes
-# real-time CPU/RAM/disk-latency with no auth; add require_scope(request, "state")
-# for cabinet-local defense in depth.
 @router.get("/vitals")
 async def get_vitals(request: Request) -> Dict[str, Any]:
     errors: List[str] = []

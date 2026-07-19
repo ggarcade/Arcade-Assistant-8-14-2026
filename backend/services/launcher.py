@@ -1,39 +1,18 @@
 """
-Owner: LaunchBox LoRa / local launch service
-Safety: PROCESS_LAUNCH, READ_ONLY path resolution, LEGACY_COMPAT fallback paths
+Game launcher service with fallback chain - REFACTORED 2025-10-13
 
-Purpose:
-    Launch games for the backend LaunchBox routes, primarily
-    /api/launchbox/launch/{game_id}, using the existing fallback chain:
-    mock/dev, plugin bridge, detected emulator, direct emulator, and LaunchBox UI.
+Launch methods (in priority order):
+0. Mock launcher (when AA_DEV_MODE=true) - for development/testing
+1. Plugin bridge via HTTP (NEW - localhost:9999) - most reliable
+2. Auto-detected emulator from LaunchBox config - secondary fallback
+3. Direct emulator execution with hardcoded paths - optional (AA_ALLOW_DIRECT_EMULATOR=true)
+4. LaunchBox.exe - last resort fallback for unknown platforms
 
-Owns:
-    Emulator command construction, process spawning, launch fallback selection,
-    plugin bridge delegation, and best-effort launch telemetry/log details.
-
-Does not own:
-    LaunchBox XML edits, emulator portability cleanup, frontend LoRa UI behavior,
-    gateway routing, or persistent emulator configuration writes.
-
-Path behavior:
-    Uses AA_DRIVE_ROOT-derived helpers and LaunchBox path constants to resolve
-    cabinet-local emulator and ROM paths. Do not add hardcoded user paths here.
-
-Runtime notes:
-    Built-in MAME direct launches are handed to the Launcher Agent first so
-    backend launch routes do not block inside Windows `mame.exe` process
-    creation. The returned PID is mame.exe's, not a wrapper's, so downstream
-    PID confirmation can match the actual emulator process. A direct detached
-    `Popen` fallback is available by default and can be disabled with
-    AA_MAME_DIRECT_POPEN_FALLBACK=0.
-    Non-MAME paths retain their existing stderr-trap or agent behavior unless
-    explicitly changed.
-
-Trace notes:
-    When AA_LAUNCH_TRACE is enabled, launch phase timing is appended to
-    logs/launch-phase-timing.jsonl so timeout investigations can distinguish
-    launcher method selection, direct launch entry, MAME command construction,
-    and process spawn timing.
+Performance Optimizations:
+- Plugin client singleton with connection pooling
+- Cached emulator configurations
+- Early return on successful launch
+- Minimal object creation in hot paths
 """
 
 import subprocess
@@ -42,7 +21,6 @@ import shlex
 import os
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, Callable, List, Tuple
 import json
@@ -50,7 +28,6 @@ from backend.services.supabase_client import send_telemetry as sb_send_telemetry
 import platform
 
 from backend.constants.drive_root import (
-    expand_runtime_placeholders,
     get_drive_root,
     get_drive_root_or_none,
     get_project_root,
@@ -64,55 +41,15 @@ from backend.services.launcher_registry import REGISTERED as ADAPTERS
 from backend.constants.runtime_paths import aa_tmp_dir
 from backend.services.archive_utils import extract_if_archive, ExtractResult, resolve_rom_path
 from backend.services.adapters.adapter_utils import dry_run_enabled
-from backend.services.mame_artwork import BEZEL_VIEW_NAME, command_has_mame_option, mame_rom_has_bezel_artwork
 from backend.services.platform_names import normalize_key
 from backend.services.ps2_resolver import load_overrides
 import shutil
 import socket
 
 logger = logging.getLogger(__name__)
-LAUNCH_PHASE_LOG = os.path.join("logs", "launch-phase-timing.jsonl")
-
-
-def _launch_trace_enabled() -> bool:
-    return str(os.getenv("AA_LAUNCH_TRACE", "0")).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _log_launch_phase(
-    phase: str,
-    *,
-    game: Optional[Game] = None,
-    method: Optional[str] = None,
-    started_at: Optional[float] = None,
-    extra: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Best-effort launcher timing trace gated by AA_LAUNCH_TRACE."""
-    if not _launch_trace_enabled():
-        return
-    try:
-        os.makedirs("logs", exist_ok=True)
-        entry: Dict[str, Any] = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source": "backend.services.launcher",
-            "phase": phase,
-        }
-        if started_at is not None:
-            entry["elapsed_ms"] = round((time.perf_counter() - started_at) * 1000, 2)
-        if game is not None:
-            entry["game_id"] = getattr(game, "id", None)
-            entry["game_title"] = getattr(game, "title", None)
-            entry["platform"] = getattr(game, "platform", None)
-        if method:
-            entry["method"] = method
-        if extra:
-            entry.update(extra)
-        with open(LAUNCH_PHASE_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
 
 # ---------------------------------------------------------------------------
-# Launcher Agent client - sends launch commands to arcade_launcher_agent.py
+# Launcher Agent client — sends launch commands to arcade_launcher_agent.py
 # which runs in a clean interactive session (not under run-backend.bat's
 # redirected stdout chain).  Required for OpenGL emulators like Supermodel.
 # ---------------------------------------------------------------------------
@@ -343,9 +280,6 @@ def _launch_via_agent(
         result = json.loads(resp_data.decode("utf-8").strip())
         logger.info("[Agent] response: %s", result)
         return result
-    except (socket.timeout, TimeoutError) as e:
-        logger.warning("[Agent] launch response timed out (%s:%d): %s", _AGENT_HOST, _AGENT_PORT, e)
-        return {"ok": False, "error": str(e), "timeout": True}
     except Exception as e:
         logger.warning("[Agent] unreachable (%s:%d): %s", _AGENT_HOST, _AGENT_PORT, e)
         if not _retry_started and _start_launcher_agent():
@@ -356,69 +290,6 @@ def _launch_via_agent(
                 _retry_started=True,
             )
         return {"ok": False, "error": str(e)}
-
-
-def _agent_launch_timed_out(agent_result: Dict[str, Any]) -> bool:
-    """Return true when a Launcher Agent response timeout leaves launch state ambiguous."""
-    if agent_result.get("timeout") is True:
-        return True
-    error_text = str(agent_result.get("error", "") or "").strip().lower()
-    return "timed out" in error_text or "timeout" in error_text
-
-
-def _find_recent_process_pid_for_command(
-    exe_path: Path,
-    rom_name: str = "",
-    *,
-    window_seconds: int = 20,
-) -> Optional[int]:
-    """Find a newly-started emulator process that matches the command we issued."""
-    try:
-        import psutil  # type: ignore
-    except Exception:
-        return None
-
-    expected_exe = os.path.normcase(os.path.normpath(str(exe_path)))
-    expected_name = exe_path.name.lower()
-    expected_rom = str(rom_name or "").strip().lower()
-    now = time.time()
-    best_pid: Optional[int] = None
-    best_ctime = 0.0
-
-    try:
-        process_iter = psutil.process_iter(["pid", "name", "exe", "cmdline", "create_time"])
-    except Exception:
-        return None
-
-    for proc in process_iter:
-        try:
-            ctime = float(proc.info.get("create_time") or 0.0)
-            if ctime and (now - ctime) > float(window_seconds):
-                continue
-
-            proc_exe = str(proc.info.get("exe") or "")
-            proc_name = str(proc.info.get("name") or "").lower()
-            exe_matches = False
-            if proc_exe:
-                proc_exe_norm = os.path.normcase(os.path.normpath(proc_exe))
-                exe_matches = proc_exe_norm == expected_exe
-            elif proc_name:
-                exe_matches = proc_name == expected_name
-            if not exe_matches:
-                continue
-
-            cmdline = proc.info.get("cmdline") or []
-            cmd_text = " ".join(str(part) for part in cmdline).lower()
-            if expected_rom and cmd_text and expected_rom not in cmd_text:
-                continue
-
-            if ctime >= best_ctime:
-                best_ctime = ctime
-                best_pid = int(proc.info["pid"])
-        except Exception:
-            continue
-
-    return best_pid
 
 
 
@@ -547,8 +418,6 @@ class GameLauncher:
                 "AA_ALLOW_DIRECT_MAME",
                 "AA_ALLOW_DIRECT_RETROARCH",
                 "AA_ALLOW_DIRECT_TEKNOPARROT",
-                "AA_ALLOW_DIRECT_PCSX2",
-                "AA_ALLOW_DIRECT_RPCS3",
             )
         )
         # Consult manifest toggles as well (e.g., allow_direct_retroarch)
@@ -622,25 +491,10 @@ class GameLauncher:
         Returns:
             LaunchResponse with success status and method used
         """
-        launch_started = time.perf_counter()
-        _log_launch_phase(
-            "launcher_launch_enter",
-            game=game,
-            method=force_method,
-            started_at=launch_started,
-            extra={"profile_hint": profile_hint},
-        )
         # Check for dev mode FIRST - enables mock launcher for testing
         if os.getenv('AA_DEV_MODE', 'false').lower() == 'true' and force_method != 'production':
             logger.info(f"Dev mode enabled - using mock launcher for {game.title}")
             result = self._launch_mock(game)
-            _log_launch_phase(
-                "launcher_launch_returning",
-                game=game,
-                method="mock",
-                started_at=launch_started,
-                extra={"success": True},
-            )
             return LaunchResponse(
                 success=True,
                 game_id=game.id,
@@ -651,13 +505,6 @@ class GameLauncher:
 
         # Determine which methods to try
         methods = self._get_launch_methods(force_method)
-        _log_launch_phase(
-            "launcher_methods_selected",
-            game=game,
-            method=force_method,
-            started_at=launch_started,
-            extra={"methods": [name for name, _ in methods]},
-        )
 
         # Enforce routing-policy guardrails (e.g., mame_protected skip of 'direct')
         if force_method != 'direct':
@@ -669,13 +516,6 @@ class GameLauncher:
             if protected and (game.platform in protected):
                 methods = [(n, f) for (n, f) in methods if n != 'direct']
 
-        if self._should_preserve_launchbox_metadata_lane(game):
-            # WHY(LORA-WII-GUN-GAMES): live Wii Gun Games entries point at the
-            # LaunchBox/Gun Build RetroArch lane. normalize_key() collapses the
-            # platform to Nintendo Wii, so the generic direct fallback could
-            # otherwise hand an RVZ/WAD/AHK entry to Dolphin and lie about the
-            # working cabinet route.
-            methods = [(n, f) for (n, f) in methods if n != 'direct']
 
         # Direct-preferred platforms: reorder so 'direct' runs FIRST.
         # These platforms have dedicated adapters and must bypass stale
@@ -688,28 +528,14 @@ class GameLauncher:
             'sony playstation 2',
             'playstation 2',
             'ps2',
-            'sony playstation 3',
-            'playstation 3',
-            'ps3',
             'ps2 gun games',
-            'sony psp',
-            'psp',
-            'sony psp minis',
-            'psp minis',
         }
         prefer_retroarch_direct = self._should_prefer_retroarch_direct(game)
         direct_only_platforms = {
             'sony playstation 2',
             'playstation 2',
             'ps2',
-            'sony playstation 3',
-            'playstation 3',
-            'ps3',
             'ps2 gun games',
-            'sony psp',
-            'psp',
-            'sony psp minis',
-            'psp minis',
         }
         if prefer_retroarch_direct:
             # RetroArch-routed console platforms must stay on the direct
@@ -719,9 +545,9 @@ class GameLauncher:
             methods = [(n, f) for (n, f) in methods if n == 'direct']
             direct_preferred.add(platform_key)
         elif platform_key in direct_only_platforms:
-            # WHY(LORA-STANDALONE-DIRECT): canonical direct lanes must fail
-            # loud instead of falling through to stale LaunchBox/plugin mappings.
-            methods = [(n, f) for (n, f) in methods if n == 'direct'] or [('direct', self._launch_direct)]
+            # PS2 must launch directly through PCSX2 and never route back
+            # through LaunchBox/plugin fallbacks.
+            methods = [(n, f) for (n, f) in methods if n == 'direct']
 
         if platform_key in direct_preferred:
             direct_methods = [(n, f) for (n, f) in methods if n == 'direct']
@@ -734,21 +560,8 @@ class GameLauncher:
         # Try each method in sequence (optimized: early return on success)
         last_failure: Optional[str] = None
         for method_name, method_func in methods:
-            _log_launch_phase(
-                "launcher_method_loop_enter",
-                game=game,
-                method=method_name,
-                started_at=launch_started,
-            )
             result, failure_msg = self._try_launch_method(game, method_name, method_func, profile_hint)
             if result:
-                _log_launch_phase(
-                    "launcher_launch_returning",
-                    game=game,
-                    method=method_name,
-                    started_at=launch_started,
-                    extra={"success": bool(getattr(result, "success", False))},
-                )
                 return result
             if failure_msg:
                 last_failure = f"{method_name}: {failure_msg}"
@@ -758,13 +571,6 @@ class GameLauncher:
             sb_send_telemetry(os.getenv('AA_DEVICE_ID', ''), 'ERROR', 'LAUNCH_FAIL', f"All launch methods failed for {game.title}")
         except Exception:
             pass
-        _log_launch_phase(
-            "launcher_launch_returning",
-            game=game,
-            method="none",
-            started_at=launch_started,
-            extra={"success": False, "last_failure": last_failure},
-        )
         return LaunchResponse(
             success=False,
             game_id=game.id,
@@ -830,11 +636,6 @@ class GameLauncher:
                 return False
 
         return False
-
-    @staticmethod
-    def _should_preserve_launchbox_metadata_lane(game: Game) -> bool:
-        platform_name = str(getattr(game, 'platform', '') or '').strip().casefold()
-        return platform_name == 'wii gun games'
 
     def _ps2_lookup_override(self, game_id: str, requested: str) -> Optional[str]:
         try:
@@ -1052,10 +853,38 @@ class GameLauncher:
         except Exception:
             teknoparrot_exists = False
 
+        # Check if Supermodel exists (for direct Sega Model 3 launch)
+        supermodel_exists = False
+        try:
+            from backend.constants.a_drive_paths import EmulatorPaths
+            supermodel_exists = EmulatorPaths.supermodel().exists()
+        except Exception:
+            supermodel_exists = False
+
+        # Check if Model 2 exists
+        model2_exists = False
+        try:
+            from backend.constants.a_drive_paths import EmulatorPaths
+            model2_exists = EmulatorPaths.model2().exists()
+        except Exception:
+            model2_exists = False
+
+        # Check if Demul exists
+        demul_exists = False
+        try:
+            from backend.constants.a_drive_paths import EmulatorPaths
+            demul_exists = EmulatorPaths.demul().exists()
+        except Exception:
+            demul_exists = False
+
         # Direct launch is healthy if enabled AND (any emulator exists)
         self._direct_health_cache = enabled and (
-            mame_exists or ra_exists or redream_exists or pcsx2_exists or rpcs3_exists or teknoparrot_exists
+            mame_exists or ra_exists or redream_exists or pcsx2_exists or rpcs3_exists or teknoparrot_exists or
+            supermodel_exists or model2_exists or demul_exists
         )
+        if not self._direct_health_cache:
+            logger.warning("[DIRECT] health check FAILED: enabled=%s, mame=%s, ra=%s, redream=%s, pcsx2=%s, rpcs3=%s, tp=%s, supermodel=%s, model2=%s, demul=%s",
+                           enabled, mame_exists, ra_exists, redream_exists, pcsx2_exists, rpcs3_exists, teknoparrot_exists, supermodel_exists, model2_exists, demul_exists)
         self._direct_health_time = now
         return bool(self._direct_health_cache)
 
@@ -1073,27 +902,12 @@ class GameLauncher:
         Returns:
             Tuple of (LaunchResponse if successful, failure message if failed)
         """
-        method_started = time.perf_counter()
-        _log_launch_phase(
-            "_try_launch_method_enter",
-            game=game,
-            method=method_name,
-            started_at=method_started,
-            extra={"profile_hint": profile_hint},
-        )
         try:
             logger.info(f"Attempting launch via {method_name}: {game.title}")
             if method_name == 'direct':
                 result = self._launch_direct(game, profile_hint)
             else:
                 result = method_func(game)
-            _log_launch_phase(
-                "_try_launch_method_exit",
-                game=game,
-                method=method_name,
-                started_at=method_started,
-                extra={"success": bool(result.get("success")) if isinstance(result, dict) else None},
-            )
 
             # Optional trace line (log every attempt result)
             if str(os.getenv('AA_LAUNCH_TRACE', '0')).lower() in {'1','true','yes'}:
@@ -1122,7 +936,6 @@ class GameLauncher:
                     method_used=method_name,
                     command=result.get("command", ""),
                     message=f"Launched {game.title} via {method_name}",
-                    pid=result.get("pid"),
                 ), None
             failure_msg = result.get("message") or result.get("error") or str(result)
             logger.warning(
@@ -1134,13 +947,6 @@ class GameLauncher:
             return None, str(failure_msg)
 
         except Exception as e:
-            _log_launch_phase(
-                "_try_launch_method_exception",
-                game=game,
-                method=method_name,
-                started_at=method_started,
-                extra={"error": str(e)[:200]},
-            )
             logger.warning(f"{method_name} failed for {game.title}: {e}")
             try:
                 sb_send_telemetry(os.getenv('AA_DEVICE_ID', ''), 'ERROR', 'LAUNCH_FAIL', f"{method_name} failed for {game.title}: {e}")
@@ -1254,8 +1060,7 @@ class GameLauncher:
             # Build args from mapping + iso_path
             flags = []
             if mapping.command_line:
-                expanded_mapping_command_line = expand_runtime_placeholders(mapping.command_line) or ""
-                flags.extend(shlex.split(expanded_mapping_command_line))
+                flags.extend(shlex.split(mapping.command_line))
             args = [*flags, iso_path]
 
             # Prepare cleanup callback if temp root created
@@ -1315,7 +1120,6 @@ class GameLauncher:
         # LaunchBox stores flags at EITHER level (e.g., Cemu has "-f -g"
         # on the Emulator object, not the EmulatorPlatform mapping).
         effective_cmd_line = mapping.command_line or getattr(emulator, 'command_line', '') or ''
-        effective_cmd_line = expand_runtime_placeholders(effective_cmd_line) or ""
         if effective_cmd_line:
             command.extend(shlex.split(effective_cmd_line))
 
@@ -1388,13 +1192,13 @@ class GameLauncher:
         # Launch with proper error handling
         try:
             # OpenGL/DirectX emulators (e.g. Supermodel) need full process
-            # detachment via cmd.exe /c start - direct subprocess.Popen
+            # detachment via cmd.exe /c start — direct subprocess.Popen
             # prevents SDL/OpenGL from hooking into the Windows DWM + GPU.
             emu_title = getattr(emulator, 'title', '') or ''
             needs_detach = 'supermodel' in emu_title.lower() or 'supermodel' in str(command[0]).lower()
 
             if needs_detach:
-                # Route through the Launcher Agent - a separate process running
+                # Route through the Launcher Agent — a separate process running
                 # in a clean interactive session without poisoned console handles.
                 # Required because run-backend.bat redirects stdout/stderr to a
                 # log file, which taints the entire process tree and prevents
@@ -1515,7 +1319,7 @@ class GameLauncher:
             "command": " ".join(command),
         }
 
-    # -- Stderr Trap: 1.5s Watchdog --------------------------------------
+    # ── Stderr Trap: 1.5s Watchdog ──────────────────────────────────────
 
     @staticmethod
     def _launch_with_stderr_trap(
@@ -1527,13 +1331,13 @@ class GameLauncher:
 
         Wraps ``subprocess.Popen`` with ``stdout=PIPE, stderr=PIPE``.
         After 1.5 seconds:
-        - If the process is still running -> launch is healthy, release pipes.
-        - If the process exited with code 0 -> clean exit.
-        - If the process exited with non-zero code -> capture up to 4 KB stderr.
+        - If the process is still running → launch is healthy, release pipes.
+        - If the process exited with code 0 → clean exit.
+        - If the process exited with non-zero code → capture up to 4 KB stderr.
 
         Returns a ``StderrTrapResult`` dict:
             success (bool), command (str), return_code (int|None),
-            stderr (str, <=4 KB), timestamp (str ISO 8601).
+            stderr (str, ≤4 KB), timestamp (str ISO 8601).
         """
         from datetime import datetime, timezone
 
@@ -1567,9 +1371,9 @@ class GameLauncher:
         try:
             proc.wait(timeout=WATCHDOG_SECONDS)
         except subprocess.TimeoutExpired:
-            # Process still running after watchdog window -> healthy launch
+            # Process still running after watchdog window → healthy launch
             logger.info(
-                "[StderrTrap] Process PID %d still running after %.1fs - launch OK",
+                "[StderrTrap] Process PID %d still running after %.1fs — launch OK",
                 proc.pid, WATCHDOG_SECONDS,
             )
             # Release pipes in a background thread so they don't block
@@ -1601,7 +1405,7 @@ class GameLauncher:
                 "timestamp": ts,
             }
 
-        # Non-zero exit - capture stderr (bounded at 4 KB)
+        # Non-zero exit — capture stderr (bounded at 4 KB)
         stderr_output = ""
         try:
             raw = proc.stderr.read(MAX_STDERR_BYTES) if proc.stderr else b""
@@ -1648,18 +1452,7 @@ class GameLauncher:
             FileNotFoundError: If ROM or emulator not found
         """
         # Concurrency limit
-        direct_started = time.perf_counter()
-        _log_launch_phase(
-            "_launch_direct_enter",
-            game=game,
-            method="direct",
-            started_at=direct_started,
-            extra={"profile_hint": profile_hint},
-        )
-        semaphore_started = time.perf_counter()
-        _log_launch_phase("_launch_direct_semaphore_wait_start", game=game, method="direct", started_at=direct_started)
         self._direct_sem.acquire()
-        _log_launch_phase("_launch_direct_semaphore_acquired", game=game, method="direct", started_at=semaphore_started)
         try:
             # Log entry point for diagnostics
             logger.info(f"[DIRECT] Attempting launch: title='{game.title}', platform='{game.platform}', profile={profile_hint}")
@@ -1709,33 +1502,8 @@ class GameLauncher:
             daphne_wrapper_launch = app_path_str.endswith((".ahk", ".bat", ".cmd"))
             platform_key = normalize_key(getattr(game, "platform", "") or "")
             if platform_key in {"arcade", "arcade mame", "mame"} or daphne_uses_mame:
-                _log_launch_phase(
-                    "mame_branch_selected",
-                    game=game,
-                    method="direct",
-                    started_at=direct_started,
-                    extra={"platform_key": platform_key, "daphne_uses_mame": daphne_uses_mame},
-                )
-                phase_started = time.perf_counter()
-                _log_launch_phase("mame_resolve_rom_start", game=game, method="direct", started_at=direct_started)
                 rom_path = self._resolve_rom_path(game)
-                _log_launch_phase(
-                    "mame_resolve_rom_done",
-                    game=game,
-                    method="direct",
-                    started_at=phase_started,
-                    extra={"rom_path": str(rom_path)},
-                )
-                phase_started = time.perf_counter()
-                _log_launch_phase("mame_build_command_start", game=game, method="direct", started_at=direct_started)
                 command = self._build_mame_command(rom_path)
-                _log_launch_phase(
-                    "mame_build_command_done",
-                    game=game,
-                    method="direct",
-                    started_at=phase_started,
-                    extra={"command": " ".join([str(part) for part in command])},
-                )
                 mame_exe = Path(command[0])
                 logger.info(f"[DIRECT] MAME launch: exe={mame_exe}, rom={rom_path}, cwd={mame_exe.parent}")
                 # Convert paths for WSL
@@ -1744,217 +1512,17 @@ class GameLauncher:
                 wsl_cwd = str(mame_exe.parent)
                 if dry_run_enabled():
                     logger.info(f"[DIRECT] MAME DRY-RUN: {' '.join(win_command)}")
-                    _log_launch_phase(
-                        "mame_return",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"success": True, "dry_run": True},
-                    )
                     return {"success": True, "command": " ".join(win_command), "message": "dry-run"}
-                try:
-                    cmd_str = " ".join(win_command)
-                    _log_launch_phase(
-                        "mame_spawn_strategy_selected",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"strategy": "launcher_agent"},
-                    )
-                    phase_started = time.perf_counter()
-                    _log_launch_phase(
-                        "before_launcher_agent_spawn",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"cwd": wsl_cwd, "command": cmd_str},
-                    )
-                    agent_result = _launch_via_agent(win_command, cwd=wsl_cwd)
-                    if agent_result.get("ok"):
-                        pid = agent_result.get("pid")
-                        _log_launch_phase(
-                            "after_launcher_agent_spawn",
-                            game=game,
-                            method="direct",
-                            started_at=phase_started,
-                            extra={"pid": pid},
-                        )
-                        logger.info(f"[DIRECT] MAME launch handed to launcher agent pid={pid}: {cmd_str}")
-                        _log_launch_phase(
-                            "mame_return",
-                            game=game,
-                            method="direct",
-                            started_at=direct_started,
-                            extra={"success": True, "pid": pid, "strategy": "launcher_agent"},
-                        )
-                        return {
-                            "success": True,
-                            "command": cmd_str,
-                            "pid": pid,
-                            "message": "MAME direct launch handed to Launcher Agent",
-                        }
-
-                    agent_error = agent_result.get("error", "unknown")
-                    _log_launch_phase(
-                        "launcher_agent_failed",
-                        game=game,
-                        method="direct",
-                        started_at=phase_started,
-                        extra={"error": str(agent_error)[:200], "strategy": "launcher_agent"},
-                    )
-                    logger.warning("[DIRECT] MAME Launcher Agent failed: %s", agent_error)
-
-                    fallback_setting = os.getenv("AA_MAME_DIRECT_POPEN_FALLBACK", "1").strip().lower()
-                    fallback_enabled = fallback_setting not in {"0", "false", "no", "off"}
-
-                    if _agent_launch_timed_out(agent_result):
-                        observed_pid = _find_recent_process_pid_for_command(mame_exe, rom_path.stem)
-                        if observed_pid:
-                            _log_launch_phase(
-                                "launcher_agent_timeout_process_observed",
-                                game=game,
-                                method="direct",
-                                started_at=direct_started,
-                                extra={
-                                    "success": True,
-                                    "strategy": "launcher_agent",
-                                    "pid": observed_pid,
-                                    "error": str(agent_error)[:200],
-                                },
-                            )
-                            logger.warning(
-                                "[DIRECT] MAME Launcher Agent response timed out, but mame.exe is visible "
-                                "for rom=%s pid=%s; suppressing duplicate fallback: %s",
-                                rom_path.stem,
-                                observed_pid,
-                                cmd_str,
-                            )
-                            return {
-                                "success": True,
-                                "command": cmd_str,
-                                "pid": observed_pid,
-                                "message": "MAME direct launch handed to Launcher Agent (process observed after timeout)",
-                            }
-
-                        if fallback_enabled:
-                            _log_launch_phase(
-                                "launcher_agent_timeout_no_process_fallback",
-                                game=game,
-                                method="direct",
-                                started_at=direct_started,
-                                extra={
-                                    "success": False,
-                                    "strategy": "launcher_agent",
-                                    "error": str(agent_error)[:200],
-                                },
-                            )
-                            logger.warning(
-                                "[DIRECT] MAME Launcher Agent response timed out and no matching mame.exe "
-                                "process was observed; using detached fallback: %s",
-                                cmd_str,
-                            )
-                        else:
-                            _log_launch_phase(
-                                "launcher_agent_timeout_no_process_no_fallback",
-                                game=game,
-                                method="direct",
-                                started_at=direct_started,
-                                extra={
-                                    "success": False,
-                                    "strategy": "launcher_agent",
-                                    "error": str(agent_error)[:200],
-                                },
-                            )
-                            logger.warning(
-                                "[DIRECT] MAME Launcher Agent response timed out and no matching mame.exe "
-                                "process was observed; detached fallback is disabled: %s",
-                                cmd_str,
-                            )
-                            return {
-                                "success": False,
-                                "command": cmd_str,
-                                "message": (
-                                    f"Launcher Agent timed out for MAME and no {mame_exe.name} process was observed. "
-                                    "Restart Arcade Assistant with start-aa.bat."
-                                ),
-                            }
-
-                    if not fallback_enabled:
-                        _log_launch_phase(
-                            "mame_return",
-                            game=game,
-                            method="direct",
-                            started_at=direct_started,
-                            extra={"success": False, "strategy": "launcher_agent", "error": str(agent_error)[:200]},
-                        )
-                        return {
-                            "success": False,
-                            "command": cmd_str,
-                            "message": (
-                                f"Launcher Agent failed for MAME: {agent_error}. "
-                                "Restart Arcade Assistant with start-aa.bat."
-                            ),
-                        }
-
-                    create_new_process_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200 if os.name == "nt" else 0)
-                    detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008 if os.name == "nt" else 0)
-                    _log_launch_phase(
-                        "mame_spawn_strategy_selected",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"strategy": "direct_detached_no_pipe_fallback"},
-                    )
-                    phase_started = time.perf_counter()
-                    _log_launch_phase(
-                        "before_windows_detached_spawn",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"cwd": wsl_cwd, "command": cmd_str},
-                    )
-                    proc = subprocess.Popen(
-                        win_command,
-                        cwd=wsl_cwd,
-                        creationflags=create_new_process_group | detached_process,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    _log_launch_phase(
-                        "after_windows_detached_spawn",
-                        game=game,
-                        method="direct",
-                        started_at=phase_started,
-                        extra={"pid": proc.pid},
-                    )
-                    logger.info(f"[DIRECT] MAME launch detached fallback pid={proc.pid}: {cmd_str}")
-                    _log_launch_phase(
-                        "mame_return",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"success": True, "pid": proc.pid, "strategy": "direct_detached_no_pipe_fallback"},
-                    )
-                    return {
-                        "success": True,
-                        "command": cmd_str,
-                        "pid": proc.pid,
-                        "message": "MAME direct launch detached fallback",
-                    }
-                except Exception as exc:
-                    _log_launch_phase(
-                        "mame_exception",
-                        game=game,
-                        method="direct",
-                        started_at=direct_started,
-                        extra={"error": str(exc)[:200]},
-                    )
-                    logger.warning(f"[DIRECT] MAME launch FAILED before spawn: {exc}")
+                trap_result = self._launch_with_stderr_trap(win_command, cwd=wsl_cwd)
+                if trap_result["success"]:
+                    logger.info(f"[DIRECT] MAME launch SUCCESS: {' '.join(win_command)}")
+                    return {"success": True, "command": " ".join(win_command)}
+                else:
+                    logger.warning(f"[DIRECT] MAME launch FAILED (code {trap_result['return_code']})")
                     return {
                         "success": False,
                         "command": " ".join(win_command),
-                        "message": str(exc),
+                        "stderr_trap": trap_result,
                     }
 
             # Daphne/Hypseus laserdisc direct launch
@@ -2249,7 +1817,6 @@ class GameLauncher:
                 return {"success": False, "message": last_msg}
             raise NotImplementedError(f"Direct launch not supported for platform: {game.platform}")
         finally:
-            _log_launch_phase("_launch_direct_exit", game=game, method="direct", started_at=direct_started)
             try:
                 self._direct_sem.release()
             except Exception:
@@ -2453,7 +2020,7 @@ class GameLauncher:
                     # Store trap result for remediation (caller can inspect)
                     GameLauncher._last_trap_result = trap_result
                 if on_exit:
-                    # Schedule cleanup - process already exited or is running
+                    # Schedule cleanup — process already exited or is running
                     if trap_result.get("pid"):
                         # Process still running, wait for it
                         def _await_then_cleanup(pid):
@@ -2576,7 +2143,7 @@ class GameLauncher:
                 cheat_path = cheat.get("path")
                 if isinstance(cheat_path, str) and cheat_path:
                     # Include path only if it exists on this system
-                    # Handle WSL path translation for A:/ -> /mnt/a/
+                    # Handle WSL path translation for A:/ → /mnt/a/
                     cpath = cheat_path
                     try:
                         if platform.system() == 'Linux' and 'microsoft' in platform.release().lower():
@@ -2619,13 +2186,6 @@ class GameLauncher:
                         pass
         except Exception as e:
             logger.debug(f"launchers.json not applied: {e}")
-
-        if not command_has_mame_option(command, "-view"):
-            try:
-                if mame_rom_has_bezel_artwork(rom_name, mame_exe.parent):
-                    command.extend(["-view", BEZEL_VIEW_NAME])
-            except Exception as e:
-                logger.debug("MAME bezel artwork detection skipped: %s", e)
 
         return command
 

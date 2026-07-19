@@ -1,27 +1,19 @@
 ﻿"""
-Owner: LaunchBox LoRa backend route
-Route: /api/launchbox/launch/{game_id}
-Gateway caller: gateway/routes/launchboxProxy.js via /api/launchbox/...
-Safety: PROCESS_LAUNCH, READ_ONLY metadata queries, STATE_WRITE launch telemetry
+LaunchBox Integration Router - UPDATED 2025-10-06
+Handles game library management, launching, and metadata queries.
 
-Purpose:
-    Serve LaunchBox library, resolve, diagnostics, and launch routes for the
-    local cabinet. The launch route resolves LaunchBox game metadata, applies
-    best-effort panel preparation hooks, then delegates process spawning to
-    backend/services/launcher.py under a 30-second timeout wrapper.
+@router: launchbox
+@role: Game library integration with LaunchBox XML parsing
+@owner: LoRa
+@linked: frontend/src/panels/launchbox/LaunchBoxPanel.jsx
+@status: active (refactored to use new services)
 
-Owns:
-    Route-level launch policy selection, gateway-facing response shaping,
-    launch/routing telemetry, and AA_LAUNCH_TRACE gated phase timing logs.
-
-Does not own:
-    Frontend LoRa UI behavior, emulator portability/config cleanup, LaunchBox
-    XML edits, plugin binaries, or external hard-drive content changes.
-
-Trace notes:
-    When AA_LAUNCH_TRACE is enabled, launch phase timing is appended to
-    logs/launch-phase-timing.jsonl so timeout investigations can identify
-    which pre-spawn phase blocked before route-level launch logs are written.
+CHANGES:
+- Uses backend/constants/a_drive_paths.py for path management
+- Uses backend/services/launchbox_parser.py for XML parsing
+- Uses backend/services/launcher.py for game launching
+- Parses platform XMLs (not missing master XML)
+- Implements launcher fallback chain (no CLI_Launcher dependency)
 """
 
 from typing import List, Optional, Dict, Any, Tuple, Literal
@@ -46,7 +38,7 @@ import asyncio
 import random
 import shlex
 import subprocess
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from functools import wraps
 from difflib import SequenceMatcher
 import re
@@ -56,8 +48,7 @@ from backend.constants.a_drive_paths import LaunchBoxPaths
 from backend.services.launchbox_parser import parser, get_platform_games
 from backend.services import launchbox_cache as lb_cache
 from backend.services.launchbox_json_cache import json_cache
-from backend.services.launchbox_search import search_index
-from backend.services.platform_names import build_platform_alias_contract, normalize_key, normalize_platform
+from backend.services.platform_names import normalize_key, normalize_platform
 from backend.routers import marquee as marquee_router
 from backend.services.launcher import launcher
 from backend.services.launcher import GameLauncher
@@ -66,7 +57,6 @@ from backend.services.launchbox_plugin_client import (
     get_plugin_client,
     LaunchBoxPluginError,
 )
-from backend.services.plugin_bridge import serialize_game_for_snapshot
 from backend.services.image_scanner import scanner as image_scanner
 from backend.services.backup import create_backup
 from backend.services.policies import require_scope, is_allowed_file
@@ -80,14 +70,11 @@ from backend.constants.drive_root import (
     resolve_runtime_path,
 )
 from backend.services.runtime_state import update_runtime_state
-from backend.services.sam_active_arcade_session import ActiveArcadeSessionService
-from backend.services.score_tracking import CanonicalGameEvent, get_score_tracking_service
-from backend.services.audit_log import append as audit_log_append
-from backend.services.controller_shared import reject_voice_write
 import requests
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 import shutil
 from starlette.datastructures import MutableHeaders
+from backend.services.audit_log import append as audit_log_append
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/launchbox", tags=["launchbox"])
@@ -100,44 +87,19 @@ _LAUNCHBOX_DIRECT_FIRST_PLATFORM_KEYS = {
         "mame",
         "arcade",
         "arcade mame",
-        "atari 2600",
-        "atari 7800",
-        "atari jaguar",
-        "nintendo entertainment system",
-        "nintendo game boy",
-        "nintendo game boy advance",
-        "nintendo game boy color",
         "nintendo ds",
-        "nec turbografx-16",
-        "sega 32x",
-        "sega genesis",
-        "sega master system",
-        "super nintendo entertainment system",
         "sony playstation 2",
         "playstation 2",
         "ps2",
         "sony playstation 3",
         "playstation 3",
         "ps3",
-        "sony psp",
-        "psp",
-        "sony psp minis",
-        "psp minis",
         "sega dreamcast",
         "dreamcast",
-        # WHY(LORA-NAOMI-FLYCAST): Naomi is a RetroArch flycast_libretro
-        # arcade-board lane; direct-first prevents Dreamcast/Demul/plugin drift.
-        "sega naomi",
-        "naomi",
         "xbox",
         "xbox 360",
         "nintendo wii",
         "wii",
-        # WHY(LORA-WII-U-CEMU): Wii U requests must enter the proven Cemu lane
-        # before LaunchBox/plugin fallbacks can misroute them into Dolphin or Wii Gun Games.
-        "nintendo wii u",
-        "wii u",
-        "wiiu",
         "nintendo gamecube",
         "gamecube",
         "sega model 2",
@@ -161,35 +123,8 @@ _LAUNCHBOX_DIRECT_FIRST_PLATFORM_KEYS = {
 _LAUNCHBOX_CANONICAL_DIRECT_ONLY_PLATFORM_KEYS = {
     "nintendo wii",
     "wii",
-    # WHY(LORA-WII-U-CEMU): Cemu is the live Wii U route; direct failures must
-    # be visible instead of falling through to generic Nintendo/plugin paths.
-    "nintendo wii u",
-    "wii u",
-    "wiiu",
     "nintendo gamecube",
     "gamecube",
-    # WHY(LORA-PS1-DUCKSTATION): base PS1 is a DuckStation lane; if direct
-    # cannot claim it, LoRa must fail loud instead of drifting into PS2/PS3,
-    # PSX Gun Games, plugin, or generic PlayStation fallback behavior.
-    "sony playstation",
-    "sony playstation 2",
-    "playstation 2",
-    "ps2",
-    # WHY(LORA-PS3-RPCS3): base PS3 uses RPCS3 and must fail loud instead of
-    # falling into PS1/PS2/PSP, gun-shelf, plugin, or generic PlayStation paths.
-    "sony playstation 3",
-    "playstation 3",
-    "ps3",
-    "sony psp",
-    "psp",
-    "sony psp minis",
-    "psp minis",
-    "sega dreamcast",
-    "dreamcast",
-    # WHY(LORA-NAOMI-FLYCAST): direct failures must be visible instead of
-    # falling through to Demul/Redream/generic arcade paths for Naomi collisions.
-    "sega naomi",
-    "naomi",
 }
 
 _LAUNCHBOX_ONLY_PLATFORM_KEYS = {
@@ -197,78 +132,17 @@ _LAUNCHBOX_ONLY_PLATFORM_KEYS = {
     "american laser games",
 }
 
-_PS1_DIRECT_PLATFORM_KEY = "sony playstation"
-_LIGHT_GUN_PLATFORM_MARKERS = ("gun", "light gun", "lightgun", "gun games")
-_LIGHT_GUN_TITLE_MARKERS = ("light gun", "lightgun", "gun games")
-
-
-def _is_light_gun_game(game: Game) -> bool:
-    """Keep preserved gun lanes out of controller-only direct policy."""
-    platform_text = (getattr(game, "platform", "") or "").strip().lower()
-    title_text = (getattr(game, "title", "") or "").strip().lower()
-    categories = getattr(game, "categories", None) or []
-    category_text = " ".join(str(category).lower() for category in categories)
-
-    return (
-        any(marker in platform_text for marker in _LIGHT_GUN_PLATFORM_MARKERS)
-        or any(marker in title_text for marker in _LIGHT_GUN_TITLE_MARKERS)
-        or any(marker in category_text for marker in _LIGHT_GUN_TITLE_MARKERS)
-    )
-
-
-def _is_controller_ps1_platform(game: Game) -> bool:
-    platform_key = normalize_key(getattr(game, "platform", "") or "")
-    return platform_key == _PS1_DIRECT_PLATFORM_KEY and not _is_light_gun_game(game)
-
 
 def _launchbox_prefers_direct(game: Game) -> bool:
     """Prefer direct adapters for arcade-PC platforms that misbehave via plugin launch."""
-    if _is_light_gun_game(game):
-        # WHY(LORA-WII-GUN-GAMES): normalize_key("Wii Gun Games") collapses to
-        # Nintendo Wii, but the live gun shelf carries LaunchBox/Gun Build
-        # metadata that must not be replaced by a generic Dolphin direct lane.
-        return False
     platform_key = normalize_key(getattr(game, "platform", "") or "")
-    return _is_controller_ps1_platform(game) or platform_key in _LAUNCHBOX_DIRECT_FIRST_PLATFORM_KEYS
+    return platform_key in _LAUNCHBOX_DIRECT_FIRST_PLATFORM_KEYS
 
 
 def _launchbox_requires_canonical_direct(game: Game) -> bool:
     """Platforms that must stay on one explicit direct-emulator path per request."""
-    if _is_light_gun_game(game):
-        # WHY(LORA-WII-GUN-GAMES): preserved gun shelves can share base platform
-        # words with direct-only lanes; their LaunchBox metadata remains source
-        # of truth until a live lane-specific direct adapter is proven.
-        return False
     platform_key = normalize_key(getattr(game, "platform", "") or "")
     return platform_key in _LAUNCHBOX_CANONICAL_DIRECT_ONLY_PLATFORM_KEYS
-
-
-def _is_launchbox_mame_direct_platform(game: Game) -> bool:
-    """MAME launches must not fall back to the LaunchBox shell from LoRa."""
-    platform_key = normalize_key(getattr(game, "platform", "") or "")
-    return platform_key in {"arcade mame", "mame"}
-
-
-def _canonical_direct_emulator_label(game: Game) -> str:
-    """Return the expected direct emulator name for operator-facing failures."""
-    platform_key = normalize_key(getattr(game, "platform", "") or "")
-    if platform_key in {"sony playstation", "playstation 1", "ps1", "psx"}:
-        return "DuckStation"
-    if platform_key in {"sony playstation 2", "playstation 2", "ps2"}:
-        return "PCSX2"
-    if platform_key in {"sony playstation 3", "playstation 3", "ps3"}:
-        return "RPCS3"
-    if platform_key in {"nintendo wii", "wii", "nintendo gamecube", "gamecube"}:
-        return "Dolphin"
-    if platform_key in {"nintendo wii u", "wii u", "wiiu"}:
-        return "Cemu"
-    if platform_key in {"sony psp", "psp", "sony psp minis", "psp minis"}:
-        return "PPSSPP"
-    if platform_key in {"sega dreamcast", "dreamcast"}:
-        return "Redream"
-    if platform_key in {"sega naomi", "naomi"}:
-        return "RetroArch Flycast"
-    return "direct emulator"
 
 
 # =============================================================================
@@ -374,18 +248,14 @@ class ShaderConfig(BaseModel):
 
 
 class ResolveRequest(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    game_name: str = Field(
-        ...,
-        validation_alias=AliasChoices("title", "game_name"),
-        serialization_alias="title",
-        description="Game title to resolve",
-    )
+    game_name: str = Field(..., alias="title", description="Game title to resolve")
     platform: Optional[str] = Field(None, description="Optional platform filter")
     year: Optional[int] = Field(None, description="Optional release year")
     limit: int = Field(5, ge=1, le=25, description="Maximum number of results to return")
     fuzzy_threshold: float = Field(0.82, ge=0.0, le=1.0, description="Minimum similarity ratio for fuzzy matches")
+
+    class Config:
+        allow_population_by_field_name = True
 
 
 class LaunchByTitleRequest(BaseModel):
@@ -402,6 +272,8 @@ ABBREVIATION_MAP = {
     "street": "st",
     "doctor": "dr",
     "mister": "mr",
+    "miss": "ms",
+    "missus": "mrs",
     "junior": "jr",
     "senior": "sr",
     "edition": "ed",
@@ -441,29 +313,13 @@ VARIANT_TOKENS = {
 
 ARCADE_HINT_TOKENS = {"arcade", "mame", "cabinet"}
 
-SPOKEN_TITLE_ALIAS_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    # WHY(LORA-DREAMCAST): LaunchBox stores this as "Ready 2 Rumble"; STT commonly emits "Ready to Rumble".
-    (re.compile(r"\bready[-\s]+to[-\s]+rumble(?:\s*,?\s+boxing)?\s*,?\s+round\s*(?:2|two|too)\b", re.IGNORECASE), "Ready 2 Rumble Boxing: Round 2"),
-    (re.compile(r"\bready[-\s]+to[-\s]+rumble\s*,?\s+boxing\s*(?:2|two|too)\b", re.IGNORECASE), "Ready 2 Rumble Boxing: Round 2"),
-    (re.compile(r"\bready[-\s]+to[-\s]+rumble\s*(?:2|two|too)\b", re.IGNORECASE), "Ready 2 Rumble Boxing: Round 2"),
-    (re.compile(r"\bready[-\s]+to[-\s]+rumble\s*,?\s+boxing\b", re.IGNORECASE), "Ready 2 Rumble Boxing"),
-    (re.compile(r"\bready[-\s]+to[-\s]+rumble\b", re.IGNORECASE), "Ready 2 Rumble"),
-)
-
-
-def _normalize_spoken_title_aliases(value: Optional[str]) -> str:
-    text = (value or "").strip()
-    for pattern, replacement in SPOKEN_TITLE_ALIAS_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return re.sub(r"\s+", " ", text).strip()
-
 
 def _tokenize_title(value: Optional[str], *, drop_variant_tokens: bool = False) -> List[str]:
     """Normalize a title into stable matching tokens."""
     if not value:
         return []
 
-    text = _normalize_spoken_title_aliases(value).lower()
+    text = value.lower()
     # Strip bracketed region/manufacturer tags: "(Midway)", "[USA]", etc.
     text = re.sub(r"[\(\[].*?[\)\]]", " ", text)
 
@@ -642,32 +498,21 @@ def _filter_games(games: List[Game], platform: Optional[str], year: Optional[int
     if not platform and year is None:
         return list(games)
     platform_norm = platform.lower().strip() if platform else None
-    exact_platform_norm: Optional[str] = None
-    if platform_norm:
-        # WHY(LORA-PS1-DUCKSTATION): exact live platform filters must be exact.
-        # "Sony Playstation" is a substring of PS2/PS3 names and previously
-        # leaked cross-generation candidates into explicit PS1 requests.
-        exact_platform_norm = next(
-            (
-                (game.platform or "").strip().lower()
-                for game in games
-                if (game.platform or "").strip().lower() == platform_norm
-            ),
-            None,
-        )
     filtered: List[Game] = []
     for game in games:
         if platform_norm:
             gp = (game.platform or "").lower()
-            if exact_platform_norm:
-                if gp.strip() != exact_platform_norm:
-                    continue
-            elif gp != platform_norm and platform_norm not in gp:
+            if gp != platform_norm and platform_norm not in gp:
                 continue
         if year is not None and game.year != year:
             continue
         filtered.append(game)
     return filtered
+
+
+def _find_exact_match(games: List[Game], title: str) -> Optional[Game]:
+    matches = _find_exact_matches(games, title)
+    return matches[0] if matches else None
 
 
 def _find_exact_matches(games: List[Game], title: str) -> List[Game]:
@@ -705,29 +550,6 @@ def _find_fuzzy_matches(games: List[Game], title: str, threshold: float) -> List
     target_tokens = set(_tokenize_title(title, drop_variant_tokens=True))
     if not target:
         return []
-
-    # === BM25 PRE-FILTER: Narrow candidate pool before fuzzy matching ===
-    if search_index.is_built:
-        bm25_hits = search_index.search(title, top_k=200)
-        if bm25_hits:
-            bm25_ids = {game_id for game_id, _score in bm25_hits}
-            bm25_filtered: List[Game] = []
-            for game in games:
-                try:
-                    game_id = game.get("id") if isinstance(game, dict) else getattr(game, "id", None)
-                except Exception:
-                    continue
-                if game_id in bm25_ids:
-                    bm25_filtered.append(game)
-            if bm25_filtered:
-                original_count = len(games)
-                games = bm25_filtered
-                logger.debug(
-                    "[Resolve] BM25 pre-filter: %d candidates from %d hits (was %d)",
-                    len(games),
-                    len(bm25_ids),
-                    original_count,
-                )
     
     # === DIRTY DATA PROTECTION: Filter invalid games ===
     valid_games: List[Tuple[str, set, Game]] = []
@@ -831,7 +653,7 @@ async def _resolve_via_plugin(
     try:
         plugin_available = client.is_available()
     except Exception as exc:
-        logger.debug(f"Plugin availability check failed: {exc}")
+        logger.warning(f"Plugin availability check failed: {exc}")
         plugin_available = False
 
     if not plugin_available:
@@ -844,10 +666,10 @@ async def _resolve_via_plugin(
             max(limit, 10),
         )
     except LaunchBoxPluginError as exc:
-        logger.debug(f"Plugin resolve failed for '{game_name}': {exc}")
+        logger.warning(f"Plugin resolve failed for '{game_name}': {exc}")
         return [], True
     except Exception as exc:
-        logger.warning(f"Unexpected plugin resolve error for '{game_name}': {exc}")
+        logger.error(f"Unexpected plugin resolve error for '{game_name}': {exc}", exc_info=True)
         return [], True
 
     normalized: List[Dict[str, Any]] = []
@@ -1013,45 +835,51 @@ async def launch_retrofe(req: Request):
 
 
 
+def _start_dewey_overlay_sidecar() -> tuple[bool, str]:
+    """Best-effort start for Dewey F9 overlay companion process."""
+    enabled = os.getenv("AA_AUTO_START_DEWEY_OVERLAY", "true").lower() in {"1", "true", "yes"}
+    if not enabled:
+        return False, "disabled by AA_AUTO_START_DEWEY_OVERLAY"
+
+    if os.name != "nt":
+        return False, "unsupported on non-Windows host"
+
+    repo_root = Path(__file__).resolve().parents[2]
+    overlay_entry = repo_root / "frontend" / "electron" / "main.cjs"
+    if not overlay_entry.exists():
+        return False, f"overlay entry missing: {overlay_entry}"
+
+    candidates = [
+        [str(repo_root / "frontend" / "node_modules" / ".bin" / "electron.cmd"), str(overlay_entry)],
+        ["electron", str(overlay_entry)],
+    ]
+
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    DETACHED_PROCESS = 0x00000008
+
+    last_error = None
+    for cmd in candidates:
+        exe = cmd[0]
+        if exe.lower().endswith("electron.cmd") and not Path(exe).exists():
+            continue
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=str(repo_root),
+                creationflags=CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True, f"started via: {exe}"
+        except Exception as e:
+            last_error = e
+
+    return False, f"failed to start overlay: {last_error}"
+
+
 # -----------------------------------------------------------------------------
 # LaunchBox App Launch Endpoint
 # -----------------------------------------------------------------------------
-def _process_basename(value: Any) -> str:
-    if not value:
-        return ""
-    return PureWindowsPath(str(value)).name.lower()
-
-
-def _running_launchbox_frontend_process(candidate_paths: List[Path]) -> Optional[Dict[str, Any]]:
-    candidate_basenames = {
-        path.name.lower()
-        for path in candidate_paths
-        if path.name.lower() in {"bigbox.exe", "launchbox.exe"}
-    }
-    if not candidate_basenames:
-        return None
-
-    try:
-        import psutil
-
-        for proc in psutil.process_iter(["pid", "name", "exe"]):
-            info = getattr(proc, "info", {}) or {}
-            proc_names = {
-                _process_basename(info.get("name")),
-                _process_basename(info.get("exe")),
-            }
-            match = next((name for name in proc_names if name in candidate_basenames), "")
-            if match:
-                return {
-                    "pid": info.get("pid"),
-                    "name": match,
-                }
-    except Exception as exc:
-        # WHY(LORA-9): a broken process scan must never block the normal Big Box spawn path.
-        logger.warning("LaunchBox already-running check failed; attempting normal launch: %s", exc)
-    return None
-
-
 @router.post("/frontend/launchbox/launch")
 async def launch_launchbox_app(req: Request):
     """Launch BigBox.exe as a detached process."""
@@ -1090,15 +918,6 @@ async def launch_launchbox_app(req: Request):
         seen.add(key)
         deduped.append(cand)
 
-    running_frontend = _running_launchbox_frontend_process(deduped)
-    if running_frontend:
-        return JSONResponse(content={
-            "success": True,
-            "already_running": True,
-            "message": "Big Box is already open.",
-            "process": running_frontend,
-        })
-
     launchbox_exe = next((cand for cand in deduped if cand.exists()), None)
     if not launchbox_exe:
         searched = "; ".join(str(c) for c in deduped)
@@ -1134,7 +953,7 @@ async def launch_launchbox_app(req: Request):
         logger.info("LaunchBox frontend launched successfully: %s", launchbox_exe)
 
         # Direct LaunchBox launch should stay focused on LaunchBox itself.
-        # Dewey remains an explicit summon-key action rather than auto-activating here.
+        # Dewey remains an explicit F9 action rather than auto-activating here.
         overlay_started = False
         overlay_note = "not triggered for direct LaunchBox launch"
         try:
@@ -1242,7 +1061,6 @@ async def launch_pegasus(req: Request):
 # =============================================================================
 
 ROUTING_LOG = os.path.join("logs", "routing-decisions.jsonl")
-LAUNCH_PHASE_LOG = os.path.join("logs", "launch-phase-timing.jsonl")
 
 
 def _ensure_logs_dir() -> None:
@@ -1270,21 +1088,15 @@ def _parse_command_info(command: Optional[str]) -> Tuple[Optional[str], Optional
     if not command or not isinstance(command, str) or not command.strip():
         return None, None, None
     cmd = command.strip()
-    # exe path: first token, possibly quoted. Some direct launchers log
-    # unquoted Windows paths with spaces, so scan through the first ".exe".
+    # exe path: first token, possibly quoted
     exe_path = None
     try:
-        if cmd.startswith(("\"", "'")):
-            quote = cmd[0]
-            end = cmd.find(quote, 1)
+        if cmd.startswith("\""):
+            end = cmd.find("\"", 1)
             if end > 0:
                 exe_path = cmd[1:end]
         if not exe_path:
-            match = re.search(
-                r"(?i)([A-Za-z]:[^\r\n]*?\.exe|\\\\[^\r\n]*?\.exe|[^\s\"']+?\.exe)",
-                cmd,
-            )
-            exe_path = match.group(1).strip("\"'") if match else cmd.split()[0]
+            exe_path = cmd.split()[0]
     except Exception:
         exe_path = None
 
@@ -1294,7 +1106,7 @@ def _parse_command_info(command: Optional[str]) -> Tuple[Optional[str], Optional
         emulator = "RetroArch"
     elif "mame.exe" in exe_lower:
         emulator = "MAME"
-    elif "pcsx2" in exe_lower:
+    elif "pcsx2.exe" in exe_lower:
         emulator = "PCSX2"
     elif "rpcs3.exe" in exe_lower:
         emulator = "RPCS3"
@@ -1369,19 +1181,7 @@ def _confirm_recent_pid(
 ) -> Optional[int]:
     """Poll briefly for a newly started process so launch success reflects reality."""
     if initial_pid:
-        if not exe_path:
-            return initial_pid
-        try:
-            import psutil
-            proc = psutil.Process(int(initial_pid))
-            pexe = proc.exe()
-            if pexe:
-                expected = os.path.normcase(os.path.normpath(exe_path))
-                actual = os.path.normcase(os.path.normpath(str(pexe)))
-                if actual == expected:
-                    return int(initial_pid)
-        except Exception:
-            pass
+        return initial_pid
     if not exe_path:
         return None
     pid = None
@@ -1446,53 +1246,6 @@ def log_decision(entry: Dict[str, Any]) -> None:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         # Logging must never break the launch path
-        pass
-
-
-def _launch_trace_enabled() -> bool:
-    return str(os.getenv("AA_LAUNCH_TRACE", "0")).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _log_launch_phase(
-    phase: str,
-    *,
-    game: Any = None,
-    game_id: Optional[str] = None,
-    panel: Optional[str] = None,
-    method: Optional[str] = None,
-    started_at: Optional[float] = None,
-    extra: Optional[Dict[str, Any]] = None,
-) -> None:
-    """Best-effort launch timing trace gated by AA_LAUNCH_TRACE."""
-    if not _launch_trace_enabled():
-        return
-    try:
-        _ensure_logs_dir()
-        entry: Dict[str, Any] = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source": "backend.routers.launchbox",
-            "phase": phase,
-        }
-        if started_at is not None:
-            entry["elapsed_ms"] = round((time.perf_counter() - started_at) * 1000, 2)
-        resolved_game_id = game_id or getattr(game, "id", None)
-        if resolved_game_id:
-            entry["game_id"] = resolved_game_id
-        title = getattr(game, "title", None)
-        if title:
-            entry["game_title"] = title
-        platform_name = getattr(game, "platform", None)
-        if platform_name:
-            entry["platform"] = platform_name
-        if panel:
-            entry["panel"] = panel
-        if method:
-            entry["method"] = method
-        if extra:
-            entry.update(extra)
-        with open(LAUNCH_PHASE_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except Exception:
         pass
 
 
@@ -1583,7 +1336,7 @@ def _log_launch_event(
         if not drive_root:
             return
         # Respect sanctioned paths - write under state/scorekeeper
-        target_dir = drive_root / '.aa' / 'state' / 'scorekeeper'
+        target_dir = drive_root / 'state' / 'scorekeeper'
         target_dir.mkdir(parents=True, exist_ok=True)
         log_file = target_dir / 'launches.jsonl'
         
@@ -1634,146 +1387,6 @@ def _log_launch_event(
     except Exception:
         # Never break the launch flow for logging issues
         pass
-
-
-def _record_successful_launch_context(
-    http_request: Request,
-    game: Game,
-    result: LaunchResponse,
-) -> None:
-    """Publish the LaunchBox-resolved current game for Sam/runtime readers."""
-    if not getattr(result, "success", False):
-        return
-    launch_method = str(
-        getattr(result, "method_used", None)
-        or getattr(result, "method", None)
-        or "unknown"
-    )
-    if launch_method.endswith("_unconfirmed"):
-        return
-
-    try:
-        headers = http_request.headers if hasattr(http_request, "headers") else {}
-        panel = (headers.get("x-panel") or "").strip().lower()
-        frontend = _map_panel_to_frontend(panel) if panel else "launchbox"
-        if frontend == "unknown" and panel:
-            frontend = panel
-
-        timestamp = datetime.now(timezone.utc).isoformat()
-        command = getattr(result, "command", None)
-        exe_path, parsed_emulator, parsed_profile = _parse_command_info(command)
-        emulator, adapter = _extract_emulator_from_result(result, command)
-        emulator = emulator or parsed_emulator
-        profile = getattr(result, "profile", None) or parsed_profile
-        rom_alias = None
-        try:
-            rom_path = getattr(game, "rom_path", None)
-            rom_alias = PureWindowsPath(str(rom_path)).stem.strip() if rom_path else None
-        except Exception:
-            rom_alias = None
-
-        player_id = (
-            headers.get("x-user-profile")
-            or headers.get("x-profile-id")
-            or headers.get("x-player-id")
-        )
-        player_name = headers.get("x-user-name") or headers.get("x-player-name")
-        session_owner = headers.get("x-session-owner")
-        player_value = player_name or session_owner or player_id
-
-        drive_root = getattr(getattr(http_request, "app", None), "state", None)
-        drive_root = getattr(drive_root, "drive_root", None)
-        drive_root_path = Path(drive_root) if drive_root else None
-
-        runtime_payload = {
-            "frontend": frontend,
-            "panel": panel or None,
-            "mode": "in_game",
-            "system_id": game.platform,
-            "platform": game.platform,
-            "game_title": game.title,
-            "game_id": game.id,
-            "launchbox_game_id": game.id,
-            "player": player_value,
-            "player_id": player_id,
-            "player_name": player_name,
-            "session_owner": session_owner,
-            "elapsed_seconds": None,
-            "launched_at": timestamp,
-            "launch_method": launch_method,
-            "method_used": launch_method,
-        }
-        if rom_alias:
-            runtime_payload["game_rom"] = rom_alias
-            runtime_payload["rom_name"] = rom_alias
-    except Exception:
-        logger.debug("Current-game launch context build skipped for %s", getattr(game, "id", None), exc_info=True)
-        return
-
-    try:
-        update_runtime_state(runtime_payload, drive_root_path)
-    except Exception:
-        logger.debug("Runtime current-game update skipped for %s", getattr(game, "id", None), exc_info=True)
-
-    try:
-        if drive_root_path:
-            tracking_service = get_score_tracking_service(drive_root_path)
-            tracking_service.record_launch(
-                CanonicalGameEvent(
-                    source="launchbox_router",
-                    game_id=game.id,
-                    title=game.title,
-                    platform=game.platform or "Unknown",
-                    emulator=emulator,
-                    pid=getattr(result, "pid", None),
-                    launch_method=launch_method,
-                    started_at=timestamp,
-                    player=player_value,
-                    rom_name=rom_alias,
-                    metadata={
-                        "frontend": frontend,
-                        "panel": panel or None,
-                        "launchbox_game_id": game.id,
-                        "game_title": game.title,
-                        "platform": game.platform,
-                        "method_used": launch_method,
-                        "adapter": adapter,
-                        "profile": profile,
-                        "player_id": player_id,
-                        "player_name": player_name,
-                        "session_owner": session_owner,
-                        "corr": headers.get("x-corr-id"),
-                        "command": command,
-                        "adapter_path": exe_path,
-                        "game_rom": rom_alias,
-                        "rom_name": rom_alias,
-                    },
-                )
-            )
-    except Exception:
-        logger.debug("ScoreTracking launch context update skipped for %s", getattr(game, "id", None), exc_info=True)
-
-    try:
-        if drive_root_path:
-            ActiveArcadeSessionService(drive_root_path).start_launch(
-                game_id=game.id,
-                game_title=game.title,
-                platform=game.platform or "Unknown",
-                emulator=emulator,
-                rom_name=rom_alias,
-                source="launchbox_router",
-                player=player_value,
-                metadata={
-                    "frontend": frontend,
-                    "panel": panel or None,
-                    "launch_method": launch_method,
-                    "adapter": adapter,
-                    "profile": profile,
-                    "corr": headers.get("x-corr-id"),
-                },
-            )
-    except Exception:
-        logger.debug("SAM active arcade session update skipped for %s", getattr(game, "id", None), exc_info=True)
 
 
 def _log_led_launch_binding(
@@ -2035,41 +1648,37 @@ async def _ensure_controller_config_for_game(http_request: Request, game: Any) -
             logger.debug("Failed to load controls.json: %s", e)
             return None
         
+        mappings = controls_data.get("mappings", {})
+        
         # Generate MAME config
         if is_mame_platform:
             try:
-                from ..services.mame_config_generator import generate_mame_config
-                from ..services.mame_config_targets import write_mame_default_cfg_targets
-                from ..services.emulator_registry import get_key_mapping_rules
-
-                # Fetch MAME key mapping rules via the shared accessor (F-03).
-                # These translate canonical control keys into MAME port names and
-                # are wired here for a future multi-emulator writer; the current
-                # generate_mame_config does not consume them yet.
-                key_rules = get_key_mapping_rules("mame")
-
-                # Generate the config XML with controls.json mappings
-                xml_content = generate_mame_config(controls_data)
+                from ..services.mame_config_generator import generate_mame_config_xml
+                from ..services.emulator_registry import default_registry
                 
-                # Direct launch and older library records can select different
-                # installed MAME copies, so both must load Chuck's same mapping.
-                written_targets = write_mame_default_cfg_targets(
-                    Path(drive_root),
-                    xml_content,
-                )
-
-                logger.info(
-                    "Generated MAME config for '%s' (profile=%s) at %s",
-                    game_title,
-                    profile_key,
-                    ", ".join(str(path) for path in written_targets),
-                )
-                for target_path in written_targets:
-                    result["configs_generated"].append({
-                        "emulator": "mame",
-                        "path": str(target_path),
-                        "profile": profile_key,
-                    })
+                mame_cfg_path = Path(drive_root) / "Emulators" / "MAME" / "cfg" / "default.cfg"
+                
+                # Get MAME-specific key mapping rules
+                mame_pattern = default_registry.get_pattern("mame")
+                key_rules = mame_pattern.key_mapping_rules if mame_pattern else {}
+                
+                # Generate the config XML with controls.json mappings
+                xml_content = generate_mame_config_xml(mappings)
+                
+                # Ensure directory exists
+                mame_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                
+                # Write the config
+                with open(mame_cfg_path, "w", encoding="utf-8") as f:
+                    f.write(xml_content)
+                
+                logger.info("Generated MAME config for '%s' (profile=%s) at %s", 
+                           game_title, profile_key, mame_cfg_path)
+                result["configs_generated"].append({
+                    "emulator": "mame",
+                    "path": str(mame_cfg_path),
+                    "profile": profile_key
+                })
             except Exception as e:
                 logger.warning("MAME config generation failed: %s", e)
         
@@ -2131,10 +1740,6 @@ async def autofix_retroarch(request: Request) -> Dict[str, Any]:
       and preserves existing core mapping unless missing
     - Backs up the original file under backups/YYYYMMDD
     """
-    # Autofix rewrites launchers.json emulator paths on disk — a permanent config
-    # change, so voice turns must confirm it in chat.
-    reject_voice_write(request, "launchbox.diagnostics.autofix")
-
     from pathlib import Path
     from backend.constants.a_drive_paths import LaunchBoxPaths
 
@@ -2278,10 +1883,9 @@ async def resolve_game_endpoint(
             fuzzy_threshold=fuzzy_threshold,
         )
 
-    requested_game_name = (data.game_name or "").strip()
-    if not requested_game_name:
+    game_name = (data.game_name or "").strip()
+    if not game_name:
         raise HTTPException(status_code=400, detail="game_name is required")
-    game_name = _normalize_spoken_title_aliases(requested_game_name)
 
     platform_filter = data.platform if data.platform is not None else platform
     year_filter = data.year if data.year is not None else year
@@ -2322,7 +1926,7 @@ async def resolve_game_endpoint(
         # No matches anywhere - just return not_found
         return {
             "status": "not_found",
-            "message": f"Could not find game: {requested_game_name}",
+            "message": f"Could not find game: {game_name}",
             "plugin_available": False,
         }
     
@@ -2405,7 +2009,7 @@ async def resolve_game_endpoint(
 
     return {
         "status": "not_found",
-        "message": f"Could not find game: {requested_game_name}",
+        "message": f"Could not find game: {game_name}",
         "plugin_available": plugin_available,
     }
 
@@ -2413,6 +2017,19 @@ async def resolve_game_endpoint(
 # =============================================================================
 # Game List Endpoints (for /api/launchbox/games LoRa panel compatibility)
 # =============================================================================
+
+
+def _serialize_cache_game_main(game: Game) -> Dict[str, Any]:
+    """Serialize Game model for JSON response."""
+    return {
+        "id": getattr(game, "id", ""),
+        "title": getattr(game, "title", ""),
+        "platform": getattr(game, "platform", ""),
+        "applicationPath": getattr(game, "application_path", "") or getattr(game, "rom_path", "") or "",
+        "commandLine": "",
+        "genre": getattr(game, "genre", None),
+        "year": getattr(game, "year", None),
+    }
 
 
 @router.get("/games/list")
@@ -2533,8 +2150,6 @@ async def preview_shader_change(payload: ShaderChangeRequest):
 async def apply_shader_change(request: Request, payload: ShaderChangeRequest):
     """Apply shader config with automatic backup."""
     require_scope(request, "config")
-    # Applying a shader writes emulator config files permanently — chat-only.
-    reject_voice_write(request, "launchbox.shader.apply")
     drive_root = request.app.state.drive_root
     manifest = request.app.state.manifest
 
@@ -2651,8 +2266,6 @@ async def apply_shader_change(request: Request, payload: ShaderChangeRequest):
 async def revert_shader_change(request: Request, backup_path: str):
     """Rollback to previous shader config."""
     require_scope(request, "config")
-    # Reverting a shader rewrites emulator config files permanently — chat-only.
-    reject_voice_write(request, "launchbox.shader.revert")
     drive_root = request.app.state.drive_root
     manifest = request.app.state.manifest
 
@@ -2724,8 +2337,6 @@ async def delete_game_shader(
                 "error": "x-scope: config required for shader deletion",
             },
         )
-    # Deleting a shader binding rewrites shader config on disk permanently — chat-only.
-    reject_voice_write(request, "launchbox.shader.delete")
     drive_root = request.app.state.drive_root
     manifest = request.app.state.manifest
 
@@ -2884,33 +2495,6 @@ async def delete_game_shader(
         logger.error(f"[Shaders] Failed to delete binding for {game_id}: {e}")
         return {"success": False, "error": str(e), "removed_count": 0}
 
-
-@router.get("/library-snapshot", response_model=Dict[str, Any])
-@with_timeout(30.0)
-async def get_library_snapshot(
-    services: LaunchBoxServices = Depends(get_launchbox_services),
-):
-    """Return the normalized full library for gateway indexing.
-
-    WHY: gateway/Dewey/LoRa need notes and media fields that normal Game API
-    serialization hides, and the gateway should not reparse XML when FastAPI
-    already loaded a verified plugin/cache/XML library during startup.
-    """
-    games = await run_in_threadpool(services.parser.get_all_games)
-    stats = await run_in_threadpool(services.parser.get_cache_stats)
-    source = str(stats.get("cache_source") or "unknown")
-    platform_count = int(stats.get("platforms_count") or 0)
-
-    return {
-        "source": source,
-        "cache_source": source,
-        "total": len(games),
-        "platformCount": platform_count,
-        "timestamp": stats.get("last_updated") or datetime.now(timezone.utc).isoformat(),
-        "games": [serialize_game_for_snapshot(game) for game in games],
-    }
-
-
 @router.get("/games", response_model=Dict[str, Any])
 @with_timeout(10.0)  # Timeout protection for XML parsing delays
 async def get_games(
@@ -2932,14 +2516,12 @@ async def get_games(
     """
     request_start = time.time()
 
+    # Normalize platform synonyms
     if platform:
         try:
-            normalized_platform = normalize_platform(platform)
-            if normalized_platform != platform:
-                logger.debug("Normalized /games platform query: requested=%r normalized=%r", platform, normalized_platform)
-            platform = normalized_platform
-        except Exception as exc:
-            logger.debug("Platform normalization failed for /games query; using raw value %r: %s", platform, exc)
+            platform = normalize_platform(platform)
+        except Exception:
+            pass
 
     # Use the new paginated method in the parser
     result = await run_in_threadpool(
@@ -2972,7 +2554,6 @@ async def get_games(
     return result
 
 
-@router.get("/game/{game_id}", response_model=Game)
 @router.get("/games/{game_id}", response_model=Game)
 async def get_game(game_id: str):
     """Get details for a specific game by ID."""
@@ -3125,8 +2706,52 @@ async def get_platforms(
 @router.get("/platform-aliases", response_model=Dict[str, List[str]])
 async def get_platform_aliases() -> Dict[str, List[str]]:
     platforms = await run_in_threadpool(parser.get_platforms)
-    # Alias targets are validated against live platforms so LoRa never implies a system the cabinet lacks.
-    return build_platform_alias_contract(platforms, logger=logger)
+    platform_set = {p for p in platforms if isinstance(p, str) and p.strip()}
+
+    arcade_platforms = {
+        "Arcade",
+        "MAME",
+        "Arcade MAME",
+        "MAME Gun Games",
+        "TeknoParrot Arcade",
+        "TeknoParrot Gun Games",
+        "Sega Model 2",
+        "Sega Model 3",
+        "Sega Naomi",
+        "Model 2 Gun Games",
+        "Model 3 Gun Games",
+        "Naomi Gun Games",
+        "Sammy Atomiswave",
+        "Atomiswave Gun Games",
+        "Taito Type X",
+        "Daphne",
+        "American Laser Games",
+    }
+
+    arcade_platforms_existing = {p for p in platform_set if p in arcade_platforms}
+
+    def _take(pred):
+        return sorted([p for p in platform_set if pred(p)])
+
+    aliases: Dict[str, List[str]] = {
+        "arcade": sorted(
+            list(
+                set(
+                    _take(lambda p: p.lower() in {"arcade", "mame", "arcade mame"} or "arcade" in p.lower() or "mame" in p.lower())
+                )
+                | arcade_platforms_existing
+            )
+        ),
+        "nintendo": _take(lambda p: any(k in p.lower() for k in ["nes", "snes", "nintendo", "game boy", "gba", "gbc", "gamecube", "wii", "switch", "n64"])),
+        "playstation": _take(lambda p: any(k in p.lower() for k in ["playstation", "ps1", "ps2", "ps3", "ps4", "ps5", "psp", "vita"])),
+        "sega": _take(lambda p: any(k in p.lower() for k in ["sega", "genesis", "mega drive", "saturn", "dreamcast", "game gear", "32x", "master system"])),
+        "atari": _take(lambda p: any(k in p.lower() for k in ["atari", "2600", "5200", "7800", "lynx", "jaguar"])),
+        "xbox": _take(lambda p: any(k in p.lower() for k in ["xbox"])),
+        "pc": _take(lambda p: any(k in p.lower() for k in ["pc", "windows", "dos", "steam"])),
+    }
+
+    # Remove empty groups to keep response clean
+    return {k: v for k, v in aliases.items() if v}
 
 
 @router.get("/genres", response_model=List[str])
@@ -3277,14 +2902,6 @@ async def launch_game(
 ):
     # Guardrail: only LaunchBox, RetroFE, or Pegasus panels are allowed to launch games
     panel = (http_request.headers.get("x-panel") or "").lower()
-    route_started = time.perf_counter()
-    _log_launch_phase(
-        "route_enter",
-        game_id=game_id,
-        panel=panel,
-        started_at=route_started,
-        extra={"path": str(http_request.url.path)},
-    )
     if panel not in {"launchbox", "retrofe", "pegasus"}:
         logger.warning(f"Forbidden launch attempt for game_id={game_id} from panel='{panel or 'unknown'}'")
         resp = LaunchResponse(
@@ -3376,16 +2993,7 @@ async def launch_game(
     """
 
     # Check if in mock mode (optimized: single cache stat call)
-    lookup_started = time.perf_counter()
-    _log_launch_phase("game_lookup_start", game_id=game_id, panel=panel, started_at=route_started)
     stats = await run_in_threadpool(parser.get_cache_stats)
-    _log_launch_phase(
-        "cache_stats_done",
-        game_id=game_id,
-        panel=panel,
-        started_at=lookup_started,
-        extra={"is_mock_data": bool(stats.get("is_mock_data", False))},
-    )
     if stats.get("is_mock_data", False):
         logger.warning(f"Launch rejected in mock mode for game_id: {game_id}")
         resp = LaunchResponse(
@@ -3414,14 +3022,6 @@ async def launch_game(
 
     # Fetch game (with threadpool for potential lazy initialization)
     game = await run_in_threadpool(parser.get_game_by_id, game_id)
-    _log_launch_phase(
-        "game_lookup_done",
-        game=game,
-        game_id=game_id,
-        panel=panel,
-        started_at=lookup_started,
-        extra={"found": bool(game)},
-    )
     if not game:
         logger.error(f"Game not found for launch: {game_id}")
         resp = LaunchResponse(
@@ -3579,33 +3179,23 @@ async def launch_game(
         pass
 
     # Apply any bound LED profile before the emulator launches (best-effort)
-    phase_started = time.perf_counter()
-    _log_launch_phase("led_binding_start", game=game, panel=panel, started_at=route_started)
     try:
         await _apply_led_profile_binding_for_launch(http_request, game)
-        _log_launch_phase("led_binding_done", game=game, panel=panel, started_at=phase_started)
     except Exception:
         # LED preparation errors should never block a launch
-        _log_launch_phase("led_binding_error", game=game, panel=panel, started_at=phase_started)
         logger.debug("LED launch hook skipped for %s", game_id, exc_info=True)
 
     # Generate controller config for this game's platform (best-effort)
     # This ensures MAME/TeknoParrot have correct button mappings before launch
-    phase_started = time.perf_counter()
-    _log_launch_phase("controller_config_start", game=game, panel=panel, started_at=route_started)
     try:
         await _ensure_controller_config_for_game(http_request, game)
-        _log_launch_phase("controller_config_done", game=game, panel=panel, started_at=phase_started)
     except Exception:
         # Controller config errors should never block a launch
-        _log_launch_phase("controller_config_error", game=game, panel=panel, started_at=phase_started)
         logger.debug("Controller config hook skipped for %s", game_id, exc_info=True)
 
 
     # Update marquee display with current game (for MarqueeDisplayV2 polling)
     # Use persist_preview_game with mode="video" to trigger video playback
-    phase_started = time.perf_counter()
-    _log_launch_phase("marquee_persist_start", game=game, panel=panel, started_at=route_started)
     try:
         region = getattr(game, "region", None) or "North America"
         marquee_router.persist_preview_game({
@@ -3622,9 +3212,7 @@ async def launch_game(
             "region": region,
         })
         logger.debug("Marquee state updated for %s (video mode)", game.title)
-        _log_launch_phase("marquee_persist_done", game=game, panel=panel, started_at=phase_started)
     except Exception:
-        _log_launch_phase("marquee_persist_error", game=game, panel=panel, started_at=phase_started)
         logger.debug("Marquee hook skipped for %s", game_id, exc_info=True)
 
     # Determine effective profile hint
@@ -3662,16 +3250,19 @@ async def launch_game(
     if panel == "pegasus":
         policy_mode = "direct_only"
         logger.info(f"[PEGASUS] Direct-to-emulator launch for '{game.title}' (platform={game.platform})")
-    # LoRa owns the direct per-platform launch route. LaunchBox supplies her
-    # catalog metadata/artwork only; putting its plugin in the runtime chain
-    # adds startup latency and can stop at the LaunchBox shell.
+    # LaunchBox LoRa should behave like native LaunchBox for standard titles,
+    # but direct-adapter arcade platforms should bypass plugin-first because
+    # the plugin can stop at the LaunchBox shell instead of the selected game.
     elif panel == "launchbox":
-        policy_mode = "direct_only"
-        logger.info(
-            "[LaunchBox] Direct-to-emulator launch for '%s' (platform=%s)",
-            game.title,
-            game.platform,
-        )
+        if _launchbox_prefers_direct(game):
+            policy_mode = "direct_only"
+            logger.info(
+                "[LaunchBox] Preferring direct launch for '%s' (platform=%s)",
+                game.title,
+                game.platform,
+            )
+        else:
+            policy_mode = "plugin_first"
 
     # Policy-based forced launch method (per-game/platform/title overrides)
     try:
@@ -3702,33 +3293,8 @@ async def launch_game(
                             break
                     except Exception:
                         continue
-        _log_launch_phase(
-            "policy_selected",
-            game=game,
-            panel=panel,
-            method=forced_method or policy_mode,
-            started_at=route_started,
-            extra={"policy_mode": policy_mode, "forced_method": forced_method},
-        )
         if forced_method in {"plugin", "detected_emulator", "direct", "launchbox"}:
-            phase_started = time.perf_counter()
-            _log_launch_phase(
-                "before_threadpool_launch",
-                game=game,
-                panel=panel,
-                method=forced_method,
-                started_at=route_started,
-                extra={"path_type": "policy_forced"},
-            )
             result = await run_in_threadpool(launcher.launch, game, forced_method, profile_hint)
-            _log_launch_phase(
-                "after_threadpool_launch",
-                game=game,
-                panel=panel,
-                method=forced_method,
-                started_at=phase_started,
-                extra={"path_type": "policy_forced", "success": bool(getattr(result, "success", False))},
-            )
             result.game_title = game.title
             result = _coerce_panel_launch_response(result, game, panel)
             try:
@@ -3776,52 +3342,19 @@ async def launch_game(
                     )
             except Exception as e:
                 logger.error(f"[Phase0F] PID tracking FAILED in policy_primary path: {e}", exc_info=True)
-            _log_launch_phase(
-                "route_returning",
-                game=game,
-                panel=panel,
-                method=forced_method,
-                started_at=route_started,
-                extra={"path_type": "policy_forced", "success": bool(getattr(result, "success", False))},
-            )
-            _record_successful_launch_context(http_request, game, result)
             return result
-    except Exception as exc:
+    except Exception:
         # Ignore policy errors and continue with normal flow
-        _log_launch_phase(
-            "policy_error",
-            game=game,
-            panel=panel,
-            started_at=route_started,
-            extra={"error": str(exc)[:200]},
-        )
         pass
     if policy_mode == "direct_only":
         try:
-            phase_started = time.perf_counter()
-            _log_launch_phase(
-                "before_threadpool_launch",
-                game=game,
-                panel=panel,
-                method="direct",
-                started_at=route_started,
-                extra={"path_type": "direct_only"},
-            )
             direct_result = await run_in_threadpool(launcher.launch, game, 'direct', profile_hint)
-            _log_launch_phase(
-                "after_threadpool_launch",
-                game=game,
-                panel=panel,
-                method="direct",
-                started_at=phase_started,
-                extra={"path_type": "direct_only", "success": bool(getattr(direct_result, "success", False))},
-            )
             # Capture the raw adapter result BEFORE panel coercion. If the
             # direct adapter reported success, the OS spawn happened. Coercion
             # may later downgrade success->False purely because PID confirmation
             # could not match within its short polling window (false negative
             # for slow-starting emulators like RPCS3). In that case the panel
-            # should be told the launch is unconfirmed - but we must NOT fall
+            # should be told the launch is unconfirmed — but we must NOT fall
             # through to detected_emulator/plugin/fallback, because each of
             # those will spawn the same emulator again and collide with the
             # first (now-running) instance. See audit: duplicate RPCS3 spawns
@@ -3857,20 +3390,11 @@ async def launch_game(
                         "panel": panel,
                         "requested_by": "lora_direct",
                         "launch_method": getattr(direct_result, "method_used", "direct"),
-                        "reason": "direct spawn issued, PID confirmation failed - cascade suppressed",
+                        "reason": "direct spawn issued, PID confirmation failed — cascade suppressed",
                     }
                     log_decision(decision)
                 except Exception:
                     pass
-                _log_launch_phase(
-                    "route_returning",
-                    game=game,
-                    panel=panel,
-                    method=getattr(direct_result, "method_used", "direct"),
-                    started_at=route_started,
-                    extra={"path_type": "direct_only_unconfirmed", "success": bool(getattr(direct_result, "success", False))},
-                )
-                _record_successful_launch_context(http_request, game, direct_result)
                 return direct_result
 
             if direct_result and getattr(direct_result, 'success', False):
@@ -3901,62 +3425,16 @@ async def launch_game(
                         )
                 except Exception as e:
                     logger.error(f"[Phase0F] PID tracking FAILED in direct_only path: {e}", exc_info=True)
-                _log_launch_phase(
-                    "route_returning",
-                    game=game,
-                    panel=panel,
-                    method=getattr(direct_result, "method_used", "direct"),
-                    started_at=route_started,
-                    extra={"path_type": "direct_only", "success": True},
-                )
-                _record_successful_launch_context(http_request, game, direct_result)
                 return direct_result
             else:
-                if panel == "launchbox" and _is_launchbox_mame_direct_platform(game):
-                    failure_msg = (
-                        getattr(direct_result, "message", None)
-                        or "MAME direct launch did not return success."
-                    )
-                    logger.error(
-                        "[LaunchBox] MAME direct launch failed for '%s'. "
-                        "Suppressing LaunchBox GUI fallback: %s",
-                        game.title,
-                        failure_msg,
-                    )
-                    resp = LaunchResponse(
-                        success=False,
-                        game_id=game.id,
-                        game_title=game.title,
-                        method_used="direct_failed",
-                        message=f"MAME direct launch failed for {game.title}: {failure_msg}",
-                        command=getattr(direct_result, "command", None) if direct_result else None,
-                    )
-                    try:
-                        log_decision({
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                            "game_id": game.id,
-                            "game_title": game.title,
-                            "platform": game.platform,
-                            "categories": game.categories or [],
-                            "panel": panel,
-                            "requested_by": "lora_direct",
-                            "launch_method": resp.method_used,
-                            "reason": "MAME direct failure - LaunchBox GUI fallback suppressed",
-                        })
-                    except Exception:
-                        pass
-                    return resp
-
                 if canonical_direct_only:
-                    direct_emulator_label = _canonical_direct_emulator_label(game)
                     failure_msg = (
                         getattr(direct_result, "message", None)
-                        or f"No {direct_emulator_label} direct launch route claimed this platform."
+                        or "No Dolphin direct launch route claimed this platform."
                     )
                     logger.error(
-                        "[LaunchBox] Canonical %s direct launch failed for '%s' (%s). "
+                        "[LaunchBox] Canonical direct launch failed for '%s' (%s). "
                         "Suppressing detected_emulator/plugin/LaunchBox fallback.",
-                        direct_emulator_label,
                         game.title,
                         failure_msg,
                     )
@@ -3966,7 +3444,7 @@ async def launch_game(
                         game_title=game.title,
                         method_used="direct_failed",
                         message=(
-                            f"Direct {direct_emulator_label} launch failed for {game.title}: {failure_msg}"
+                            f"Direct Dolphin launch failed for {game.title}: {failure_msg}"
                         ),
                         command=getattr(direct_result, "command", None) if direct_result else None,
                     )
@@ -3980,7 +3458,7 @@ async def launch_game(
                             "panel": panel,
                             "requested_by": "lora_direct",
                             "launch_method": resp.method_used,
-                            "reason": f"canonical {direct_emulator_label.lower()} direct failure - fallback suppressed",
+                            "reason": "canonical dolphin direct failure - fallback suppressed",
                         })
                     except Exception:
                         pass
@@ -4023,7 +3501,6 @@ async def launch_game(
                 except Exception:
                     pass
                 if getattr(result, "success", False):
-                    _record_successful_launch_context(http_request, game, result)
                     return result
                 logger.warning(
                     "Detected emulator fallback failed for '%s' (%s), continuing to plugin/fallback chain",
@@ -4033,11 +3510,9 @@ async def launch_game(
         except Exception as e:
             logger.warning(f"Direct-only failed for '{game.title}': {e}")
             if canonical_direct_only:
-                direct_emulator_label = _canonical_direct_emulator_label(game)
                 logger.error(
-                    "[LaunchBox] Canonical %s direct launch raised for '%s': %s. "
+                    "[LaunchBox] Canonical direct launch raised for '%s': %s. "
                     "Suppressing detected_emulator/plugin/LaunchBox fallback.",
-                    direct_emulator_label,
                     game.title,
                     e,
                 )
@@ -4046,7 +3521,7 @@ async def launch_game(
                     game_id=game.id,
                     game_title=game.title,
                     method_used="direct_exception",
-                    message=f"Direct {direct_emulator_label} launch exception: {str(e)}",
+                    message=f"Direct Dolphin launch exception: {str(e)}",
                 )
                 return resp
             # PEGASUS: Return explicit failure, never fall through to LaunchBox
@@ -4108,7 +3583,20 @@ async def launch_game(
                 except Exception:
                     pass
 
-                _record_successful_launch_context(http_request, game, resp)
+                # Update runtime state (in-game)
+                try:
+                    drive_root = getattr(http_request.app.state, "drive_root", None)
+                    update_runtime_state({
+                        "frontend": panel or "launchbox",
+                        "mode": "in_game",
+                        "system_id": game.platform,
+                        "game_title": game.title,
+                        "game_id": game.id,
+                        "player": None,
+                        "elapsed_seconds": None,
+                    }, drive_root)
+                except Exception:
+                    pass
                 return resp
             else:
                 logger.warning(f"Plugin launch failed for '{game.title}': {result.get('message')}")
@@ -4175,7 +3663,21 @@ async def launch_game(
         except Exception:
             pass
 
-        _record_successful_launch_context(http_request, game, result)
+        # Update runtime state on success
+        try:
+            if getattr(result, "success", False):
+                drive_root = getattr(http_request.app.state, "drive_root", None)
+                update_runtime_state({
+                    "frontend": panel or "launchbox",
+                    "mode": "in_game",
+                    "system_id": game.platform,
+                    "game_title": game.title,
+                    "game_id": game.id,
+                    "player": None,
+                    "elapsed_seconds": None,
+                }, drive_root)
+        except Exception:
+            pass
 
         # Phase 0F: PID tracking for plugin_first fallback path
         try:
@@ -4389,15 +3891,11 @@ async def get_dry_run_and_direct_status():
     }
 
 @router.post("/diagnostics/emulators/redetect")
-async def redetect_emulators(request: Request):
+async def redetect_emulators():
     """Force re-detection of emulator configs from LaunchBox Emulators.xml.
 
     Fixes stale configs (e.g., wrong paths like C:\\mnt\\a\\...).
     """
-    # Redetect rewrites the detected emulator configs on disk — a permanent state
-    # change, so voice turns must confirm it in chat.
-    reject_voice_write(request, "launchbox.diagnostics.redetect")
-
     from backend.services.emulator_detector import EmulatorDetector
     cfg = await run_in_threadpool(EmulatorDetector.force_redetect)
     if not cfg:
@@ -4422,26 +3920,16 @@ async def get_cache_stats(
 
     Returns: Total games, platforms, genres, last update time, mock data flag.
     """
-    stats = await run_in_threadpool(
-        parser.get_cache_stats,
-        exclude_lora_specialized=exclude_lora_specialized,
-    )
+    stats = parser.get_cache_stats(exclude_lora_specialized=exclude_lora_specialized)
 
     return GameCacheStats(
         total_games=stats["total_games"],
         platforms_count=stats["platforms_count"],
         genres_count=stats["genres_count"],
         xml_files_parsed=stats["xml_files_parsed"],
-        last_updated=stats.get("last_updated"),
+        last_updated=None,  # Will parse datetime if needed
         is_mock_data=stats["is_mock_data"],
         a_drive_status=stats["a_drive_status"],
-        cache_source=stats.get("source"),
-        loaded_from_disk=stats.get("loaded_from_disk"),
-        repaired_path_count=stats.get("repaired_path_count"),
-        unrecoverable_stale_path_count=stats.get("unrecoverable_stale_path_count"),
-        repair_persisted=stats.get("repair_persisted"),
-        current_drive_root=stats.get("current_drive_root"),
-        current_launchbox_root=stats.get("current_launchbox_root"),
     )
 
 
@@ -4632,11 +4120,6 @@ async def get_image_scanner_stats():
         "cache_max_age_days": stats.get("cache_max_age_days", 7),
         "fuzzy_threshold": stats.get("fuzzy_threshold", 0.85),
         "is_initialized": stats.get("is_initialized", False),
-        "repaired_path_count": stats.get("repaired_path_count", 0),
-        "unrecoverable_stale_path_count": stats.get("unrecoverable_stale_path_count", 0),
-        "repair_persisted": stats.get("repair_persisted", False),
-        "current_drive_root": stats.get("current_drive_root"),
-        "current_launchbox_root": stats.get("current_launchbox_root"),
         "last_scan": stats.get("last_scan").isoformat() if stats.get("last_scan") else None,
         "top_platforms": sorted(
             [(platform, count) for platform, count in stats.get("platforms", {}).items()],
@@ -4647,7 +4130,7 @@ async def get_image_scanner_stats():
 
 
 @router.post("/images/refresh")
-async def refresh_image_cache(request: Request):
+async def refresh_image_cache():
     """
     Force a refresh of the image scanner cache and save to disk.
 
@@ -4655,10 +4138,6 @@ async def refresh_image_cache(request: Request):
     This will rescan all image directories and update the disk cache.
     Warning: This operation may take 30-40 seconds for large libraries.
     """
-    # Refreshing the image cache rewrites the on-disk scanner cache — a state write,
-    # so voice turns must confirm it in chat.
-    reject_voice_write(request, "launchbox.images.refresh")
-
     try:
         image_scanner.refresh_cache()
         stats = image_scanner.get_cache_stats()
@@ -4670,12 +4149,7 @@ async def refresh_image_cache(request: Request):
             "platforms_scanned": stats.get("platforms_scanned", 0),
             "scan_duration_seconds": stats.get("scan_duration", 0),
             "cache_file_exists": stats.get("cache_file_exists", False),
-            "cache_file_size_mb": stats.get("cache_file_size_mb", 0),
-            "repaired_path_count": stats.get("repaired_path_count", 0),
-            "unrecoverable_stale_path_count": stats.get("unrecoverable_stale_path_count", 0),
-            "repair_persisted": stats.get("repair_persisted", False),
-            "current_drive_root": stats.get("current_drive_root"),
-            "current_launchbox_root": stats.get("current_launchbox_root"),
+            "cache_file_size_mb": stats.get("cache_file_size_mb", 0)
         }
     except Exception as e:
         logger.error(f"Failed to refresh image cache: {e}")

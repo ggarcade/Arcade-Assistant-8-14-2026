@@ -18,17 +18,6 @@ class IPACManagerService:
         winipac_exe_path: str = "C:\\Program Files\\WinIPACV2\\WinIPAC.exe"
     ):
         self.winipac_exe_path = winipac_exe_path
-        # Warn once (on singleton construction) if the CLI is absent rather than
-        # crashing. Mode-switch requests still return a structured failure. The
-        # path is hardcoded to this cabinet's WinIPACV2 install; on a duplicated
-        # drive with a different layout this warning flags the missing tool.
-        if not os.path.exists(self.winipac_exe_path):
-            logger.warning(
-                "WinIPAC utility not found at %s. I-PAC mode-switch requests "
-                "will return a structured failure until WinIPACV2 is installed "
-                "on this cabinet.",
-                self.winipac_exe_path,
-            )
 
     async def apply_hardware_mode(
         self, request: IPACSwitchRequest

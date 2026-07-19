@@ -184,9 +184,8 @@ def test_usb_detector_capture_point(mock_hid):
 # Detector Factory Tests
 # ============================================================================
 
-@patch.dict(os.environ, {'AA_USE_MOCK_GUNNER': 'true'}, clear=False)
-def test_create_detector_mock_override():
-    """Test create_detector returns MockDetector when mock mode is requested."""
+def test_create_detector_default_mock():
+    """Test create_detector returns MockDetector by default."""
     detector = create_detector()
 
     assert isinstance(detector, MockDetector)
@@ -215,9 +214,9 @@ def test_detector_factory_mock_mode():
     assert isinstance(detector, HardwareDetector)
 
 
-@patch.dict(os.environ, {'AA_USE_MOCK_GUNNER': 'true', 'ENVIRONMENT': 'dev'}, clear=False)
 def test_is_mock_mode():
-    """Test is_mock_mode detection when mock mode is explicitly requested."""
+    """Test is_mock_mode detection."""
+    # Should default to True in dev
     assert is_mock_mode() is True
 
 

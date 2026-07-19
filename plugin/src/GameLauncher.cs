@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections;
 using System.Linq;
 using Unbroken.LaunchBox.Plugins;
 using Unbroken.LaunchBox.Plugins.Data;
@@ -13,6 +14,54 @@ namespace ArcadeAssistant.Plugin
         public static class GameLauncher
         {
             private const int MAX_SEARCH_RESULTS = 50;
+
+            private static string GetGenreSafe(IGame game)
+            {
+                try
+                {
+                    if (game == null) return string.Empty;
+
+                    var type = game.GetType();
+                    var genreProp = type.GetProperty("Genre");
+                    if (genreProp != null)
+                    {
+                        var val = genreProp.GetValue(game) as string;
+                        return val ?? string.Empty;
+                    }
+
+                    var genresProp = type.GetProperty("Genres");
+                    if (genresProp != null)
+                    {
+                        var genresVal = genresProp.GetValue(game) as IEnumerable;
+                        if (genresVal != null)
+                        {
+                            var names = new List<string>();
+                            foreach (var item in genresVal)
+                            {
+                                if (item == null) continue;
+                                var itemType = item.GetType();
+                                var nameProp = itemType.GetProperty("Name");
+                                if (nameProp != null)
+                                {
+                                    var name = nameProp.GetValue(item) as string;
+                                    if (!string.IsNullOrWhiteSpace(name)) names.Add(name);
+                                }
+                                else
+                                {
+                                    names.Add(item.ToString());
+                                }
+                            }
+                            return string.Join(", ", names.Where(s => !string.IsNullOrWhiteSpace(s)));
+                        }
+                    }
+
+                    return string.Empty;
+                }
+                catch
+                {
+                    return string.Empty;
+                }
+            }
 
         /// <summary>
         /// Search for games by title (case-insensitive partial match)
@@ -38,7 +87,17 @@ namespace ArcadeAssistant.Plugin
                                !string.IsNullOrEmpty(g.Platform))
                     .OrderBy(g => g.Title)
                     .Take(MAX_SEARCH_RESULTS)
-                        .Select(GameInfo.FromLaunchBoxGame)
+                        .Select(g => new GameInfo
+                        {
+                            Id = g.Id,
+                            Title = g.Title,
+                            Platform = g.Platform,
+                            Developer = g.Developer ?? "",
+                            Publisher = g.Publisher ?? "",
+                            Genre = GetGenreSafe(g),
+                            ReleaseDate = g.ReleaseDate?.Year.ToString() ?? "",
+                            ApplicationPath = g.ApplicationPath ?? ""
+                        })
                         .ToList();
 
                     Console.WriteLine($"[GameLauncher] Found {matches.Count()} games matching '{query}'");
@@ -136,7 +195,7 @@ namespace ArcadeAssistant.Plugin
                                    !string.IsNullOrEmpty(g.Id) &&
                                    !string.IsNullOrEmpty(g.Title) &&
                                    !string.IsNullOrEmpty(g.Platform))
-                        .Select(g => GameInfo.FromLaunchBoxGame(g).Genre)
+                        .Select(g => GetGenreSafe(g))
                         .Where(s => !string.IsNullOrWhiteSpace(s))
                         .SelectMany(s => s.Split(new[]{","}, StringSplitOptions.RemoveEmptyEntries))
                         .Select(s => s.Trim())

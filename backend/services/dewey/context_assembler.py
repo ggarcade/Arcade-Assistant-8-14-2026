@@ -119,11 +119,9 @@ class ContextAssembler:
     ) -> str:
         """Format identity, preference metrics, and guardrails for a prompt."""
         if not preferences and (identity.get("profile_id") == "guest" or identity.get("is_request_fallback")):
-            # WHY(DEWEY-CONTEXT-02): no local identity or preference data means
-            # no player context. The static artwork-archive block is appended by
-            # the chat prompt layer (_build_player_context_for_prompt) for every
-            # turn, so an empty state tree reads as empty here - and read-only.
-            return ""
+            # still surface artwork facts even for guests (static knowledge for LLM)
+            artwork_ctx = _dewey_artwork_facts()
+            return artwork_ctx if artwork_ctx else ""
 
         lines: List[str] = []
         display_name = str(identity.get("display_name") or "Guest").strip()
@@ -143,6 +141,16 @@ class ContextAssembler:
             f"family_safe={str(bool(guardrails.get('family_safe'))).lower()}, "
             f"consent={str(bool(guardrails.get('consent'))).lower()}"
         )
+
+        # Surface Dewey custom artwork platform list and media facts higher in the prompt context.
+        # WHY (3rd file slice): So Gemini knows upfront the exact platforms and available media
+        # types in the custom 'Dewey Images Artwork' repo (especially consoles). Enables
+        # accurate responses like "I have 17 box arts for NES in my archive" and proper
+        # tool use without hallucination. Static, small, always available.
+        artwork_ctx = _dewey_artwork_facts()
+        if artwork_ctx:
+            lines.append("")
+            lines.append(artwork_ctx)
 
         return "\n".join(line for line in lines if line.strip())
 
@@ -222,7 +230,7 @@ def _format_preference_lines(preferences: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def dewey_artwork_facts() -> str:
+def _dewey_artwork_facts() -> str:
     """Load compact summary of custom Dewey artwork repository for prompt grounding.
 
     WHY: Surfaces the list of platforms and media facts from the precomputed
@@ -231,10 +239,6 @@ def dewey_artwork_facts() -> str:
     This lets the LLM (Gemini) know exactly what exists ('I have X box arts for NES')
     without hallucinating, and encourages correct use of show_game_media with platform.
     Keeps prompt small by limiting to top platforms and samples.
-
-    WHY(DEWEY-CONTEXT-02): static catalog knowledge, not player state - consumed
-    by dewey_chat._build_player_context_for_prompt for every turn, never by the
-    read-only ContextAssembler.
     """
     try:
         # Path relative to this module: .../backend/services/dewey/context_assembler.py

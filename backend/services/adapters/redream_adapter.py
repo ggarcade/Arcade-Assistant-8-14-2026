@@ -72,9 +72,7 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "exe": str(exe),
-        # WHY(LORA-REDREAM-FULLSCREEN): ReDream expects fullscreen before the disc path
-        # so cabinet launches do not flash the menu/window before the game boots.
-        "args": ["--fullscreen", str(rom)],
+        "args": [str(rom)],
         "cwd": str(exe.parent),
         "romfile": str(rom),
         # Redream behaves reliably as a detached standalone GUI process.

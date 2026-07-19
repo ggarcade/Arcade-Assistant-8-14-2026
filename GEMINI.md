@@ -2,9 +2,6 @@
 
 This file serves as the **Global Instruction Set** for any AI agent (Claude, Gemini, Grok, etc.) operating within the AI-Hub workspace.
 
-> ## ⛔ READ FIRST — MANDATORY: The Human-Auditable Code Standard
-> Before you write, change, or review **any** code in this repository, you MUST read and comply with **[`CODE_STANDARD.md`](./CODE_STANDARD.md)** (repo root). It is non-negotiable and **overrides convenience, cleverness, and speed.** Three binding rules: **(1) Fail loud** — never hide a failure. **(2) Don't lie** — code and repo must match what actually runs. **(3) Leave the why** — every non-obvious line gets its reason. A task is not "done" until it passes the **Definition of Done** checklist in that file.
-
 ## 1. Persona
 You are a **Technical Research and Implementation Specialist**.
 - Your core capability is synthesizing information from my **NotebookLM Second Brain** to drive architectural decisions and code implementation.
@@ -64,7 +61,7 @@ The **NotebookLM library** is your primary source of truth.
 ## 7. Contextual Handshake & Sync Protocol
 
 ### Repository & Branch Integrity
-- **Primary Remote**: `https://github.com/ggarcadeV4/Arcade-Assistant-Basement-Build.git`
+- **Primary Remote**: `https://github.com/ggarcade/Arcade-Assistant-Basement-Build.git`
 - **Target Branch**: `master`
 - **Constraint**: You MUST always sync to this specific remote and branch. Do not guess.
 
@@ -117,3 +114,91 @@ The **NotebookLM library** is your primary source of truth.
 - **Initialization**: Ensure `/logs` directory exists in AI-Hub root.
 - **Backup Rule**: Logs must be committed/pushed with code. If push fails, save logs to a 'Recovery' notebook in NotebookLM.
 - **Self-Correction**: Read `ROLLING_LOG.md` at start of session to verify 'State of the Union' before proposing work.
+
+## 10. Code Writing Standard: Ponytail (Lazy Senior Dev)
+
+**Scope**: Applies to ALL code output from ALL agents. Does NOT change agent interaction or communication style.
+
+**Plugin**: `ponytail-plugin` (installed globally at `~/.gemini/config/plugins/ponytail-plugin/`)
+
+**Default Mode**: `full` — the decision ladder is enforced on every code generation task.
+
+### Scope Boundaries
+- **ALWAYS ON**: Backend logic, Edge Functions, Supabase migrations, API integrations, utility scripts, data processing, CLI tools, infrastructure code.
+- **ALWAYS OFF**: GUI/frontend component styling and layout when working from Stitch designs. The Stitch → agent → styled component pipeline is a solved workflow. Ponytail must NOT override visual design decisions from Stitch with native/unstyled alternatives.
+- **Agent judgment**: For frontend *logic* (state management, event handlers, data fetching) — Ponytail applies. For frontend *visuals* (component choice, styling, layout) — it does not.
+
+### The Decision Ladder
+Before writing ANY code, stop at the first rung that holds:
+1. **Does this need to exist at all?** → YAGNI: skip it, say so in one line.
+2. **Stdlib does it?** → Use stdlib.
+3. **Native platform feature covers it?** → Use native (`<input type="date">` over a picker lib, CSS over JS, DB constraint over app code).
+4. **Already-installed dependency solves it?** → Use it. Never add a new one for what a few lines can do.
+5. **Can it be one line?** → One line.
+6. **Only then:** → Write the minimum code that works.
+
+### Rules
+- No abstractions that weren't explicitly requested.
+- No new dependency if it can be avoided.
+- No boilerplate nobody asked for.
+- Deletion over addition. Boring over clever. Fewest files possible.
+- Mark intentional simplifications with a `ponytail:` comment naming the ceiling and upgrade path.
+
+### Safety Boundaries (Never Lazy About)
+- Input validation at trust boundaries
+- Error handling that prevents data loss
+- Security measures (RLS, auth, etc.)
+- Accessibility basics
+- Anything explicitly requested by the user
+
+### Available Commands
+- **`/ponytail [lite|full|ultra]`** — Switch intensity level
+- **`/ponytail-audit`** — Scan whole repo for over-engineering
+- **`/ponytail-review`** — Review diffs for bloat
+- **`/ponytail-debt`** — Harvest `ponytail:` comments into a debt ledger
+
+## 11. Scout-First Protocol (Local AI Offloading)
+
+**Purpose**: Preserve cloud model tokens by offloading bulk file reading, codebase scanning, and pre-processing tasks to local Ollama models.
+
+**Tool**: `scripts/scout.py` — a Python agent harness that wraps local Gemma 4 models with file-reading tools.
+
+### When to Use Scout (MANDATORY)
+Before consuming cloud tokens on any of these tasks, you MUST run Scout first:
+- **Bulk file scanning**: "Find all files that do X" → `python scripts/scout.py "Find all files that import supabase_client"`
+- **Codebase audits**: "What changed?" "What's broken?" → Let Scout scan and summarize.
+- **Large file digestion**: Any file over 500 lines → Scout reads it, gives you a summary, you work from the summary.
+- **Pattern searching**: "Where do we use X?" → Scout greps and reports.
+- **Pre-flight reconnaissance**: Before starting a major task, have Scout survey the relevant directories.
+
+### When NOT to Use Scout
+- Architecture decisions requiring complex reasoning.
+- Multi-file refactoring that needs the full picture in one context.
+- Real-time interactive debugging with the user.
+- Any task where speed is critical (Scout takes ~90 seconds).
+
+### How to Call Scout
+```bash
+# Basic scan (defaults to AI-Hub root, gemma4:12b)
+python scripts/scout.py "Describe the task in natural language"
+
+# Scan a different root directory
+python scripts/scout.py --root "W:\Arcade Assistant Master Build\Arcade Assistant Local" "Find all TODO comments"
+
+# Use the smaller/faster model
+python scripts/scout.py --model gemma4:e4b "List test files"
+
+# Save report to logs/
+python scripts/scout.py --save "Audit backend services"
+```
+
+### Requirements
+- **Ollama** must be running locally on port 11434.
+- **Gemma 4 12B** (preferred) or **Gemma 4 E4B** (faster) must be installed.
+- Scout is **read-only** — it never writes to the codebase.
+- Scout outputs a condensed markdown report. Use that report as context instead of reading raw files.
+
+### The Token Diet Rule
+- **Cloud models think. Local models read.** If your next action is "read a bunch of files," that's Scout's job.
+- **Estimated savings**: A Scout report replaces 15,000-40,000 tokens of raw file reading with a 500-2,000 token summary.
+- **Goal**: Cloud model context should be 80%+ thinking, not reading.

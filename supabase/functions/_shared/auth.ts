@@ -1,178 +1,191 @@
-import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
+// Arcade Assistant — Shared Edge Function Auth Guard
+// Validates caller identity via Supabase JWT or x-device-id + cabinet_config lookup
+// Used by all AI proxy and sign_url edge functions
+import { createClient } from "npm:@supabase/supabase-js@2";
 
-export type DeviceAuth = {
+export interface AuthResult {
   authenticated: boolean;
   deviceId: string | null;
-  scopes: string[];
+  userId: string | null;
   error: string | null;
-};
-
-type RateBucket = { windowStart: number; count: number };
-
-const DEFAULT_ALLOWED_ORIGIN = "http://127.0.0.1:8787";
-const DEFAULT_RATE_WINDOW_MS = 60_000;
-const DEFAULT_RATE_LIMIT = 120;
-const rateBuckets = new Map<string, RateBucket>();
-let serviceClient: SupabaseClient | null = null;
-
-function envValue(name: string): string {
-  return (Deno.env.get(name) || "").trim();
 }
 
-function configured(value: string): boolean {
-  return value !== "" && value.toLowerCase() !== "placeholder-boot-only";
-}
+// Rate limiting state (per-function instance, resets on cold start)
+const requestCounts: Map<string, { count: number; windowStart: number }> = new Map();
+const RATE_LIMIT_WINDOW_MS = 60_000; // 1 minute
+const RATE_LIMIT_MAX_REQUESTS = 100; // 100 requests per minute per device
 
-function parsePositiveInt(value: string, fallback: number): number {
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
+/**
+ * Authenticate an incoming request against Supabase auth.
+ * 
+ * Strategy (ordered):
+ * 1. Check Authorization header for a valid Supabase JWT → extract user_id
+ * 2. Check x-device-id header → verify it exists in cabinet_config table
+ * 3. If neither passes, reject with 401
+ * 
+ * This allows both:
+ * - Cabinet-to-cloud calls (x-device-id from gateway)
+ * - Authenticated user calls (JWT from browser/app)
+ */
+export async function authenticateRequest(req: Request): Promise<AuthResult> {
+  const supabaseUrl = Deno.env.get("SUPABASE_URL");
+  const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY");
+  const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
-function serviceKey(): string {
-  const modern = envValue("SUPABASE_SECRET_KEYS");
-  if (modern) {
-    try {
-      const keys = JSON.parse(modern) as Record<string, string>;
-      const first = Object.values(keys).find(configured);
-      if (first) return first;
-    } catch {
-      console.error("[edge-auth] SUPABASE_SECRET_KEYS is invalid JSON");
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return { authenticated: false, deviceId: null, userId: null, error: "Supabase not configured" };
+  }
+
+  // Strategy 0: Supabase-issued API key (new opaque format or legacy JWT)
+  //
+  // Per Supabase docs, new-format keys (sb_secret_) go in the "apikey" header,
+  // NOT in "Authorization: Bearer" (which is reserved for user-session JWTs).
+  // We check the apikey header first (new protocol), then fall back to Bearer
+  // (legacy protocol) for backward compatibility during the transition.
+
+  const apikeyHeader = req.headers.get("apikey");
+  const authHeader = req.headers.get("authorization");
+
+  // 0a: Check apikey header for new-format secret key.
+  // SUPABASE_SECRET_KEYS is a JSON dictionary auto-injected by Supabase, e.g.:
+  //   {"default":"sb_secret_...","mykey":"sb_secret_..."}
+  // Any match authenticates as service_role (all secret keys carry that role).
+  if (apikeyHeader) {
+    const secretKeysJson = Deno.env.get("SUPABASE_SECRET_KEYS");
+    if (secretKeysJson) {
+      try {
+        const secretKeys: Record<string, string> = JSON.parse(secretKeysJson);
+        const isValidSecretKey = Object.values(secretKeys).some(
+          (key) => key === apikeyHeader
+        );
+        if (isValidSecretKey) {
+          const deviceId = req.headers.get("x-device-id") || null;
+          return { authenticated: true, deviceId, userId: "service_role", error: null };
+        }
+      } catch {
+        console.warn("[auth] Failed to parse SUPABASE_SECRET_KEYS");
+      }
+    }
+
+    // 0a-fallback: Legacy JWT in apikey header (transition period only).
+    // After adapters switch to apikey header but before .env keys are swapped,
+    // the legacy JWT arrives here. Exact match against the auto-injected value.
+    if (supabaseServiceKey && apikeyHeader === supabaseServiceKey) {
+      const deviceId = req.headers.get("x-device-id") || null;
+      return { authenticated: true, deviceId, userId: "service_role", error: null };
     }
   }
-  return envValue("SUPABASE_SERVICE_ROLE_KEY");
-}
 
-function publishableKeys(): string[] {
-  const values: string[] = [];
-  const modern = envValue("SUPABASE_PUBLISHABLE_KEYS");
-  if (modern) {
+  // 0b: Legacy JWT in Bearer header (backward compatibility).
+  // Preserved during transition; becomes dead code after legacy key revocation
+  // and adapter migration. Can be removed in a later cleanup.
+  if (authHeader?.startsWith("Bearer ")) {
+    const token = authHeader.replace("Bearer ", "");
     try {
-      values.push(...Object.values(JSON.parse(modern) as Record<string, string>));
+      const payloadB64 = token.split(".")[1];
+      if (payloadB64) {
+        const payload = JSON.parse(atob(payloadB64));
+        const isSupabaseServiceKey = (
+          payload.iss === "supabase" &&
+          payload.role === "service_role"
+        );
+        if (isSupabaseServiceKey) {
+          const deviceId = req.headers.get("x-device-id") || null;
+          return { authenticated: true, deviceId, userId: "service_role", error: null };
+        }
+      }
     } catch {
-      console.error("[edge-auth] SUPABASE_PUBLISHABLE_KEYS is invalid JSON");
+      // Not a valid JWT — fall through to Strategy 1
     }
   }
-  values.push(envValue("SUPABASE_ANON_KEY"));
-  return values.filter(configured);
+
+  // Strategy 1: User JWT auth via Authorization header
+  if (authHeader?.startsWith("Bearer ")) {
+    const token = authHeader.replace("Bearer ", "");
+    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false },
+      global: { headers: { Authorization: `Bearer ${token}` } }
+    });
+
+    const { data: { user }, error } = await supabase.auth.getUser(token);
+    if (user && !error) {
+      const deviceId = req.headers.get("x-device-id") || null;
+      return { authenticated: true, deviceId, userId: user.id, error: null };
+    }
+  }
+
+  // Strategy 2: x-device-id verification against cabinet_config
+  const deviceId = req.headers.get("x-device-id");
+  if (deviceId && deviceId !== "unknown" && supabaseServiceKey) {
+    const admin = createClient(supabaseUrl, supabaseServiceKey, {
+      auth: { persistSession: false }
+    });
+
+    const { data, error } = await admin
+      .from("cabinet_config")
+      .select("device_id")
+      .eq("device_id", deviceId)
+      .maybeSingle();
+
+    if (data && !error) {
+      return { authenticated: true, deviceId, userId: null, error: null };
+    }
+  }
+
+  // Neither strategy passed
+  return { authenticated: false, deviceId: null, userId: null, error: "Unauthorized: valid JWT or registered device_id required" };
 }
 
-function publishableKeyAccepted(value: string): boolean {
-  // The Supabase gateway validates apikey before invoking this function.
-  // Modern publishable keys are intentionally opaque and safe to distribute.
-  return value.startsWith("sb_publishable_") || publishableKeys().includes(value);
-}
-
-export function getServiceClient(): SupabaseClient {
-  if (serviceClient) return serviceClient;
-  const url = envValue("SUPABASE_URL");
-  const key = serviceKey();
-  if (!url || !key) throw new Error("Edge Function service client is not configured");
-  serviceClient = createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  return serviceClient;
-}
-
-async function sha256(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function jsonResponse(status: number, body: Record<string, unknown>): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
-  });
-}
-
-function checkRateLimit(key: string): Response | null {
-  const limit = parsePositiveInt(envValue("AA_EDGE_RATE_LIMIT_PER_MINUTE"), DEFAULT_RATE_LIMIT);
-  const windowMs = parsePositiveInt(envValue("AA_EDGE_RATE_WINDOW_MS"), DEFAULT_RATE_WINDOW_MS);
+/**
+ * Check rate limit for a given caller identity.
+ * Returns true if the request should be REJECTED (over limit).
+ */
+export function isRateLimited(callerId: string): boolean {
   const now = Date.now();
-  const current = rateBuckets.get(key);
-  if (!current || now - current.windowStart >= windowMs) {
-    rateBuckets.set(key, { windowStart: now, count: 1 });
-    return null;
+  const entry = requestCounts.get(callerId);
+
+  if (!entry || (now - entry.windowStart) > RATE_LIMIT_WINDOW_MS) {
+    // New window
+    requestCounts.set(callerId, { count: 1, windowStart: now });
+    return false;
   }
-  current.count += 1;
-  if (current.count <= limit) return null;
-  return new Response(JSON.stringify({ error: "Rate limit exceeded", code: "RATE_LIMITED" }), {
-    status: 429,
-    headers: {
-      ...corsHeaders,
-      "Content-Type": "application/json",
-      "Retry-After": String(Math.ceil((windowMs - (now - current.windowStart)) / 1000)),
-    },
-  });
+
+  entry.count++;
+  if (entry.count > RATE_LIMIT_MAX_REQUESTS) {
+    return true; // Over limit
+  }
+
+  return false;
 }
 
-export const corsHeaders = {
-  "Access-Control-Allow-Origin": envValue("AA_EDGE_ALLOWED_ORIGIN") || DEFAULT_ALLOWED_ORIGIN,
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type, x-scope, x-device-id, x-device-token",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Vary": "Origin",
-};
-
-export async function authenticateDevice(req: Request): Promise<DeviceAuth> {
-  const apiKey = (req.headers.get("apikey") || "").trim();
-  const deviceId = (req.headers.get("x-device-id") || "").trim();
-  const deviceToken = (req.headers.get("x-device-token") || "").trim();
-
-  if (!publishableKeyAccepted(apiKey)) {
-    return { authenticated: false, deviceId: null, scopes: [], error: "Invalid publishable key" };
-  }
-  if (!deviceId || !deviceToken) {
-    return { authenticated: false, deviceId: null, scopes: [], error: "Device ID and token are required" };
-  }
-
-  const tokenHash = await sha256(deviceToken);
-  const { data, error } = await getServiceClient()
-    .from("cabinet_credentials")
-    .select("cabinet_id, scopes, expires_at, revoked_at")
-    .eq("cabinet_id", deviceId)
-    .eq("token_hash", tokenHash)
-    .maybeSingle();
-
-  if (error || !data) {
-    return { authenticated: false, deviceId: null, scopes: [], error: "Invalid cabinet credential" };
-  }
-  if (data.revoked_at || (data.expires_at && Date.parse(data.expires_at) <= Date.now())) {
-    return { authenticated: false, deviceId: null, scopes: [], error: "Cabinet credential is inactive" };
-  }
-
-  const usedAt = new Date().toISOString();
-  const { error: updateError } = await getServiceClient()
-    .from("cabinet_credentials")
-    .update({ last_used_at: usedAt, updated_at: usedAt })
-    .eq("cabinet_id", deviceId)
-    .eq("token_hash", tokenHash);
-  if (updateError) console.error("[edge-auth] credential usage update failed");
-
-  return {
-    authenticated: true,
-    deviceId,
-    scopes: Array.isArray(data.scopes) ? data.scopes : [],
-    error: null,
-  };
+/**
+ * Build a 401 Unauthorized response with CORS headers.
+ */
+export function unauthorizedResponse(corsHeaders: Record<string, string>, message?: string): Response {
+  return new Response(
+    JSON.stringify({
+      error: message || "Unauthorized",
+      code: "AUTH_REQUIRED"
+    }),
+    {
+      status: 401,
+      headers: { ...corsHeaders, "Content-Type": "application/json" }
+    }
+  );
 }
 
-export async function authenticateRequest(req: Request, requiredScope?: string): Promise<Response | null> {
-  let auth: DeviceAuth;
-  try {
-    auth = await authenticateDevice(req);
-  } catch {
-    return jsonResponse(503, { error: "Edge proxy auth is unavailable", code: "AUTH_UNAVAILABLE" });
-  }
-  if (!auth.authenticated) {
-    return jsonResponse(401, { error: auth.error || "Unauthorized", code: "UNAUTHORIZED" });
-  }
-  if (requiredScope && !auth.scopes.includes(requiredScope)) {
-    return jsonResponse(403, { error: "Credential scope denied", code: "SCOPE_DENIED" });
-  }
-  return checkRateLimit(auth.deviceId || "unknown");
+/**
+ * Build a 429 Too Many Requests response with CORS headers.
+ */
+export function rateLimitResponse(corsHeaders: Record<string, string>): Response {
+  return new Response(
+    JSON.stringify({
+      error: "Rate limit exceeded. Max 100 requests per minute.",
+      code: "RATE_LIMITED"
+    }),
+    {
+      status: 429,
+      headers: { ...corsHeaders, "Content-Type": "application/json", "Retry-After": "60" }
+    }
+  );
 }

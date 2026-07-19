@@ -5,7 +5,7 @@ Supports Xbox, PlayStation, and Nintendo Switch controllers.
 """
 
 from fastapi import APIRouter, HTTPException, Query, Request, BackgroundTasks
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from datetime import datetime
@@ -21,13 +21,6 @@ from ..services.gamepad_detector import (
     GamepadDetectionError,
     ProfileLoadError
 )
-from ..services.chuck.detection import (
-    detect_board as detect_encoder_board,
-    BoardDetectionError,
-    BoardNotFoundError,
-    BoardTimeoutError,
-)
-from ..services.encoder_board_registry import encoder_board_profiles
 from ..services.usb_detector import (
     USBBackendError,
     USBPermissionError,
@@ -41,14 +34,10 @@ from ..services.retroarch_config_generator import (
     RetroArchConfigError
 )
 from ..services.backup import create_backup, restore_from_backup
-from ..services.controller_shared import reject_voice_write
 from ..services.diffs import compute_diff, has_changes
 from ..services.policies import require_scope, is_allowed_file
 from ..services.controller_cascade import enqueue_cascade_job, run_cascade_job
 from ..services.controller_baseline import get_cascade_preference
-from ..services.canonical_gamepad_mapping import normalize_to_canonical_gamepad_mapping
-from ..services.canonical_to_retroarch_preview import translate_canonical_to_retroarch_preview
-from ..services import gamepad_preferences as gamepad_prefs
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -82,15 +71,6 @@ class RetroArchConfigRequest(BaseModel):
     include_deadzones: bool = True
     mappings: Optional[Dict[str, Any]] = None  # Custom button mappings from wizard
     deadzone: Optional[float] = None  # Custom deadzone from calibration
-
-
-class WizardTargetPreviewRequest(BaseModel):
-    """Preview-only request for a custom gamepad profile across Wizard targets."""
-    profile_id: str
-    player: int = 1
-    mappings: Optional[Dict[str, Any]] = None
-    deadzone: Optional[float] = None
-    calibration: Optional[Dict[str, Any]] = None
 
 
 class RetroArchRestoreRequest(BaseModel):
@@ -264,88 +244,6 @@ async def get_connected_controllers(
                 "hint": "Check backend logs for full traceback"
             }
         )
-
-
-class EncoderBoardDetectionRequest(BaseModel):
-    """Optional payload for encoder board detection.
-
-    `vid_pid_pairs` lets a caller pass an explicit list of VID/PID dictionaries
-    (`{"vid": "0x0403", "pid": "0x6001"}`). When omitted the endpoint scans the
-    canonical encoder board registry.
-    """
-    vid_pid_pairs: Optional[List[Dict[str, Any]]] = None
-    use_cache: bool = True
-
-
-class EncoderBoardDetectionResponse(BaseModel):
-    boards: List[Dict[str, Any]]
-    scanned: int
-    cache_used: bool = True
-
-
-@router.post("/encoder-boards", response_model=EncoderBoardDetectionResponse)
-async def detect_encoder_boards(
-    payload: Optional[EncoderBoardDetectionRequest] = None,
-) -> EncoderBoardDetectionResponse:
-    """Scan for arcade encoder boards by VID/PID using Chuck's detection service.
-
-    Wraps `backend.services.chuck.detection.detect_board` over the canonical
-    encoder board registry. The Console Wizard panel calls this endpoint
-    instead of `/controllers` because that one is gamepad detection (Wiz's
-    domain); cabinet operators want the arcade encoder board, not a connected
-    Xbox pad.
-
-    TODO(console-wizard-v2): detection returns empty until real PacToTech
-    VIDs are populated in configs/encoder_boards.json. The registry currently
-    ships placeholder VID/PID entries; V2 backfills the production VIDs once
-    they are characterized from a live cabinet.
-    """
-    request = payload or EncoderBoardDetectionRequest()
-    candidates: List[Dict[str, Any]] = list(request.vid_pid_pairs or [])
-
-    if not candidates:
-        for profile in encoder_board_profiles():
-            descriptors = profile.get("usb_descriptors") or []
-            for descriptor in descriptors:
-                vid = descriptor.get("vid")
-                pid = descriptor.get("pid")
-                if vid and pid:
-                    candidates.append({"vid": vid, "pid": pid, "profile_id": profile.get("id")})
-
-    detected: List[Dict[str, Any]] = []
-    for candidate in candidates:
-        vid = str(candidate.get("vid") or "").strip()
-        pid = str(candidate.get("pid") or "").strip()
-        if not vid or not pid:
-            continue
-        try:
-            board = detect_encoder_board(vid, pid, use_cache=request.use_cache)
-        except BoardNotFoundError:
-            continue
-        except (BoardDetectionError, BoardTimeoutError) as exc:
-            logger.info("Encoder board detection skipped %s:%s: %s", vid, pid, exc)
-            continue
-        detected.append({
-            "vid": board.vid,
-            "pid": board.pid,
-            "vid_pid": board.vid_pid,
-            "name": board.name,
-            "manufacturer": board.manufacturer,
-            "detected": bool(board.detected),
-            "status": getattr(board.status, "value", board.status),
-            "profile_id": candidate.get("profile_id"),
-        })
-
-    logger.info(
-        "Encoder board scan complete: scanned=%d detected=%d",
-        len(candidates),
-        len(detected),
-    )
-    return EncoderBoardDetectionResponse(
-        boards=detected,
-        scanned=len(candidates),
-        cache_used=request.use_cache,
-    )
 
 
 @router.get("/profiles", response_model=ProfileListResponse)
@@ -579,7 +477,6 @@ async def console_health_check():
 async def apply_console_wizard_config(request: Request, payload: ConsoleApplyConfigRequest):
     """ExecutionCard-gated apply endpoint for Wiz config previews."""
     require_scope(request, "config")
-    reject_voice_write(request, "console.apply_config")
 
     try:
         manager = _console_wizard_manager(request)
@@ -624,11 +521,6 @@ async def apply_console_wizard_config(request: Request, payload: ConsoleApplyCon
             "files": files,
             "emulators": emulators,
             "results": results,
-            "mapping_source": "Cabinet/Chuck controls.json",
-            "mapping_source_path": "config/mappings/controls.json",
-            "uses_gamepad_preferences": False,
-            "gamepad_preferences_path": ".aa/state/controller/gamepad_preferences.json",
-            "sync_signature_refreshed": context == "chuck",
             "message": summary,
         }
     except HTTPException as exc:
@@ -649,58 +541,6 @@ async def apply_console_wizard_config(request: Request, payload: ConsoleApplyCon
 
 
 # ========== RetroArch Config Generation Endpoints ==========
-
-WIZARD_TARGET_CANDIDATE_PATHS = {
-    "dolphin": "Emulators/Dolphin Tri-Force/User/Config/GCPadNew.ini",
-    "cemu": "LaunchBox/Emulators/cemu_1.26.2/controllerProfiles/controller0.xml",
-    "rpcs3": "LaunchBox/Emulators/rpcs3/config/config.yml",
-    "redream": "LaunchBox/Emulators/redream.x86_64-windows-v1.5.0/redream.cfg",
-    "duckstation": "Emulators/Duckstation/settings.ini",
-    "ppsspp": "LaunchBox/Emulators/PPSSPPGold/memstick/PSP/SYSTEM/controls.ini",
-    "yuzu": "LaunchBox/Emulators/yuzu/user/config/qt-config.ini",
-    "citra": "LaunchBox/Emulators/Citra/user/config/qt-config.ini",
-    "xenia": "LaunchBox/Emulators/Xenia/xenia.config.toml",
-    "vita3k": "LaunchBox/Emulators/Vita3K/config.yml",
-}
-
-PCSX2_PORTABLE_CANDIDATE_PATHS = [
-    "LaunchBox/Emulators/PCSX2/inis/PCSX2.ini",
-    "Emulators/PCSX2/inis/PCSX2.ini",
-]
-
-
-def _target_path_status(
-    drive_root: Path,
-    manifest: Dict[str, Any],
-    relative_path: str,
-) -> Dict[str, Any]:
-    target_path = drive_root / Path(relative_path)
-    sanctioned_paths = manifest.get("sanctioned_paths", [])
-    return {
-        "target_path": relative_path.replace("\\", "/"),
-        "target_exists": target_path.exists(),
-        "path_portable": True,
-        "path_sanction_ready": is_allowed_file(target_path, drive_root, sanctioned_paths),
-    }
-
-
-def _deferred_target(
-    drive_root: Path,
-    manifest: Dict[str, Any],
-    target_id: str,
-    name: str,
-    relative_path: str,
-    reason: str,
-) -> Dict[str, Any]:
-    return {
-        "target": target_id,
-        "name": name,
-        "status": "preview_deferred",
-        "renderer": "missing",
-        **_target_path_status(drive_root, manifest, relative_path),
-        "reason": reason,
-    }
-
 
 @router.post("/retroarch/config/preview")
 @router.post("/retroarch/preview")
@@ -773,144 +613,6 @@ async def preview_retroarch_config(request: Request, config_request: RetroArchCo
         raise HTTPException(status_code=500, detail=f"Preview failed: {str(e)}")
 
 
-@router.post("/gamepad/wizard-targets/preview")
-async def preview_gamepad_wizard_targets(request: Request, preview_request: WizardTargetPreviewRequest):
-    """Preview selected gamepad profile readiness for Wizard-owned targets.
-
-    This endpoint is intentionally read-only. It renders the existing RetroArch
-    preview and returns deterministic path/status metadata for the remaining
-    Wizard-owned targets without writing emulator configs, manifests, backups,
-    or logs.
-    """
-    require_scope(request, "state")
-
-    try:
-        drive_root = request.app.state.drive_root
-        manifest = request.app.state.manifest
-        profile = get_profile_details(preview_request.profile_id)
-
-        if profile is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Profile '{preview_request.profile_id}' not found"
-            )
-
-        cfg_content = generate_retroarch_config(
-            profile=profile,
-            player=preview_request.player,
-            include_hotkeys=True,
-            include_deadzones=True,
-            custom_mappings=preview_request.mappings,
-            deadzone_override=preview_request.deadzone,
-        )
-        validation_errors = validate_retroarch_config(cfg_content)
-        summary = get_retroarch_config_summary(cfg_content)
-        retroarch_target_file = (
-            f"config/retroarch/{preview_request.profile_id}_p{preview_request.player}.cfg"
-        )
-
-        targets = [
-            {
-                "target": "retroarch",
-                "name": "RetroArch",
-                "status": "preview_available",
-                "renderer": "implemented",
-                "target_path": retroarch_target_file,
-                "target_exists": (drive_root / Path(retroarch_target_file)).exists(),
-                "path_portable": True,
-                "path_sanction_ready": is_allowed_file(
-                    drive_root / Path(retroarch_target_file),
-                    drive_root,
-                    manifest.get("sanctioned_paths", []),
-                ),
-                "reason": "RetroArch preview renderer is available; no files were written.",
-                "cfg_content": cfg_content,
-                "summary": summary,
-                "validation": {
-                    "valid": len(validation_errors) == 0,
-                    "errors": validation_errors,
-                },
-            },
-        ]
-        for target_id, name in [
-            ("dolphin", "Dolphin"),
-            ("cemu", "Cemu"),
-            ("rpcs3", "RPCS3"),
-            ("redream", "Dreamcast / ReDream"),
-            ("duckstation", "DuckStation"),
-            ("ppsspp", "PPSSPP"),
-            ("yuzu", "Yuzu"),
-            ("citra", "Citra"),
-            ("xenia", "Xenia"),
-            ("vita3k", "Vita3K"),
-        ]:
-            targets.append(
-                _deferred_target(
-                    drive_root,
-                    manifest,
-                    target_id,
-                    name,
-                    WIZARD_TARGET_CANDIDATE_PATHS[target_id],
-                    "Use first-screen Auto-Configure All for guarded live writes; this handheld profile report is preview-only.",
-                )
-            )
-
-        pcsx2_portable = next(
-            (
-                candidate
-                for candidate in PCSX2_PORTABLE_CANDIDATE_PATHS
-                if (drive_root / Path(candidate)).exists()
-            ),
-            None,
-        )
-        if pcsx2_portable:
-            targets.append(
-                _deferred_target(
-                    drive_root,
-                    manifest,
-                    "pcsx2",
-                    "PCSX2",
-                    pcsx2_portable,
-                    "Portable in-drive PCSX2 target was found, but custom gamepad renderer/apply support is not implemented in Stage 1.",
-                )
-            )
-        else:
-            targets.append(
-                {
-                    "target": "pcsx2",
-                    "name": "PCSX2",
-                    "status": "deferred",
-                    "renderer": "missing",
-                    "target_path": None,
-                    "target_exists": False,
-                    "path_portable": False,
-                    "path_sanction_ready": False,
-                    "reason": "Current detected PCSX2 config path is user-profile based and not golden-drive portable; no in-drive PCSX2 config target was found.",
-                }
-            )
-
-        return {
-            "status": "ok",
-            "preview_only": True,
-            "writes_files": False,
-            "profile_id": preview_request.profile_id,
-            "player": preview_request.player,
-            "mapped_buttons": len(preview_request.mappings or {}),
-            "targets": targets,
-        }
-
-    except RetroArchConfigError as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"RetroArch config generation failed: {str(e)}"
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Wizard target preview error: {e}")
-        raise HTTPException(status_code=500, detail=f"Preview failed: {str(e)}")
-
-
 @router.post("/retroarch/config/apply")
 @router.post("/retroarch/apply")
 async def apply_retroarch_config(request: Request, config_request: RetroArchConfigRequest, background_tasks: BackgroundTasks):
@@ -928,7 +630,6 @@ async def apply_retroarch_config(request: Request, config_request: RetroArchConf
     try:
         # Validate scope header
         require_scope(request, "config")
-        reject_voice_write(request, "console.retroarch.config_apply")
 
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
@@ -1056,7 +757,6 @@ async def restore_retroarch_config(request: Request, restore_request: RetroArchR
     """Restore RetroArch configs from a recorded backup snapshot."""
     try:
         require_scope(request, "config")
-        reject_voice_write(request, "console.retroarch.restore")
 
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
@@ -1374,7 +1074,6 @@ async def apply_teknoparrot_config(
     """
     try:
         require_scope(request, "config")
-        reject_voice_write(request, "console.teknoparrot.config_apply")
 
         from ..services.console_wizard_manager import ConsoleWizardManager
         from ..services.teknoparrot_config_generator import (
@@ -1446,7 +1145,7 @@ async def apply_teknoparrot_config(
             
             logger.info(f"Created sample TeknoParrot profile for testing: {profile_path}")
 
-        # Apply the config (backup -> write XML -> log)
+        # Apply the config (backup → write XML → log)
         result = apply_tp_config(
             profile_path=profile_path,
             canonical=canonical,
@@ -1644,198 +1343,20 @@ async def classify_single_platform(platform: str):
 
 class GamepadPreferencesRequest(BaseModel):
     """Request model for saving gamepad wizard preferences"""
-    model_config = ConfigDict(extra="allow")
-
     profile_id: str
-    user_profile_id: Optional[str] = None
-    physical_alias: Optional[str] = None
     gamepad_name: Optional[str] = None
-    gamepad_identity: Optional[Dict[str, Any]] = None
-    usb_identity: Optional[Dict[str, Any]] = None
-    mappings: Dict[str, Any] = Field(default_factory=dict)  # { "up": 12, "down": 13, "a": 0, ... }
+    mappings: Dict[str, Any]          # { "up": 12, "down": 13, "a": 0, ... }
     deadzone: float = 0.15
     calibration: Optional[Dict[str, Any]] = None  # stick range data
 
 
-class WizardDeviceRoutingRequest(BaseModel):
-    """Wizard-only per-device routing decision for gamepad scans."""
-    model_config = ConfigDict(extra="allow")
-
-    user_profile_id: Optional[str] = None
-    action: str = "use_gamepad"
-    device: Dict[str, Any] = Field(default_factory=dict)
-
-
-def _profile_name_for_preferences(profile_id: Optional[str]) -> Optional[str]:
-    if not profile_id:
-        return None
-    try:
-        profile = get_profile_details(profile_id)
-    except Exception:
-        return None
-    if isinstance(profile, dict):
-        return profile.get("name")
-    return None
-
-
-def _normalize_usb_identity(value: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(value, dict):
-        return None
-    allowed = ("vid", "pid", "vid_pid", "manufacturer", "product", "source")
-    normalized = {key: value.get(key) for key in allowed if value.get(key) not in (None, "")}
-    return normalized or None
-
-
-def _identity_confidence(identity: Dict[str, Any], usb_identity: Optional[Dict[str, Any]]) -> str:
-    existing = identity.get("confidence")
-    if existing in {"low", "medium", "high"}:
-        return existing
-    if usb_identity:
-        return "high"
-    if identity.get("profile_id") and identity.get("transport_name"):
-        return "medium"
-    return "low"
-
-
-def _identity_note(identity: Dict[str, Any]) -> str:
-    existing = identity.get("notes")
-    if existing:
-        return str(existing)
-    transport_name = str(identity.get("transport_name") or "").lower()
-    profile_id = str(identity.get("profile_id") or "").lower()
-    physical_alias = str(identity.get("physical_alias") or "").lower()
-    if "xinput" in transport_name or "xbox" in transport_name:
-        if profile_id.startswith("8bitdo") or physical_alias == "apex":
-            return "XInput may report compatible controllers as Xbox controllers even when using an 8BitDo/APEX-style profile."
-    return ""
-
-
-def normalize_gamepad_preferences(
-    preferences: Dict[str, Any],
-    *,
-    saved_at: Optional[str] = None,
-    transport_source: str = "saved_preference",
-    profile_source: str = "restored_from_preferences",
-) -> Dict[str, Any]:
-    """Normalize legacy gamepad preferences to V2 without changing mappings."""
-    normalized: Dict[str, Any] = dict(preferences or {})
-    if saved_at is not None:
-        normalized["saved_at"] = saved_at
-    normalized["version"] = 2
-
-    profile_id = normalized.get("profile_id")
-    profile_id = str(profile_id).strip() if profile_id not in (None, "") else ""
-    normalized["profile_id"] = profile_id
-
-    identity = normalized.get("gamepad_identity")
-    identity = dict(identity) if isinstance(identity, dict) else {}
-
-    physical_alias = normalized.get("physical_alias")
-    if physical_alias in ("", None):
-        physical_alias = identity.get("physical_alias")
-    physical_alias = str(physical_alias).strip() if physical_alias not in ("", None) else None
-    normalized["physical_alias"] = physical_alias
-
-    legacy_gamepad_name = normalized.get("gamepad_name")
-    transport_name = identity.get("transport_name") or legacy_gamepad_name
-    transport_name = str(transport_name).strip() if transport_name not in (None, "") else None
-    normalized["gamepad_name"] = transport_name
-
-    profile_name = identity.get("profile_name") or _profile_name_for_preferences(profile_id)
-    usb_identity = _normalize_usb_identity(normalized.get("usb_identity"))
-    normalized["usb_identity"] = usb_identity
-
-    identity["transport_name"] = transport_name
-    identity["transport_source"] = identity.get("transport_source") or transport_source
-    identity["profile_id"] = profile_id
-    identity["profile_name"] = profile_name or profile_id or None
-    identity["profile_source"] = identity.get("profile_source") or profile_source
-    identity["physical_alias"] = physical_alias
-    identity["confidence"] = _identity_confidence(identity, usb_identity)
-    identity["notes"] = _identity_note(identity)
-    normalized["gamepad_identity"] = identity
-
-    if not isinstance(normalized.get("mappings"), dict):
-        normalized["mappings"] = {}
-
-    return normalized
-
-
 def _prefs_path(drive_root: Path) -> Path:
     """Canonical path for the gamepad preferences JSON file."""
-    return gamepad_prefs.global_preferences_path(drive_root)
-
-
-def _read_canonical_gamepad_mapping_response(
-    drive_root: Path,
-    *,
-    user_profile_id: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Build the read-only canonical gamepad response used by preview routes."""
-    preference_result = gamepad_prefs.read_gamepad_preferences(
-        drive_root,
-        user_profile_id=user_profile_id,
-    )
-
-    if preference_result.get("status") == "none":
-        canonical = normalize_to_canonical_gamepad_mapping(
-            {"version": 2, "mappings": {}},
-            None,
-        )
-        return {
-            "status": "none",
-            "available": False,
-            "canonical": canonical,
-            "source": "none",
-            "user_profile_id": preference_result.get("user_profile_id"),
-            "connected": False,
-            "warning": preference_result.get("warning"),
-        }
-
-    preferences = preference_result.get("preferences")
-    preferences = preferences if isinstance(preferences, dict) else {}
-
-    profile_id = preferences.get("profile_id")
-    controller_profile = get_profile_details(profile_id) if profile_id else None
-    canonical_preferences = dict(preferences)
-    if profile_id and controller_profile is None:
-        # Without selected catalog data, the endpoint returns the safety
-        # envelope but does not pretend the saved mappings are canonical.
-        canonical_preferences["mappings"] = {}
-
-    canonical = normalize_to_canonical_gamepad_mapping(
-        canonical_preferences,
-        controller_profile,
-    )
-
-    if profile_id and controller_profile is None:
-        return {
-            "status": "profile_missing",
-            "available": True,
-            "profile_id": profile_id,
-            "warning": f"Controller profile '{profile_id}' was not found in the profile catalog.",
-            "canonical": canonical,
-            "source": preference_result.get("source"),
-            "user_profile_id": preference_result.get("user_profile_id"),
-            "connected": preference_result.get("connected"),
-        }
-
-    return {
-        "status": "ok",
-        "available": True,
-        "canonical": canonical,
-        "source": preference_result.get("source"),
-        "user_profile_id": preference_result.get("user_profile_id"),
-        "connected": preference_result.get("connected"),
-        "warning": preference_result.get("warning"),
-    }
+    return drive_root / ".aa" / "state" / "controller" / "gamepad_preferences.json"
 
 
 @router.get("/gamepad/preferences")
-async def get_gamepad_preferences(
-    request: Request,
-    user_profile_id: Optional[str] = Query(None),
-):
+async def get_gamepad_preferences(request: Request):
     """Load previously saved gamepad preferences.
 
     Returns the JSON blob written by the wizard, or status='none' if no
@@ -1843,27 +1364,13 @@ async def get_gamepad_preferences(
     """
     try:
         drive_root = request.app.state.drive_root
-        result = gamepad_prefs.read_gamepad_preferences(
-            drive_root,
-            user_profile_id=user_profile_id,
-        )
-        if result.get("status") == "none":
-            return {
-                "status": "none",
-                "source": "none",
-                "user_profile_id": result.get("user_profile_id"),
-                "connected": False,
-                "warning": result.get("warning"),
-            }
+        path = _prefs_path(drive_root)
 
-        return {
-            "status": "ok",
-            "preferences": result.get("preferences"),
-            "source": result.get("source"),
-            "user_profile_id": result.get("user_profile_id"),
-            "connected": result.get("connected"),
-            "warning": result.get("warning"),
-        }
+        if not path.exists():
+            return {"status": "none"}
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {"status": "ok", "preferences": data}
 
     except json.JSONDecodeError as e:
         logger.warning(f"Corrupt gamepad preferences file: {e}")
@@ -1873,164 +1380,52 @@ async def get_gamepad_preferences(
         raise HTTPException(status_code=500, detail=f"Load failed: {str(e)}")
 
 
-@router.get("/gamepad/cabinet-exclusions")
-async def get_wizard_cabinet_exclusions(
-    request: Request,
-    user_profile_id: Optional[str] = Query(None),
-):
-    """Read Wizard-only device ignores from the active user's tendencies."""
-    require_scope(request, "state")
-    try:
-        drive_root = request.app.state.drive_root
-        return gamepad_prefs.read_wizard_cabinet_exclusions(
-            drive_root,
-            user_profile_id=user_profile_id,
-        )
-    except Exception as e:
-        logger.error(f"Failed to load Wizard cabinet exclusions: {e}")
-        raise HTTPException(status_code=500, detail=f"Load failed: {str(e)}")
-
-
-@router.post("/gamepad/cabinet-exclusions")
-async def save_wizard_device_routing(
-    request: Request,
-    payload: WizardDeviceRoutingRequest,
-):
-    """Save or clear one Wizard device routing decision.
-
-    This only changes Console Wizard visibility/routing memory; it does not
-    write emulator config files or Controller Chuck state.
-    """
-    require_scope(request, "state")
-    reject_voice_write(request, "console_wizard.device_routing")
-    try:
-        drive_root = request.app.state.drive_root
-        result = gamepad_prefs.set_wizard_device_routing(
-            drive_root,
-            user_profile_id=payload.user_profile_id,
-            action=payload.action,
-            device=payload.device,
-        )
-        log_console_wizard_change(
-            request,
-            drive_root,
-            "wizard_device_routing",
-            {
-                "user_profile_id": result.get("user_profile_id"),
-                "action": result.get("action"),
-                "fingerprint": result.get("fingerprint"),
-                "source": result.get("source"),
-            },
-        )
-        return result
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except Exception as e:
-        logger.error(f"Failed to save Wizard device routing: {e}")
-        raise HTTPException(status_code=500, detail=f"Save failed: {str(e)}")
-
-
-@router.get("/gamepad/canonical")
-async def get_canonical_gamepad_mapping(
-    request: Request,
-    user_profile_id: Optional[str] = Query(None),
-):
-    """Return a read-only CanonicalGamepadMapping V1 view.
-
-    This endpoint derives Wizard gamepad mapping data from saved preferences
-    and controller profile catalog data. It does not write preferences, call
-    generate-configs, or grant live-write authority.
-    """
-    try:
-        drive_root = request.app.state.drive_root
-        return _read_canonical_gamepad_mapping_response(
-            drive_root,
-            user_profile_id=user_profile_id,
-        )
-
-    except json.JSONDecodeError as e:
-        logger.warning(f"Corrupt gamepad preferences file: {e}")
-        return {"status": "corrupt", "error": str(e)}
-    except Exception as e:
-        logger.error(f"Failed to derive canonical gamepad mapping: {e}")
-        raise HTTPException(status_code=500, detail=f"Canonical mapping failed: {str(e)}")
-
-
-@router.get("/gamepad/canonical/retroarch-preview")
-async def get_canonical_gamepad_retroarch_preview(
-    request: Request,
-    user_profile_id: Optional[str] = Query(None),
-):
-    """Return a read-only RetroArch preview derived from CanonicalGamepadMapping V1.
-
-    This route is preview-only. It reads saved Wizard gamepad preferences through
-    the canonical gamepad derivation path, calls the pure RetroArch preview
-    translator, and never writes preferences, creates files, calls adapters,
-    calls generate-configs, or reads Chuck controls.json.
-    """
-    try:
-        drive_root = request.app.state.drive_root
-        canonical_response = _read_canonical_gamepad_mapping_response(
-            drive_root,
-            user_profile_id=user_profile_id,
-        )
-        preview = translate_canonical_to_retroarch_preview(canonical_response["canonical"])
-
-        return {
-            "status": canonical_response["status"],
-            "available": canonical_response["available"],
-            "profile_id": canonical_response.get("profile_id"),
-            "warning": canonical_response.get("warning"),
-            "source": canonical_response.get("source"),
-            "user_profile_id": canonical_response.get("user_profile_id"),
-            "connected": canonical_response.get("connected"),
-            "preview": preview,
-            "provenance": {
-                "canonical_source": "derived_from_saved_wizard_gamepad_preferences",
-                "translator": preview.get("generated_by"),
-                "access_mode": "read_only",
-                "live_write_authority": "none",
-            },
-        }
-
-    except json.JSONDecodeError as e:
-        logger.warning(f"Corrupt gamepad preferences file for RetroArch preview: {e}")
-        return {"status": "corrupt", "error": str(e)}
-    except Exception as e:
-        logger.error(f"Failed to derive RetroArch gamepad preview: {e}")
-        raise HTTPException(status_code=500, detail=f"RetroArch preview failed: {str(e)}")
-
-
 @router.post("/gamepad/preferences")
 async def save_gamepad_preferences(request: Request, prefs: GamepadPreferencesRequest):
     """Persist gamepad wizard preferences to disk.
 
     Writes to A:/.aa/state/controller/gamepad_preferences.json using
-    the atomic temp-file + rename pattern. This stores Controller Wizard
-    gamepad setup state only; generate-configs still reads Chuck controls.json.
+    the atomic temp-file + rename pattern.  This file becomes the single
+    source of truth that emulator config generators read from.
     """
     try:
         drive_root = request.app.state.drive_root
-        payload = gamepad_prefs.normalize_gamepad_preferences(
-            prefs.model_dump(),
-            saved_at=datetime.now().isoformat(),
-            transport_source="browser_gamepad_api",
-            profile_source="user_selected",
+        path = _prefs_path(drive_root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        payload = {
+            "version": 1,
+            "saved_at": datetime.now().isoformat(),
+            "profile_id": prefs.profile_id,
+            "gamepad_name": prefs.gamepad_name,
+            "mappings": prefs.mappings,
+            "deadzone": prefs.deadzone,
+            "calibration": prefs.calibration,
+        }
+
+        # Atomic write: temp file then rename
+        import tempfile
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=str(path.parent), suffix=".tmp", prefix="gamepad_prefs_"
         )
-        save_result = gamepad_prefs.save_gamepad_preferences(
-            drive_root,
-            payload,
-            user_profile_id=prefs.user_profile_id,
-            saved_at=payload.get("saved_at"),
-        )
+        try:
+            import os as _os
+            with _os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            Path(tmp_path).replace(path)
+        except Exception:
+            # Clean up temp file on failure
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
 
         # Log the change
         log_console_wizard_change(
             request, drive_root, "gamepad_preferences_save",
             {
                 "profile_id": prefs.profile_id,
-                "user_profile_id": save_result.get("user_profile_id"),
-                "source": save_result.get("source"),
                 "mapped_buttons": len(prefs.mappings),
                 "deadzone": prefs.deadzone,
             },
@@ -2040,10 +1435,7 @@ async def save_gamepad_preferences(request: Request, prefs: GamepadPreferencesRe
 
         return {
             "status": "saved",
-            "source": save_result.get("source"),
-            "path": save_result.get("path"),
-            "global_path": save_result.get("global_path"),
-            "user_profile_id": save_result.get("user_profile_id"),
+            "path": str(path.relative_to(drive_root)),
             "profile_id": prefs.profile_id,
             "mapped_buttons": len(prefs.mappings),
         }

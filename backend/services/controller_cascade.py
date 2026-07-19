@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import platform
-import re
 import subprocess
 import time
 import uuid
@@ -60,73 +59,25 @@ logger = logging.getLogger(__name__)
 CASCADE_COMPONENT_LED = "led"
 REGISTRY = EmulatorRegistry()
 
+# Note: PCSX2-qt stores configs in user Documents folder, not emulator folder
+# We use a special resolver for user-profile paths
 DEFAULT_CONFIG_PATHS: Dict[str, Path] = {
     "retroarch": Path("Emulators") / "RetroArch" / "retroarch.cfg",
-    "dolphin": Path("LaunchBox") / "Emulators" / "dolphin-2412-x64" / "Dolphin-x64" / "User" / "Config" / "GCPadNew.ini",
+    "dolphin": Path("Emulators") / "Dolphin Tri-Force" / "User" / "Config" / "Dolphin.ini",
+    "pcsx2": Path("~") / "Documents" / "PCSX2" / "inis" / "PCSX2.ini",  # PCSX2-qt uses PCSX2.ini
     "mame": Path("Emulators") / "MAME" / "cfg" / "default.cfg",
+    "teknoparrot": Path("Emulators") / "TeknoParrot" / "UserProfiles",
     # Additional emulators
-    "rpcs3": Path("LaunchBox") / "Emulators" / "rpcs3" / "config" / "config.yml",
-    "cemu": Path("LaunchBox") / "Emulators" / "cemu*" / "controllerProfiles" / "controller0.xml",
+    "rpcs3": Path("LaunchBox") / "Emulators" / "rpcs3" / "config.yml",
+    "cemu": Path("LaunchBox") / "Emulators" / "cemu_1.26.2" / "settings.xml",
     "ppsspp": Path("LaunchBox") / "Emulators" / "PPSSPPGold" / "memstick" / "PSP" / "SYSTEM" / "controls.ini",
     "yuzu": Path("LaunchBox") / "Emulators" / "yuzu" / "user" / "config" / "qt-config.ini",
     "duckstation": Path("Emulators") / "Duckstation" / "settings.ini",
-    "redream": Path("LaunchBox") / "Emulators" / "redream*" / "redream.cfg",
-    "citra": Path("LaunchBox") / "Emulators" / "Citra" / "user" / "config" / "qt-config.ini",
-    "xenia": Path("LaunchBox") / "Emulators" / "Xenia" / "xenia.config.toml",
-    "vita3k": Path("LaunchBox") / "Emulators" / "Vita3K" / "config.yml",
+    "redream": Path("LaunchBox") / "Emulators" / "redream.x86_64-windows-v1.5.0" / "redream.cfg",
 }
-
-GENERIC_CASCADE_WRITE_DISABLED_EMULATORS = {"pcsx2"}
-UNSUPPORTED_EMULATORS: Dict[str, str] = {
-    "teknoparrot": "TeknoParrot is no longer supported by Arcade Assistant.",
-}
-
-
-def _natural_path_key(path: Path) -> List[Any]:
-    parts = re.split(r"(\d+)", path.as_posix().lower())
-    return [int(part) if part.isdigit() else part for part in parts]
-
-
-def _materialize_glob_hint(path_hint: Path) -> Path:
-    return Path(*(part.replace("*", "") or "default" for part in path_hint.parts))
-
-
-def resolve_default_config_path(emulator: str, drive_root: Path) -> Optional[Path]:
-    """Resolve a default emulator config path without hardcoding version folders."""
-
-    normalized = (emulator or "").strip().lower()
-    path_hint = DEFAULT_CONFIG_PATHS.get(normalized)
-    if path_hint is None:
-        return None
-
-    path_hint_text = path_hint.as_posix()
-    if path_hint_text.startswith("~"):
-        return Path(os.path.expanduser(path_hint_text))
-
-    root = Path(drive_root)
-    if "*" not in path_hint_text:
-        return path_hint if path_hint.is_absolute() else root / path_hint
-
-    existing_files = sorted(
-        (path for path in root.glob(path_hint_text) if path.is_file()),
-        key=_natural_path_key,
-    )
-    if existing_files:
-        return existing_files[-1]
-
-    parent_matches = sorted(
-        (path for path in root.glob(path_hint.parent.as_posix()) if path.is_dir()),
-        key=_natural_path_key,
-    )
-    if parent_matches:
-        return parent_matches[-1] / path_hint.name
-
-    return root / _materialize_glob_hint(path_hint)
 
 
 def _default_config_hint_for_emulator(emulator: str) -> Optional[Path]:
-    if emulator in GENERIC_CASCADE_WRITE_DISABLED_EMULATORS:
-        return None
     if emulator in DEFAULT_CONFIG_PATHS:
         return DEFAULT_CONFIG_PATHS[emulator]
     pattern = REGISTRY.get_pattern(emulator)
@@ -866,27 +817,71 @@ def _run_led_step(
     *,
     backup: bool,
 ) -> Tuple[str, str]:
-    # WHY(BLINKY-CLONE-01, 2026-07-06): this step previously invoked
-    # drive_root/LED/Blinky.exe with an "--apply-baseline" flag. Both halves
-    # were fiction: the executable has never existed at that path (the real
-    # install is drive_root/LEDBlinky/LEDBlinky.exe, see get_ledblinky_root),
-    # and "--apply-baseline" is not part of the real LEDBlinky CLI, which
-    # accepts only numeric commands, ROM names, or .lwax animation files
-    # (documented in blinky_service.py). Swapping the path alone would have
-    # fed the bogus flag to the real exe, which would parse it as a ROM name
-    # and light arbitrary controls. Until an owner-approved contract exists
-    # for what "apply baseline" should mean in LEDBlinky terms, this step
-    # reports an honest skip instead of the permanent false "failed" that
-    # degraded every cascade job. Live lighting is unaffected: it runs
-    # through blinky_service.py, whose paths and CLI usage are real and
-    # covered by the LED test suite.
-    message = (
-        "LED cascade step not implemented: no baseline-to-LEDBlinky contract "
-        "is defined. Live lighting runs through blinky_service and is not "
-        "affected by this skip."
+    baseline = load_controller_baseline(drive_root)
+    led_state = baseline.get("led") or {}
+
+    exe_path = drive_root / "LED" / "Blinky.exe"
+    sanctioned_paths: List[str] = manifest.get("sanctioned_paths", [])
+
+    if not is_allowed_file(exe_path, drive_root, sanctioned_paths):
+        message = f"LED executable not permitted by manifest: {exe_path}"
+        _update_led_baseline(drive_root, status="failed", message=message, job_id=job_id, backup=backup)
+        return "failed", message
+
+    if not exe_path.exists():
+        message = f"LED Blinky executable not found at {exe_path}"
+        _update_led_baseline(drive_root, status="skipped", message=message, job_id=job_id, backup=backup)
+        return "skipped", message
+
+    if platform.system().lower() != "windows":
+        message = "LED cascade mocked on non-Windows host."
+        _update_led_baseline(
+            drive_root,
+            status="completed",
+            message=message,
+            job_id=job_id,
+            backup=backup,
+        )
+        return "completed", message
+
+    baseline_snapshot = build_encoder_snapshot(
+        baseline.get("encoder", {}),
+        modified_by=led_state.get("modified_by"),
     )
-    _update_led_baseline(drive_root, status="skipped", message=message, job_id=job_id, backup=backup)
-    return "skipped", message
+    update_controller_baseline(
+        drive_root,
+        {"encoder": baseline_snapshot},
+        backup=backup,
+    )
+
+    command = [
+        str(exe_path),
+        "--apply-baseline",
+        str(get_baseline_path(drive_root)),
+    ]
+
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        message = completed.stdout.strip() or "LED cascade applied successfully."
+        status = "completed"
+    except subprocess.TimeoutExpired:
+        message = "LED cascade timed out after 60 seconds."
+        status = "failed"
+    except subprocess.CalledProcessError as exc:
+        message = exc.stderr.strip() or f"LED cascade failed: {exc.returncode}"
+        status = "failed"
+    except OSError as exc:
+        message = f"LED cascade invocation failed: {exc}"
+        status = "failed"
+
+    _update_led_baseline(drive_root, status=status, message=message, job_id=job_id, backup=backup)
+    return status, message
 
 
 def _run_mame_step(
@@ -1045,23 +1040,6 @@ def _run_emulator_step(
     emulator_state = baseline.get("emulators", {}).get(emulator, {})
     mapping = emulator_state.get("mapping") or {}
 
-    if emulator in GENERIC_CASCADE_WRITE_DISABLED_EMULATORS:
-        message = (
-            "PCSX2 generic cascade writes are disabled until portable backup, "
-            "apply, validate, and restore support is proven."
-        )
-        _update_emulator_baseline(
-            drive_root,
-            emulator,
-            status="skipped",
-            message=message,
-            job_id=job_id,
-            mapping=mapping or None,
-            config_path=None,
-            backup=backup,
-        )
-        return "skipped", message
-
     if not mapping:
         message = "No mapping provided; nothing to apply."
         _update_emulator_baseline(
@@ -1182,12 +1160,113 @@ def _generic_emulator_runner(
     )
 
 
+def _run_teknoparrot_step(
+    drive_root: Path,
+    manifest: Dict[str, Any],
+    job_id: str,
+    *,
+    backup: bool,
+) -> Tuple[str, str]:
+    """Run TeknoParrot cascade step.
+    
+    Unlike other emulators, TeknoParrot uses XML UserProfiles.
+    This step uses the teknoparrot_config_generator to map arcade
+    panel controls to TP input bindings.
+    """
+    baseline = load_controller_baseline(drive_root)
+    emulator_state = baseline.get("emulators", {}).get("teknoparrot", {}) or {}
+    
+    # Get the canonical mapping from baseline
+    mapping = emulator_state.get("mapping") or {}
+    
+    if not mapping:
+        message = "No TeknoParrot mapping provided; skipping."
+        _update_emulator_baseline(
+            drive_root,
+            "teknoparrot",
+            status="skipped",
+            message=message,
+            job_id=job_id,
+            mapping=None,
+            config_path=None,
+            backup=backup,
+        )
+        return "skipped", message
+    
+    # Get profile path from baseline or default
+    config_override = emulator_state.get("config_path")
+    profiles_dir = _resolve_config_path(
+        drive_root,
+        config_override or DEFAULT_CONFIG_PATHS.get("teknoparrot"),
+    )
+    
+    if profiles_dir is None or not profiles_dir.exists():
+        message = f"TeknoParrot UserProfiles directory not found: {profiles_dir}"
+        _update_emulator_baseline(
+            drive_root,
+            "teknoparrot",
+            status="skipped",
+            message=message,
+            job_id=job_id,
+            mapping=mapping,
+            config_path=None,
+            backup=backup,
+        )
+        return "skipped", message
+    
+    sanctioned_paths: List[str] = manifest.get("sanctioned_paths", [])
+    if not is_allowed_file(profiles_dir, drive_root, sanctioned_paths):
+        message = f"TeknoParrot path not permitted: {profiles_dir}"
+        _update_emulator_baseline(
+            drive_root,
+            "teknoparrot",
+            status="failed",
+            message=message,
+            job_id=job_id,
+            mapping=mapping,
+            config_path=profiles_dir,
+            backup=backup,
+        )
+        return "failed", message
+    
+    # For now, we just mark TeknoParrot as ready; actual XML writes
+    # happen through Console Wizard's preview/apply flow.
+    # The cascade registers TP as available and stores the mapping.
+    message = f"TeknoParrot cascade registered ({len(mapping)} controls mapped)."
+    status = "completed"
+    
+    _update_emulator_baseline(
+        drive_root,
+        "teknoparrot",
+        status=status,
+        message=message,
+        job_id=job_id,
+        mapping=mapping,
+        config_path=profiles_dir,
+        backup=backup,
+    )
+    
+    return status, message
+
+
+def _teknoparrot_runner(
+    component: str,
+    component_state: Dict[str, Any],
+    drive_root: Path,
+    manifest: Dict[str, Any],
+    job_id: str,
+    backup: bool,
+) -> Tuple[str, str]:
+    return _run_teknoparrot_step(drive_root, manifest, job_id, backup=backup)
+
+
 RUNNER_REGISTRY: Dict[str, RunnerSpec] = {
     CASCADE_COMPONENT_LED: RunnerSpec(priority=0, runner=_led_runner),
     "mame": RunnerSpec(priority=10, runner=_mame_runner),
     "retroarch": RunnerSpec(priority=20, runner=_generic_emulator_runner),
     "dolphin": RunnerSpec(priority=30, runner=_generic_emulator_runner),
     "pcsx2": RunnerSpec(priority=40, runner=_generic_emulator_runner),
+    "teknoparrot": RunnerSpec(priority=45, runner=_teknoparrot_runner),
 }
 
 CONFIG_WRITERS: Dict[str, Callable[..., None]] = {
@@ -1258,20 +1337,6 @@ def run_cascade_job(
 
         for component_name, component_state in ordered_components:
             if component_state.get("status") == "skipped":
-                results.append(f"{component_name}=skipped")
-                summary_counts["skipped"] += 1
-                continue
-
-            unsupported_message = UNSUPPORTED_EMULATORS.get(str(component_name).lower())
-            if unsupported_message:
-                update_component_status(
-                    drive_root,
-                    job_id,
-                    component_name,
-                    status="skipped",
-                    message=unsupported_message,
-                    backup=backup,
-                )
                 results.append(f"{component_name}=skipped")
                 summary_counts["skipped"] += 1
                 continue

@@ -41,16 +41,9 @@ logger = logging.getLogger("aa.secrets")
 # machine-generated, not copied from a template.
 
 def _get_credentials_path() -> Path:
-    """Resolve .aa/credentials.dat relative to the canonical identity root."""
-    identity_root = os.environ.get("AA_IDENTITY_ROOT", "").strip()
-    if identity_root:
-        return Path(identity_root) / ".aa" / "credentials.dat"
-
-    drive_root = os.environ.get("AA_DRIVE_ROOT", "").strip()
-    if drive_root:
-        return Path(drive_root) / ".aa" / "credentials.dat"
-
-    return Path(__file__).resolve().parent / ".aa" / "credentials.dat"
+    """Resolve .aa/credentials.dat relative to the drive root."""
+    drive_root = os.environ.get("AA_DRIVE_ROOT", "A:\\Arcade Assistant Local")
+    return Path(drive_root) / ".aa" / "credentials.dat"
 
 
 # ── DPAPI Core ─────────────────────────────────────────────────────────────────

@@ -20,8 +20,6 @@ from backend.services.policies import require_scope
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["lora"])
-# User-facing router errors stay generic; logs below keep the raw exception for operators.
-_LORA_CHAT_ERROR_DETAIL = "LoRa hit a library snag right now - please try again."
 
 
 class ChatTurn(BaseModel):
@@ -80,17 +78,13 @@ async def lora_chat(request: Request, payload: LoraChatRequest) -> LoraChatRespo
             model=str(result.get("model", "unknown")),
         )
     except PanelConfigNotFound as exc:
-        logger.exception("panel=lora route_error route=/api/local/lora/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_LORA_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except PanelDisabled as exc:
-        logger.exception("panel=lora route_error route=/api/local/lora/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_LORA_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except FileNotFoundError as exc:
-        logger.exception("panel=lora route_error route=/api/local/lora/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_LORA_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=500, detail=str(exc))
     except ValueError as exc:
-        logger.exception("panel=lora route_error route=/api/local/lora/chat status_code=422")
-        raise HTTPException(status_code=422, detail=_LORA_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        logger.exception("panel=lora route_error route=/api/local/lora/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_LORA_CHAT_ERROR_DETAIL) from exc
+        logger.exception("panel=lora route_error route=/api/local/lora/chat")
+        raise HTTPException(status_code=500, detail=f"LoRa AI error: {exc}")

@@ -25,9 +25,7 @@ from backend.services.identity_service import (
 # Strategies
 # ---------------------------------------------------------------------------
 
-_HEX_CHARS = "0123456789ABCDEFabcdef"
-_USB_SUFFIX_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
-_HEX4 = st.text(alphabet=_HEX_CHARS, min_size=4, max_size=4)
+_HEX4 = st.from_regex(r"[0-9A-Fa-f]{4}", fullmatch=True)
 
 
 def _valid_usb_device_id() -> st.SearchStrategy[str]:
@@ -36,7 +34,7 @@ def _valid_usb_device_id() -> st.SearchStrategy[str]:
         lambda vid, pid, suffix: f"USB\\VID_{vid}&PID_{pid}\\{suffix}",
         _HEX4,
         _HEX4,
-        st.text(alphabet=_USB_SUFFIX_CHARS, min_size=0, max_size=20),
+        st.from_regex(r"[A-Za-z0-9_]{0,20}", fullmatch=True),
     )
 
 

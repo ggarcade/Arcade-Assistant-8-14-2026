@@ -20,8 +20,6 @@ from backend.services.policies import require_scope
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["blinky"])
-# User-facing router errors stay generic; logs below keep the raw exception for operators.
-_BLINKY_CHAT_ERROR_DETAIL = "Blinky hit a lighting hiccup right now - please try again."
 
 
 class ChatTurn(BaseModel):
@@ -34,8 +32,6 @@ class BlinkyChatRequest(BaseModel):
     history: List[ChatTurn] = Field(default_factory=list)
     isDiagnosisMode: bool = False
     extraContext: Optional[Dict] = None
-    turnMode: Optional[str] = None
-    sessionAudience: Optional[str] = None
 
 
 class BlinkyChatResponse(BaseModel):
@@ -56,9 +52,6 @@ async def blinky_chat(request: Request, payload: BlinkyChatRequest) -> BlinkyCha
         len(payload.history),
     )
 
-    turn_mode = payload.turnMode or request.headers.get("x-turn-mode")
-    session_audience = payload.sessionAudience or request.headers.get("x-session-audience")
-
     try:
         result = await asyncio.to_thread(
             chat_with_blinky,
@@ -67,8 +60,6 @@ async def blinky_chat(request: Request, payload: BlinkyChatRequest) -> BlinkyCha
             cabinet_id=cabinet_id,
             extra_context=payload.extraContext,
             is_diagnosis_mode=payload.isDiagnosisMode,
-            turn_mode=turn_mode,
-            session_audience=session_audience,
         )
         logger.info(
             "panel=blinky route_complete route=/api/local/blinky/chat cabinet_id=%s provider=%s model=%s",
@@ -82,17 +73,13 @@ async def blinky_chat(request: Request, payload: BlinkyChatRequest) -> BlinkyCha
             isDiagnosisMode=bool(result.get("isDiagnosisMode", False)),
         )
     except PanelConfigNotFound as exc:
-        logger.exception("panel=blinky route_error route=/api/local/blinky/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_BLINKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except PanelDisabled as exc:
-        logger.exception("panel=blinky route_error route=/api/local/blinky/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_BLINKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except FileNotFoundError as exc:
-        logger.exception("panel=blinky route_error route=/api/local/blinky/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_BLINKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=500, detail=str(exc))
     except ValueError as exc:
-        logger.exception("panel=blinky route_error route=/api/local/blinky/chat status_code=422")
-        raise HTTPException(status_code=422, detail=_BLINKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        logger.exception("panel=blinky route_error route=/api/local/blinky/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_BLINKY_CHAT_ERROR_DETAIL) from exc
+        logger.exception("panel=blinky route_error route=/api/local/blinky/chat")
+        raise HTTPException(status_code=500, detail=f"Blinky AI error: {exc}")

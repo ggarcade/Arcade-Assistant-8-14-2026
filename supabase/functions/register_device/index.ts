@@ -4,7 +4,12 @@
 // Canonical replacement: Use cabinet / cabinet_telemetry tables via Python backend.
 // See: backend/services/cabinet_registration.py
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { corsHeaders } from "../_shared/auth.ts";
+
+// CORS headers for local development
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+};
 
 Deno.serve(async (req: Request) => {
   // Handle CORS preflight

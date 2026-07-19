@@ -135,8 +135,8 @@ class PersistenceService:
         self,
         tournament_id: str,
         match_id: str,
-        round_number: int,
-        winner: str,
+        round_number: Optional[int] = None,
+        winner: Optional[str] = None,
         score1: Optional[int] = None,
         score2: Optional[int] = None
     ) -> Dict:
@@ -147,7 +147,7 @@ class PersistenceService:
         Args:
             tournament_id: Tournament ID
             match_id: Match ID
-            round_number: Current round number
+            round_number: Optional round number (auto-resolved if omitted)
             winner: Winning player name
             score1: Optional score for player 1
             score2: Optional score for player 2
@@ -166,6 +166,9 @@ class PersistenceService:
                        tournament_id=tournament_id,
                        match_id=match_id)
 
+            if not winner:
+                raise ValueError("winner must be specified")
+
             if not self.supabase:
                 return self._mock_submit(tournament_id, match_id, winner, score1, score2)
 
@@ -177,6 +180,17 @@ class PersistenceService:
 
                 # Update bracket data with match result
                 bracket = TournamentBracket(**state.bracket_data)
+
+                # Auto-resolve round_number if not provided
+                if round_number is None or round_number <= 0:
+                    for r in bracket.rounds:
+                        for m in r.matches:
+                            if m.id == match_id:
+                                round_number = r.round_number
+                                break
+                        if round_number is not None:
+                            break
+
                 updated = False
 
                 for bracket_round in bracket.rounds:
@@ -450,3 +464,7 @@ class PersistenceService:
                 "status": "error",
                 "message": f"Supabase error: {str(e)}"
             }
+
+
+# Backward compatibility alias
+TournamentConfig = PersistenceService

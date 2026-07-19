@@ -429,7 +429,7 @@ class PatternResolver:
 
     def clear_cache(self):
         """Clear LRU cache (useful for testing)."""
-        self._cache.clear()
+        self.get_pattern.cache_clear()
 
 
 # ============================================================================

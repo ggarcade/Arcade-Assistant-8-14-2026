@@ -60,6 +60,238 @@ class SimpleRateLimiter:
 
 CREATE_LIMITER = SimpleRateLimiter(times=5, seconds=60)
 UPDATE_LIMITER = SimpleRateLimiter(times=10, seconds=60)
+_MAX_HISTORY_MESSAGES = 12
+_DEFAULT_USER_PREFERENCES = "No saved preferences yet - ask quick follow-ups to learn their tastes."
+_NEWS_KEYWORDS = [
+    "news", "headlines", "announcement", "latest", "recent",
+    "gaming news", "whats new", "what's new", "happening in gaming",
+]
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _prompt_candidates(filename: str, drive_root: Optional[Path]) -> List[Path]:
+    candidates: List[Path] = []
+    if drive_root:
+        candidates.extend([
+            drive_root / "prompts" / filename,
+            drive_root / ".aa" / "prompts" / filename,
+        ])
+    env_root = Path(os.getenv("AA_DRIVE_ROOT", str(_project_root())))
+    candidates.extend([
+        _project_root() / "prompts" / filename,
+        env_root / "prompts" / filename,
+        env_root / ".aa" / "prompts" / filename,
+    ])
+
+    deduped: List[Path] = []
+    seen = set()
+    for candidate in candidates:
+        key = str(candidate.resolve()) if candidate.exists() else str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(candidate)
+    return deduped
+
+
+def _read_prompt_text(filename: str, drive_root: Optional[Path]) -> str:
+    for candidate in _prompt_candidates(filename, drive_root):
+        if candidate.exists():
+            return candidate.read_text(encoding="utf-8").strip()
+    raise FileNotFoundError(f"Prompt file not found: {filename}")
+
+
+def _format_user_preferences(user_preferences: Any) -> str:
+    if isinstance(user_preferences, str):
+        text = user_preferences.strip()
+        return text or _DEFAULT_USER_PREFERENCES
+
+    prefs = user_preferences if isinstance(user_preferences, dict) else {}
+    preference_lines: List[str] = []
+
+    genres = prefs.get("genres") or []
+    if genres:
+        preference_lines.append(f"Favorite genres: {', '.join(str(item) for item in genres)}.")
+
+    franchises = prefs.get("franchises") or []
+    if franchises:
+        preference_lines.append(f"Favorite franchises: {', '.join(str(item) for item in franchises)}.")
+
+    keywords = prefs.get("keywords") or []
+    if keywords:
+        preference_lines.append(f"Key interests: {', '.join(str(item) for item in keywords)}.")
+
+    return " ".join(preference_lines) if preference_lines else _DEFAULT_USER_PREFERENCES
+
+
+def _html_to_plain_text(value: str = "") -> str:
+    if not value:
+        return ""
+    return (
+        value.replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("&nbsp;", " ")
+        .replace("\r", "")
+        .strip()
+    )
+
+
+def _extract_gemini_text(result: Dict[str, Any]) -> str:
+    """Extract text from Gemini API response."""
+    # Gemini format: candidates[0].content.parts[0].text
+    candidates = result.get("candidates", [])
+    if candidates:
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text_parts = [
+            str(part.get("text", "")).strip()
+            for part in parts
+            if isinstance(part, dict) and part.get("text")
+        ]
+        if text_parts:
+            return "\n".join(text_parts).strip()
+
+    # Fallback: try Anthropic-style format (in case of proxy normalization)
+    content = result.get("content")
+    if isinstance(content, list):
+        text_parts = [
+            str(block.get("text", "")).strip()
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        return "\n".join(part for part in text_parts if part).strip()
+
+    if isinstance(content, str):
+        return content.strip()
+
+    # Last resort: check for message.content or response
+    message = result.get("message")
+    if isinstance(message, dict):
+        nested = message.get("content")
+        if isinstance(nested, str):
+            return nested.strip()
+
+    response_text = result.get("response")
+    if isinstance(response_text, str):
+        return response_text.strip()
+
+    return ""
+
+
+def _call_gemini(
+    messages: List[Dict[str, str]],
+    *,
+    model: str = "gemini-2.5-flash",
+    max_tokens: int = 1024,
+    temperature: float = 0.4,
+    panel: str = "dewey",
+) -> str:
+    client = SecureAIClient()
+    result = client.call_gemini(
+        messages=messages,
+        model=model,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        panel=panel,
+        use_data_store=True,
+    )
+    reply = _extract_gemini_text(result)
+    if not reply:
+        raise ValueError("Gemini proxy returned an empty Dewey response")
+    return reply
+
+
+def _is_news_query(message: str) -> bool:
+    lower = (message or "").lower()
+    return any(keyword in lower for keyword in _NEWS_KEYWORDS)
+
+
+async def _build_news_context(message: str) -> str:
+    if not _is_news_query(message):
+        return ""
+
+    try:
+        from backend.routers.gaming_news import fetch_all_headlines
+
+        headlines = await fetch_all_headlines()
+        if not headlines:
+            return ""
+
+        headlines_summary = "\n".join(
+            f"{index + 1}. {headline.get('source', 'Unknown')}: "
+            f"\"{headline.get('title', '')}\" "
+            f"({headline.get('published_relative', 'Unknown')})"
+            for index, headline in enumerate(headlines[:10])
+        )
+
+        return (
+            "\n\n=== CURRENT GAMING HEADLINES (Real-time RSS) ===\n"
+            f"{headlines_summary}\n"
+            "=== END HEADLINES ===\n\n"
+            "Reference these actual headlines when discussing gaming news. "
+            "Be specific about sources and recency."
+        )
+    except Exception as exc:  # pragma: no cover - news enrichment should fail open
+        logger.warning("Failed to load Dewey news context: %s", exc)
+        return ""
+
+
+def _build_system_prompt(
+    *,
+    drive_root: Optional[Path],
+    user_name: str,
+    user_preferences: Any,
+    knowledge_text: str,
+    news_context: str,
+) -> str:
+    base_prompt = _read_prompt_text("dewey.prompt", drive_root)
+    system_prompt = (
+        base_prompt
+        .replace("{user_name}", user_name or "Guest")
+        .replace("{user_preferences}", _format_user_preferences(user_preferences))
+    )
+
+    if knowledge_text:
+        system_prompt += "\n\n--- KNOWLEDGE BASE ---\n" + knowledge_text.strip()
+
+    if news_context:
+        system_prompt += news_context
+
+    return system_prompt
+
+
+def _build_anthropic_messages(
+    *,
+    history: List[Dict[str, str]],
+    system_prompt: str,
+    user_text: str,
+) -> List[Dict[str, str]]:
+    trimmed_user = _html_to_plain_text(user_text)
+    chat_history = [
+        {
+            "role": "user" if turn.get("role") == "user" else "assistant",
+            "content": _html_to_plain_text(turn.get("content", "")),
+        }
+        for turn in (history or [])
+        if turn.get("role") in {"user", "dewey", "assistant"}
+    ]
+
+    chat_history = [turn for turn in chat_history if turn["content"]]
+    chat_history = chat_history[-_MAX_HISTORY_MESSAGES:]
+
+    payload = [{"role": "system", "content": system_prompt}, *chat_history]
+    if not chat_history or chat_history[-1].get("content") != trimmed_user:
+        payload.append({"role": "user", "content": trimmed_user})
+    return payload
+
+
+async def _stream_text_chunks(text: str, chunk_size: int = 160):
+    for start in range(0, len(text), chunk_size):
+        yield text[start:start + chunk_size]
+        await asyncio.sleep(0)
 
 
 @router.get("/profiles/{user_id}", response_model=ProfileData)
@@ -76,7 +308,7 @@ async def create_profile(
     payload: ProfileCreate,
     service: DeweyService = Depends(get_dewey_service),
 ):
-    reject_voice_write(request, "dewey.profile_create")
+    reject_voice_write(request)
     CREATE_LIMITER.hit(payload.user_id)
     return await asyncio.to_thread(service.create_profile, payload)
 
@@ -88,7 +320,7 @@ async def update_profile(
     payload: ProfileUpdate,
     service: DeweyService = Depends(get_dewey_service),
 ):
-    reject_voice_write(request, "dewey.profile_update")
+    reject_voice_write(request)
     UPDATE_LIMITER.hit(user_id)
     return await asyncio.to_thread(service.update_profile, user_id, payload)
 
@@ -362,19 +594,22 @@ async def get_collection_questions(
             "note": "LaunchBox collection data is unavailable.",
         }
 
-    if result["status"] == "generation_failed":
-        return {
-            "questions": [],
-            "count": 0,
-            "note": "Collection trivia generation failed.",
-        }
-
-    if result["status"] == "empty_generated":
-        return {
-            "questions": [],
-            "count": 0,
-            "note": "Collection trivia generation returned no usable questions.",
-        }
+    try:
+        raw_reply = await asyncio.to_thread(
+            _call_gemini,
+            messages,
+            model="gemini-2.5-flash",
+            max_tokens=2200,
+            temperature=0.2,
+            panel="dewey",
+        )
+        parsed = _extract_json_block(raw_reply)
+        questions = _normalize_collection_questions(parsed)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=f"Collection trivia generation failed: {exc}") from exc
+    except Exception as exc:
+        logger.exception("Collection trivia generation failed")
+        raise HTTPException(status_code=500, detail=f"Collection trivia generation failed: {exc}") from exc
 
     return {
         "questions": result["questions"],
@@ -430,7 +665,7 @@ async def save_trivia_stats(
     # Trivia save-stats persists to the tendency file (a write), so voice
     # turns are rejected here. The Pydantic body is named `request`, so the
     # FastAPI Request is `http_request`.
-    reject_voice_write(http_request, "dewey.trivia_save_stats")
+    reject_voice_write(http_request)
     tendencies = load_tendencies(request.profile_id)
 
     # Ensure dewey namespace exists

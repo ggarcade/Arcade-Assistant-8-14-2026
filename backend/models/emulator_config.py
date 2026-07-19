@@ -158,11 +158,10 @@ class PlatformEmulatorMapping:
     emulator_id: str
     command_line: str = ""
     is_default: bool = True
-    auto_extract: bool = False
 
     def __hash__(self) -> int:
         """Make hashable for caching purposes."""
-        return hash((self.platform, self.emulator_id, self.is_default, self.auto_extract))
+        return hash((self.platform, self.emulator_id, self.is_default))
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -170,24 +169,17 @@ class PlatformEmulatorMapping:
             "platform": self.platform,
             "emulator_id": self.emulator_id,
             "command_line": self.command_line,
-            "is_default": self.is_default,
-            "auto_extract": self.auto_extract,
+            "is_default": self.is_default
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> PlatformEmulatorMapping:
         """Create from dictionary."""
-        auto_extract_value = data.get("auto_extract", False)
-        if isinstance(auto_extract_value, str):
-            auto_extract = auto_extract_value.strip().lower() == "true"
-        else:
-            auto_extract = bool(auto_extract_value)
         return cls(
             platform=data["platform"],
             emulator_id=data["emulator_id"],
             command_line=data.get("command_line", ""),
-            is_default=data.get("is_default", True),
-            auto_extract=auto_extract,
+            is_default=data.get("is_default", True)
         )
 
 

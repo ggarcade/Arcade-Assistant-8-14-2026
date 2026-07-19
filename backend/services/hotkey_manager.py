@@ -1,6 +1,6 @@
 """
 Hotkey Manager Service
-Detects global hotkey presses for overlay activation
+Detects global hotkey presses (default: A key) for overlay activation
 Requires admin privileges on Windows
 """
 
@@ -13,15 +13,12 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# WHY(SUMMON-2 R2): F9 belongs back to the emulators; Greg ruled backslash as the cabinet summon key.
-DEFAULT_SUMMON_HOTKEY = "\\"
-
 
 class HotkeyManager:
     """Manages global hotkey detection with suppression and debounce"""
 
     def __init__(self):
-        self.hotkey = os.getenv("HOTKEY_OVERLAY", DEFAULT_SUMMON_HOTKEY).lower()
+        self.hotkey = os.getenv("HOTKEY_OVERLAY", "F9").lower()
         self.trigger = os.getenv("HOTKEY_TRIGGER", "release").lower()
         # Opt-in method flag; default preserves existing behavior
         # keyevent (default): on_press_key/on_release_key

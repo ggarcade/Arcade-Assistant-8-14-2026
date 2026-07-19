@@ -159,8 +159,6 @@ class EmulatorDetector:
             command_line = elem.findtext("CommandLine", "").strip()
             is_default_str = elem.findtext("Default", "false").strip().lower()
             is_default = is_default_str == "true"
-            auto_extract_str = elem.findtext("AutoExtract", "false").strip().lower()
-            auto_extract = auto_extract_str == "true"
 
             if not all([platform, emulator_id]):
                 return None
@@ -169,8 +167,7 @@ class EmulatorDetector:
                 platform=platform,
                 emulator_id=emulator_id,
                 command_line=command_line,
-                is_default=is_default,
-                auto_extract=auto_extract,
+                is_default=is_default
             )
 
         except (AttributeError, ValueError) as e:

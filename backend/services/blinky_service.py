@@ -14,7 +14,7 @@ CLI Reference (LEDBlinky.exe):
 - Command 1: FE Start -> LEDBlinky.exe 1
 - Command 2: FE Quit -> LEDBlinky.exe 2
 - Command 4: Game Stop -> LEDBlinky.exe 4
-- Command 5: Screensaver Start -> LEDBlinky.exe 5 (never use as All Off)
+- Command 5: Screensaver/All Off -> LEDBlinky.exe 5
 - Command 14: Set Port -> LEDBlinky.exe 14 port,intensity
 - Command 15: Set Game (light controls only) -> LEDBlinky.exe 15 rom [emulator]
 - Game Start: LEDBlinky.exe <rom> [emulator]
@@ -24,51 +24,14 @@ CLI Reference (LEDBlinky.exe):
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
-import re
-import subprocess
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, Callable
 
 from backend.constants.paths import Paths
 
 logger = logging.getLogger(__name__)
-RGB_COMPONENTS = ("red", "green", "blue")
-
-
-def find_ledblinky_processes() -> list[Dict[str, Any]]:
-    """Return OS-visible LEDBlinky.exe processes without mutating LEDBlinky state."""
-    if os.name != "nt":
-        return []
-    command = (
-        "Get-Process -Name LEDBlinky -ErrorAction SilentlyContinue | "
-        "Select-Object Id,Path | ConvertTo-Json -Compress"
-    )
-    try:
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", command],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except Exception:
-        return []
-    if completed.returncode != 0 or not completed.stdout.strip():
-        return []
-    try:
-        parsed = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        return []
-    entries = parsed if isinstance(parsed, list) else [parsed]
-    return [
-        {"pid": entry.get("Id"), "path": entry.get("Path")}
-        for entry in entries
-        if isinstance(entry, dict)
-    ]
 
 
 class BlinkyProcessManager:
@@ -105,11 +68,7 @@ class BlinkyProcessManager:
         self._debounce_task: Optional[asyncio.Task] = None
         self._pending_game: Optional[tuple[str, str]] = None  # (rom, emulator)
         self._current_game: Optional[str] = None
-        self._game_lighting_active = False
-        self._last_command: Optional[str] = None
-        self._last_command_at: Optional[str] = None
         self._is_running = False
-        self._command_lock = asyncio.Lock()
         self._config_migrated = False
         self._config_errors: list[str] = []
         
@@ -196,11 +155,6 @@ class BlinkyProcessManager:
     def get_instance(cls) -> 'BlinkyProcessManager':
         """Get the singleton instance."""
         return cls()
-
-    @classmethod
-    def get_existing_instance(cls) -> Optional['BlinkyProcessManager']:
-        """Return the singleton if it has already been initialized."""
-        return cls._instance
     
     @property
     def executable_path(self) -> Path:
@@ -217,28 +171,6 @@ class BlinkyProcessManager:
         """Check if LEDBlinky.exe exists."""
         return self.executable_path.exists()
     
-    async def _ensure_primary_unlocked(self) -> tuple[bool, str]:
-        """Start LEDBlinky in FE mode before sending short-lived event commands."""
-
-        if find_ledblinky_processes():
-            return True, "Primary instance already running"
-
-        process = await asyncio.create_subprocess_exec(
-            str(self.executable_path),
-            "1",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            cwd=str(self.working_directory),
-        )
-        # LEDBlinky keeps its first process resident as the command receiver.
-        await asyncio.sleep(0.75)
-        if process.returncode is not None and process.returncode != 0:
-            return False, f"FE Start exited with code {process.returncode}"
-        if not find_ledblinky_processes():
-            return False, "FE Start did not create a primary LEDBlinky instance"
-        self._is_running = True
-        return True, "Primary instance started"
-
     async def _run_cli(
         self, 
         *args: str, 
@@ -261,52 +193,27 @@ class BlinkyProcessManager:
             return False, error_msg
         
         cmd = [str(exe_path), *args]
-        self._last_command = " ".join(str(part) for part in cmd)
-        self._last_command_at = datetime.now(timezone.utc).isoformat()
         logger.debug(f"[BlinkyProcessManager] Running: {' '.join(cmd)} (cwd={cwd})")
         
         try:
-            async with self._command_lock:
-                if args != ("1",) and args != ("2",):
-                    primary_ready, primary_message = await self._ensure_primary_unlocked()
-                    if not primary_ready:
-                        logger.error("[BlinkyProcessManager] %s", primary_message)
-                        return False, primary_message
-
-                if args == ("1",):
-                    return await self._ensure_primary_unlocked()
-
-                process = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=str(cwd),
-                )
-
-                try:
-                    stdout, stderr = await asyncio.wait_for(
-                        process.communicate(),
-                        timeout=timeout,
-                    )
-                except asyncio.TimeoutError:
-                    logger.error(f"[BlinkyProcessManager] Command timed out after {timeout}s")
-                    if process.returncode is None:
-                        try:
-                            process.kill()
-                            await asyncio.wait_for(process.wait(), timeout=1.0)
-                        except Exception as cleanup_error:
-                            logger.warning(
-                                "[BlinkyProcessManager] Timed-out command cleanup failed: %s",
-                                cleanup_error,
-                            )
-                    return False, "Timeout"
-
-                if process.returncode == 0:
-                    logger.debug("[BlinkyProcessManager] Command succeeded")
-                    return True, "OK"
-
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(cwd)  # CRITICAL: Set working directory
+            )
+            
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=timeout
+            )
+            
+            if process.returncode == 0:
+                logger.debug(f"[BlinkyProcessManager] Command succeeded")
+                return True, "OK"
+            else:
                 error = stderr.decode() if stderr else f"Exit code {process.returncode}"
-                logger.warning("[BlinkyProcessManager] Command failed: %s", error)
+                logger.warning(f"[BlinkyProcessManager] Command failed: {error}")
                 return False, error
                 
         except asyncio.TimeoutError:
@@ -345,138 +252,18 @@ class BlinkyProcessManager:
         Game Stop event (Command 4).
         Called when returning from a game to the frontend.
         """
-        has_game_state = self.has_game_lighting_state()
         logger.info("[BlinkyProcessManager] Game Stop")
-        if not has_game_state:
-            self._current_game = None
-            self._pending_game = None
-            self._game_lighting_active = False
-            return {
-                "success": True,
-                "event": "game_stop",
-                "message": "No active game lighting",
-                "noop": True,
-            }
-
         success, message = await self._run_cli("4")
-        if success:
-            self._current_game = None
-            self._pending_game = None
-            self._game_lighting_active = False
+        self._current_game = None
         return {"success": success, "event": "game_stop", "message": message}
     
     async def all_off(self) -> Dict[str, Any]:
         """
-        Turn every port off without changing LEDBlinky's frontend state.
+        Screensaver/All LEDs Off (Command 5).
         """
         logger.info("[BlinkyProcessManager] All Off")
-        # Command 5 means Screensaver Start. Port-only command 14 applies to
-        # every connected controller, so one 32-port batch clears all boards.
-        commands = "|".join(f"{port},0" for port in range(1, 33))
-        success, message = await self._run_cli("14", commands)
+        success, message = await self._run_cli("5")
         return {"success": success, "event": "all_off", "message": message}
-
-    @staticmethod
-    def _split_rgb_component(logical_id: str) -> tuple[str, Optional[str]]:
-        value = str(logical_id or "").strip().lower()
-        for component in RGB_COMPONENTS:
-            suffix = f".{component}"
-            if value.endswith(suffix):
-                return value[: -len(suffix)], component
-        return value, None
-
-    @staticmethod
-    def _parse_hex_color(color: str) -> tuple[int, int, int]:
-        value = str(color or "").strip()
-        if value.startswith("#"):
-            value = value[1:]
-        if len(value) == 3:
-            value = "".join(ch * 2 for ch in value)
-        if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
-            raise ValueError(f"Invalid solid color: {color}")
-        return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
-
-    @staticmethod
-    def _rgb_to_ledwiz_intensity(value: int) -> int:
-        return max(0, min(48, round((max(0, min(255, int(value))) / 255) * 48)))
-
-    @staticmethod
-    def _normalize_controller_id(raw_device_id: Any, fallback_id: int = 1) -> int:
-        value = str(raw_device_id or "").strip()
-        if value.isdigit():
-            return max(1, int(value))
-        ledwiz_match = re.fullmatch(r"ledwiz_(\d+)", value.lower())
-        if ledwiz_match:
-            return int(ledwiz_match.group(1)) + 1
-        generic_match = re.search(r"(\d+)$", value)
-        if generic_match:
-            return max(1, int(generic_match.group(1)))
-        return max(1, int(fallback_id))
-
-    async def set_mapped_solid_color(
-        self,
-        color: str,
-        channels: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """
-        Set every calibrated RGB output to one solid color.
-        """
-        red, green, blue = self._parse_hex_color(color)
-        intensities = {
-            "red": self._rgb_to_ledwiz_intensity(red),
-            "green": self._rgb_to_ledwiz_intensity(green),
-            "blue": self._rgb_to_ledwiz_intensity(blue),
-        }
-
-        assignments: Dict[tuple[int, int], int] = {}
-        logical_outputs: list[str] = []
-        for logical_id, entry in (channels or {}).items():
-            if not isinstance(entry, dict):
-                continue
-            _base_id, component = self._split_rgb_component(logical_id)
-            if component not in intensities:
-                continue
-            try:
-                port = int(entry.get("channel"))
-            except (TypeError, ValueError):
-                continue
-            if port < 1:
-                continue
-            controller_id = self._normalize_controller_id(
-                entry.get("device_id"),
-                fallback_id=1,
-            )
-            assignments[(controller_id, port)] = intensities[component]
-            logical_outputs.append(str(logical_id).strip().lower())
-
-        if not assignments:
-            return {
-                "success": False,
-                "event": "solid_color",
-                "message": "No calibrated RGB LED channels are available for a solid-color write.",
-                "color": color,
-                "mapped_outputs": 0,
-            }
-
-        commands = "|".join(
-            f"LW,{controller_id},{port},{intensity}"
-            for (controller_id, port), intensity in sorted(assignments.items())
-        )
-        logger.info(
-            "[BlinkyProcessManager] Solid color %s across %s mapped RGB outputs",
-            color,
-            len(assignments),
-        )
-        success, message = await self._run_cli("14", commands, timeout=10.0)
-        return {
-            "success": success,
-            "event": "solid_color",
-            "message": message,
-            "color": color,
-            "mapped_outputs": len(assignments),
-            "logical_outputs": sorted(logical_outputs),
-            "controllers": sorted({controller_id for controller_id, _port in assignments}),
-        }
     
     # =========================================================================
     # GAME SELECTION (Debounced)
@@ -570,8 +357,6 @@ class BlinkyProcessManager:
         
         if success:
             self._current_game = rom
-            self._pending_game = None
-            self._game_lighting_active = True
         
         return {
             "success": success,
@@ -614,34 +399,6 @@ class BlinkyProcessManager:
         logger.info("[BlinkyProcessManager] Stop animation")
         success, message = await self._run_cli("11")
         return {"success": success, "event": "animation_stop", "message": message}
-
-    async def stop_effects(self) -> Dict[str, Any]:
-        """
-        Clear visible outputs even when LEDBlinky's animation-stop command hangs.
-        """
-        logger.info("[BlinkyProcessManager] Stop effects")
-        pre_clear = await self.all_off()
-        animation = await self.stop_animation()
-        final_clear = await self.all_off()
-
-        cleared = bool(pre_clear.get("success") or final_clear.get("success"))
-        warning = None
-        if not animation.get("success"):
-            warning = (
-                f"Animation stop reported {animation.get('message') or 'failure'}, "
-                "but all-off was sent to the LED-Wiz outputs."
-            )
-
-        return {
-            "success": cleared,
-            "event": "effects_stop",
-            "cleared": cleared,
-            "message": "Effects stopped and LED outputs cleared." if cleared else "Failed to clear LED outputs.",
-            "warning": warning,
-            "pre_clear": pre_clear,
-            "animation": animation,
-            "all_off": final_clear,
-        }
     
     # =========================================================================
     # DIRECT PORT CONTROL
@@ -650,8 +407,7 @@ class BlinkyProcessManager:
     async def set_port(
         self, 
         port: int, 
-        intensity: int = 48,
-        controller_id: Optional[int] = None,
+        intensity: int = 48
     ) -> Dict[str, Any]:
         """
         Set a specific LED port intensity (Command 14).
@@ -663,12 +419,7 @@ class BlinkyProcessManager:
         intensity = max(0, min(48, intensity))
         logger.debug(f"[BlinkyProcessManager] Set port {port} -> {intensity}")
         
-        command = (
-            f"LW,{controller_id},{port},{intensity}"
-            if controller_id is not None
-            else f"{port},{intensity}"
-        )
-        success, message = await self._run_cli("14", command)
+        success, message = await self._run_cli("14", f"{port},{intensity}")
         return {
             "success": success,
             "event": "set_port",
@@ -681,18 +432,17 @@ class BlinkyProcessManager:
         self,
         port: int,
         intensity: int = 48,
-        duration_ms: int = 500,
-        controller_id: Optional[int] = None,
+        duration_ms: int = 500
     ) -> Dict[str, Any]:
         """
         Flash a port briefly then turn it off.
         """
-        result = await self.set_port(port, intensity, controller_id=controller_id)
+        result = await self.set_port(port, intensity)
         
         if result["success"]:
             async def _auto_off():
                 await asyncio.sleep(duration_ms / 1000.0)
-                await self.set_port(port, 0, controller_id=controller_id)
+                await self.set_port(port, 0)
             
             asyncio.create_task(_auto_off())
             result["duration_ms"] = duration_ms
@@ -705,35 +455,17 @@ class BlinkyProcessManager:
     
     def get_status(self) -> Dict[str, Any]:
         """Get current manager status including config migration info."""
-        processes = find_ledblinky_processes()
-        process_running = bool(processes)
-        managed_running = bool(self._is_running)
         return {
             "available": self.is_available,
             "executable_path": str(self.executable_path),
             "working_directory": str(self.working_directory),
-            "is_running": process_running or managed_running,
-            "managed_is_running": managed_running,
-            "process_running": process_running,
-            "processes": processes,
+            "is_running": self._is_running,
             "current_game": self._current_game,
-            "game_lighting_active": getattr(self, "_game_lighting_active", False),
             "has_pending_selection": self._pending_game is not None,
-            "pending_selection": self._pending_game[0] if self._pending_game else None,
-            "last_command": self._last_command,
-            "last_command_at": self._last_command_at,
             "debounce_ms": self.DEBOUNCE_MS,
             "config_migrated": self._config_migrated,
             "config_errors": self._config_errors
         }
-
-    def has_game_lighting_state(self) -> bool:
-        """Return whether commercial game lighting has state worth stopping."""
-        return bool(
-            getattr(self, "_game_lighting_active", False)
-            or self._current_game
-            or self._pending_game
-        )
 
 
 # =============================================================================
@@ -763,31 +495,12 @@ class BlinkyService:
         return cls._manager().is_available
     
     @classmethod
-    async def flash_port(
-        cls,
-        port: int,
-        intensity: int = 48,
-        duration_ms: int = 500,
-        controller_id: Optional[int] = None,
-    ) -> dict:
-        return await cls._manager().flash_port(
-            port,
-            intensity,
-            duration_ms,
-            controller_id=controller_id,
-        )
+    async def flash_port(cls, port: int, intensity: int = 48, duration_ms: int = 500) -> dict:
+        return await cls._manager().flash_port(port, intensity, duration_ms)
     
     @classmethod
     async def all_off(cls) -> dict:
         return await cls._manager().all_off()
-
-    @classmethod
-    async def stop_effects(cls) -> dict:
-        return await cls._manager().stop_effects()
-
-    @classmethod
-    async def set_mapped_solid_color(cls, color: str, channels: Dict[str, Any]) -> dict:
-        return await cls._manager().set_mapped_solid_color(color, channels)
     
     @classmethod
     async def set_game(cls, game_name: str) -> dict:

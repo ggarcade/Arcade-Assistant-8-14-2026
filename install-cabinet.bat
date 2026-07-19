@@ -208,13 +208,7 @@ echo.
 echo [6/8] Installing backend dependencies...
 echo.
 
-if exist "backend\requirements.lock.txt" (
-    echo [INFO] Installing backend dependencies from validated lock file...
-    pip install -r backend\requirements.lock.txt
-) else (
-    echo [WARNING] backend\requirements.lock.txt not found; falling back to backend\requirements.txt
-    pip install -r backend\requirements.txt
-)
+pip install -r backend\requirements.txt
 if %ERRORLEVEL% NEQ 0 (
     echo [WARNING] Some backend dependencies may have failed to install
     echo Check the output above for errors

@@ -23,10 +23,6 @@ from collections import defaultdict
 import time
 
 from backend.constants.a_drive_paths import LaunchBoxPaths, is_on_a_drive
-from backend.services.launchbox_media_paths import (
-    build_media_path_repair_stats,
-    repair_image_cache_payload,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +54,7 @@ class ImageScanner:
         "scan_duration": 0.0,
         "cache_memory_mb": 0.0,
         "last_scan": None,
-        "cache_source": "memory_scan",  # Track source: "disk" or "memory_scan"
-        **build_media_path_repair_stats(),
+        "cache_source": "memory_scan"  # Track source: "disk" or "memory_scan"
     }
 
     # Configuration
@@ -69,8 +64,7 @@ class ImageScanner:
     # Cache configuration
     CACHE_DIR = Path(__file__).parent.parent / "cache"
     CACHE_FILE = CACHE_DIR / "image_cache.json"
-    CACHE_MAX_AGE_DAYS = 7
-    CACHE_VERSION = "1.1"
+    CACHE_MAX_AGE_DAYS = 30
 
     # Image type mappings (directory names in LaunchBox)
     IMAGE_TYPES = {
@@ -97,8 +91,7 @@ class ImageScanner:
 
     def __init__(self):
         """Initialize scanner (actual work done in _ensure_initialized)."""
-        if "repaired_path_count" not in self._scan_stats:
-            self._scan_stats.update(build_media_path_repair_stats())
+        pass
 
     def _ensure_initialized(self):
         """Thread-safe lazy initialization."""
@@ -107,10 +100,6 @@ class ImageScanner:
                 if not self._initialized:  # Double-check pattern
                     self._scan_all_images()
                     self._initialized = True
-
-    def _write_cache_payload_to_disk(self, cache_data: dict) -> None:
-        with open(self.CACHE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cache_data, f, separators=(',', ':'))
 
     def _save_cache_to_disk(self):
         """
@@ -140,7 +129,8 @@ class ImageScanner:
             }
 
             # Write cache to disk
-            self._write_cache_payload_to_disk(cache_data)
+            with open(self.CACHE_FILE, 'w', encoding='utf-8') as f:
+                json.dump(cache_data, f, separators=(',', ':'))  # Compact JSON
 
             logger.info(
                 f"✅ Cache saved to disk: {self.CACHE_FILE} "
@@ -255,20 +245,6 @@ class ImageScanner:
                 # Non-fatal; continue with original cache if normalization fails
                 pass
 
-            cache_data, repair_stats = repair_image_cache_payload(cache_data)
-            if repair_stats.get("unrecoverable_stale_path_count", 0):
-                logger.info(
-                    "Image cache contains %s unrecoverable stale LaunchBox media paths - will rescan",
-                    repair_stats["unrecoverable_stale_path_count"],
-                )
-                return False
-
-            self._image_cache = cache_data.get("cache", {})
-            self._title_lists = cache_data.get("title_lists", {})
-            if repair_stats.get("repaired_path_count", 0):
-                self._write_cache_payload_to_disk(cache_data)
-                repair_stats["repair_persisted"] = True
-
             # Load statistics
             scan_stats = cache_data.get("scan_stats", {})
             for key, value in scan_stats.items():
@@ -281,7 +257,6 @@ class ImageScanner:
             # Update cache source indicator
             self._scan_stats["cache_source"] = "disk"
             self._loaded_from_disk = True
-            self._scan_stats.update(repair_stats)
 
             # Calculate file size for logging
             file_size_mb = os.path.getsize(self.CACHE_FILE) / (1024 * 1024)
@@ -339,7 +314,6 @@ class ImageScanner:
         logger.info(f"Starting image directory scan of {len(existing_dirs)} location(s)...")
         scan_start = time.time()
         self._scan_stats["cache_source"] = "memory_scan"  # Reset source indicator
-        self._scan_stats.update(build_media_path_repair_stats())
         total_images = 0
 
         try:
@@ -695,8 +669,7 @@ class ImageScanner:
                 "scan_duration": 0.0,
                 "cache_memory_mb": 0.0,
                 "last_scan": None,
-                "cache_source": "memory_scan",
-                **build_media_path_repair_stats(),
+                "cache_source": "memory_scan"
             }
             self._initialized = False
             self._loaded_from_disk = False  # Force fresh scan on refresh

@@ -1,0 +1,17 @@
+{
+  "#applicationType": {
+    "type": "select",
+    "value": "Nonprovisional"
+  },
+  "#priorProvisionalApplicationNumber": "CHANGE-ME",
+  "#priorProvisionalFilingDate": "2025-06-09",
+  "#priorityClaimCheckbox": true,
+  "#specificationUpload": {
+    "type": "upload",
+    "path": "C:\\path\\to\\specification.pdf"
+  },
+  "#drawingsUpload": {
+    "type": "upload",
+    "path": "C:\\path\\to\\drawings.pdf"
+  }
+}

@@ -2,8 +2,6 @@
 
 Manages player profiles, tracks game launches, and generates recommendations
 based on play history stored in tendency files.
-
-TODO(dewey-v2): Migrate callers to tendency_service.py (V2) and delete this V1 file
 """
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -13,7 +11,6 @@ import logging
 from collections import Counter
 
 from backend.constants.drive_root import get_drive_root
-from backend.services.supabase_proxy_auth import build_supabase_proxy_headers, get_supabase_proxy_key
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +39,7 @@ def _get_supabase_active_player(device_id: Optional[str] = None) -> Optional[Dic
             return None
 
         supabase_url = os.getenv("SUPABASE_URL")
-        supabase_key = get_supabase_proxy_key()
+        supabase_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_ANON_KEY")
 
         if not supabase_url or not supabase_key:
             return None
@@ -51,7 +48,10 @@ def _get_supabase_active_player(device_id: Optional[str] = None) -> Optional[Dic
         response = httpx.get(
             f"{supabase_url}/rest/v1/aa_lora_sessions",
             params={"device_id": f"eq.{device_id}", "select": "active_player"},
-            headers=build_supabase_proxy_headers(),
+            headers={
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}"
+            },
             timeout=2.0
         )
         

@@ -16,8 +16,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.services.ai_config import GEMINI_ENDPOINT, GEMINI_MODEL
-
 logger = logging.getLogger(__name__)
 
 # Gateway URL for TTS
@@ -42,8 +40,8 @@ class ScoreAnnouncer:
     
     def __init__(self):
         self.gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.gemini_model = GEMINI_MODEL
-        self.gemini_endpoint = GEMINI_ENDPOINT
+        self.gemini_model = "gemini-3.5-flash"
+        self.gemini_endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent"
         
         # Cache recent announcements to avoid repeats
         self._recent_announcements: List[str] = []

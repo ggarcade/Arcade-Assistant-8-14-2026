@@ -21,6 +21,17 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/wizard", tags=["Controller Wizard"])
 
+
+def _get_controls_path() -> Path:
+    """Resolve controls.json path from AA_DRIVE_ROOT environment variable.
+
+    Uses the standard A: Drive Strategy pattern. Falls back to A:\\ if
+    the environment variable is not set.
+    """
+    root = Path(os.getenv("AA_DRIVE_ROOT", r"A:\\"))
+    return root / "Arcade Assistant Local" / "config" / "mappings" / "controls.json"
+
+
 # Import the existing InputDetectionService from chuck
 # This uses pygame for superior Windows XInput support (not the 'inputs' library)
 from backend.services.chuck.input_detector import InputDetectionService, InputEvent
@@ -84,7 +95,7 @@ async def websocket_input_stream(websocket: WebSocket):
         loop.call_soon_threadsafe(queue.put_nowait, data)
     
     # Get drive root from environment (A: Drive Strategy)
-    drive_root = get_drive_root(context="wizard input stream")
+    drive_root = Path(os.getenv("AA_DRIVE_ROOT", r"A:\\"))
     
     # Create and start detection service in Learn Mode
     # Learn mode captures ALL inputs, not just mapped ones
@@ -222,19 +233,17 @@ async def save_wizard_mappings(payload: SaveWizardRequest):
     
     Flow:
     1. Validate incoming JSON with Pydantic (strict schema)
-    2. Backup existing controls.json
-    3. Atomic-write to controls.json
-    4. Audit log entry
-    5. Optionally generate MAME default.cfg
+    2. Save to AA_DRIVE_ROOT/Arcade Assistant Local/config/mappings/controls.json
+    3. Immediately call MameConfigWriter.write() to generate default.cfg
+    4. Return success/fail status
     
     Governance:
     - Safety First: Backup before write, atomic disk write, audit trail
     - Drive Root Strategy: All paths resolved via get_drive_root()
     - No OR Logic: MAME config has single bindings per control
     """
-    # Path constants
-    drive_root = get_drive_root(context="wizard save")
-    controls_path = _controls_path()
+    # Path constants (A: Drive Strategy)
+    controls_path = _get_controls_path()
     
     try:
         # 1. Prepare the controls.json data
@@ -309,7 +318,7 @@ async def get_current_controls():
     
     Returns the current mappings so the frontend can pre-populate the wizard.
     """
-    controls_path = _controls_path()
+    controls_path = _get_controls_path()
     
     if not controls_path.exists():
         return {

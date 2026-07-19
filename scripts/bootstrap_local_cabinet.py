@@ -10,7 +10,6 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.services.cabinet_identity import ensure_local_identity
-from backend.constants.drive_root import get_manifest_path
 from backend.startup_manager import _bootstrap_manifest
 
 
@@ -42,7 +41,7 @@ def main() -> int:
         print(f'ERROR: Drive root does not exist: {drive_root}')
         return 1
 
-    manifest_path = get_manifest_path()
+    manifest_path = drive_root / '.aa' / 'manifest.json'
     if not manifest_path.exists():
         _bootstrap_manifest(drive_root, raw_drive_root)
 

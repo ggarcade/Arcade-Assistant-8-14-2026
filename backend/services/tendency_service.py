@@ -156,13 +156,8 @@ class TendencyService:
         """
         if profiles_root:
             self.profiles_root = Path(profiles_root)
-            if self.profiles_root.name == "profiles" and self.profiles_root.parent.name == "Arcade Assistant":
-                self.drive_root = self.profiles_root.parent.parent
-            else:
-                self.drive_root = get_drive_root(context="tendency_service")
         else:
-            self.drive_root = get_drive_root(context="tendency_service")
-            self.profiles_root = self.drive_root / "Arcade Assistant" / "profiles"
+            self.profiles_root = get_drive_root(context="tendency_service") / "Arcade Assistant" / "profiles"
         
         self.profiles_root.mkdir(parents=True, exist_ok=True)
     
@@ -176,16 +171,6 @@ class TendencyService:
         profile_dir = self.profiles_root / safe_id
         profile_dir.mkdir(parents=True, exist_ok=True)
         return profile_dir / "tendencies.json"
-
-    def _get_legacy_tendency_path(self, profile_id: str) -> Path:
-        """Return the old Vicky path, without creating directories.
-
-        V1 standardizes on Arcade Assistant/profiles/{profile_id}/tendencies.json.
-        This adapter lets older .aa/state/voice/profiles files be read once and
-        promoted to the canonical location.
-        """
-        safe_id = "".join(c for c in profile_id if c.isalnum() or c in "-_").lower() or "guest"
-        return self.drive_root / ".aa" / "state" / "voice" / "profiles" / safe_id / "tendencies.json"
     
     def load(self, profile_id: str) -> Dict[str, Any]:
         """
@@ -210,20 +195,6 @@ class TendencyService:
                 
             except json.JSONDecodeError:
                 logger.warning(f"Corrupt tendency file for {profile_id}, creating new")
-
-        legacy_path = self._get_legacy_tendency_path(profile_id)
-        if legacy_path.exists():
-            try:
-                with open(legacy_path, 'r', encoding='utf-8') as f:
-                    legacy_data = json.load(f)
-                data = self._migrate_schema(legacy_data, profile_id)
-                data.setdefault("meta", {})
-                data["meta"]["migrated_from"] = str(legacy_path)
-                self.save(profile_id, data)
-                logger.info("Migrated legacy Vicky tendency file for %s", profile_id)
-                return data
-            except json.JSONDecodeError:
-                logger.warning("Corrupt legacy tendency file for %s, creating new", profile_id)
         
         # Create new tendency file
         data = self._create_default(profile_id)

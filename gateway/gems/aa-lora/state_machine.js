@@ -26,8 +26,7 @@ export const LORA_MACHINE_ACTIONS = Object.freeze({
 });
 
 export const LORA_STATE_POLICY = Object.freeze({
-  // Mirrors LoRa's user-approved launch floor: above 81% confidence launches with undo available.
-  autoLaunchConfidence: 0.81,
+  autoLaunchConfidence: 0.97,
   lastOfferedBoost: 0.72,
   voiceConfirmRules: Object.freeze({
     requireExplicitTitleOrPlatform: true,

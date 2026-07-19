@@ -1,0 +1,12 @@
+{
+  "#petitionType": {
+    "type": "select",
+    "value": "Unintentional Delay"
+  },
+  "#petitionFeeTier": {
+    "type": "select",
+    "value": "Micro Entity"
+  },
+  "#petitionStatement": "The entire delay between the date the benefit claim was due and the date this petition is filed was unintentional.",
+  "#petitionAcknowledgement": true
+}

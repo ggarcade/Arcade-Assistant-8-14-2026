@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import structlog
-
 from .backup import create_backup
 from .policies import is_allowed_file
-
-logger = structlog.get_logger(__name__)
 
 
 @dataclass
@@ -362,103 +358,6 @@ class MappingRecoveryService:
         )
         return report, preview
 
-    def check_drift(self) -> MappingComparison:
-        """Compare current detected pins against the saved golden baseline.
-
-        This is the self-healing entry point. Call on a background timer
-        or after lifecycle events to identify when hardware mappings have
-        drifted from the known-good configuration.
-
-        Returns:
-            MappingComparison with mismatches, unmapped logical keys, and
-            unmapped physical pins. If no teach events exist yet, returns an
-            empty comparison rather than treating every baseline control as
-            missing.
-        """
-        detected = self.detect_active_pins()
-        if not detected:
-            return MappingComparison()
-        return self.compare_to_dictionary(detected)
-
-    def generate_drift_report(self) -> Dict[str, Any]:
-        """Produce a human-readable drift report suitable for AI narration.
-
-        Runs check_drift() internally and formats the results into a
-        structured dictionary that Controller Chuck can use to generate
-        natural-language warnings.
-
-        Returns:
-            Dictionary containing drift status, device identifier, summary,
-            mismatches, unmapped baseline controls, unexpected controls, and
-            the UTC timestamp of the check.
-        """
-        comparison = self.check_drift()
-        mismatch_count = len(comparison.mismatches)
-        unmapped_count = len(comparison.unmapped_logical)
-        new_control_count = len(comparison.unmapped_physical)
-        has_drift = bool(mismatch_count or unmapped_count or new_control_count)
-
-        if has_drift:
-            summary_parts: List[str] = []
-            if mismatch_count:
-                summary_parts.append(
-                    f"{mismatch_count} pin(s) drifted from expected values"
-                )
-            if unmapped_count:
-                summary_parts.append(f"{unmapped_count} expected control(s) not detected")
-            if new_control_count:
-                summary_parts.append(f"{new_control_count} unexpected input(s) found")
-            summary = f"Device {self.device_id}: " + "; ".join(summary_parts) + "."
-        else:
-            summary = f"Device {self.device_id}: all mappings match baseline."
-
-        return {
-            "has_drift": has_drift,
-            "device_id": self.device_id,
-            "summary": summary,
-            "mismatches": comparison.mismatches,
-            "unmapped_controls": comparison.unmapped_logical,
-            "new_controls": comparison.unmapped_physical,
-            "checked_at": datetime.utcnow().isoformat(),
-        }
-
-    def auto_heal(self, dry_run: bool = True) -> Dict[str, Any]:
-        """Attempt automatic drift recovery by applying detected pin mappings.
-
-        Args:
-            dry_run: If True, preview only. If False, write the corrected
-                mapping through apply_mapping().
-
-        Returns:
-            Dictionary containing the action taken, drift report, and optional
-            apply report. Actions are "no_drift", "preview", or "healed".
-        """
-        report = self.generate_drift_report()
-        logger.info(
-            "mapping_drift_check",
-            device_id=self.device_id,
-            has_drift=report["has_drift"],
-        )
-
-        if not report["has_drift"]:
-            return {
-                "action": "no_drift",
-                "drift_report": report,
-                "apply_report": None,
-            }
-
-        detected = self.detect_active_pins()
-        proposed_mapping = self.build_proposed_mapping(detected)
-        apply_report, preview = self.apply_mapping(proposed_mapping, dry_run=dry_run)
-        apply_report_payload = asdict(apply_report)
-        apply_report_payload["preview"] = preview
-
-        return {
-            "action": "preview" if dry_run else "healed",
-            "drift_report": report,
-            "apply_report": apply_report_payload,
-        }
-
     def _mapping_path(self) -> Path:
         if not self.drive_root:
             raise RuntimeError("drive_root is not configured for MappingRecoveryService")
@@ -528,3 +427,5 @@ class MappingRecoveryService:
             except json.JSONDecodeError:
                 continue
         return events
+
+    # rest????

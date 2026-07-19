@@ -32,16 +32,15 @@ from ..capabilities.input_probe import (
 
 router = APIRouter(prefix="/api/controllers/autoconfig", tags=["autoconfig"])
 
-# Feature flag (default: disabled)
-AUTOCONFIG_ENABLED = os.getenv('CONTROLLER_AUTOCONFIG_ENABLED', 'false').lower() == 'true'
+# Feature flag removed for production — autoconfig is always enabled.
+# To emergency-disable, set CONTROLLER_AUTOCONFIG_ENABLED=false in .env and restart.
+AUTOCONFIG_ENABLED = os.getenv('CONTROLLER_AUTOCONFIG_ENABLED', 'true').lower() != 'false'
 
 
 def _check_feature_enabled():
     """
-    Check if controller auto-configuration is enabled.
-
-    Raises:
-        HTTPException: 501 Not Implemented if feature is disabled
+    Guard for controller auto-configuration endpoints.
+    Now enabled by default. Set CONTROLLER_AUTOCONFIG_ENABLED=false to disable.
     """
     if not AUTOCONFIG_ENABLED:
         raise HTTPException(

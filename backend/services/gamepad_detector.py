@@ -62,7 +62,6 @@ class ControllerProfile:
     axes: Dict[str, Any]
     retroarch_defaults: Dict[str, str] = field(default_factory=dict)
     features: Dict[str, bool] = field(default_factory=dict)
-    compatible_aliases: List[Dict[str, str]] = field(default_factory=list)
     notes: str = ""
     version: str = "1.0"
 
@@ -118,7 +117,6 @@ def _load_profile_from_file(profile_path: Path) -> Optional[ControllerProfile]:
             axes=data['axes'],
             retroarch_defaults=data.get('retroarch_defaults', {}),
             features=data.get('features', {}),
-            compatible_aliases=data.get('compatible_aliases', []),
             notes=data.get('notes', ''),
             version=data.get('version', '1.0')
         )
@@ -691,7 +689,6 @@ def get_available_profiles() -> List[Dict[str, Any]]:
             "dpad_buttons": len(profile.dpad),
             "axis_count": len(profile.axes),
             "features": dict(profile.features),
-            "compatible_aliases": profile.compatible_aliases,
             "notes": profile.notes,
             "version": profile.version,
             "usb_identifiers": profile.usb_identifiers
@@ -728,7 +725,6 @@ def get_profile_details(profile_id: str) -> Optional[Dict[str, Any]]:
             "axes": profile.axes,
             "retroarch_defaults": profile.retroarch_defaults,
             "features": profile.features,
-            "compatible_aliases": profile.compatible_aliases,
             "notes": profile.notes,
             "version": profile.version
         }
@@ -784,7 +780,7 @@ def main() -> None:
         print("\nAvailable profiles:")
         available = get_available_profiles()
         for prof in available:
-            detected_status = "[OK] CONNECTED" if any(
+            detected_status = "✓ CONNECTED" if any(
                 c.get('profile_id') == prof['profile_id'] for c in controllers
             ) else "  Not connected"
             print(f"  {detected_status} - {prof['name']}")

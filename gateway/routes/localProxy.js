@@ -1,4 +1,3 @@
-import { Readable } from 'node:stream';
 import express from 'express';
 
 const router = express.Router();
@@ -6,13 +5,6 @@ const router = express.Router();
 // Middleware to enforce x-scope header on mutating operations
 const enforceScopeHeader = (req, res, next) => {
   const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'];
-
-  if (req.method.toUpperCase() === 'POST' && req.originalUrl === '/api/local/dewey/chat' && !req.headers['x-scope']) {
-    // WHY(DEWEY-CHAT-SCOPE-01, 2026-07-06): Dewey chat is a state-scoped AI turn,
-    // not a config write; defaulting stale clients here prevents a blank chat
-    // while leaving the gateway scope guard strict for every other local mutation.
-    req.headers['x-scope'] = 'state';
-  }
 
   if (mutatingMethods.includes(req.method.toUpperCase())) {
     const scope = req.headers['x-scope'];
@@ -61,13 +53,9 @@ router.use('/', enforceScopeHeader, async (req, res) => {
     const headers = {
       'Content-Type': req.headers['content-type'],
       'x-scope': req.headers['x-scope'],
-      'x-turn-mode': req.headers['x-turn-mode'],
       'x-device-id': req.headers['x-device-id'],
       'x-panel': req.headers['x-panel'],
       'x-corr-id': req.headers['x-corr-id'],
-      'x-diagnostic-mode': req.headers['x-diagnostic-mode'],
-      'x-user-profile': req.headers['x-user-profile'],
-      'x-user-name': req.headers['x-user-name'],
       'Authorization': req.headers['authorization']
     };
 
@@ -108,13 +96,6 @@ router.use('/', enforceScopeHeader, async (req, res) => {
     res.status(response.status);
 
     const contentType = response.headers.get('content-type');
-    if (contentType && contentType.includes('text/event-stream')) {
-      if (!response.body) {
-        return res.end();
-      }
-      return Readable.fromWeb(response.body).pipe(res);
-    }
-
     if (contentType && contentType.includes('application/json')) {
       const jsonData = await response.json();
       res.json(jsonData);

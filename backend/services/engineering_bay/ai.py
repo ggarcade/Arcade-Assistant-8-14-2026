@@ -11,12 +11,9 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from backend.constants.drive_root import get_drive_root
-from backend.services.ai_config import GEMINI_ENDPOINT as _GEMINI_ENDPOINT
-from backend.services.ai_config import GEMINI_MODEL as _GEMINI_MODEL
 
 try:
     import httpx
@@ -41,11 +38,12 @@ _UNCERTAINTY_MARKERS = [
 
 _VALID_PERSONAS = set()
 
-# Panels listed here bypass the frontend toggle and always use diagnosis mode.
-# Empty set — all panels now support chat/diagnosis toggle from the frontend.
-_ALWAYS_DIAGNOSIS = set()
+# Doc is always in diagnosis mode — no chat variant needed
+_ALWAYS_DIAGNOSIS = {"doc"}
 
-# Gemini configuration via centralized ai_config.
+# Gemini configuration — 2.5 Flash for better instruction following
+_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+_GEMINI_ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{_GEMINI_MODEL}:generateContent"
 
 # Persona ID → prompt filename mapping
 # Some personas use different names for their prompt files
@@ -281,13 +279,8 @@ async def engineering_bay_chat(
         raise
 
 
-# Pattern for stripping <think>...</think> blocks from chain-of-thought models.
-# These blocks contain internal reasoning and must never reach the UI or TTS.
-_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
-
-
 def _extract_reply(result: Dict[str, Any]) -> str:
-    """Extract text from Gemini response JSON, stripping thinking tokens."""
+    """Extract text from Gemini response JSON."""
     candidates = result.get("candidates", [])
     if not candidates:
         raise ValueError("No response candidates from Gemini")
@@ -297,7 +290,4 @@ def _extract_reply(result: Dict[str, Any]) -> str:
     if not parts:
         raise ValueError("Empty response from Gemini")
 
-    raw = parts[0].get("text", "").strip()
-    # Strip <think>...</think> blocks so internal reasoning never leaks
-    # into the chat UI or gets spoken aloud by TTS.
-    return _THINK_BLOCK_RE.sub("", raw).strip()
+    return parts[0].get("text", "").strip()

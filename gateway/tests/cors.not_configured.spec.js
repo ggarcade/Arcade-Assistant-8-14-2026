@@ -19,8 +19,8 @@ describe('CORS Configuration (P0-03)', () => {
       origin: ['https://localhost:8787', 'http://localhost:8787', 'http://localhost:5173', 'https://localhost:5173'],
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['x-device-id', 'x-scope', 'x-turn-mode', 'content-type', 'authorization', 'x-panel', 'x-corr-id'],
-      exposedHeaders: ['x-device-id', 'x-scope', 'x-turn-mode', 'x-panel', 'x-corr-id', 'x-tts-quota-warn']
+      allowedHeaders: ['x-device-id', 'x-scope', 'content-type', 'authorization', 'x-panel', 'x-corr-id'],
+      exposedHeaders: ['x-device-id', 'x-scope', 'x-panel', 'x-corr-id', 'x-tts-quota-warn']
     };
 
     app = express();
@@ -71,13 +71,12 @@ describe('CORS Configuration (P0-03)', () => {
       expect(res.status).toBe(200);
     });
 
-    it('allows x-panel, x-corr-id, and x-turn-mode headers', async () => {
+    it('allows x-panel and x-corr-id headers', async () => {
       const res = await request(app)
         .post('/api/test')
         .set('Origin', 'http://localhost:5173')
         .set('x-panel', 'launchbox')
         .set('x-corr-id', 'abc-123')
-        .set('x-turn-mode', 'voice')
         .send({ data: 'test' });
 
       expect(res.status).toBe(200);
@@ -110,12 +109,11 @@ describe('CORS Configuration (P0-03)', () => {
         .options('/api/test')
         .set('Origin', 'http://localhost:5173')
         .set('Access-Control-Request-Method', 'POST')
-        .set('Access-Control-Request-Headers', 'x-device-id, x-scope, x-turn-mode, x-panel, x-corr-id');
+        .set('Access-Control-Request-Headers', 'x-device-id, x-scope, x-panel, x-corr-id');
 
       const allowedHeaders = res.headers['access-control-allow-headers'].toLowerCase();
       expect(allowedHeaders).toContain('x-device-id');
       expect(allowedHeaders).toContain('x-scope');
-      expect(allowedHeaders).toContain('x-turn-mode');
       expect(allowedHeaders).toContain('x-panel');
       expect(allowedHeaders).toContain('x-corr-id');
     });

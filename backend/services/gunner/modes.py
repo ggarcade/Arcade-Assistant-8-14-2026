@@ -15,7 +15,7 @@ import logging
 from enum import Enum
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +70,8 @@ class ModeData(BaseModel):
     rapid_fire: bool = Field(False, description="Enable rapid fire validation")
     pedal_enabled: bool = Field(False, description="Foot pedal for cover/reload")
 
-    model_config = ConfigDict(
-        json_schema_extra={
+    class Config:
+        json_schema_extra = {
             "example": {
                 "mode": "time_crisis",
                 "reload_threshold": 0.85,
@@ -80,7 +80,6 @@ class ModeData(BaseModel):
                 "pedal_enabled": True
             }
         }
-    )
 
 
 # ============================================================================

@@ -19,14 +19,22 @@ const path = require('path');
 // ─── Configuration ───────────────────────────────────────────────────────────
 // WHY: The local repo lives one folder under the master drive root; deriving that parent keeps
 // the builder portable when the golden drive letter changes.
-const AA_DRIVE_ROOT = process.env.AA_DRIVE_ROOT || path.resolve(__dirname, '..', '..');
-const DEWEY_ART_ROOT = process.env.DEWEY_ART_ROOT
-  || path.join(AA_DRIVE_ROOT, 'Dewey Images Artwork for Arcade Assistant General Questions');
+// ponytail: AA_DRIVE_ROOT=W:\ (drive root), but artwork is at W:\Arcade Assistant Master Build\Dewey Images...
+// So we probe sibling-of-app-root first, then drive-root variants. Never rely on a single join.
+const _appRoot = path.resolve(__dirname, '..');
+const _driveRoot = process.env.AA_DRIVE_ROOT || path.resolve(_appRoot, '..');
+const DEWEY_ART_ROOT = process.env.DEWEY_ART_ROOT || [
+  path.join(_appRoot, '..', 'Dewey Images Artwork for Arcade Assistant General Questions'),
+  path.join(_driveRoot, 'Arcade Assistant Master Build', 'Dewey Images Artwork for Arcade Assistant General Questions'),
+  path.join(_driveRoot, 'Dewey Images Artwork for Arcade Assistant General Questions'),
+].find(p => require('fs').existsSync(p)) || path.join(_appRoot, '..', 'Dewey Images Artwork for Arcade Assistant General Questions');
+
+console.log('[Dewey Indexer] Using DEWEY_ART_ROOT:', DEWEY_ART_ROOT);
 
 const OUTPUT_PATH = path.join(__dirname, '..', 'gateway', 'data', 'dewey_art_index.json');
 
 function metadataRootPath() {
-  // WHY: The generated index may be committed with the cabinet build, so metadata must not freeze a drive letter.
+  // WHY: Store path relative to output so the index is portable across drive letters.
   return path.relative(path.dirname(OUTPUT_PATH), DEWEY_ART_ROOT).replace(/\\/g, '/') || '.';
 }
 

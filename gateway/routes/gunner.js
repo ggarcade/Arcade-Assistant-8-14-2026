@@ -58,7 +58,6 @@ const buildForwardHeaders = (req) => {
   const headers = {
     'Content-Type': req.headers['content-type'],
     'x-scope': req.headers['x-scope'],
-    'x-turn-mode': req.headers['x-turn-mode'],
     'x-device-id': req.headers['x-device-id'],
     'x-panel': req.headers['x-panel'] || PANEL_ID,
     'x-corr-id': req.headers['x-corr-id'] || randomUUID(),

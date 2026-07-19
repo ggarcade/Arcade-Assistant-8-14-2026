@@ -9,9 +9,6 @@
     <!-- Put DLL directly under bin/Release so deploy command matches -->
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\$(Configuration)\</OutputPath>
-    <!-- WHY: the repo now lives under W: while older plugin builds assumed A:; keep an override for other cabinet layouts. -->
-    <LaunchBoxCorePath Condition="'$(LaunchBoxCorePath)' == '' and '$(AA_LAUNCHBOX_CORE)' != ''">$(AA_LAUNCHBOX_CORE)</LaunchBoxCorePath>
-    <LaunchBoxCorePath Condition="'$(LaunchBoxCorePath)' == ''">$(MSBuildProjectDirectory)\..\..\LaunchBox\Core</LaunchBoxCorePath>
   </PropertyGroup>
 
   <!-- Only compile our new plugin sources under src/** -->
@@ -26,7 +23,7 @@
 
   <ItemGroup>
     <Reference Include="Unbroken.LaunchBox.Plugins">
-      <HintPath>$(LaunchBoxCorePath)\Unbroken.LaunchBox.Plugins.dll</HintPath>
+      <HintPath>A:\LaunchBox\Core\Unbroken.LaunchBox.Plugins.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>

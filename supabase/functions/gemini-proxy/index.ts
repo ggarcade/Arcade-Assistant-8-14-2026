@@ -1,8 +1,63 @@
 // Arcade Assistant - Gemini AI Proxy Edge Function
-// Proxies AI requests to Google's Gemini API using Supabase secrets
+// Proxies AI requests to Google's Gemini API via Vertex AI (credit-covered) or AI Studio (fallback)
 // Supports function calling (tools) for LoRa and other agents
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { authenticateRequest, corsHeaders } from "../_shared/auth.ts";
+import { authenticateRequest, isRateLimited, unauthorizedResponse, rateLimitResponse } from "../_shared/auth.ts";
+import { importPKCS8, SignJWT } from "npm:jose@5";
+
+// --- Vertex AI Service Account Auth ---
+// Cache token to avoid re-signing JWT on every request
+let _cachedToken: { token: string; expiry: number } | null = null;
+
+async function getVertexAccessToken(saJson: string): Promise<string> {
+    // Return cached token if still valid (with 60s buffer)
+    if (_cachedToken && Date.now() < _cachedToken.expiry - 60_000) {
+        return _cachedToken.token;
+    }
+
+    const sa = JSON.parse(saJson);
+    const now = Math.floor(Date.now() / 1000);
+    const tokenUri = sa.token_uri || "https://oauth2.googleapis.com/token";
+
+    const jwt = await new SignJWT({
+        scope: "https://www.googleapis.com/auth/cloud-platform",
+    })
+        .setProtectedHeader({ alg: "RS256", typ: "JWT" })
+        .setIssuer(sa.client_email)
+        .setAudience(tokenUri)
+        .setIssuedAt(now)
+        .setExpirationTime(now + 3600)
+        .sign(await importPKCS8(sa.private_key, "RS256"));
+
+    const resp = await fetch(tokenUri, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+            grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            assertion: jwt,
+        }),
+    });
+
+    if (!resp.ok) {
+        const errText = await resp.text();
+        console.error(`[Gemini Proxy] Token exchange failed (${resp.status}):`, errText);
+        throw new Error(`Token exchange failed (${resp.status})`);
+    }
+
+    const data = await resp.json();
+    _cachedToken = {
+        token: data.access_token,
+        expiry: Date.now() + (data.expires_in || 3600) * 1000,
+    };
+    console.log(`[Gemini Proxy] Vertex AI token acquired, expires in ${data.expires_in}s`);
+    return _cachedToken.token;
+}
+
+// CORS headers — restricted to known Arcade Assistant origins
+const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',  // TODO: restrict to cabinet origins once fleet DNS is established
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-scope, x-device-id',
+};
 
 interface ClaudeTool {
     name: string;
@@ -25,11 +80,6 @@ interface GeminiRequest {
             name?: string;
             input?: unknown;
             content?: string | unknown;  // tool_result content
-            source?: {
-                type?: string;
-                media_type?: string;
-                data?: string;
-            };
         }>
     }>;
     max_tokens?: number;
@@ -37,18 +87,15 @@ interface GeminiRequest {
     model?: string;
     system?: string;
     tools?: ClaudeTool[];
-    grounding?: boolean;
-    response_mime_type?: string;
+    enable_search?: boolean;  // Enables Google Search grounding for web-aware queries
+    grounding?: boolean;      // W: drive hybrid route sends this instead of enable_search
+    response_mime_type?: string; // Force output format: "application/json" or "text/plain"
+    use_data_store?: boolean; // Route through Agent Builder data store for credit-covered grounded generation
 }
 
 interface GeminiContent {
     role: string;
-    parts: Array<{
-        text?: string;
-        inlineData?: { mimeType: string; data: string };
-        functionCall?: { name: string; args: Record<string, unknown> };
-        functionResponse?: { name: string; response: { content: unknown } };
-    }>;
+    parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> }; functionResponse?: { name: string; response: { content: unknown } } }>;
 }
 
 interface GeminiFunctionDeclaration {
@@ -82,19 +129,33 @@ Deno.serve(async (req) => {
         return new Response('ok', { headers: corsHeaders });
     }
 
-    const authError = await authenticateRequest(req, "ai");
-    if (authError) {
-        return authError;
+    // --- AUTH GATE: Verify caller identity ---
+    const auth = await authenticateRequest(req);
+    if (!auth.authenticated) {
+        console.warn(`[Gemini Proxy] AUTH REJECTED: ${auth.error}`);
+        return unauthorizedResponse(corsHeaders, auth.error || undefined);
     }
 
-    try {
-        // Get Google API key from Supabase secrets
-        const GOOGLE_API_KEY = Deno.env.get("GOOGLE_API_KEY");
+    // --- RATE LIMIT: 100 req/min per caller ---
+    const callerId = auth.deviceId || auth.userId || 'unknown';
+    if (isRateLimited(callerId)) {
+        console.warn(`[Gemini Proxy] RATE LIMITED: ${callerId}`);
+        return rateLimitResponse(corsHeaders);
+    }
 
-        if (!GOOGLE_API_KEY || GOOGLE_API_KEY === 'placeholder-boot-only') {
+    console.log(`[Gemini Proxy] Authenticated caller: device=${auth.deviceId}, user=${auth.userId}`);
+
+    try {
+        // Vertex AI (credit-covered) if service account exists, else AI Studio API key fallback
+        const GCP_SA_JSON = Deno.env.get("GCP_SERVICE_ACCOUNT_JSON");
+        const GOOGLE_API_KEY = Deno.env.get("GOOGLE_API_KEY");
+        const AGENT_BUILDER_SA_JSON = Deno.env.get("AGENT_BUILDER_SA_JSON"); // ponytail: separate SA for data store queries, merge with GCP_SA if roles consolidated
+        const USE_VERTEX = !!GCP_SA_JSON;
+
+        if (!GCP_SA_JSON && (!GOOGLE_API_KEY || GOOGLE_API_KEY === 'placeholder-boot-only')) {
             return new Response(
                 JSON.stringify({
-                    error: "Google API key not configured in Supabase secrets",
+                    error: "Neither GCP_SERVICE_ACCOUNT_JSON nor GOOGLE_API_KEY configured",
                     code: "NOT_CONFIGURED"
                 }),
                 {
@@ -105,7 +166,16 @@ Deno.serve(async (req) => {
         }
 
         // Parse request body
-        const body = await req.json() as GeminiRequest;
+        let body: GeminiRequest;
+        try {
+            body = await req.json() as GeminiRequest;
+        } catch (parseErr) {
+            console.error(`[Gemini Proxy] Failed to parse request body:`, parseErr);
+            return new Response(
+                JSON.stringify({ error: "Invalid JSON in request body", detail: String(parseErr) }),
+                { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+            );
+        }
 
         // Validate required fields
         if (!body?.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
@@ -153,13 +223,6 @@ Deno.serve(async (req) => {
                     for (const block of msg.content) {
                         if (block.type === 'text' && block.text) {
                             parts.push({ text: block.text });
-                        } else if (block.type === 'image' && block.source?.data) {
-                            parts.push({
-                                inlineData: {
-                                    mimeType: block.source.media_type || 'image/png',
-                                    data: block.source.data,
-                                }
-                            });
                         } else if (block.type === 'tool_use') {
                             // Claude tool_use block - convert to Gemini functionCall
                             // Also track the mapping from id -> name for tool_result resolution
@@ -205,7 +268,6 @@ Deno.serve(async (req) => {
                     // A part is meaningful if it has: text with content, or a function call/response
                     const hasMeaningfulContent = parts.some(p =>
                         (p.text && p.text.trim().length > 0) ||
-                        p.inlineData ||
                         p.functionCall ||
                         p.functionResponse
                     );
@@ -240,18 +302,15 @@ Deno.serve(async (req) => {
 
         // Prepare Gemini API request
         // Use consistent model name (not -exp which may be deprecated)
-        const model = body.model || "gemini-2.5-pro";
+        const model = body.model || "gemini-2.5-flash";
         const geminiRequest: Record<string, unknown> = {
             contents,
             generationConfig: {
                 maxOutputTokens: body.max_tokens || 1024,
                 temperature: body.temperature ?? 0.7,
+                ...(body.response_mime_type ? { responseMimeType: body.response_mime_type } : {}),
             }
         };
-
-        if (body.response_mime_type) {
-            (geminiRequest.generationConfig as Record<string, unknown>).responseMimeType = body.response_mime_type;
-        }
 
         // Add system instruction if provided
         if (systemInstruction) {
@@ -275,29 +334,114 @@ Deno.serve(async (req) => {
             console.log(`[Gemini Proxy] Added ${functionDeclarations.length} function declarations`);
         }
 
-        // WHY(COACH-2): Google Search grounding lets Dewey research game tips in
-        // real-time without a pre-built knowledge base for 10,000 games. Only
-        // activates when the caller explicitly passes grounding: true.
-        if (body.grounding) {
-            const searchTool = { google_search: {} };
-            if (Array.isArray(geminiRequest.tools)) {
-                (geminiRequest.tools as unknown[]).push(searchTool);
-            } else {
-                geminiRequest.tools = [searchTool];
-            }
-            console.log(`[Gemini Proxy] Google Search grounding enabled`);
+        // Add Google Search grounding if requested by the caller
+        // This enables Gemini to natively search the web for real-time information
+        // Used by Dewey for modern games and topics not in the local retro library
+        if (body.enable_search || body.grounding) {
+            const existingTools = (geminiRequest.tools as unknown[]) || [];
+            existingTools.push({ google_search: {} });
+            geminiRequest.tools = existingTools;
+            console.log(`[Gemini Proxy] Google Search grounding ENABLED`);
         }
 
         console.log(`[Gemini Proxy] Forwarding request with ${contents.length} messages to ${model}`);
 
-        // Call Gemini API
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GOOGLE_API_KEY}`;
+        // --- AGENT BUILDER ROUTE: Grounded generation via Discovery Engine (credit-covered) ---
+        // When use_data_store is true, route through the Agent Builder answer endpoint.
+        // This grounds responses in the aa-knowledge data store and charges hit the
+        // vertex-genai-offer-2025 credit pool ($1,000 credit).
+        if (body.use_data_store && AGENT_BUILDER_SA_JSON) {
+            console.log(`[Gemini Proxy] Using AGENT BUILDER (data store grounded, credit-covered)`);
+            const abToken = await getVertexAccessToken(AGENT_BUILDER_SA_JSON);
+            const lastUserMsg = contents.filter(c => c.role === 'user').pop();
+            const queryText = lastUserMsg?.parts?.find((p: { text?: string }) => p.text)?.text || '';
+
+            const abBody = {
+                query: { text: queryText },
+                answerGenerationSpec: {
+                    ...(systemInstruction ? { promptSpec: { preamble: systemInstruction } } : {}),
+                },
+            };
+
+            const abUrl = `https://discoveryengine.googleapis.com/v1/projects/gandg-arcade-reborn/locations/global/collections/default_collection/engines/aa-search/servingConfigs/default_search:answer`;
+            const abResp = await fetch(abUrl, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${abToken}`,
+                    'Content-Type': 'application/json',
+                    'x-goog-user-project': 'gandg-arcade-reborn',
+                },
+                body: JSON.stringify(abBody),
+            });
+
+            if (!abResp.ok) {
+                const errText = await abResp.text();
+                console.error(`[Gemini Proxy] Agent Builder error (${abResp.status}):`, errText);
+                // Fallback to normal Gemini path on Agent Builder failure
+                console.log(`[Gemini Proxy] Falling back to standard Gemini path`);
+            } else {
+                const abData = await abResp.json();
+                const answerText = abData.answer?.answerText || '';
+                const references = abData.answer?.references || [];
+
+                console.log(`[Gemini Proxy] Agent Builder success — ${references.length} references, answer length: ${answerText.length}`);
+
+                return new Response(
+                    JSON.stringify({
+                        id: `agentbuilder-${Date.now()}`,
+                        type: 'message',
+                        role: 'assistant',
+                        provider: 'agent-builder',
+                        model: 'discovery-engine',
+                        content: [{ type: 'text', text: answerText }],
+                        stop_reason: 'end_turn',
+                        stop_sequence: null,
+                        usage: { input_tokens: 0, output_tokens: 0 },
+                        grounding_metadata: {
+                            data_store_references: references,
+                            grounded: true,
+                        },
+                    }),
+                    { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+                );
+            }
+        }
+
+        // Call Gemini API — Vertex AI (credit-covered) or AI Studio (API key fallback)
+        let geminiUrl: string;
+        let fetchHeaders: Record<string, string>;
+
+        if (USE_VERTEX) {
+            let sa: Record<string, string>;
+            try {
+                sa = JSON.parse(GCP_SA_JSON!);
+            } catch (saErr) {
+                console.error(`[Gemini Proxy] Failed to parse GCP_SERVICE_ACCOUNT_JSON:`, saErr);
+                return new Response(
+                    JSON.stringify({ error: "Invalid GCP service account JSON", detail: String(saErr) }),
+                    { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+                );
+            }
+            const projectId = sa.project_id;
+            const location = "us-central1";
+            const accessToken = await getVertexAccessToken(GCP_SA_JSON!);
+            geminiUrl = `https://${location}-aiplatform.googleapis.com/v1/projects/${projectId}/locations/${location}/publishers/google/models/${model}:generateContent`;
+            fetchHeaders = {
+                "Authorization": `Bearer ${accessToken}`,
+                "Content-Type": "application/json",
+            };
+            console.log(`[Gemini Proxy] Using VERTEX AI (credit-covered) → ${location}`);
+        } else {
+            geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GOOGLE_API_KEY}`;
+            fetchHeaders = {
+                "Content-Type": "application/json",
+            };
+            console.log(`[Gemini Proxy] Using AI Studio (API key fallback)`);
+        }
 
         const geminiResponse = await fetch(geminiUrl, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
+            headers: fetchHeaders,
             body: JSON.stringify(geminiRequest)
         });
 
@@ -358,9 +502,9 @@ Deno.serve(async (req) => {
             stopReason = 'stop_sequence';
         }
 
-        // WHY(COACH-2): When Google Search grounding is used, the response
+        // WHY(DEWEY-HYBRID): When Google Search grounding is used, the response
         // includes groundingMetadata with search citations. Pass these through
-        // so the frontend or caller can attribute sources if needed.
+        // so the frontend or caller can attribute sources.
         const groundingMetadata = candidate?.groundingMetadata || null;
 
         // Build Claude-compatible response

@@ -1,32 +1,15 @@
 import { env } from '../config/env.js';
 import { fetchWithRetry } from '../lib/http.js';
 import { errors } from '../lib/errors.js';
-import { getAARoot } from '../utils/driveDetection.js';
+import { requireDriveRoot } from '../utils/driveDetection.js';
 import fs from 'fs';
 import path from 'path';
 import { sendTelemetry } from '../services/supabase_client.js';
-import { getEnvGeminiModel } from '../services/panel_config_resolver.js';
-import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
-
-const UNKNOWN_MODEL = 'unknown';
-
-function resolveReturnedModel(data, requestedModel, panel) {
-    const returnedModel = typeof data?.model === 'string' ? data.model.trim() : '';
-    if (returnedModel) {
-        return returnedModel;
-    }
-
-    console.warn(
-        `[Gemini] panel=${panel || 'gateway-gemini-adapter'} response missing model; ` +
-        `requested_model=${requestedModel || UNKNOWN_MODEL} reporting model=${UNKNOWN_MODEL}`
-    );
-    return UNKNOWN_MODEL;
-}
 
 // Helper function to read cabinet ID
 function readCabinetId() {
     try {
-        const deviceIdPath = path.join(getAARoot(), 'device_id.txt');
+        const deviceIdPath = path.join(requireDriveRoot(), '.aa', 'device_id.txt');
         return fs.readFileSync(deviceIdPath, 'utf-8').trim();
     } catch (e) {
         console.warn('Warning: Could not read cabinet_id:', e.message);
@@ -44,19 +27,19 @@ export default async function geminiChat({
     panel,
     cabinet_id,
     grounding,
+    use_data_store,
     response_mime_type,
 }) {
     // Supabase Edge Function URL
     const API = `${process.env.SUPABASE_URL}/functions/v1/gemini-proxy`;
 
     // Check for Supabase configuration
-    if (!hasSupabaseProxyAuthConfig()) {
-        throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and Supabase proxy auth required)');
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+        throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY required)');
     }
 
     const body = {
-        // Runtime authority is panel_config plus GEMINI_MODEL; this is the gateway hardcoded fallback only if both are absent.
-        model: getEnvGeminiModel(panel || 'gateway-gemini-adapter'),
+        model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
         messages,
         temperature: temperature ?? 0.7,
         max_tokens: max_tokens ?? env.AI_MAX_TOKENS,
@@ -85,16 +68,19 @@ export default async function geminiChat({
         body.panel = panel;
     }
 
-    if (cabinet_id) {
-        body.cabinet_id = cabinet_id;
+    // WHY(DEWEY-HYBRID): callers must opt into Agent Builder data-store routing; grounding alone is not enough.
+    if (use_data_store === true) {
+        body.use_data_store = true;
     }
 
     const startTime = Date.now();
     const res = await fetchWithRetry(API, {
         method: 'POST',
-        headers: buildSupabaseProxyHeaders({
+        headers: {
             'content-type': 'application/json',
-        }),
+            'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY,
+            'Authorization': `Bearer ${process.env.SUPABASE_ANON_KEY}`,
+        },
         body: JSON.stringify(body),
     }, { timeoutMs: clampTimeout(timeout_ms) });
 
@@ -123,20 +109,17 @@ export default async function geminiChat({
 
     const usage = data.usage || {};
     const latencyMs = Date.now() - startTime;
-    const modelUsed = resolveReturnedModel(data, body.model, panel);
+    const modelUsed = body.model;
 
     // Send AI telemetry (fire-and-forget)
     const cabinetId = readCabinetId();
     sendTelemetry(cabinetId, 'INFO', 'AI_CALL', `gemini ${modelUsed}: ${latencyMs}ms`, {
         provider: 'gemini',
         model: modelUsed,
-        requested_model: body.model,
         latency_ms: latencyMs,
         input_tokens: usage.input_tokens || null,
         output_tokens: usage.output_tokens || null
-    }, 'adapter').catch((telemetryError) => {
-        console.warn('[Gemini] telemetry send failed:', telemetryError?.message || telemetryError);
-    });
+    }, 'adapter').catch(() => { });
 
     return {
         id: data.id,
@@ -177,6 +160,7 @@ export async function chat({
     tools,
     panel,
     grounding,
+    use_data_store,
     cabinet_id,
 }) {
     // Build minimal messages array if only prompt provided
@@ -189,12 +173,11 @@ export async function chat({
         // Supabase Edge Function URL
         const API = `${process.env.SUPABASE_URL}/functions/v1/gemini-proxy`;
 
-        if (!hasSupabaseProxyAuthConfig()) {
+        if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
             throw errors.notConfigured('Supabase Edge Functions');
         }
         const body = {
-            // Runtime authority is panel_config plus GEMINI_MODEL; streaming uses the same gateway fallback path.
-            model: getEnvGeminiModel(panel || 'gateway-gemini-stream'),
+            model: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
             max_tokens: max_tokens ?? env.AI_MAX_TOKENS,
             temperature: temperature ?? 0.7,
             messages,
@@ -217,9 +200,11 @@ export async function chat({
 
         const r = await fetch(API, {
             method: 'POST',
-            headers: buildSupabaseProxyHeaders({
+            headers: {
                 'content-type': 'application/json',
-            }),
+                'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY,
+                'Authorization': `Bearer ${process.env.SUPABASE_ANON_KEY}`,
+            },
             body: JSON.stringify(body),
         });
         if (!r.ok) throw errors.providerError(`Supabase Edge Function ${r.status}`);
@@ -227,12 +212,11 @@ export async function chat({
         // For now, Gemini proxy doesn't support streaming - fall back to non-streaming
         // and emit the full response as a single token
         const data = await r.json();
-        const modelUsed = resolveReturnedModel(data, body.model, panel || 'gateway-gemini-stream');
         const text = data.content?.[0]?.text || '';
         if (text) {
             try { onToken(text); } catch { }
         }
-        return { text, model: modelUsed };
+        return { text };
     }
 
     // Non-streaming path: reuse existing chat
@@ -245,6 +229,7 @@ export async function chat({
         tools,
         panel,
         grounding,
+        use_data_store,
         cabinet_id,
     });
     const text = result?.message?.content || '';

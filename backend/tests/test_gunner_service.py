@@ -120,7 +120,7 @@ def valid_calib_points():
 def valid_calib_data(valid_calib_points):
     """Generate valid CalibData instance."""
     return CalibData(
-        device_id="1",
+        device_id="gun_sinden_01",
         points=valid_calib_points,
         user_id="dad",
         timestamp=time.time(),
@@ -230,11 +230,18 @@ class TestCalibData:
 
     def test_negative_coordinates_rejected(self):
         """Test negative coordinates are rejected via root validator."""
+        points_with_negative = [
+            CalibPoint(x=-0.1, y=0.5) if i == 4 else CalibPoint(x=0.1 * i, y=0.1 * i)
+            for i in range(9)
+        ]
+
+        # This should be caught by CalibPoint validation before root validator
         with pytest.raises(ValidationError):
-            [
-                CalibPoint(x=-0.1, y=0.5) if i == 4 else CalibPoint(x=0.1 * i, y=0.1 * i)
-                for i in range(9)
-            ]
+            CalibData(
+                device_id="test",
+                points=points_with_negative,
+                user_id="test"
+            )
 
 
 # ============================================================================
@@ -259,21 +266,24 @@ class TestGunnerServiceDevices:
         assert devices[0]["calib"]["points_count"] == 0
 
     @pytest.mark.asyncio
-    async def test_get_devices_with_local_calibration_record(self, gunner_service):
-        """Test device query with local calibration data."""
-        profile_dir = gunner_service._profile_store_path()
-        profile_dir.mkdir(parents=True, exist_ok=True)
-        (profile_dir / "dad_area51.json").write_text(json.dumps({
-            "device_id": "1",
-            "user_id": "dad",
-            "points": [{"x": 0.1, "y": 0.1, "confidence": 0.95} for _ in range(9)],
-            "created_at": "2025-10-28T12:00:00Z"
-        }), encoding="utf-8")
+    async def test_get_devices_with_supabase(self, gunner_service, mock_supabase_client):
+        """Test device query with Supabase calibration data."""
+        # Mock Supabase response with calibration data
+        mock_table = mock_supabase_client._get_client.return_value.table.return_value
+        mock_select = mock_table.select.return_value
+        mock_select.execute.return_value.data = [
+            {
+                "device_id": "1",
+                "user_id": "dad",
+                "points": [{"x": 0.1, "y": 0.1, "confidence": 0.95} for _ in range(9)],
+                "created_at": "2025-10-28T12:00:00Z"
+            }
+        ]
 
         devices = await gunner_service.get_devices_with_calib()
 
         assert len(devices) == 2
-        assert devices[0]["calib"]["accuracy"] == pytest.approx(0.95)
+        assert devices[0]["calib"]["accuracy"] == 0.95
         assert devices[0]["calib"]["user_id"] == "dad"
         assert devices[0]["calib"]["points_count"] == 9
 
@@ -307,10 +317,10 @@ class TestGunnerServiceCalibration:
         # Verify result
         assert result.status == "calibrated"
         assert result.accuracy > 0.9  # High confidence points
-        assert result.device_id == "1"
+        assert result.device_id == "gun_sinden_01"
         assert result.user_id == "dad"
         assert result.points_count == 9
-        assert result.supabase_synced is False
+        assert result.supabase_synced is True
 
         # Verify telemetry logging
         assert os.path.exists(temp_telemetry_path)
@@ -366,7 +376,7 @@ class TestGunnerServiceCalibration:
 
         accuracy = gunner_service._calc_accuracy(points)
 
-        assert accuracy == pytest.approx(0.9)
+        assert accuracy == 0.9
 
     @pytest.mark.asyncio
     async def test_accuracy_varying_confidence(self, gunner_service):
@@ -464,7 +474,7 @@ class TestDependencyFactories:
         service = get_config_service()
         assert isinstance(service, GunnerConfigService)
 
-    @patch('services.supabase_client.get_client')
+    @patch('services.gunner_service.get_client')
     def test_get_supabase_client_success(self, mock_get_client):
         """Test get_supabase_client when available."""
         mock_client = MagicMock()
@@ -474,7 +484,7 @@ class TestDependencyFactories:
 
         assert result == mock_client
 
-    @patch('services.supabase_client.get_client', side_effect=Exception("Supabase not configured"))
+    @patch('services.gunner_service.get_client', side_effect=Exception("Supabase not configured"))
     def test_get_supabase_client_failure(self, mock_get_client):
         """Test get_supabase_client returns None on failure."""
         result = get_supabase_client()

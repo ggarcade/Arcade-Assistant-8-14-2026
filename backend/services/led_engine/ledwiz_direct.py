@@ -6,12 +6,6 @@ This driver uses Windows setupapi and hid.dll directly via ctypes,
 avoiding the need for node-hid or compiled C++ binaries.
 
 Can run as a daemon (--daemon) listening on named pipe, or be imported as a module.
-
-TODO(blinky-v2): wire this module into roll_call.py via a shared discover_boards
-import so the diagnostic walkthrough can run inside the daemon process. Right
-now roll_call.py imports `discover_boards` directly; once the V2 roll-call API
-exists, drive it through the registered driver instead of the standalone HID
-session to avoid contention with the shim daemon.
 """
 from __future__ import annotations
 

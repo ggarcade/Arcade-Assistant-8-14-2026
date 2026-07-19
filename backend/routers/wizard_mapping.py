@@ -1,10 +1,10 @@
-"""Wizard & Mapping Router ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â high-level virtual mapping logic.
+"""Wizard & Mapping Router -- high-level virtual mapping logic.
 
 Extracted from the monolithic controller.py during Phase 2 (Persona Split).
 Contains learn wizard, click-to-map, encoder state, wiring wizard,
 player identity, genre profiles, and MAME per-game fix endpoints.
 
-Mounted at: /api/local/controller  (same prefix ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â no frontend URL changes)
+Mounted at: /api/local/controller  (same prefix -- no frontend URL changes)
 """
 
 import json
@@ -26,12 +26,7 @@ from .chuck_hardware import get_input_detection_service, get_latest_event
 from ..services.chuck.input_detector import InputDetectionService, InputEvent, detect_input_mode
 from ..services.chuck.encoder_state import get_encoder_state_manager
 from ..services.console_wizard_manager import ConsoleWizardManager
-from ..services.controller_baseline import (
-    ControllerBaselineError,
-    build_encoder_snapshot,
-    get_cascade_preference,
-    update_controller_baseline,
-)
+from ..services.controller_baseline import get_cascade_preference, update_controller_baseline
 from ..services.gamepad_detector import get_profile_details
 from ..services.controller_cascade import enqueue_cascade_job, run_cascade_job
 from ..services.pacto_identity import (
@@ -48,12 +43,6 @@ from ..services.mame_config_generator import (
     MAMEConfigError,
     generate_mame_config,
     validate_mame_config,
-)
-from ..services.mame_config_targets import (
-    MAMEConfigWriteError,
-    get_mame_default_cfg_targets,
-    relative_to_drive_root,
-    write_mame_default_cfg_targets,
 )
 from ..services.mame_pergame_generator import (
     save_pergame_config,
@@ -357,13 +346,6 @@ def _merge_board_snapshot(
             "device_id",
             "interface",
             "source",
-            "selected_authority",
-            "authority_status",
-            "cabinet_authoritative",
-            "arcade_stick_authoritative",
-            "board_candidates",
-            "board_class",
-            "xinput_interfaces",
         ):
             value = live_board.get(key)
             if value not in (None, ""):
@@ -379,46 +361,6 @@ def _merge_board_snapshot(
 
     snapshot["detected_mode"] = detected_mode
     return snapshot
-
-
-def _expected_source_from_wizard_board(board: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if not board or board.get("detected") is False:
-        return None
-
-    selected_authority = board.get("selected_authority")
-    if not isinstance(selected_authority, dict):
-        candidates = board.get("board_candidates")
-        selected_authority = candidates[0] if isinstance(candidates, list) and candidates else {}
-
-    interfaces = board.get("xinput_interfaces") or board.get("interfaces") or []
-    expected_indices: List[int] = []
-    if isinstance(interfaces, list):
-        for entry in interfaces:
-            marker = str(entry).upper().split("IG_", 1)
-            if len(marker) == 2 and marker[1][:2].isdigit():
-                expected_indices.append(int(marker[1][:2]))
-
-    # Chuck must know which cabinet source is authoritative before listening;
-    # otherwise a stray keyboard key can become the saved arcade truth.
-    return {
-        "board_type": board.get("board_type"),
-        "logical_name": board.get("name") or board.get("board_name"),
-        "logical_vid": board.get("vid"),
-        "logical_pid": board.get("pid"),
-        "interfaces": interfaces,
-        "detection_source": board.get("detection_source") or board.get("source"),
-        "expected_joystick_indices": sorted(set(expected_indices)),
-        "players": board.get("players"),
-        "registry_id": board.get("registry_id") or selected_authority.get("registry_id"),
-        "family": selected_authority.get("family"),
-        "model": selected_authority.get("model"),
-        "board_class": board.get("board_class") or selected_authority.get("board_class"),
-        "authority_status": board.get("authority_status") or selected_authority.get("authority_status"),
-        "cabinet_authoritative": board.get("cabinet_authoritative") or selected_authority.get("cabinet_authoritative"),
-        "arcade_stick_authoritative": board.get("arcade_stick_authoritative") or selected_authority.get("arcade_stick_authoritative"),
-        "selected_authority": selected_authority,
-        "modes": board.get("modes") or {},
-    }
 
 
 GAMEPAD_PREFERENCE_ALIASES: Dict[str, tuple[str, ...]] = {
@@ -764,7 +706,6 @@ async def start_learn_wizard(
 
     service = get_input_detection_service(request)
     service.set_learn_mode(True)
-    service.set_expected_learn_source(_expected_source_from_wizard_board(detected_board))
 
     def capture_wizard_input(keycode: str) -> None:
         if "TRIGGER" in keycode:
@@ -961,8 +902,7 @@ async def stop_learn_wizard(request: Request):
 
 @router.post("/learn-wizard/save")
 async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks):
-    """Save all captured mappings and promote them into active cabinet truth."""
-    global _learn_wizard_state
+    """Save all captured mappings and trigger cascade."""
     require_scope(request, "config")
     ensure_writes_allowed(request)
     if not _learn_wizard_state or not _learn_wizard_state.get("captures"):
@@ -979,49 +919,18 @@ async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks)
     try:
         with open(mapping_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except FileNotFoundError:
+    except Exception:
         data = {"version": 1, "board": {}, "mappings": {}}
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.exception("[LearnWizard] Failed to read controls.json before save")
-        raise HTTPException(status_code=500, detail=f"Failed to read controls.json: {exc}") from exc
     if "mappings" not in data:
         data["mappings"] = {}
 
     controls_mapped = []
-    detected_modes = set()
     for control_key, capture in _learn_wizard_state["captures"].items():
-        keycode = str(capture.get("keycode") or "").strip()
-        if not keycode:
-            raise HTTPException(status_code=400, detail=f"No keycode captured for {control_key}")
-
-        entry = dict(data["mappings"].get(control_key) or {})
-        entry["keycode"] = keycode
-        entry["key_name"] = capture.get("key_name") or keycode.upper().replace("KEY_", "").lower()
-        entry["type"] = entry.get("type") or default_control_type(control_key)
-        entry["label"] = entry.get("label") or CONTROL_DISPLAY_NAMES.get(control_key, control_key)
-        if capture.get("pin") is not None:
-            entry["pin"] = capture["pin"]
-        if "pin" not in entry:
-            # Chuck's cabinet mapping validator and legacy DirectInput lanes still need
-            # the physical pin/button number even when the wizard captured a keycode.
-            raise HTTPException(
-                status_code=400,
-                detail=f"{control_key} has no saved pin metadata; use click-to-map or board recovery first.",
-            )
-
-        data["mappings"][control_key] = entry
+        if control_key not in data["mappings"]:
+            data["mappings"][control_key] = {}
+        data["mappings"][control_key]["keycode"] = capture["keycode"]
+        data["mappings"][control_key]["key_name"] = capture["key_name"]
         controls_mapped.append(control_key)
-        mode = detect_input_mode(keycode)
-        if mode != "unknown":
-            detected_modes.add(mode)
-
-    if len(detected_modes) == 1:
-        data["encoder_mode"] = detected_modes.pop()
-    elif len(detected_modes) > 1:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Wizard captured mixed input modes: {', '.join(sorted(detected_modes))}",
-        )
 
     data["last_modified"] = datetime.now().isoformat()
     data["modified_by"] = request.headers.get("x-device-id") or "unknown"
@@ -1031,43 +940,17 @@ async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save: {exc}")
 
-    mame_config_result = _write_mame_config(drive_root, manifest, data, controls_mapped)
-    if not mame_config_result or mame_config_result.get("status") != "success":
-        logger.error("[LearnWizard] MAME regeneration failed after controls save: %s", mame_config_result)
-        raise HTTPException(
-            status_code=500,
-            detail=f"MAME config regeneration failed: {mame_config_result}",
-        )
-
-    encoder_snapshot = build_encoder_snapshot(
-        data,
-        modified_by=request.headers.get("x-device-id") or "unknown",
-    )
-    try:
-        baseline_after = update_controller_baseline(
-            drive_root,
-            {"encoder": encoder_snapshot},
-            backup=getattr(request.app.state, "backup_on_write", False),
-        )
-    except ControllerBaselineError as exc:
-        logger.exception("[LearnWizard] Baseline update failed after controls save")
-        raise HTTPException(status_code=500, detail=f"Baseline update failed: {exc}") from exc
-
     await log_controller_change(request, drive_root, "learn_wizard_save",
-        {
-            "controls_mapped": controls_mapped,
-            "count": len(controls_mapped),
-            "mame_regenerated": True,
-            "baseline_updated": True,
-        }, backup_path)
+        {"controls_mapped": controls_mapped, "count": len(controls_mapped)}, backup_path)
 
     service = get_input_detection_service(request)
     if service is not None:
         service.set_learn_mode(False)
-        service.set_expected_learn_source(None)
         service._raw_handlers.clear()
         service.stop_listening()
 
+    # MAME config write
+    mame_config_result = _write_mame_config(drive_root, manifest, data, controls_mapped)
     # TeknoParrot config write
     teknoparrot_results = _write_teknoparrot_configs(drive_root, manifest, data)
 
@@ -1079,11 +962,6 @@ async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks)
 
     # Cascade
     cascade_preference = get_cascade_preference(drive_root)
-    cascade_result: Dict[str, Any] = {
-        "preference": cascade_preference,
-        "triggered": False,
-    }
-    cascade_callout = None
     if cascade_preference == "auto":
         requested_by = request.headers.get("x-device-id") or "unknown"
         backup_on_write = getattr(request.app.state, "backup_on_write", False)
@@ -1091,27 +969,10 @@ async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks)
             metadata={"source": "learn_wizard", "controls_mapped": controls_mapped}, backup=backup_on_write)
         background_tasks.add_task(run_cascade_job, drive_root, manifest,
             cascade_job["job_id"], backup=backup_on_write)
-        cascade_result = {
-            "preference": cascade_preference,
-            "triggered": True,
-            "job_id": cascade_job.get("job_id"),
-        }
-    elif cascade_preference == "ask":
-        cascade_result["prompt"] = True
-        cascade_callout = "Cascade not applied - click Apply All Chuck Targets to render emulator configs."
 
     response = {"status": "saved", "controls_mapped": len(controls_mapped),
                 "backup_path": str(backup_path) if backup_path else None,
-                "target_file": "config/mappings/controls.json",
-                "cascade_preference": cascade_preference,
-                "cascade_result": cascade_result,
-                "baseline": {
-                    "encoder": baseline_after.get("encoder"),
-                    "updated_at": baseline_after.get("updated_at"),
-                }}
-    if cascade_callout:
-        response["cascade_prompt"] = True
-        response["cascade_callout"] = cascade_callout
+                "cascade_preference": cascade_preference}
     if gamepad_sync_result:
         response["gamepad_preferences_sync"] = gamepad_sync_result
     if mame_config_result:
@@ -1131,53 +992,29 @@ async def save_learn_wizard(request: Request, background_tasks: BackgroundTasks)
         response["chuck_prompt"] = f"Done! Saved {len(controls_mapped)} controls and updated TeknoParrot."
     else:
         response["chuck_prompt"] = f"Done! Saved {len(controls_mapped)} controls."
-    _learn_wizard_state = {}
     return response
 
 
 def _write_mame_config(drive_root, manifest, data, controls_mapped):
-    target_paths = get_mame_default_cfg_targets(drive_root)
-    relative_paths = [relative_to_drive_root(path, drive_root) for path in target_paths]
     try:
+        mame_config_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
         sanctioned_paths = manifest.get("sanctioned_paths", [])
-        for target_path in target_paths:
-            if not is_allowed_file(target_path, drive_root, sanctioned_paths):
-                return {"status": "path_not_allowed", "path": str(target_path)}
+        if not is_allowed_file(mame_config_path, drive_root, sanctioned_paths):
+            return {"status": "path_not_allowed", "path": str(mame_config_path)}
         xml_content = generate_mame_config(data)
         validation_errors = validate_mame_config(xml_content)
         if validation_errors:
             return {"status": "validation_failed", "errors": validation_errors[:3]}
-        backup_map = write_mame_default_cfg_targets(
-            drive_root,
-            xml_content,
-            backup_existing=True,
-        )
-        primary_path = target_paths[0]
-        primary_backup = backup_map.get(primary_path)
-        backup_paths = [
-            relative_to_drive_root(path, drive_root)
-            for path in backup_map.values()
-            if path
-        ]
-        return {
-            "status": "success",
-            "path": relative_paths[0],
-            "paths": relative_paths,
-            "backup_path": (
-                relative_to_drive_root(primary_backup, drive_root)
-                if primary_backup
-                else None
-            ),
-            "backup_paths": backup_paths,
-            "controls": len(controls_mapped),
-            "targets_written": len(relative_paths),
-        }
+        mame_config_path.parent.mkdir(parents=True, exist_ok=True)
+        if mame_config_path.exists():
+            create_backup(mame_config_path, drive_root)
+        with open(mame_config_path, "w", encoding="utf-8") as f:
+            f.write(xml_content)
+        return {"status": "success", "path": str(mame_config_path.relative_to(drive_root)), "controls": len(controls_mapped)}
     except MAMEConfigError as e:
         return {"status": "generation_failed", "error": str(e)}
-    except MAMEConfigWriteError as e:
-        return {"status": "write_failed", "paths": relative_paths, "error": str(e)}
     except Exception as e:
-        return {"status": "write_failed", "paths": relative_paths, "error": str(e)}
+        return {"status": "write_failed", "error": str(e)}
 
 
 def _write_teknoparrot_configs(drive_root, manifest, data):
@@ -1468,64 +1305,9 @@ def _wizard_capture_entry(button_name: str, input_event: Dict[str, Any], control
         "pin": int(pin) if pin is not None else 0,
         "type": mapping_type,
         "keycode": keycode,
-        "key_name": input_event.get("key_name") or (str(keycode).upper().replace("KEY_", "").lower() if keycode else None),
         "source_id": input_event.get("source_id"),
-        "input_mode": input_event.get("input_mode") or (detect_input_mode(str(keycode)) if keycode else None),
-        "device_id": input_event.get("device_id"),
-        "raw_input": input_event.get("raw_input"),
-        "device_identity": input_event.get("device_identity"),
-        "expected_source": input_event.get("expected_source"),
-        "source_matches_cabinet": input_event.get("source_matches_cabinet"),
-        "source_warning": input_event.get("source_warning"),
         "captured_at": datetime.utcnow().isoformat(),
     }
-
-
-def _merge_wizard_capture_into_mapping(
-    control_key: str,
-    existing: Optional[Dict[str, Any]],
-    capture: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Merge a visual-wizard capture into durable controls.json truth."""
-    entry = dict(existing or {})
-    keycode = str(capture.get("keycode") or "").strip()
-
-    if keycode:
-        entry["keycode"] = keycode
-        entry["key_name"] = capture.get("key_name") or keycode.upper().replace("KEY_", "").lower()
-
-    if capture.get("pin") is not None:
-        capture_pin = capture.get("pin")
-        # Visual learn events often synthesize pin 0 from a keycode. Preserve
-        # the cabinet's real pin metadata when it already exists.
-        if capture_pin != 0 or "pin" not in entry:
-            entry["pin"] = capture_pin
-    if "pin" not in entry:
-        entry["pin"] = 0
-
-    entry["type"] = capture.get("type") or entry.get("type") or default_control_type(control_key)
-    entry["label"] = entry.get("label") or CONTROL_DISPLAY_NAMES.get(control_key, control_key)
-    entry["captured_at"] = capture.get("captured_at") or datetime.utcnow().isoformat()
-
-    for field in (
-        "source_id",
-        "input_mode",
-        "device_id",
-        "raw_input",
-        "device_identity",
-        "expected_source",
-        "source_matches_cabinet",
-        "source_warning",
-    ):
-        value = capture.get(field)
-        if value is not None:
-            entry[field] = value
-
-    if keycode and not entry.get("input_mode"):
-        entry["input_mode"] = detect_input_mode(keycode)
-
-    return entry
-
 
 @router.post("/wizard/start")
 async def start_wiring_wizard(
@@ -1561,7 +1343,6 @@ async def start_wiring_wizard(
 
     service = get_input_detection_service(request)
     service.set_learn_mode(True)
-    service.set_expected_learn_source(_expected_source_from_wizard_board(board_snapshot))
     service.start_listening()
 
     _wizard_states[session_id] = {
@@ -1749,30 +1530,10 @@ async def wizard_apply(
     if "mappings" not in data:
         data["mappings"] = {}
 
-    controls_mapped: List[str] = []
-    detected_modes = set()
     for key, capture in state["captures"].items():
         if capture.get("skipped"):
             continue
-        data["mappings"][key] = _merge_wizard_capture_into_mapping(
-            key,
-            data["mappings"].get(key),
-            capture,
-        )
-        controls_mapped.append(key)
-
-        keycode = str(capture.get("keycode") or "").strip()
-        mode = capture.get("input_mode") or (detect_input_mode(keycode) if keycode else "unknown")
-        if mode != "unknown":
-            detected_modes.add(mode)
-
-    if len(detected_modes) == 1:
-        data["encoder_mode"] = detected_modes.pop()
-    elif len(detected_modes) > 1:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Wizard captured mixed input modes: {', '.join(sorted(detected_modes))}",
-        )
+        data["mappings"][key] = capture
 
     existing_board = data.get("board") or {}
     live_board, detection_failure_reason = _detect_live_wizard_board()
@@ -1792,46 +1553,8 @@ async def wizard_apply(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save: {exc}")
 
-    mame_config_result = _write_mame_config(
-        drive_root,
-        request.app.state.manifest,
-        data,
-        controls_mapped,
-    )
-    if not mame_config_result or mame_config_result.get("status") != "success":
-        logger.error("[Wizard] MAME regeneration failed after visual apply: %s", mame_config_result)
-        raise HTTPException(
-            status_code=500,
-            detail=f"MAME config regeneration failed: {mame_config_result}",
-        )
-
-    encoder_snapshot = build_encoder_snapshot(
-        data,
-        modified_by=request.headers.get("x-device-id") or "unknown",
-    )
-    try:
-        baseline_after = update_controller_baseline(
-            drive_root,
-            {"encoder": encoder_snapshot},
-            backup=getattr(request.app.state, "backup_on_write", False),
-        )
-    except ControllerBaselineError as exc:
-        logger.exception("[Wizard] Baseline update failed after visual apply")
-        raise HTTPException(status_code=500, detail=f"Baseline update failed: {exc}") from exc
-
     await log_controller_change(request, drive_root, "wiring_wizard_apply",
-        {
-            "controls": controls_mapped,
-            "count": len(controls_mapped),
-            "mame_regenerated": True,
-            "baseline_updated": True,
-        }, backup_path)
-
-    service = get_input_detection_service(request)
-    if service is not None:
-        service.set_learn_mode(False)
-        service._raw_handlers.clear()
-        service.stop_listening()
+        {"controls": list(state["captures"].keys()), "count": len(state["captures"])}, backup_path)
 
     gamepad_sync_result = _sync_gamepad_preferences_to_cascade_state(
         drive_root,
@@ -1858,16 +1581,12 @@ async def wizard_apply(
             "job_id": cascade_job.get("job_id"),
         }
 
+    applied_count = len(state.get("captures", {}))
     _wizard_states.pop(session_id, None)
-    response = {"status": "committed", "controls_mapped": len(controls_mapped),
+    response = {"status": "committed", "controls_mapped": applied_count,
             "backup_path": str(backup_path) if backup_path else None,
             "cascade_preference": cascade_preference,
             "cascade_result": cascade_result,
-            "mame_config": mame_config_result,
-            "baseline": {
-                "encoder": baseline_after.get("encoder"),
-                "updated_at": baseline_after.get("updated_at"),
-            },
             "file": str(mapping_file)}
     if gamepad_sync_result:
         response["gamepad_preferences_sync"] = gamepad_sync_result
@@ -1921,9 +1640,7 @@ async def bind_player_identity(request: Request, player: int):
                  "identity_pending": None}
         _wizard_states[session_key] = state
     state["identity_pending"] = player
-    service = get_input_detection_service(request)
-    service.set_expected_learn_source(_expected_source_from_wizard_board(state.get("detected_board_info")))
-    service.start_listening()
+    get_input_detection_service(request).start_listening()
     return {"status": "awaiting_input", "message": f"Press any button at Player {player} station", "player": player}
 
 

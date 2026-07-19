@@ -1,7 +1,5 @@
 import express from 'express';
 import { env } from '../config/env.js';
-import { getEnvGeminiModel } from '../services/panel_config_resolver.js';
-import { hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
 
 const router = express.Router();
 
@@ -14,7 +12,7 @@ function normalizeProvider(provider) {
 }
 
 function resolveConfiguredProviders() {
-  const supabaseProxy = hasSupabaseProxyAuthConfig();
+  const supabaseProxy = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
   return {
     proxy: supabaseProxy,
     claude: supabaseProxy || Boolean(env.ANTHROPIC_API_KEY),
@@ -33,8 +31,7 @@ function resolveActiveProvider(defaultProvider, configured) {
 }
 
 function resolveModel(provider) {
-  // Health display must use the same panel_config/GEMINI_MODEL/hardcoded fallback order as live Gemini calls.
-  if (provider === 'gemini') return getEnvGeminiModel('ai-health');
+  if (provider === 'gemini') return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   if (provider === 'gpt') return process.env.OPENAI_MODEL || 'gpt-4o-mini';
   return process.env.ANTHROPIC_MODEL || 'claude-3-7-sonnet-latest';
 }

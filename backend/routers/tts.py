@@ -15,8 +15,6 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
-
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/voice", tags=["tts"])
@@ -26,29 +24,17 @@ router = APIRouter(prefix="/voice", tags=["tts"])
 # IDs can be verified at: https://elevenlabs.io/voice-lab
 DEFAULT_VOICE = "pFZP5JQG7iQjIQuC4Bku"  # ElevenLabs "Lily" — LoRa default
 
-def _has_value(value: Optional[str]) -> bool:
-    normalized = str(value or "").strip()
-    return bool(normalized) and normalized.lower() != "placeholder-boot-only"
-
-
-def _supabase_proxy_headers(device_id: Optional[str] = None) -> dict:
-    try:
-        return build_supabase_proxy_headers({"Content-Type": "application/json"})
-    except RuntimeError as exc:
-        raise HTTPException(status_code=501, detail="TTS scoped proxy is not configured") from exc
-
-
 def _get_voice_profiles() -> dict:
     return {
-        "dewey":   os.getenv("DEWEY_VOICE_ID",  "t0A4EWIngExKpUqW6AWI"),
-        "lora":    os.getenv("LORA_VOICE_ID",    "EXAVITQu4vr4xnSDxMaL"),
+        "dewey":   os.getenv("DEWEY_VOICE_ID",  "pNInz6obpgDQGcFmaJgB"),
+        "lora":    os.getenv("LORA_VOICE_ID",    "pFZP5JQG7iQjIQuC4Bku"),  # Lily — velvety actress
         "blinky":  os.getenv("BLINKY_VOICE_ID",  "DTKMou8ccj1ZaWGBiotd"),
-        "chuck":   os.getenv("CHUCK_VOICE_ID",   "OBLxU3DhFiBOh33EeRvi"),
-        "wiz":     os.getenv("WIZ_VOICE_ID",     "JBFqnCBsd6RMkjVDRZzb"),
+        "chuck":   os.getenv("CHUCK_VOICE_ID",   "5Q0t7uMcjvnagumLfvZi"),
+        "wiz":     os.getenv("WIZ_VOICE_ID",     "CwhRBWXzGAHq8TQ4Fs17"),
         "vicky":   os.getenv("VICKY_VOICE_ID",   "21m00Tcm4TlvDq8ikWAM"),
-        "gunner":  os.getenv("GUNNER_VOICE_ID",  "BaM0BNY0ovEPFiJpeus8"),
-        "doc":     os.getenv("DOC_VOICE_ID",     "onwK4e9ZLuTAKqWW03F9"),
-        "sam":     os.getenv("SAM_VOICE_ID",     "nPczCjzI2devNBz1zQrb"),
+        "gunner":  os.getenv("GUNNER_VOICE_ID",  "5Q0t7uMcjvnagumLfvZi"),
+        "doc":     os.getenv("DOC_VOICE_ID",     "pNInz6obpgDQGcFmaJgB"),  # Adam — calm engineer
+        "sam":     os.getenv("SAM_VOICE_ID",     "bIHbv24MWmeRgasZH58o"),  # Scorekeeper announcer
     }
 
 
@@ -66,12 +52,13 @@ async def text_to_speech(request: Request, payload: TTSRequest):
 
     Priority:
     1. Explicit voice_id (direct ElevenLabs ID)
-    2. voice_profile mapping (e.g., 'chuck' -> 'OBLxU3DhFiBOh33EeRvi')
+    2. voice_profile mapping (e.g., 'chuck' → 'f5HLTX707KIM4SzJYzSz')
     3. Default voice
     """
     supabase_url = os.getenv("SUPABASE_URL")
+    service_key = os.getenv("SUPABASE_SERVICE_KEY")
 
-    if not _has_value(supabase_url):
+    if not supabase_url or not service_key:
         logger.warning("SUPABASE_URL or SUPABASE_SERVICE_KEY not set — TTS unavailable")
         raise HTTPException(
             status_code=501,
@@ -86,10 +73,10 @@ async def text_to_speech(request: Request, payload: TTSRequest):
             logger.warning("Unknown voice_profile '%s', using default", payload.voice_profile)
 
     if not resolved_voice_id:
-        resolved_voice_id = DEFAULT_VOICE
+        resolved_voice_id = "pFZP5JQG7iQjIQuC4Bku"  # Default: LoRa (Lily)
 
     # eleven_turbo_v2 is ~2x faster than eleven_monolingual_v1
-    model_id = payload.model_id or "eleven_flash_v2_5"
+    model_id = payload.model_id or "eleven_turbo_v2"
 
     # Build request to Supabase Edge Function
     proxy_url = f"{supabase_url}/functions/v1/elevenlabs-proxy"
@@ -113,7 +100,10 @@ async def text_to_speech(request: Request, payload: TTSRequest):
                 "POST",
                 proxy_url,
                 json=proxy_payload,
-                headers=_supabase_proxy_headers(request.headers.get("x-device-id")),
+                headers={
+                    "Authorization": f"Bearer {service_key}",
+                    "Content-Type": "application/json",
+                },
             )
             response = await client.send(req, stream=True)
 

@@ -44,6 +44,26 @@ const LIBRARY_ROOTS = [
   'LaunchBox/Manuals/',
 ];
 let launchboxPaths = null;
+let deweyArtworkRoot = null;
+
+// ponytail: Dewey artwork is a second image store alongside LaunchBox images.
+// It lives at 'W:\Arcade Assistant Master Build\Dewey Images Artwork...' and is
+// served by Express at /api/dewey/artwork. We probe the same candidates as server.js.
+function getDeweyArtworkRoot() {
+  if (deweyArtworkRoot !== undefined) return deweyArtworkRoot;
+  try {
+    const driveRoot = requireDriveRoot();
+    const candidates = [
+      path.join(driveRoot, 'Arcade Assistant Master Build', 'Dewey Images Artwork for Arcade Assistant General Questions'),
+      path.join(driveRoot, 'Dewey Images Artwork for Arcade Assistant General Questions'),
+    ];
+    deweyArtworkRoot = candidates.find(p => fs.existsSync(p)) || null;
+  } catch {
+    deweyArtworkRoot = null;
+  }
+  return deweyArtworkRoot;
+}
+
 
 function getLaunchboxPaths() {
   if (launchboxPaths) return launchboxPaths;
@@ -644,8 +664,22 @@ function buildIndexedMediaUrl(entry = {}) {
     return segments ? `/api/launchbox/video/${segments}` : '';
   }
 
+  // ponytail(DEWEY-CABINET-01): Dewey artwork is served at /api/dewey/artwork/ (static mount in server.js).
+  // The relative_path for dewey_artwork entries is like 'Arcade/Arcade - Cabinet/World/Pac-Man-01.png'
+  // (relative to the artwork root). Build URL from that, not from the full relative_path.
+  if (entry.source_tree === 'dewey_artwork') {
+    const artPath = normalizePathSlashes(entry.dewey_art_path || entry.relative_path || '');
+    const segments = artPath
+      .split('/')
+      .filter(Boolean)
+      .map(encodeURIComponent)
+      .join('/');
+    return segments ? `/api/dewey/artwork/${segments}` : '';
+  }
+
   return buildIndexedImageUrl(relativePath);
 }
+
 
 function mediaSourcePriority(entry = {}) {
   if (entry.source_tree === 'dewey_artwork') return 0;
@@ -5510,6 +5544,48 @@ function buildManualUrl(platform, filename) {
  *
  * Also checks region subdirs (North America/, World/, etc.)
  */
+
+// ponytail(DEWEY-CABINET-01): simplified version of findImageFile for arbitrary directories.
+// Used to check Dewey artwork folder as a fallback when LaunchBox images are absent.
+// Searches top-level dir and one level of subfolders (region dirs like World, North America).
+function findImageFileInDir(dir, title) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  const imageExtensions = new Set(IMAGE_SUFFIXES.map(s => path.extname(s).toLowerCase()));
+  const normalized = title.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const scoreFile = (filename) => {
+    const base = path.basename(filename, path.extname(filename)).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (base.startsWith(normalized)) return 0;
+    if (base.includes(normalized)) return 1;
+    return 99;
+  };
+
+  const searchDir = (searchPath) => {
+    if (!fs.existsSync(searchPath)) return [];
+    try {
+      return fs.readdirSync(searchPath)
+        .filter(f => imageExtensions.has(path.extname(f).toLowerCase()))
+        .map(f => ({ f: path.join(searchPath, f), score: scoreFile(f) }))
+        .filter(x => x.score < 99);
+    } catch { return []; }
+  };
+
+  try {
+    // Gather results from top-level dir + all immediate subfolders (region dirs)
+    const allCandidates = [...searchDir(dir)];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        allCandidates.push(...searchDir(path.join(dir, entry.name)));
+      }
+    }
+    allCandidates.sort((a, b) => a.score - b.score);
+    return allCandidates.length > 0 ? allCandidates[0].f : null;
+  } catch {
+    return null;
+  }
+}
+
+
 function findImageFile(platform, imageTypeFolder, title) {
   const paths = getLaunchboxPaths();
   if (!paths) return null;
@@ -5602,6 +5678,12 @@ function indexedImageFileExists(entry = {}) {
   if (path.isAbsolute(relativePath)) {
     candidates.push(relativePath);
   } else {
+    // ponytail(DEWEY-CABINET-01): dewey_artwork relative_path is relative to DEWEY_ART_ROOT.
+    // Use getDeweyArtworkRoot() which already probes the correct W-drive location.
+    if (entry.source_tree === 'dewey_artwork') {
+      const artRoot = getDeweyArtworkRoot();
+      if (artRoot) candidates.push(path.join(artRoot, relativePath));
+    }
     const paths = getLaunchboxPaths();
     if (paths?.launchboxRoot) {
       candidates.push(path.join(path.dirname(paths.launchboxRoot), relativePath));
@@ -5616,6 +5698,7 @@ function indexedImageFileExists(entry = {}) {
     }
   });
 }
+
 
 function findIndexedImages(game, imageTypeFolder) {
   ensureDeweyImageIndexFresh();
@@ -5914,14 +5997,31 @@ export function resolveGameMedia(game) {
     if (imageType.missingFlag && game[imageType.missingFlag]) continue;
 
     const url = findImageFile(game.platform, imageType.folder, game.title);
-    if (url) {
+    // ponytail: Arcade MAME artwork is often stored under the 'Arcade' platform folder in LaunchBox.
+    // Fallback: if nothing found for Arcade MAME, try the plain 'Arcade' folder before giving up.
+    const fallbackPlatform = !url && game.platform === 'Arcade MAME' ? 'Arcade' : null;
+    const launchboxUrl = url || (fallbackPlatform ? findImageFile(fallbackPlatform, imageType.folder, game.title) : null);
+    // ponytail(DEWEY-CABINET-01): LaunchBox Arcade - Cabinet folders are empty; Dewey artwork has 2,896 photos.
+    // Third fallback: check Dewey artwork sibling folder before giving up entirely.
+    // upgrade path: bulk-download cabinet images via LaunchBox to eliminate this fallback.
+    const deweyArtRoot = !launchboxUrl ? getDeweyArtworkRoot() : null;
+    const deweyPlatform = (game.platform === 'Arcade MAME' || game.platform === 'Arcade') ? 'Arcade' : game.platform;
+    const deweyFilePath = !launchboxUrl && deweyArtRoot
+      ? findImageFileInDir(path.join(deweyArtRoot, deweyPlatform, imageType.folder), game.title)
+      : null;
+    const resolvedUrl = launchboxUrl || deweyFilePath;
+    if (resolvedUrl) {
+      const isDewey = !launchboxUrl && Boolean(deweyFilePath);
+      const deweyUrl = isDewey
+        ? '/api/dewey/artwork/' + deweyPlatform + '/' + encodeURIComponent(imageType.folder) + '/' + encodeURIComponent(path.basename(deweyFilePath))
+        : null;
       results.push({
-        url,
-        thumbnail: url,
-        source: 'local',
-        sourceTree: 'launchbox_images',
-        source_tree: 'launchbox_images',
-        sourceLabel: mediaSourceLabel('launchbox_images'),
+        url: isDewey ? deweyUrl : resolvedUrl,
+        thumbnail: isDewey ? deweyUrl : resolvedUrl,
+        source: isDewey ? 'dewey_artwork' : 'local',
+        sourceTree: isDewey ? 'dewey_artwork' : 'launchbox_images',
+        source_tree: isDewey ? 'dewey_artwork' : 'launchbox_images',
+        sourceLabel: isDewey ? 'Dewey Archive' : mediaSourceLabel('launchbox_images'),
         type: imageType.label,
         folder: imageType.folder,
         platform: game.platform,

@@ -1,0 +1,12 @@
+chrome-profile/
+screenshots/
+.browser-ws-endpoint
+.browser-active-target
+.browser-frame-context.json
+.browser-network-state.json
+.browser-network-log.json
+.browser-last-dialog.json
+node_modules/
+patent-data/*.local.json
+patent-data/*.filled.json
+patent-data/*-filled.json

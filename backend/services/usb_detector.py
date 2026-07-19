@@ -8,7 +8,6 @@ Performance optimized with caching and efficient USB enumeration.
 
 from __future__ import annotations
 
-import json
 import logging
 import platform
 import sys
@@ -16,14 +15,11 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import usb.core
 import usb.util
 from usb.backend import libusb0, libusb1
-
-from .encoder_board_registry import attach_candidates_to_boards
 
 logger = logging.getLogger(__name__)
 
@@ -46,125 +42,120 @@ class BoardConfig:
     vendor: str
     device_type: DeviceType
     modes: Dict[str, bool] = field(default_factory=dict)
-    category: str = "arcade_encoder"
-    confidence: float = 1.0
-    notes: Optional[str] = None
 
 
-KNOWN_ENCODERS_PATH = Path(__file__).parent.parent / "data" / "known_encoders.json"
+# Known arcade controller board configurations using frozen dataclass
+KNOWN_BOARDS: Dict[str, BoardConfig] = {
+    # Ultimarc I-PAC series
+    "d209:0501": BoardConfig(
+        name="Ultimarc I-PAC2",
+        vendor="Ultimarc",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"turbo": True, "shift": True}
+    ),
+    "d209:0502": BoardConfig(
+        name="Ultimarc I-PAC4",
+        vendor="Ultimarc",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"turbo": True, "shift": True, "four_player": True}
+    ),
 
+    # Ultimarc PacDrive
+    "d209:1500": BoardConfig(
+        name="Ultimarc PacDrive",
+        vendor="Ultimarc",
+        device_type=DeviceType.LED_CONTROLLER,
+        modes={"led_output": True}
+    ),
 
-def _parse_catalog_hex(value: Any, field_name: str, entry_index: int) -> Optional[int]:
-    """Parse a catalog VID/PID string into an integer."""
-    if not isinstance(value, str) or not value.strip():
-        logger.warning(
-            "Skipping encoder catalog entry %s: missing %s",
-            entry_index,
-            field_name,
-        )
-        return None
+    # Ultimarc PAC-LED64
+    "d209:1401": BoardConfig(
+        name="Ultimarc PAC-LED64",
+        vendor="Ultimarc",
+        device_type=DeviceType.LED_CONTROLLER,
+        modes={"led_output": True, "high_density": True}
+    ),
 
-    token = value.strip().lower().replace("0x", "")
-    try:
-        return int(token, 16)
-    except ValueError:
-        logger.warning(
-            "Skipping encoder catalog entry %s: invalid %s=%r",
-            entry_index,
-            field_name,
-            value,
-        )
-        return None
+    # J-PAC (Keyboard/Mouse encoder with VGA passthrough)
+    "d209:0511": BoardConfig(
+        name="Ultimarc J-PAC",
+        vendor="Ultimarc",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"vga_passthrough": True}
+    ),
 
+    # Paxco Tech Arcade Encoder Boards
+    "0d62:0001": BoardConfig(
+        name="Paxco Tech 4000T",
+        vendor="Paxco Tech",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"dpad": True, "analog": True, "turbo": True}
+    ),
+    "0d62:0002": BoardConfig(
+        name="Paxco Tech 5000",
+        vendor="Paxco Tech",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"dpad": True, "analog": True, "turbo": True, "led": True}
+    ),
+    "0d62:0003": BoardConfig(
+        name="Paxco Tech Ultratik",
+        vendor="Paxco Tech",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"six_button": True, "turbo": True}
+    ),
 
-def _catalog_device_type(entry: Dict[str, Any], entry_index: int) -> Optional[DeviceType]:
-    """Convert a catalog board_type value into a DeviceType enum."""
-    board_type = str(entry.get("board_type") or "").strip().lower()
-    try:
-        return DeviceType(board_type)
-    except ValueError:
-        logger.warning(
-            "Skipping encoder catalog entry %s: unsupported board_type=%r",
-            entry_index,
-            entry.get("board_type"),
-        )
-        return None
+    # Pacto Tech encoder series
+    "1234:5678": BoardConfig(
+        name="Pacto Tech NinePanel",
+        vendor="Pacto Tech",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"nine_panel": True, "macro": True, "shift": True}
+    ),
 
-
-def _catalog_confidence(value: Any) -> float:
-    """Return a bounded confidence value from catalog metadata."""
-    try:
-        confidence = float(value)
-    except (TypeError, ValueError):
-        return 1.0
-    return min(max(confidence, 0.0), 1.0)
-
-
-def _catalog_modes(value: Any) -> Dict[str, bool]:
-    """Normalize optional mode metadata from the JSON catalog."""
-    if not isinstance(value, dict):
-        return {}
-    return {str(key): bool(flag) for key, flag in value.items()}
-
-
-def _load_known_boards() -> Dict[str, BoardConfig]:
-    """Load known encoder board metadata from backend/data/known_encoders.json."""
-    if not KNOWN_ENCODERS_PATH.exists():
-        logger.warning("Known encoder catalog is missing: %s", KNOWN_ENCODERS_PATH)
-        return {}
-
-    try:
-        raw_entries = json.loads(KNOWN_ENCODERS_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        logger.warning("Known encoder catalog is invalid JSON: %s", exc)
-        return {}
-    except OSError as exc:
-        logger.warning("Known encoder catalog could not be read: %s", exc)
-        return {}
-
-    if not isinstance(raw_entries, list):
-        logger.warning("Known encoder catalog root must be a JSON array.")
-        return {}
-
-    boards: Dict[str, BoardConfig] = {}
-    for index, entry in enumerate(raw_entries, start=1):
-        if not isinstance(entry, dict):
-            logger.warning("Skipping encoder catalog entry %s: not an object", index)
-            continue
-        if any(str(key).startswith("_todo") for key in entry):
-            logger.warning("Skipping encoder catalog entry %s: todo stub", index)
-            continue
-
-        vid = _parse_catalog_hex(entry.get("vid"), "vid", index)
-        pid = _parse_catalog_hex(entry.get("pid"), "pid", index)
-        device_type = _catalog_device_type(entry, index)
-        vendor = str(entry.get("vendor") or "").strip()
-        product_name = str(entry.get("product_name") or "").strip()
-        if vid is None or pid is None or device_type is None:
-            continue
-        if not vendor or not product_name:
-            logger.warning(
-                "Skipping encoder catalog entry %s: vendor and product_name are required",
-                index,
-            )
-            continue
-
-        boards[f"{vid:04x}:{pid:04x}"] = BoardConfig(
-            name=product_name,
-            vendor=vendor,
-            device_type=device_type,
-            modes=_catalog_modes(entry.get("modes")),
-            category=str(entry.get("category") or "").strip() or "arcade_encoder",
-            confidence=_catalog_confidence(entry.get("confidence")),
-            notes=entry.get("notes") if isinstance(entry.get("notes"), str) else None,
-        )
-
-    logger.info("Loaded %d known encoder board(s) from %s", len(boards), KNOWN_ENCODERS_PATH)
-    return boards
-
-
-# Runtime catalog. Kept as KNOWN_BOARDS so existing detection callers stay stable.
-KNOWN_BOARDS: Dict[str, BoardConfig] = _load_known_boards()
+    # Generic HID gamepad (common VID/PIDs for testing)
+    "046d:c21d": BoardConfig(
+        name="Logitech F310 Gamepad",
+        vendor="Logitech",
+        device_type=DeviceType.GAMEPAD,
+        modes={"xinput": True}
+    ),
+    # Microsoft Xbox 360 VID/PID — also used by spoofed XInput arcade encoders
+    # (e.g. Pacto 2000T/4000T, Standalone XInput boards). Chuck's input_detector
+    # and device_scanner already classify this VID/PID as an arcade-relevant
+    # encoder, so the canonical board lane must surface it too.
+    "045e:028e": BoardConfig(
+        name="Xbox 360 / XInput-Spoofed Arcade Encoder",
+        vendor="Microsoft / Pacto",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"xinput": True, "arcade_encoder": True, "spoofed": True}
+    ),
+    # Xbox One XInput VID/PID — same arcade-encoder spoofing pattern recognised
+    # by services/device_scanner.py (`0x028e`/`0x02ea` → arcade_encoder role).
+    "045e:02ea": BoardConfig(
+        name="Xbox One / XInput-Spoofed Arcade Encoder",
+        vendor="Microsoft / Pacto",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"xinput": True, "arcade_encoder": True, "spoofed": True}
+    ),
+    "054c:05c4": BoardConfig(
+        name="Sony DualShock 4",
+        vendor="Sony",
+        device_type=DeviceType.GAMEPAD,
+        modes={"touchpad": True, "motion": True}
+    ),
+    "057e:2009": BoardConfig(
+        name="Nintendo Switch Pro Controller",
+        vendor="Nintendo",
+        device_type=DeviceType.GAMEPAD,
+        modes={"gyro": True, "nfc": True}
+    ),
+    "0c12:0ef8": BoardConfig(
+        name="Brook Universal Fighting Board",
+        vendor="Brook",
+        device_type=DeviceType.KEYBOARD_ENCODER,
+        modes={"xinput": True, "arcade_encoder": True}
+    ),
+}
 
 
 # VID:PID allowlist for arcade-relevant XInput-spoofed encoder boards.
@@ -636,38 +627,12 @@ def _extract_device_strings(dev: usb.core.Device) -> Tuple[Optional[str], Option
     return manufacturer, product
 
 
-def _device_has_hid_interface(dev: usb.core.Device) -> bool:
-    """Return True when a PyUSB device exposes a HID device or interface class."""
-    try:
-        device_class = int(getattr(dev, "bDeviceClass", -1))
-        if device_class == 0x03:
-            return True
-    except (TypeError, ValueError):
-        pass
-
-    try:
-        for cfg in dev:
-            for interface in cfg:
-                try:
-                    if int(getattr(interface, "bInterfaceClass", -1)) == 0x03:
-                        return True
-                except (TypeError, ValueError):
-                    continue
-    except (TypeError, AttributeError, usb.core.USBError):
-        return False
-
-    return False
-
-
 def _build_device_info(
     vid: int,
     pid: int,
     board_config: Optional[BoardConfig] = None,
     manufacturer: Optional[str] = None,
-    product: Optional[str] = None,
-    *,
-    is_hid: Optional[bool] = None,
-    device_class: Optional[int] = None,
+    product: Optional[str] = None
 ) -> Dict[str, Any]:
     """Build a standardized device information dictionary.
 
@@ -691,14 +656,10 @@ def _build_device_info(
             "name": board_config.name,
             "vendor": board_config.vendor,
             "type": board_config.device_type.value,
-            "category": board_config.category,
-            "confidence": board_config.confidence,
             "modes": dict(board_config.modes),  # Create a copy
             "detected": True,
             "known": True
         }
-        if board_config.notes:
-            device_data["notes"] = board_config.notes
     else:
         device_data = {
             "vid": f"0x{vid:04x}",
@@ -710,11 +671,6 @@ def _build_device_info(
             "detected": True,
             "known": False
         }
-
-    if is_hid is not None:
-        device_data["is_hid"] = is_hid
-    if device_class is not None:
-        device_data["device_class"] = device_class
 
     # Add optional string descriptors if available
     if manufacturer:
@@ -861,13 +817,7 @@ def detect_usb_devices(include_unknown: bool = False, use_cache: bool = True) ->
 
                     # Build device info
                     device_data = _build_device_info(
-                        vid,
-                        pid,
-                        board_config,
-                        manufacturer,
-                        product,
-                        is_hid=_device_has_hid_interface(dev),
-                        device_class=getattr(dev, "bDeviceClass", None),
+                        vid, pid, board_config, manufacturer, product
                     )
 
                     devices.append(device_data)
@@ -926,13 +876,15 @@ def detect_arcade_boards() -> List[Dict[str, Any]]:
     """
     try:
         all_devices = detect_usb_devices(include_unknown=False)
-        # Filter to Chuck-owned encoder boards only. LED controllers belong to
-        # the LED/Blinky lane and must never satisfy cabinet control proof.
+        # Filter to only keyboard_encoder and led_controller types
         arcade_boards = [
             dev for dev in all_devices
-            if dev.get("type") == DeviceType.KEYBOARD_ENCODER.value
+            if dev.get("type") in [
+                DeviceType.KEYBOARD_ENCODER.value,
+                DeviceType.LED_CONTROLLER.value
+            ]
         ]
-        return attach_candidates_to_boards(_coalesce_arcade_boards(arcade_boards))
+        return _coalesce_arcade_boards(arcade_boards)
     except USBDetectionError as e:
         logger.warning(f"Failed to detect arcade boards: {e}")
         return []
@@ -1044,14 +996,10 @@ def get_supported_boards() -> List[Dict[str, Any]]:
             "name": config.name,
             "vendor": config.vendor,
             "type": config.device_type.value,
-            "category": config.category,
-            "confidence": config.confidence,
             "modes": dict(config.modes),
             "detected": False,  # Will be updated by detection
             "known": True
         }
-        if config.notes:
-            board["notes"] = config.notes
         boards.append(board)
 
     return sorted(boards, key=lambda x: (x["vendor"], x["name"]))

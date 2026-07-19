@@ -105,7 +105,7 @@ def main():
     try:
         srv.bind((AGENT_HOST, AGENT_PORT))
     except OSError as e:
-        log.error("Cannot bind to %s:%d - is another instance running?  %s",
+        log.error("Cannot bind to %s:%d — is another instance running?  %s",
                   AGENT_HOST, AGENT_PORT, e)
         sys.exit(1)
 

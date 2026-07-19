@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Cross-language fallback mirror: gateway/services/panel_config_resolver.js uses
 # the same owner-approved last resort because Python cannot import the JS module.
-GEMINI_HARDCODED_FALLBACK_MODEL = "gemini-2.0-flash"
+GEMINI_HARDCODED_FALLBACK_MODEL = "gemini-3.5-flash"
 
 
 def _resolve_gemini_model() -> str:

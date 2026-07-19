@@ -237,16 +237,7 @@ export async function isPythonLEDEngineActive() {
     return false; // Shim allows multiplexing
 }
 
-export const SUPPORTED_IDS = [
-    [0xFAFA, 0x00F0],
-    [0xFAFA, 0x00F1],
-    [0xFAFA, 0x00F2],
-    [0xFAFA, 0x00F3],
-    [0xFAFA, 0x00F4],
-    [0xFAFA, 0x00F5],
-    [0xFAFA, 0x00F6],
-    [0xFAFA, 0x00F7],
-];
+export const SUPPORTED_IDS = [[0xFAFA, 0x00F0]];
 export const LEDWIZ_VID = 0xFAFA;
 export { CHANNEL_COUNT_INTERNAL as CHANNEL_COUNT };
 

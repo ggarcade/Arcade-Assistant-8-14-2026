@@ -20,7 +20,7 @@ from pathlib import Path
 
 from backend.constants.drive_root import get_drive_root
 from backend.services.launchbox_parser import parser
-from backend.services.adapters import pcsx2_adapter, teknoparrot_universal_adapter
+from backend.services.adapters import teknoparrot_universal_adapter
 from backend.routers import marquee as marquee_router
 from backend.services.score_tracking import CanonicalGameEvent, get_score_tracking_service
 from backend.services.runtime_state import update_runtime_state
@@ -68,12 +68,6 @@ PLATFORM_ADAPTERS = {
     "namco system es3": "teknoparrot_universal",
     "namco system 357": "teknoparrot_universal",
     "examu exboard": "teknoparrot_universal",
-    # Sony PlayStation 2 direct path
-    "sony playstation 2": "pcsx2",
-    "sony playstation2": "pcsx2",
-    "playstation 2": "pcsx2",
-    "playstation2": "pcsx2",
-    "ps2": "pcsx2",
     # Add more platform -> adapter mappings as needed
 }
 
@@ -270,94 +264,6 @@ async def launch_game(request: Request, payload: LaunchRequest) -> LaunchRespons
                 "message": f"Launch failed: {run_result.get('error')}",
                 "error_code": "launch_failed",
             }
-    elif adapter_name == "pcsx2":
-        app_drive_root = getattr(request.app.state, "drive_root", None)
-        adapter_manifest = {"drive_root": str(app_drive_root)} if app_drive_root else {}
-        cfg = pcsx2_adapter.resolve(game, adapter_manifest)
-
-        if cfg.get("success") is False:
-            return LaunchResponse(
-                success=False,
-                game_id=game_id,
-                game_title=title,
-                platform=platform,
-                adapter="pcsx2",
-                emulator="PCSX2",
-                message=cfg.get("message", "PCSX2 adapter resolve failed"),
-                error_code=cfg.get("error_code") or "adapter_resolve_failed",
-            )
-
-        exe = cfg.get("exe")
-        args = [str(arg) for arg in cfg.get("args", [])]
-        if not exe:
-            return LaunchResponse(
-                success=False,
-                game_id=game_id,
-                game_title=title,
-                platform=platform,
-                adapter="pcsx2",
-                emulator="PCSX2",
-                message="PCSX2 adapter did not return an executable path.",
-                error_code="adapter_resolve_failed",
-            )
-
-        command = subprocess.list2cmdline([str(exe), *args])
-        run_result = _run_command(command, cfg.get("cwd"))
-
-        if run_result.get("success"):
-            session_id = None
-            rom_name = _derive_rom_name(game)
-            try:
-                app_drive_root = getattr(request.app.state, "drive_root", None)
-                drive_root = Path(app_drive_root) if app_drive_root else get_drive_root(context="aa_launch")
-                tracking_service = get_score_tracking_service(drive_root)
-                session = tracking_service.record_launch(
-                    CanonicalGameEvent(
-                        source="aa_direct",
-                        game_id=game_id,
-                        title=title,
-                        platform=platform,
-                        emulator="PCSX2",
-                        pid=run_result.get("pid", 0),
-                        launch_method="aa_launch",
-                        rom_name=rom_name,
-                        metadata={"adapter": "pcsx2"},
-                    )
-                )
-                session_id = session.get("session_id")
-            except Exception as tracking_error:
-                logger.debug(f"AA direct score launch record failed: {tracking_error}")
-
-            result = {
-                "success": True,
-                "adapter": "pcsx2",
-                "emulator": "PCSX2",
-                "command": command,
-            }
-
-            try:
-                from backend.services.game_lifecycle import track_game_launch
-                track_game_launch(
-                    game_id=game_id,
-                    game_title=title,
-                    platform=platform,
-                    pid=run_result.get("pid", 0),
-                    emulator="PCSX2",
-                    rom_name=rom_name,
-                    source="aa_direct",
-                    launch_method="aa_launch",
-                    session_id=session_id,
-                )
-            except Exception as track_err:
-                logger.debug(f"Game tracking failed: {track_err}")
-        else:
-            result = {
-                "success": False,
-                "adapter": "pcsx2",
-                "emulator": "PCSX2",
-                "message": f"Launch failed: {run_result.get('error')}",
-                "error_code": "launch_failed",
-            }
     else:
         # Unknown adapter
         return LaunchResponse(
@@ -413,7 +319,7 @@ async def list_adapters() -> Dict[str, Any]:
     """List available adapters and platform mappings."""
     return {
         "platform_mappings": PLATFORM_ADAPTERS,
-        "adapters": ["teknoparrot_universal", "pcsx2"],
+        "adapters": ["teknoparrot_universal"],
     }
 
 

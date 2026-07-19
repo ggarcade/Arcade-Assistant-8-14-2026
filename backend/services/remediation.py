@@ -17,9 +17,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.services.ai_config import GEMINI_MODEL
-from backend.services.supabase_proxy_auth import build_supabase_proxy_headers, get_supabase_proxy_key
-
 logger = logging.getLogger(__name__)
 
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8787")
@@ -141,7 +138,7 @@ async def _call_gemini_proxy(prompt: str) -> Optional[Dict[str, Any]]:
         return None
 
     supabase_url = os.getenv("SUPABASE_URL")
-    service_key = get_supabase_proxy_key()
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SERVICE_KEY")
 
     if not supabase_url or not service_key:
         logger.warning("Supabase not configured — skipping Gemini remediation")
@@ -150,9 +147,10 @@ async def _call_gemini_proxy(prompt: str) -> Optional[Dict[str, Any]]:
     proxy_url = f"{supabase_url}/functions/v1/gemini-proxy"
 
     request_body = {
-        "model": GEMINI_MODEL,
+        "model": "gemini-3.5-flash",
         "max_tokens": 256,
         "temperature": 0.2,
+        "use_data_store": True,
         "messages": [
             {"role": "user", "content": prompt},
         ],
@@ -163,7 +161,10 @@ async def _call_gemini_proxy(prompt: str) -> Optional[Dict[str, Any]]:
             resp = await client.post(
                 proxy_url,
                 json=request_body,
-                headers=build_supabase_proxy_headers({"Content-Type": "application/json"}),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {service_key}",
+                },
             )
             resp.raise_for_status()
             return resp.json()

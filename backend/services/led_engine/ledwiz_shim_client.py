@@ -3,7 +3,7 @@ import subprocess
 import logging
 import time
 import threading
-from typing import Dict, Sequence
+from typing import List, Sequence
 
 logger = logging.getLogger("led_engine.shim")
 
@@ -42,8 +42,6 @@ class LEDWizShimClient:
         self._pipe_handle = None
         self._daemon_path = os.path.join(os.path.dirname(__file__), self.DAEMON_EXE)
         self._lock = threading.Lock()
-        self._daemon_missing_logged = False
-        self._pipe_connect_logged = False
 
     def ensure_daemon_running(self):
         """Starts the daemon if it's not already running."""
@@ -56,12 +54,7 @@ class LEDWizShimClient:
             return True
 
         if not os.path.exists(self._daemon_path):
-            if not self._daemon_missing_logged:
-                logger.warning(
-                    "LED-Wiz shim daemon executable not found at %s; shim output is disabled.",
-                    self._daemon_path,
-                )
-                self._daemon_missing_logged = True
+            logger.error(f"Daemon executable not found at {self._daemon_path}")
             return False
 
         try:
@@ -85,36 +78,20 @@ class LEDWizShimClient:
         except Exception:
             return False
 
-    def status(self) -> Dict[str, object]:
-        """Return read-only shim availability without starting the daemon."""
-        pipe_available = self._check_pipe_exists()
-        return {
-            "shim_available": pipe_available,
-            "shim_status": "connected" if pipe_available else "unavailable",
-            "shim_pipe": self.PIPE_NAME,
-            "shim_daemon_path": self._daemon_path,
-            "shim_daemon_exists": os.path.exists(self._daemon_path),
-        }
-
     def connect(self):
         """Connects to the named pipe."""
         if os.name != 'nt':
             return False
 
-        if not self.ensure_daemon_running():
-            self._pipe_handle = None
-            return False
+        self.ensure_daemon_running()
 
         try:
             # We use open() with 'w' for the named pipe
             self._pipe_handle = open(self.PIPE_NAME, 'w', buffering=1)
             logger.info("Connected to LED-Wiz Shim Pipe.")
-            self._pipe_connect_logged = False
             return True
         except Exception as e:
-            if not self._pipe_connect_logged:
-                logger.warning("Failed to connect to LED-Wiz shim pipe: %s", e)
-                self._pipe_connect_logged = True
+            logger.error(f"Failed to connect to pipe: {e}")
             self._pipe_handle = None
             return False
 

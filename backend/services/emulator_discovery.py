@@ -1,4 +1,4 @@
-"""Discover installed emulators under configured drive-root emulator folders."""
+"""Discover installed emulators under A:/emulators using the emulator registry."""
 
 from __future__ import annotations
 
@@ -111,13 +111,19 @@ class EmulatorDiscoveryService:
         emulator_roots = [
             # Paths relative to drive_root (AA_DRIVE_ROOT — the project folder)
             self.drive_root / "emulators",
-            self.drive_root / "LaunchBox" / "Emulators",
             # Paths relative to project parent (sibling directories)
             project_parent / "Emulators",
             project_parent / "Gun Build" / "Emulators",
             project_parent / "LaunchBox" / "Emulators",
         ]
         
+        # Also check user Documents for PCSX2-qt configs
+        import os
+        user_docs = Path(os.path.expanduser("~")) / "Documents"
+        if (user_docs / "PCSX2").exists():
+            # PCSX2-qt stores configs in user Documents, register it specially
+            self._register_user_profile_emulator("pcsx2", user_docs / "PCSX2")
+
         discovered: List[EmulatorInfo] = []
         # Track seen (type, path) to avoid re-adding exact same install
         seen_paths: set = set()
@@ -337,15 +343,22 @@ class EmulatorDiscoveryService:
         Returns (variant_type, variant_display_name).  If no variant suffix
         is found, returns the originals unchanged.
         """
-        if base_type == "redream":
-            return base_type, base_display_name
-
         for suffix, type_tag, label in EmulatorDiscoveryService._VARIANT_SUFFIXES:
             if suffix.lower() in folder_name.lower() and suffix.lower() not in base_type.lower():
                 variant_type = f"{base_type}_{type_tag}"
                 variant_name = f"{base_display_name} {label}"
                 return variant_type, variant_name
         return base_type, base_display_name
+
+    def _register_user_profile_emulator(self, emulator_type: str, config_dir: Path) -> None:
+        """Register an emulator that stores configs in user profile (e.g., Documents folder).
+        
+        This handles emulators like PCSX2-qt that don't store configs in the emulator folder.
+        """
+        if not hasattr(self, "_user_profile_emulators"):
+            self._user_profile_emulators: Dict[str, Path] = {}
+        self._user_profile_emulators[emulator_type] = config_dir
+        logger.info("Registered user-profile emulator %s at %s", emulator_type, config_dir)
 
     def _build_executable_index(self) -> Dict[str, str]:
         index: Dict[str, str] = {}

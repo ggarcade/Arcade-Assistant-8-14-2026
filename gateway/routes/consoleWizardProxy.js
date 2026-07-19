@@ -33,8 +33,8 @@ router.use('/', enforceScopeHeader, async (req, res) => {
   try {
     const fastapiUrl = req.app.locals.fastapiUrl;
     // req.originalUrl includes the full path with query string
-    // Remove /api/console_wizard compatibility prefix and forward the rest
-    const pathWithQuery = req.originalUrl.replace('/api/console_wizard', '');
+    // Remove /api/local/console_wizard prefix and forward the rest
+    const pathWithQuery = req.originalUrl.replace('/api/local/console_wizard', '');
     const targetUrl = `${fastapiUrl}/api/local/console_wizard${pathWithQuery}`;
 
     // Prepare headers (preserve important ones)

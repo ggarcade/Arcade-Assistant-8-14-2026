@@ -4,8 +4,7 @@ Param(
 )
 
 $ErrorActionPreference = 'Stop'
-# start-aa.bat is the canonical golden-drive launcher; the 8787 launcher is dev-only (finding Q2).
-$launcher = Join-Path $Root 'start-aa.bat'
+$launcher = Join-Path $Root 'Start-Arcade-Assistant-8787.bat'
 if (-not (Test-Path -LiteralPath $launcher)) {
   throw "Launcher not found: $launcher"
 }

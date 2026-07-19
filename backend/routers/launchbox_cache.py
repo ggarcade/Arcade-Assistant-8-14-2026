@@ -1,11 +1,16 @@
 from fastapi import APIRouter
+from fastapi.concurrency import run_in_threadpool
 import subprocess
 import sys
+import logging
 from pathlib import Path
 
 from backend.services import launchbox_cache as lb
 from backend.services.launchbox_json_cache import json_cache
 from backend.services.launchbox_parser import parser
+from backend.services.image_scanner import scanner as image_scanner
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/launchbox/cache", tags=["launchbox-cache"])
 
@@ -13,21 +18,79 @@ router = APIRouter(prefix="/api/launchbox/cache", tags=["launchbox-cache"])
 @router.get("/status")
 def cache_status():
     """Get combined cache status from both parser and JSON cache."""
-    # WHY [LORA-LOAD-MENU-01]: this GET endpoint drives LoRa's stale badge and must never start a reparse.
-    parser_status = parser.get_runtime_status()
-    json_status = json_cache.get_status()
+    parser_status = lb.status()
+    json_status = json_cache.get_cache_stats()
     return {
         "parser": parser_status,
         "json_cache": json_status,
-        "generated_at": json_status.get("generated_at"),
-        "last_updated": json_status.get("cache_mtime"),
-        "stale": json_status.get("stale", False),
     }
 
 
 @router.post("/revalidate")
-def cache_revalidate():
-    return lb.revalidate()
+async def cache_revalidate():
+    """Full deep revalidate: JSON cache + parser XML cache + image scanner cache.
+
+    This is the handler behind the 'CACHE FRESH' button in the UI.
+    It ensures that newly added games, artwork, and metadata all appear
+    without requiring a server restart.
+    """
+    results = {}
+
+    # 1. Revalidate the lightweight JSON cache (fast)
+    try:
+        results["json_cache"] = lb.revalidate()
+    except Exception as e:
+        logger.error(f"JSON cache revalidate failed: {e}")
+        results["json_cache"] = {"error": str(e)}
+
+    # 2. Rebuild the parser XML cache (re-parses all platform XMLs, saves to disk)
+    try:
+        def _rebuild_parser():
+            parser._cache.clear()
+            parser._platforms = []
+            parser._genres = []
+            parser._xml_files_parsed = 0
+            parser._loaded_from_disk = False
+            parser._last_updated = None
+            parser._initialized = False if hasattr(parser, '_initialized') else None
+            parser.initialize()
+            return parser.get_cache_stats()
+
+        parser_stats = await run_in_threadpool(_rebuild_parser)
+        results["parser_rebuild"] = {
+            "success": True,
+            "total_games": parser_stats.get("total_games", 0),
+            "platforms_count": parser_stats.get("platforms_count", 0),
+            "cache_source": parser_stats.get("cache_source", "unknown"),
+        }
+    except Exception as e:
+        logger.error(f"Parser cache rebuild failed: {e}")
+        results["parser_rebuild"] = {"success": False, "error": str(e)}
+
+    # 3. Rebuild the image scanner cache (rescans all image directories, saves to disk)
+    try:
+        await run_in_threadpool(image_scanner.refresh_cache)
+        img_stats = image_scanner.get_cache_stats()
+        results["image_scanner_rebuild"] = {
+            "success": True,
+            "images_found": img_stats.get("images_found", 0),
+            "platforms_scanned": img_stats.get("platforms_scanned", 0),
+            "scan_duration": img_stats.get("scan_duration", 0),
+        }
+    except Exception as e:
+        logger.error(f"Image scanner rebuild failed: {e}")
+        results["image_scanner_rebuild"] = {"success": False, "error": str(e)}
+
+    # Build summary for the frontend
+    total_games = results.get("parser_rebuild", {}).get("total_games", 0)
+    total_images = results.get("image_scanner_rebuild", {}).get("images_found", 0)
+
+    return {
+        "reloaded": True,
+        "after": {"size": total_games},
+        "summary": f"Rebuilt: {total_games} games, {total_images} images",
+        "details": results,
+    }
 
 
 @router.post("/reload")
@@ -89,3 +152,4 @@ def cache_rebuild():
             "success": False,
             "error": str(e)
         }
+

@@ -19,8 +19,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
-import sys
 import tempfile
 import zipfile
 from datetime import datetime, timezone
@@ -52,16 +50,6 @@ ROLLBACK_SNAPSHOT_PATHS = (
     Path("configs"),
     Path("prompts"),
 )
-COMMAND_STATUS_ALIASES = {
-    "NEW": "pending",
-    "PENDING": "pending",
-    "PROCESSING": "processing",
-    "RUNNING": "processing",
-    "COMPLETED": "done",
-    "DONE": "done",
-    "FAILED": "failed",
-    "ERROR": "failed",
-}
 
 
 @dataclass
@@ -226,8 +214,7 @@ class UpdateAssistant:
         try:
             from backend.services.supabase_client import update_command_status
 
-            canonical_status = COMMAND_STATUS_ALIASES.get(str(status).upper(), str(status).lower())
-            update_command_status(str(command_id), canonical_status, result)
+            update_command_status(str(command_id), status, result)
         except Exception as exc:
             logger.warning(f"[UpdateAssistant] Failed to report command status: {exc}")
 
@@ -475,134 +462,6 @@ class UpdateAssistant:
                 "error": str(exc),
             }
 
-    def _command_type(self, command: Dict[str, Any], payload: Dict[str, Any]) -> str:
-        return str(
-            command.get("command_type")
-            or command.get("type")
-            or command.get("command")
-            or payload.get("command_type")
-            or payload.get("type")
-            or "DOWNLOAD_UPDATE"
-        ).strip().upper()
-
-    def _repo_root(self) -> Path:
-        return Path(os.getenv("AA_IDENTITY_ROOT") or Path(__file__).resolve().parents[2])
-
-    async def _run_preflight_command(self) -> Dict[str, Any]:
-        repo_root = self._repo_root()
-        script = repo_root / "scripts" / "preflight_appliance.py"
-        if not script.exists():
-            return {
-                "status": "failed",
-                "command_type": "RUN_PREFLIGHT",
-                "error": f"preflight script not found: {script}",
-            }
-
-        completed = subprocess.run(
-            [sys.executable, str(script)],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=300,
-        )
-        output = "\n".join(
-            line for line in (completed.stdout + "\n" + completed.stderr).splitlines()[-80:]
-        )
-        return {
-            "status": "done" if completed.returncode == 0 else "failed",
-            "command_type": "RUN_PREFLIGHT",
-            "returncode": completed.returncode,
-            "output_tail": output,
-        }
-
-    async def handle_fleet_command(
-        self,
-        command: Dict[str, Any],
-        command_id: Optional[Union[str, int]] = None,
-    ) -> Dict[str, Any]:
-        """Handle the split-gate Fleet Manager command set."""
-        payload = command.get("payload") if isinstance(command.get("payload"), dict) else command
-        command_type = self._command_type(command, payload)
-        effective_command_id = command_id or command.get("id") or command.get("command_id")
-
-        if command_type == "PING":
-            self._report_command_status(effective_command_id, "processing", {"command_type": command_type})
-            result = {
-                "status": "done",
-                "command_type": command_type,
-                "pong": True,
-                "observed_at": datetime.now(timezone.utc).isoformat(),
-            }
-            self._report_command_status(effective_command_id, "done", result)
-            return result
-
-        if command_type == "RUN_PREFLIGHT":
-            self._report_command_status(effective_command_id, "processing", {"command_type": command_type})
-            try:
-                result = await self._run_preflight_command()
-            except Exception as exc:
-                result = {"status": "failed", "command_type": command_type, "error": str(exc)}
-            self._report_command_status(
-                effective_command_id,
-                "done" if result.get("status") == "done" else "failed",
-                result,
-            )
-            return result
-
-        if command_type == "RESTART_BACKEND":
-            self._report_command_status(effective_command_id, "processing", {"command_type": command_type})
-            result = {
-                "status": "done",
-                "command_type": command_type,
-                "restart_required": True,
-                "message": "Restart command received. External supervisor must restart the backend process.",
-            }
-            self._report_command_status(effective_command_id, "done", result)
-            return result
-
-        if command_type in {"DOWNLOAD_UPDATE", "APPLY_UPDATE"}:
-            return await self.handle_update_command(payload, command_id=effective_command_id)
-
-        if command_type == "ROLLBACK_UPDATE":
-            self._report_command_status(effective_command_id, "processing", {"command_type": command_type})
-            result = await self.rollback(reason=str(payload.get("reason") or "fleet command"))
-            self._report_command_status(
-                effective_command_id,
-                "done" if result.get("status") == "rolled_back" else "failed",
-                result,
-            )
-            return result
-
-        result = {"status": "failed", "command_type": command_type, "error": "Unsupported command_type"}
-        self._report_command_status(effective_command_id, "failed", result)
-        return result
-
-    async def process_pending_fleet_commands(self, device_id: str) -> Dict[str, Any]:
-        """Fetch pending Fleet Manager commands for this cabinet and handle them."""
-        from backend.services.supabase_client import fetch_new_commands
-
-        commands = fetch_new_commands(device_id) or []
-        results: List[Dict[str, Any]] = []
-        for command in commands:
-            try:
-                results.append(await self.handle_fleet_command(command))
-            except Exception as exc:
-                command_id = command.get("id") or command.get("command_id")
-                result = {
-                    "status": "failed",
-                    "command_type": self._command_type(command, command),
-                    "error": str(exc),
-                }
-                self._report_command_status(command_id, "failed", result)
-                results.append(result)
-
-        return {
-            "status": "done",
-            "commands_seen": len(commands),
-            "results": results,
-        }
-
     async def handle_update_command(
         self,
         command_payload: Dict[str, Any],
@@ -611,7 +470,7 @@ class UpdateAssistant:
         """Handle a DOWNLOAD_UPDATE command payload from Fleet Manager."""
         if not self._updates_enabled():
             result = self._disabled_result()
-            self._report_command_status(command_id, "failed", result)
+            self._report_command_status(command_id, "FAILED", result)
             return result
 
         bundle_url = str(
@@ -622,7 +481,7 @@ class UpdateAssistant:
         ).strip()
         if not bundle_url:
             result = {"status": "failed", "error": "bundle_url is required"}
-            self._report_command_status(command_id, "failed", result)
+            self._report_command_status(command_id, "FAILED", result)
             return result
 
         checksum = (
@@ -634,7 +493,7 @@ class UpdateAssistant:
         bundle_format = command_payload.get("bundle_format") or command_payload.get("format")
         manifest = command_payload.get("manifest") if isinstance(command_payload.get("manifest"), dict) else None
 
-        self._report_command_status(command_id, "processing", {"status": "processing", "bundle_url": bundle_url})
+        self._report_command_status(command_id, "PROCESSING", {"status": "processing", "bundle_url": bundle_url})
         try:
             bundle_path = await self.download_update(
                 bundle_url=bundle_url,
@@ -642,7 +501,7 @@ class UpdateAssistant:
                 bundle_name=command_payload.get("bundle_name"),
             )
             if isinstance(bundle_path, dict):
-                self._report_command_status(command_id, "failed", bundle_path)
+                self._report_command_status(command_id, "FAILED", bundle_path)
                 return bundle_path
 
             result = await self.apply_update(
@@ -651,12 +510,12 @@ class UpdateAssistant:
                 bundle_format=bundle_format,
                 version=str(version) if version else None,
             )
-            status = "done" if result.get("status") == "applied" else "failed"
+            status = "COMPLETED" if result.get("status") == "applied" else "FAILED"
             self._report_command_status(command_id, status, result)
             return result
         except Exception as exc:
             result = {"status": "failed", "error": str(exc)}
-            self._report_command_status(command_id, "failed", result)
+            self._report_command_status(command_id, "FAILED", result)
             return result
     
     async def analyze_update(

@@ -1,4 +1,3 @@
-# DEWEY v2.1 SEALED 2026-07-06 — ready for full duplication
 """Dedicated Dewey chat router using prompt files and Gemini proxy."""
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ from pydantic import BaseModel, Field
 import structlog
 
 from backend.constants.drive_root import get_drive_root, get_drive_root_or_none
-from backend.services.dewey.context_assembler import ContextAssembler, dewey_artwork_facts
+from backend.services.dewey.context_assembler import ContextAssembler
 from backend.services.dewey.collection_trivia import resolve_collection_trivia
 from backend.services.dewey.knowledge_retriever import DeweyKnowledgeRetriever
 from backend.services.dewey.knowledge_store import (
@@ -31,10 +30,18 @@ from backend.services.dewey.knowledge_store import (
     default_knowledge_store_path,
     describe_game_media_flags,
 )
+from backend.services.dewey.coach_pack import (
+    COACH_READY,
+    GENERAL_ONLY,
+    UNAVAILABLE,
+    build_coach_profile_context,
+    find_coach_profile,
+)
 from backend.services.drive_a_ai_client import SecureAIClient
 from backend.services.dewey.trivia_generator import generate_collection_trivia
 from backend.services.dewey_vision_service import (
     coach_describe_screen_result,
+    coaching_vision_readiness,
     describe_screen_result,
     identify_reference_image_result,
     verify_artwork_candidates,
@@ -42,7 +49,7 @@ from backend.services.dewey_vision_service import (
 )
 from backend.services import dewey_intent_classifier
 from backend.services.policies import require_scope
-from backend.services.runtime_state import get_fresh_runtime_game, get_runtime_game_record
+from backend.services.runtime_state import get_fresh_runtime_game
 
 DEWEY_MEDIA_TOOL = [
     {
@@ -660,22 +667,6 @@ def _compile_dewey_image_title_patterns(
                     re.compile(rf"(?:^|\b){re.escape(alias)}(?:\b|$)"),
                 )
             )
-    # WHY(DEWEY-SEQUEL-01): numeral respellings ("street fighter 2" for the
-    # catalog's "street fighter ii") run as a second pass so they only fill
-    # spellings no real catalog title claimed above; real cross-numbered pairs
-    # (mega man x vs mega man 10) are different games and keep their own names.
-    for title in titles:
-        for alias in dewey_intent_classifier.numeral_title_variants(title):
-            if not alias or alias in seen:
-                continue
-            seen.add(alias)
-            patterns.append(
-                (
-                    alias,
-                    title,
-                    re.compile(rf"(?:^|\b){re.escape(alias)}(?:\b|$)"),
-                )
-            )
     patterns.sort(key=lambda item: len(item[0]), reverse=True)
     return patterns
 
@@ -805,7 +796,6 @@ _DEWEY_CHAT_ERROR_DETAIL = "Dewey is having trouble right now - please try again
 # WHY(COACH-2): coaching is infrastructure-only until the knowledge pipeline is ready.
 # This env var is the "switch" Greg referenced — set to false to disable coaching vision+grounding.
 COACHING_ENABLED = os.getenv("AA_DEWEY_COACHING", "true").lower() not in {"0", "false", "no", "off"}
-_DEWEY_COACH_FRESH_SECONDS_DEFAULT = 900
 _STATIC_COLLECTION_FALLBACK = [
     {
         "id": "collection_static_001",
@@ -1829,22 +1819,10 @@ def _resolve_local_images(
             # WHY(DEWEY-MEDIA-TRUTH-04): some short MAME keys exist without a
             # requested media folder. If "robotron" has no cabinet art, try the
             # fuller "robotron 2084" key that generated the same shorthand alias.
-            # WHY(DEWEY-SEQUEL-01): numeral respellings bridge the same gap
-            # ("mortal kombat 2" <-> "mortal kombat ii"); sorted() keeps the
-            # candidate order deterministic because set iteration is not.
             candidate_titles.extend(
-                sorted(
-                    (
-                        title_key
-                        for title_key in _DEWEY_IMAGE_TITLES
-                        if title_key != normalized_title
-                        and (
-                            normalized_title in _image_title_aliases(title_key)
-                            or normalized_title in dewey_intent_classifier.numeral_title_variants(title_key)
-                        )
-                    ),
-                    key=lambda title_key: (len(title_key), title_key),
-                )
+                title_key
+                for title_key in _DEWEY_IMAGE_TITLES
+                if title_key != normalized_title and normalized_title in _image_title_aliases(title_key)
             )
             for candidate_title in candidate_titles:
                 relative_paths = _DEWEY_IMAGE_INDEX.get((candidate_title, normalized_media_type), [])
@@ -2607,15 +2585,6 @@ def _apply_strict_artwork_title_defaults(
 
     title_key = _normalize_image_title(str(media_request.get("game_title") or ""))
     shorthand_title = _numbered_title_shorthand_from_message(user_message)
-    if not shorthand_title:
-        # WHY(DEWEY-SEQUEL-01): follow-up turns carry the subject in the slot,
-        # not the message ("show me the cabinet" after Street Fighter II).
-        # The classifier slot names the plain title; without this bridge the
-        # follow-up misses the subtitled arcade catalog cell the message form
-        # reaches ("street fighter ii" has no arcade cabinet cell of its own).
-        shorthand_title = _numbered_title_shorthand_from_message(
-            str(media_request.get("game_title") or "")
-        )
     if shorthand_title:
         normalized = dict(media_request)
         normalized["game_title"] = shorthand_title
@@ -4031,19 +4000,114 @@ def _runtime_truth_drive_root_from_request(request: Request) -> Optional[Path]:
     return None
 
 
+def _runtime_game_from_request(request: Request, *, context: str) -> Optional[Dict[str, Any]]:
+    drive_root = _runtime_truth_drive_root_from_request(request)
+    if drive_root is None:
+        return None
+    try:
+        return get_fresh_runtime_game(drive_root)
+    except Exception as exc:  # pragma: no cover - optional context must never break chat
+        logger.warning("[dewey] Failed to load runtime truth for %s: %s", context, exc, exc_info=True)
+        return None
+
+
+def _public_coach_status(status: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "enabled": bool(status.get("enabled")),
+        "supportLevel": str(status.get("supportLevel") or UNAVAILABLE),
+        "runtimeGame": status.get("runtimeGame") if isinstance(status.get("runtimeGame"), dict) else None,
+        "coachId": status.get("coachId") or None,
+        "coachLane": status.get("coachLane") or None,
+        "coachLabel": status.get("coachLabel") or None,
+        "reason": str(status.get("reason") or "unknown"),
+    }
+
+
+def _coach_status_for_request(request: Request) -> Dict[str, Any]:
+    runtime_game = _runtime_game_from_request(request, context="coach status")
+    runtime_payload = None
+    if runtime_game:
+        runtime_payload = {
+            "title": str(runtime_game.get("title") or "").strip(),
+            "platform": str(runtime_game.get("platform") or "").strip(),
+        }
+
+    if not COACHING_ENABLED:
+        return {
+            "enabled": False,
+            "supportLevel": UNAVAILABLE,
+            "runtimeGame": runtime_payload,
+            "coachId": None,
+            "coachLane": None,
+            "coachLabel": None,
+            "reason": "coaching_disabled",
+        }
+    if not runtime_payload or not runtime_payload["title"]:
+        return {
+            "enabled": True,
+            "supportLevel": UNAVAILABLE,
+            "runtimeGame": None,
+            "coachId": None,
+            "coachLane": None,
+            "coachLabel": None,
+            "reason": "no_active_game",
+        }
+
+    vision_status = coaching_vision_readiness()
+    if not vision_status.get("available"):
+        return {
+            "enabled": True,
+            "supportLevel": UNAVAILABLE,
+            "runtimeGame": runtime_payload,
+            "coachId": None,
+            "coachLane": None,
+            "coachLabel": None,
+            "reason": str(vision_status.get("reason") or "vision_unavailable"),
+        }
+
+    try:
+        profile = find_coach_profile(runtime_payload["title"], runtime_payload.get("platform") or "")
+    except Exception as exc:
+        logger.exception("panel=dewey coach_pack_lookup_failed error=%s", exc)
+        return {
+            "enabled": True,
+            "supportLevel": UNAVAILABLE,
+            "runtimeGame": runtime_payload,
+            "coachId": None,
+            "coachLane": None,
+            "coachLabel": None,
+            "reason": "coach_pack_unavailable",
+        }
+
+    if profile:
+        return {
+            "enabled": True,
+            "supportLevel": COACH_READY,
+            "runtimeGame": runtime_payload,
+            "coachId": str(profile.get("coach_id") or ""),
+            "coachLane": profile.get("coach_lane") or None,
+            "coachLabel": profile.get("coach_label") or None,
+            "reason": "coach_profile_ready",
+            "_profile": profile,
+        }
+
+    return {
+        "enabled": True,
+        "supportLevel": GENERAL_ONLY,
+        "runtimeGame": runtime_payload,
+        "coachId": None,
+        "coachLane": None,
+        "coachLabel": None,
+        "reason": "no_tuned_profile",
+    }
+
+
 def _build_player_context_for_prompt(request: Request, user_name: str) -> str:
     try:
         base = ContextAssembler(_drive_root_from_request(request)).assemble(user_id=user_name)
     except Exception as exc:  # pragma: no cover - prompt context must never break chat
         context_logger.debug("dewey_context_assembly_failed", error=str(exc))
         base = ""
-    # WHY(DEWEY-CONTEXT-02): the artwork-archive block is static catalog
-    # knowledge, not player state; it lives here (every turn, guests included)
-    # so ContextAssembler stays a read-only player-context reader that returns
-    # "" for an empty state tree. Same prompt content, honest layering.
-    artwork_facts = dewey_artwork_facts()
-    if artwork_facts:
-        base = f"{base}\n\n{artwork_facts}" if base else artwork_facts
     # Add platform manifest summary to context block (data from dewey_platforms.json)
     # so Gemini knows what consoles exist in the custom archive.
     try:
@@ -4068,57 +4132,27 @@ def _append_player_context(system_prompt: str, player_context: str) -> str:
     return f"{system_prompt}\n\n--- PLAYER CONTEXT ---\n{cleaned}"
 
 
-def _runtime_age_phrase(age_seconds: float) -> str:
-    """Human phrase for how long ago the runtime record was written."""
-    minutes = int(age_seconds // 60)
-    if minutes < 2:
-        return "moments ago"
-    if minutes < 90:
-        return f"about {minutes} minutes ago"
-    hours = max(2, int(round(age_seconds / 3600)))
-    return f"about {hours} hours ago"
-
-
 def _build_runtime_truth_context_for_prompt(request: Request) -> str:
     drive_root = _runtime_truth_drive_root_from_request(request)
     if drive_root is None:
         return ""
     try:
-        record = get_runtime_game_record(drive_root)
+        runtime_game = get_fresh_runtime_game(drive_root)
     except Exception as exc:  # pragma: no cover - optional context must never break chat
         logger.warning("[dewey] Failed to load runtime truth context: %s", exc, exc_info=True)
         return ""
-    if not record:
+    if not runtime_game:
         return ""
 
-    title = record["title"]
-    platform = record.get("platform") or ""
+    title = runtime_game["title"]
+    platform = runtime_game.get("platform") or ""
     game_label = f"{title} ({platform})" if platform else title
-    age_phrase = _runtime_age_phrase(float(record.get("age_seconds") or 0.0))
-
-    if record.get("status") == "live":
-        return (
-            "\n\n=== CABINET RUNTIME TRUTH ===\n"
-            f"Cabinet runtime truth: the player is currently in-game: {game_label} (launched {age_phrase}).\n"
-            "If the player asks what game they are playing, what is running, or refers to \"this game\", "
-            "answer from this runtime truth.\n"
-            "This comes from the cabinet's launch log, not from your eyes: never say you SEE the game or "
-            "describe what is on screen from it - screen sight only ever comes from an explicit screen look.\n"
-            "=== END CABINET RUNTIME TRUTH ===\n"
-        )
-
-    # WHY(RUNTIME-2): a write-once launch record with no exit event used to be
-    # asserted as "currently in-game" for 24 hours - Dewey greeted the player
-    # with yesterday's session as if it were on screen (seen live 2026-07-03).
     return (
-        "\n\n=== CABINET RUNTIME LOG (NOT VERIFIED LIVE) ===\n"
-        f"Cabinet launch log: the player launched {game_label} {age_phrase}. There is NO confirmation it is "
-        "still running - that session may be long over.\n"
-        "If the player asks what is running or what they are playing, say what was last launched and when, "
-        "and that you would need a screen look to confirm it is still up.\n"
-        "Never claim it is on screen, never say you see it, and do not greet the player as if they are "
-        "playing it right now.\n"
-        "=== END CABINET RUNTIME LOG ===\n"
+        "\n\n=== CABINET RUNTIME TRUTH ===\n"
+        f"Cabinet runtime truth: the player is currently in-game: {game_label}.\n"
+        "If the player asks what game they are playing, what is running, or refers to \"this game\", "
+        "answer from this runtime truth.\n"
+        "=== END CABINET RUNTIME TRUTH ===\n"
     )
 
 
@@ -4240,105 +4274,35 @@ async def _build_vision_context_for_prompt(request: Request) -> str:
     )
 
 
-# WHY(DEWEY-COACH-SHAPE-01): coach replies get ONE fixed rhythm (same trick as
-# Chuck's card) so coaching feels consistent turn after turn: observation ->
-# single tactic -> practice cue, capped for voice.
-_COACH_REPLY_SHAPE_LINES = (
-    "Coaching reply shape - follow it exactly, voice-friendly (three short sentences, about 60 spoken words):\n"
-    "1. One concrete observation from the screen you just saw, labeled as seen just now.\n"
-    "2. The single most useful tactic for this exact moment - one action, not a list.\n"
-    "3. One practice cue the player can repeat (\"each time X happens, do Y\").\n"
-    "If part of the screen was unclear, say which part instead of inventing details.\n"
-)
-
-
-def _coach_fresh_seconds() -> float:
-    raw_value = os.getenv("AA_DEWEY_COACH_FRESH_SECONDS", str(_DEWEY_COACH_FRESH_SECONDS_DEFAULT)).strip()
-    try:
-        seconds = float(raw_value)
-    except ValueError:
-        logger.warning(
-            "panel=dewey invalid_coach_fresh_seconds raw_value=%s default_seconds=%s",
-            raw_value,
-            _DEWEY_COACH_FRESH_SECONDS_DEFAULT,
-        )
-        return float(_DEWEY_COACH_FRESH_SECONDS_DEFAULT)
-    if seconds <= 0:
-        logger.warning(
-            "panel=dewey invalid_coach_fresh_seconds raw_value=%s default_seconds=%s",
-            raw_value,
-            _DEWEY_COACH_FRESH_SECONDS_DEFAULT,
-        )
-        return float(_DEWEY_COACH_FRESH_SECONDS_DEFAULT)
-    return seconds
-
-
-def _get_fresh_coach_runtime_game(drive_root: Path | str | None) -> Optional[Dict[str, Any]]:
-    if drive_root is None:
-        return None
-    record = get_runtime_game_record(drive_root)
-    if record is None:
-        return None
-    max_age_seconds = _coach_fresh_seconds()
-    age_seconds = float(record.get("age_seconds") or 0.0)
-    if age_seconds > max_age_seconds:
-        # WHY(2026-07-06 DC-1+DC-3+SOFT approved): coach subject hints affect
-        # live advice, so they expire sooner than Dewey's general 24h runtime
-        # relevance window.
-        logger.info(
-            "panel=dewey coaching_runtime_stale age_seconds=%.3f max_age_seconds=%.3f title=%s",
-            age_seconds,
-            max_age_seconds,
-            record.get("title"),
-        )
-        return None
-    return record
-
-
-def _sighted_coaching_context(description: str, provenance: str) -> str:
-    """Prompt section for a coach turn where the screen look produced analysis."""
+def _build_coaching_unavailable_context(coach_status: Dict[str, Any]) -> str:
+    status = _public_coach_status(coach_status)
+    runtime_game = status.get("runtimeGame") or {}
+    runtime_label = "none"
+    if runtime_game.get("title"):
+        platform = str(runtime_game.get("platform") or "").strip()
+        runtime_label = f"{runtime_game['title']} ({platform})" if platform else str(runtime_game["title"])
     return (
-        "\n\n=== LIVE COACHING LOOK ===\n"
-        "The player has asked for gameplay help. You just looked at their screen and analyzed the situation.\n"
-        f"{description}\n\n"
-        "Provenance: this coaching analysis is from a live look just now, not from memory or general knowledge.\n"
-        f"Vision result provenance: {provenance}.\n"
-        + _COACH_REPLY_SHAPE_LINES
-        + "=== END LIVE COACHING LOOK ===\n"
+        "\n\n=== DEWEY COACH STATUS ===\n"
+        f"Support level: {UNAVAILABLE}\n"
+        f"Reason: {status['reason']}\n"
+        f"Runtime game: {runtime_label}\n"
+        "Dewey must visibly deflect coaching for this turn. Explain what is missing in plain language, "
+        "do not imply that a live tuned coach profile was used, and ask the player to describe the screen "
+        "or restore the missing runtime/screen/API capability.\n"
+        "=== END DEWEY COACH STATUS ===\n"
     )
 
 
-def _blind_coaching_context(reason: str, game_title: str) -> str:
-    """Prompt section for a coach turn where no usable screen image exists.
+async def _build_coaching_context_for_prompt(
+    request: Request,
+    coach_status: Optional[Dict[str, Any]] = None,
+) -> str:
+    status = coach_status or _coach_status_for_request(request)
+    support_level = str(status.get("supportLevel") or UNAVAILABLE)
+    if support_level == UNAVAILABLE:
+        return _build_coaching_unavailable_context(status)
 
-    WHY(DEWEY-COACH-SHAPE-01): a failed/deflected screen look used to flow into
-    the prompt as if it were analysis (or vanish silently), so Dewey gave
-    generic tips with fake screen authority. Advising blind must be SAID.
-    """
-    subject = f" for {game_title}" if game_title else ""
-    return (
-        "\n\n=== LIVE COACHING LOOK (NO IMAGE) ===\n"
-        f"The player has asked for gameplay help, but {reason} - you could NOT see the screen.\n"
-        "Screen status: could not see screen.\n"
-        "You are advising blind. Start your reply by saying plainly, in one short sentence,\n"
-        "that you could not see the screen just now. Then coach from knowledge"
-        f"{subject}:\n"
-        "1. The single most useful known tactic - one action, not a list.\n"
-        "2. One practice cue the player can repeat.\n"
-        "Keep it to three short sentences total. NEVER invent anything you \"saw\".\n"
-        "=== END LIVE COACHING LOOK (NO IMAGE) ===\n"
-    )
-
-
-async def _build_coaching_context_for_prompt(request: Request) -> str:
-    drive_root = _runtime_truth_drive_root_from_request(request)
-    runtime_game = None
-    if drive_root is not None:
-        try:
-            runtime_game = _get_fresh_coach_runtime_game(drive_root)
-        except Exception as exc:  # pragma: no cover - optional context must never break chat
-            logger.warning("[dewey] Failed to load runtime truth for coaching context: %s", exc, exc_info=True)
-
+    runtime_game = status.get("runtimeGame") if isinstance(status.get("runtimeGame"), dict) else {}
     title = str((runtime_game or {}).get("title") or "").strip()
     platform = str((runtime_game or {}).get("platform") or "").strip()
 
@@ -4348,21 +4312,50 @@ async def _build_coaching_context_for_prompt(request: Request) -> str:
         result = await coach_describe_screen_result(title, platform)
     except Exception as exc:  # pragma: no cover - service already deflects; this protects chat flow
         logger.exception("panel=dewey coaching_context_failed error=%s", exc)
-        return _blind_coaching_context("the screen look failed", title)
+        return ""
 
     description = str(result.description or "").strip()
-    source = str(getattr(result, "source", "") or "")
-    provenance = str(getattr(result, "provenance", "") or "")
-    if source == "deflection" or provenance == "vision_unavailable":
-        # WHY(DEWEY-COACH-SHAPE-01): the deflection description is a canned
-        # apology, not screen analysis - it must not wear analysis provenance.
-        logger.warning("panel=dewey coaching_context_deflected provenance=%s", provenance)
-        return _blind_coaching_context("the screen capture was unavailable", title)
     if not description:
         logger.warning("panel=dewey coaching_context_empty")
-        return _blind_coaching_context("the screen capture came back empty", title)
+        return ""
 
-    return _sighted_coaching_context(description, provenance)
+    profile = status.get("_profile") if support_level == COACH_READY else None
+    profile_context = build_coach_profile_context(profile) if isinstance(profile, dict) else ""
+    status_context = (
+        "\n\n=== DEWEY COACH STATUS ===\n"
+        f"Support level: {support_level}\n"
+        f"Coach lane: {status.get('coachLabel') or status.get('coachLane') or 'none'}\n"
+        f"Reason: {status.get('reason') or 'unknown'}\n"
+        f"Runtime game: {title} ({platform})\n"
+    )
+    if support_level == GENERAL_ONLY:
+        status_context += (
+            "No tuned Coach Pack profile exists for this runtime game. Dewey may use the live screenshot "
+            "and broad game/genre fundamentals, but must not imply curated expert coverage.\n"
+        )
+    else:
+        status_context += (
+            "A tuned Coach Pack profile exists. Dewey may combine the live screenshot with the profile below, "
+            "while keeping visible screen state separate from profile knowledge.\n"
+        )
+    status_context += "=== END DEWEY COACH STATUS ===\n"
+
+    return (
+        f"{status_context}"
+        f"{profile_context}"
+        "\n\n=== LIVE COACHING LOOK ===\n"
+        "The player has asked for gameplay help. You just looked at their screen and analyzed the situation.\n"
+        f"{description}\n\n"
+        "Provenance: this coaching analysis is from a live look just now, not from memory or general knowledge.\n"
+        f"Vision result provenance: {result.provenance}.\n"
+        "Coaching guidelines:\n"
+        "- Lead with brief encouragement, then give one or two specific next actions.\n"
+        "- Combine what you can see with allowed game knowledge, but label the difference clearly.\n"
+        "- Keep it short and practical because the player wants to get back to the cabinet.\n"
+        "- For general_only support, do not claim tuned profile expertise or obscure facts not visible on screen.\n"
+        "- If the screen was unclear, say so and give a safe general tip instead of inventing screen details.\n"
+        "=== END LIVE COACHING LOOK ===\n"
+    )
 
 
 def _compact_news_article(article: Dict[str, Any]) -> Dict[str, Any]:
@@ -4743,8 +4736,11 @@ def _call_gemini_custom(
 ) -> str:
     """Call Dewey's Gemini-backed AI path and return visible assistant text."""
     client = SecureAIClient()
-    cabinet_id = os.environ.get("AA_DEVICE_ID") or client.cabinet_id or "unknown-cabinet"
-    result = client.call_ai(
+    result = client.call_gemini(
+        messages=messages,
+        model=os.getenv("DEWEY_GEMINI_MODEL", "gemini-2.5-flash"),
+        max_tokens=1024,
+        temperature=0.7,
         panel="dewey",
         messages=messages,
         cabinet_id=cabinet_id,
@@ -5029,25 +5025,11 @@ async def _call_gemini_grounded(
     Used when the initial reply contains uncertainty markers.
     """
     try:
-        def _grounded_call() -> str:
-            client = SecureAIClient()
-            cabinet_id = os.environ.get("AA_DEVICE_ID") or client.cabinet_id or "unknown-cabinet"
-            # WHY(DEWEY-COACH-SHAPE-01): the gemini-proxy translates every
-            # `tools` entry into a function declaration, so the old
-            # [{"google_search": {}}] shape was rejected 400 (invalid function
-            # name) and this retry lane silently returned "" - grounding must
-            # ride the payload flag instead.
-            result = client.call_ai(
-                panel="dewey",
-                messages=messages,
-                cabinet_id=cabinet_id,
-                max_tokens=_DEWEY_CHAT_MAX_TOKENS,
-                temperature=0.7,
-                grounding=True,
-            )
-            return _extract_ai_text(result)
-
-        grounded = await asyncio.to_thread(_grounded_call)
+        grounded = await asyncio.to_thread(
+            _call_gemini_with_tools,
+            messages,
+            [{"google_search": {}}],
+        )
         if grounded:
             logger.info(
                 "[dewey] Grounded reply received (%d chars)",
@@ -5063,19 +5045,13 @@ async def _call_gemini_grounded(
 
 def _call_gemini_coaching(
     messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
 ) -> str:
     """Call Gemini with Google Search grounding proactively enabled for coaching.
 
     WHY(COACH-2): When the player asks for help, Dewey should search the internet
     for game tips in real-time rather than waiting for uncertainty markers. This
     eliminates the need for a pre-built knowledge base for 10,000+ games.
-
-    WHY(DEWEY-COACH-SHAPE-01): grounding rides ONLY the payload flag, with NO
-    function tools. Seen live 2026-07-03: tools+grounding together -> Gemini 400
-    ("enable tool_config.include_server_side_tool_invocations"), and a
-    [{"google_search": {}}] tools entry -> 400 invalid function name because the
-    gemini-proxy translates every tools entry into a function declaration.
-    Both shapes 500'd the coach turn.
     """
     client = SecureAIClient()
     cabinet_id = os.environ.get("AA_DEVICE_ID") or client.cabinet_id or "unknown-cabinet"
@@ -5086,6 +5062,7 @@ def _call_gemini_coaching(
         cabinet_id=cabinet_id,
         max_tokens=_DEWEY_CHAT_MAX_TOKENS,
         temperature=0.7,
+        tools=tools,
         grounding=True,
     )
     text = _extract_ai_text(result)
@@ -5293,6 +5270,12 @@ async def dewey_search(request: Request, payload: DeweyLoreSearchRequest):
     except Exception as exc:
         logger.exception("Dewey lore search failed")
         raise HTTPException(status_code=500, detail=f"Dewey lore search failed: {exc}") from exc
+
+
+@router.get("/coach/status")
+async def dewey_coach_status(request: Request):
+    require_scope(request, "state")
+    return _public_coach_status(_coach_status_for_request(request))
 
 
 @router.post("/news/chat")
@@ -5575,9 +5558,13 @@ async def dewey_chat(request: Request, payload: DeweyChatRequest):
             # When the coaching toggle is off, skip vision capture and grounding — Dewey
             # still answers from his system prompt and game knowledge, just without the
             # screenshot and search capabilities.
-            if COACHING_ENABLED:
-                system_prompt += await _build_coaching_context_for_prompt(request)
-                use_coaching_grounding = True
+            coach_status = _coach_status_for_request(request)
+            if coach_status.get("supportLevel") == UNAVAILABLE:
+                system_prompt += _build_coaching_unavailable_context(coach_status)
+                use_coaching_grounding = False
+            elif COACHING_ENABLED:
+                system_prompt += await _build_coaching_context_for_prompt(request, coach_status)
+                use_coaching_grounding = coach_status.get("supportLevel") == COACH_READY
             else:
                 logger.info("panel=dewey coaching_disabled_by_config")
                 use_coaching_grounding = False
@@ -5609,11 +5596,11 @@ async def dewey_chat(request: Request, payload: DeweyChatRequest):
         )
         llm_started_at = time.perf_counter()
         _log_dewey_media_timing(turn_id, "llm_request_start", llm_started_at, history_count=len(payload.conversation_history))
-        # WHY(COACH-2): coaching calls get proactive Google Search grounding so Dewey
-        # can research game tips in real-time. All other intents use the standard path.
+        # WHY(COACH-2): only curated Coach Pack calls get proactive grounding.
+        # General-only coaching stays honest and screenshot-led.
         if intent == "coach_request" and use_coaching_grounding:
             reply = await asyncio.to_thread(
-                _call_gemini_coaching, messages
+                _call_gemini_coaching, messages, DEWEY_MEDIA_TOOL
             )
         else:
             reply = await asyncio.to_thread(
@@ -5712,61 +5699,12 @@ async def dewey_chat(request: Request, payload: DeweyChatRequest):
                         media_count=len(gallery_media),
                     )
             elif not reference_image_base64 and not media_request and game_title:
-                # WHY(DEWEY-COHERENT-01, Greg 2026-07-03): when the intent
-                # classifier missed but the model itself named a game, this lane
-                # used a bare limit=1 lookup — one unlabeled image, no gallery,
-                # no llm_media_request audit, no narration. That was a whole
-                # class of "sometimes rich, sometimes bare" turns. Synthesize
-                # the same media_request shape the classifier produces and run
-                # the SAME gallery pipeline so every media turn looks and
-                # sounds alike.
-                synthetic_request: Dict[str, Any] = {
-                    "game_title": game_title,
-                    "media_type": media_type or "any",
-                    "platform": tool_platform,
-                }
-                synthetic_request = _apply_strict_artwork_title_defaults(synthetic_request, user_message) or synthetic_request
-                synthetic_request = _annotate_media_request_safety(
-                    synthetic_request,
-                    user_message,
-                    explicit_title_provided=True,
-                    active_subject=inferred_active_subject,
-                ) or synthetic_request
-                if not _media_request_wants_video(synthetic_request):
-                    # Mirror the classifier lane's DEWEY-MEDIA-GALLERY-01 rule:
-                    # vague asks get the supporting gallery, explicit types are
-                    # respected as that one type.
-                    synthetic_request["wants_default_gallery"] = not _message_requests_explicit_media_type(user_message)
-                media_request = synthetic_request
-                if _media_request_wants_video(media_request):
-                    resolved_media = _resolve_turn_gallery_media(
-                        media_request,
-                        "",
-                        "any",
-                        limit=6,
-                    )
-                    gallery_images = resolved_media.get("gallery_images") or []
-                    gallery_media = resolved_media.get("gallery_media") or []
-                    llm_media_request = resolved_media.get("llm_media_request") or llm_media_request
-                else:
-                    composed_gallery = (
-                        _compose_default_gallery(media_request, limit=6)
-                        if media_request.get("wants_default_gallery")
-                        else None
-                    )
-                    if composed_gallery and (
-                        composed_gallery.get("gallery_media") or composed_gallery.get("gallery_images")
-                    ):
-                        gallery_images = composed_gallery.get("gallery_images") or []
-                        gallery_media = composed_gallery.get("gallery_media") or []
-                        llm_media_request = composed_gallery.get("llm_media_request") or llm_media_request
-                    else:
-                        gallery_images = _resolve_turn_gallery_images(
-                            None,
-                            game_title,
-                            media_type,
-                            limit=6,
-                        )
+                gallery_images = _resolve_turn_gallery_images(
+                    None,
+                    game_title,
+                    media_type,
+                    limit=1,
+                )
             if text_verification_clarification_reply:
                 reply = text_verification_clarification_reply
             elif media_request and (not reference_image_base64 or gallery_images or gallery_media):

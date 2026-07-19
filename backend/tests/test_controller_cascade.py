@@ -133,12 +133,6 @@ def test_run_cascade_job_mame_success(monkeypatch, tmp_path):
         "input_general": {"joystick_deadzone": "0.25"},
     }
     _baseline_with_mame(drive_root, mapping, roms=["sf2"])
-    controls_path = drive_root / "config" / "mappings" / "controls.json"
-    controls_path.parent.mkdir(parents=True, exist_ok=True)
-    controls_path.write_text(
-        '{"mappings":{"p1.button1":{"keycode":"LCONTROL"},"p1.start":{"keycode":"1"}}}',
-        encoding="utf-8",
-    )
 
     manifest = {
         "sanctioned_paths": ["state", "emulators", "LED"],
@@ -178,87 +172,7 @@ def test_run_cascade_job_mame_success(monkeypatch, tmp_path):
     assert "CLI OK" in mame_state["message"]
     assert "coin_lockout" in Path(mame_state["config_path"]).name or mame_state["config_path"].endswith("mame.ini")
 
-    mame_text = mame_ini.read_text(encoding="utf-8")
-    assert "<mameconfig" in mame_text
-    assert "JOYCODE_1_BUTTON1" in mame_text
-
-
-def test_run_cascade_job_skips_pcsx2_generic_writer(tmp_path):
-    drive_root = _prepare_drive_root(tmp_path)
-    pcsx2_config = drive_root / "LaunchBox" / "Emulators" / "PCSX2" / "inis" / "PCSX2.ini"
-    pcsx2_config.parent.mkdir(parents=True, exist_ok=True)
-    original_text = "[Pad1]\nCross = Keyboard/K\n"
-    pcsx2_config.write_text(original_text, encoding="utf-8")
-
-    load_controller_baseline(drive_root)
-    update_controller_baseline(
-        drive_root,
-        {
-            "emulators": {
-                "pcsx2": {
-                    "mapping": {"Pad1": {"Cross": "Keyboard/Z"}},
-                    "config_path": "LaunchBox/Emulators/PCSX2/inis/PCSX2.ini",
-                }
-            }
-        },
-        backup=False,
-    )
-
-    manifest = {"sanctioned_paths": ["state", "LaunchBox/Emulators/PCSX2"]}
-    job = enqueue_cascade_job(
-        drive_root,
-        requested_by="test-device",
-        skip_led=True,
-        emulator_names=["pcsx2"],
-        backup=False,
-    )
-
-    run_cascade_job(drive_root, manifest, job["job_id"], backup=False)
-
-    baseline_after = load_controller_baseline(drive_root)
-    pcsx2_state = baseline_after["emulators"]["pcsx2"]
-
-    assert pcsx2_state["status"] == "skipped"
-    assert "generic cascade writes are disabled" in pcsx2_state["message"]
-    assert pcsx2_config.read_text(encoding="utf-8") == original_text
-
-
-def test_run_cascade_job_skips_stale_teknoparrot_component(tmp_path):
-    from backend.services import controller_cascade as cascade
-
-    drive_root = _prepare_drive_root(tmp_path)
-    load_controller_baseline(drive_root)
-    update_controller_baseline(
-        drive_root,
-        {
-            "emulators": {
-                "teknoparrot": {
-                    "mapping": {"Button1": "JOYCODE_1_BUTTON1"},
-                    "config_path": "Emulators/TeknoParrot/UserProfiles",
-                }
-            }
-        },
-        backup=False,
-    )
-
-    job = enqueue_cascade_job(
-        drive_root,
-        requested_by="test-device",
-        skip_led=True,
-        emulator_names=["teknoparrot"],
-        backup=False,
-    )
-
-    run_cascade_job(
-        drive_root,
-        {"sanctioned_paths": ["state", "Emulators"]},
-        job["job_id"],
-        backup=False,
-    )
-
-    baseline_after = load_controller_baseline(drive_root)
-    component = baseline_after["cascade"]["current_job"]["components"]["teknoparrot"]
-
-    assert "teknoparrot" not in cascade.RUNNER_REGISTRY
-    assert component["status"] == "skipped"
-    assert "no longer supported" in component["message"]
+    parser = configparser.ConfigParser()
+    parser.read(mame_ini, encoding="utf-8")
+    assert parser["DEFAULT"]["coin_lockout"] == "0"
+    assert parser["input_general"]["joystick_deadzone"] == "0.25"

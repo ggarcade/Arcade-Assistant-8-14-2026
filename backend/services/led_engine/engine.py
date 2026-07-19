@@ -100,42 +100,6 @@ class LEDEngine:
         events = list(self._event_log)
         last_refresh = self.registry.last_refresh()
         simulation_mode = self.registry.simulation_mode()
-        logical_devices = [
-            device for device in hardware_devices
-            if device.get("device_semantics") == "logical_ledwiz_addresses"
-        ]
-        non_logical_hardware_devices = [
-            device for device in hardware_devices
-            if device.get("device_semantics") != "logical_ledwiz_addresses"
-        ]
-        logical_device_count = len(logical_devices)
-        channels_per_logical_device = self._common_channel_count(logical_devices)
-        logical_channel_capacity = sum(
-            int(device.get("channels") or 0) for device in logical_devices
-        )
-        physical_board_count = len(discovery) if discovery else None
-        physical_board_count_source = "hid_discovery" if discovery else "unknown"
-        device_semantics = (
-            "logical_ledwiz_addresses"
-            if logical_device_count and not non_logical_hardware_devices
-            else "mixed"
-            if logical_device_count
-            else "physical_devices"
-            if hardware_devices
-            else "none"
-        )
-        shim_metadata = self._shim_status(logical_devices)
-        registry_message = (
-            "Physical LED-Wiz detected, but no Arcade Assistant runtime output device is bound"
-            if simulation_mode and physical_board_count
-            else "Simulation mode - no LED hardware detected"
-            if simulation_mode
-            else "Logical LED-Wiz addresses available"
-            if logical_device_count
-            else "Hardware controllers detected"
-            if hardware_devices
-            else "No LED hardware devices reported"
-        )
         diagnostics = {
             "tick_ms": round(self._last_tick_ms, 4) if self._last_tick_ms else self._loop_interval * 1000.0,
             "running": self._running,
@@ -146,28 +110,11 @@ class LEDEngine:
             "simulation_mode": simulation_mode,
             "last_refresh": datetime.fromtimestamp(last_refresh).isoformat() if last_refresh else None,
             "discovered_devices": discovery,
-            "device_semantics": device_semantics,
-            "logical_device_count": logical_device_count,
-            "channels_per_logical_device": channels_per_logical_device,
-            "logical_channel_capacity": logical_channel_capacity,
-            "physical_board_count": physical_board_count,
-            "physical_board_count_source": physical_board_count_source,
-            **shim_metadata,
         }
         registry_summary = {
             "simulation_mode": simulation_mode,
-            "message": registry_message,
+            "message": "Simulation mode - no LED hardware detected" if simulation_mode else "Hardware devices detected",
             "physical_count": len(hardware_devices),
-            "physical_count_semantics": "legacy_non_simulated_engine_device_count",
-            "physical_count_deprecated": True,
-            "physical_count_note": "For LEDWizShimDriver this reflects logical LED-Wiz addresses, not physical USB boards.",
-            "device_semantics": device_semantics,
-            "logical_device_count": logical_device_count,
-            "channels_per_logical_device": channels_per_logical_device,
-            "logical_channel_capacity": logical_channel_capacity,
-            "physical_board_count": physical_board_count,
-            "physical_board_count_source": physical_board_count_source,
-            **shim_metadata,
             "all_devices": all_devices,
             "discovery": discovery,
             "last_refresh": diagnostics["last_refresh"],
@@ -180,37 +127,6 @@ class LEDEngine:
             "log": events,
             "events": events,
             "engine": diagnostics,
-        }
-
-    def _common_channel_count(self, devices: List[Dict[str, object]]) -> Optional[int]:
-        counts = {
-            int(device.get("channels"))
-            for device in devices
-            if isinstance(device.get("channels"), int)
-        }
-        return counts.pop() if len(counts) == 1 else None
-
-    def _shim_status(self, logical_devices: List[Dict[str, object]]) -> Dict[str, object]:
-        if not logical_devices:
-            return {
-                "shim_available": None,
-                "shim_status": "unknown",
-            }
-
-        for device in self.registry.all_devices():
-            status_fn = getattr(device.__class__, "shim_status", None)
-            if callable(status_fn):
-                try:
-                    return dict(status_fn())
-                except Exception as exc:  # pragma: no cover - defensive status path
-                    return {
-                        "shim_available": None,
-                        "shim_status": "unknown",
-                        "shim_error": str(exc),
-                    }
-        return {
-            "shim_available": None,
-            "shim_status": "unknown",
         }
 
     # ------------------------------------------------------------------
@@ -424,10 +340,6 @@ class LEDEngine:
             "channels": device.channel_count,
             "driver": device.__class__.__name__,
         }
-        if hasattr(device, "device_semantics"):
-            summary["device_semantics"] = getattr(device, "device_semantics")
-        if hasattr(device, "ledwiz_id"):
-            summary["logical_unit_id"] = getattr(device, "ledwiz_id")
         if hasattr(device, "vendor_id"):
             summary["vendor_id"] = getattr(device, "vendor_id")
             summary["product_id"] = getattr(device, "product_id")

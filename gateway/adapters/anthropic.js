@@ -1,16 +1,15 @@
 import { env } from '../config/env.js';
 import { fetchWithRetry } from '../lib/http.js';
 import { errors } from '../lib/errors.js';
-import { getAARoot } from '../utils/driveDetection.js';
+import { requireDriveRoot } from '../utils/driveDetection.js';
 import fs from 'fs';
 import path from 'path';
 import { sendTelemetry } from '../services/supabase_client.js';
-import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
 
 // Helper function to read cabinet ID
 function readCabinetId() {
   try {
-    const deviceIdPath = path.join(getAARoot(), 'device_id.txt');
+    const deviceIdPath = path.join(requireDriveRoot(), '.aa', 'device_id.txt');
     return fs.readFileSync(deviceIdPath, 'utf-8').trim();
   } catch (e) {
     console.warn('Warning: Could not read cabinet_id:', e.message);
@@ -27,8 +26,8 @@ export default async function anthropicChat({ messages, temperature, max_tokens,
   const API = `${process.env.SUPABASE_URL}/functions/v1/anthropic-proxy`;
 
   // Check for Supabase configuration instead of direct API key
-  if (!hasSupabaseProxyAuthConfig()) {
-    throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and Supabase proxy auth required)');
+  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY required)');
   }
 
   // Map messages to Anthropic format
@@ -54,9 +53,11 @@ export default async function anthropicChat({ messages, temperature, max_tokens,
   const startTime = Date.now();
   const res = await fetchWithRetry(API, {
     method: 'POST',
-    headers: buildSupabaseProxyHeaders({
+    headers: {
       'content-type': 'application/json',
-    }),
+      'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY,
+      'Authorization': `Bearer ${process.env.SUPABASE_ANON_KEY}`,
+    },
     body: JSON.stringify(body),
   }, { timeoutMs: clampTimeout(timeout_ms) });
 
@@ -131,7 +132,7 @@ export async function chat({ prompt, messages, stream = false, onToken, temperat
     // Supabase Edge Function URL
     const API = `${process.env.SUPABASE_URL}/functions/v1/anthropic-proxy`;
 
-    if (!hasSupabaseProxyAuthConfig()) {
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
       throw errors.notConfigured('Supabase Edge Functions');
     }
     const body = {
@@ -145,9 +146,11 @@ export async function chat({ prompt, messages, stream = false, onToken, temperat
 
     const r = await fetch(API, {
       method: 'POST',
-      headers: buildSupabaseProxyHeaders({
+      headers: {
         'content-type': 'application/json',
-      }),
+        'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY,
+        'Authorization': `Bearer ${process.env.SUPABASE_ANON_KEY}`,
+      },
       body: JSON.stringify(body),
     });
     if (!r.ok) throw errors.providerError(`Supabase Edge Function ${r.status}`);

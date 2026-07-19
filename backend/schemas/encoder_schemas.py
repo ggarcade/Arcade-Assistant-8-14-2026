@@ -43,7 +43,7 @@ class IPACMode(str, Enum):
 class IPACSwitchRequest(BaseModel):
     target_mode: IPACMode = Field(..., description="The physical mode to force the I-PAC into.")
     config_file_path: str = Field(..., description="Absolute path to the .ipc configuration file.")
-    model_config = ConfigDict(use_enum_values=False)
+    model_config = ConfigDict(strict=True)
 
 class IPACSwitchResponse(BaseModel):
     success: bool = Field(..., description="Whether the subprocess executed successfully.")

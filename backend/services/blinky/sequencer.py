@@ -88,10 +88,8 @@ class HardwareInputPoller(InputPoller):
     async def check_press(self, led_id: int, timeout_ms: int) -> bool:
         """Poll hardware for button press.
 
-        TODO(blinky-v2): implement real HID polling here. V1 leaves this as
-        a mock so the tutor pipeline can run end-to-end without the encoder
-        bus. The shim driver owns LED output; the missing piece is input
-        polling against the same HID channel from this sequencer.
+        TODO: Implement with pyusb/HID device polling
+        For now, falls back to mock behavior
         """
         logger.warning("Hardware polling not implemented - using mock")
         mock = MockInputPoller()

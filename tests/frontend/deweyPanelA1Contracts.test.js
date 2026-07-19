@@ -28,8 +28,8 @@ const deweyElectronMainSource = fs.readFileSync(
 
 describe('Dewey panel A1 contracts', () => {
   it('uses the balanced voice capture cadence', () => {
-    expect(deweyPanelSource).toContain('silenceDurationMs: 1200');
-    expect(deweyPanelSource).toContain('minSpeechMs: 350');
+    expect(deweyPanelSource).toContain('silenceDurationMs: 1500');
+    expect(deweyPanelSource).toContain('minSpeechMs: 500');
     expect(deweyPanelSource).toContain('chunkIntervalMs: 250');
   });
 
@@ -68,6 +68,23 @@ describe('Dewey panel A1 contracts', () => {
     expect(deweyPanelSource).toContain("searchResult?.status === 'unavailable'");
     expect(deweyPanelSource).toContain('buildDeweyUnavailableReply');
     expect(deweyPanelSource).toContain('isError: true');
+  });
+
+  it('surfaces Dewey Kit Coach readiness from the backend status contract', () => {
+    expect(deweyPanelSource).toContain("DEWEY_COACH_STATUS_PATH = '/api/local/dewey/coach/status'");
+    expect(deweyPanelSource).toContain('fetchDeweyCoachStatus');
+    expect(deweyPanelSource).toContain('setInterval(refreshCoachStatus, 15000)');
+    expect(deweyPanelSource).toContain('coachLane: null');
+    expect(deweyPanelSource).toContain('coachLabel: null');
+    expect(deweyPanelSource).toContain('const coachBadgeLabel');
+    expect(deweyPanelSource).toContain("coachStatus?.coachLabel || coachBadgeMeta.label");
+    expect(deweyPanelSource).toContain('Coach Ready');
+    expect(deweyPanelSource).toContain('General Coach');
+    expect(deweyPanelSource).toContain('Coach Unavailable');
+    expect(deweyPanelSource).toContain('dh-coach-status');
+    expect(deweyPanelCss).toContain('.dewey-historian .dh-coach-status.coach-ready');
+    expect(deweyPanelCss).toContain('.dewey-historian .dh-coach-status.general-only');
+    expect(deweyPanelCss).toContain('.dewey-historian .dh-coach-status.unavailable');
   });
 
   it('starts the local resolver for lore-gallery turns before unavailable fallback', () => {

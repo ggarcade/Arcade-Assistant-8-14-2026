@@ -9,22 +9,9 @@ from pydantic import BaseModel, Field
 import logging
 
 from backend.services.tendency_service import get_tendency_service, TendencyService
-from backend.services.policies import require_scope
-from backend.services.vicky_constitution import (
-    VickyCapabilityFault,
-    reject_voice_write as vicky_reject_voice_write,
-)
 
 router = APIRouter(prefix="/api/local/tendencies", tags=["tendencies"])
 logger = logging.getLogger(__name__)
-
-
-def _guard_tendency_write(request: Request, action: str) -> None:
-    require_scope(request, "state")
-    try:
-        vicky_reject_voice_write(request.headers.get("x-turn-mode"), action)
-    except VickyCapabilityFault as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 class PanelUpdateRequest(BaseModel):
@@ -125,7 +112,7 @@ async def get_panel_tendencies(profile_id: str, panel: str):
 
 
 @router.put("/profile/{profile_id}/panel")
-async def update_panel_tendencies(profile_id: str, payload: PanelUpdateRequest, http_request: Request):
+async def update_panel_tendencies(profile_id: str, request: PanelUpdateRequest):
     """
     Update a specific panel's namespace in the tendency file.
     
@@ -137,38 +124,35 @@ async def update_panel_tendencies(profile_id: str, payload: PanelUpdateRequest, 
         "led_blinky", "dewey", "doc"
     ]
     
-    _guard_tendency_write(http_request, "voice.tendency_write")
-
-    if payload.panel not in valid_panels:
+    if request.panel not in valid_panels:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid panel '{payload.panel}'. Valid: {valid_panels}"
+            detail=f"Invalid panel '{request.panel}'. Valid: {valid_panels}"
         )
     
     service = get_tendency_service()
-    service.update_panel_data(profile_id, payload.panel, payload.data)
+    service.update_panel_data(profile_id, request.panel, request.data)
     
     return {
         "success": True,
         "profile_id": profile_id,
-        "panel": payload.panel,
-        "updated_fields": list(payload.data.keys())
+        "panel": request.panel,
+        "updated_fields": list(request.data.keys())
     }
 
 
 @router.put("/profile/{profile_id}/preferences")
-async def update_preferences(profile_id: str, payload: PreferencesUpdateRequest, http_request: Request):
+async def update_preferences(profile_id: str, request: PreferencesUpdateRequest):
     """
     Update user gaming preferences.
     """
-    _guard_tendency_write(http_request, "voice.tendency_write")
     service = get_tendency_service()
     data = service.load(profile_id)
     
     if "preferences" not in data:
         data["preferences"] = {}
     
-    updates = payload.model_dump(exclude_none=True)
+    updates = request.model_dump(exclude_none=True)
     data["preferences"].update(updates)
     
     service.save(profile_id, data)
@@ -181,18 +165,17 @@ async def update_preferences(profile_id: str, payload: PreferencesUpdateRequest,
 
 
 @router.put("/profile/{profile_id}/core")
-async def update_core_info(profile_id: str, payload: CoreUpdateRequest, http_request: Request):
+async def update_core_info(profile_id: str, request: CoreUpdateRequest):
     """
     Update core profile information (name, initials, etc).
     """
-    _guard_tendency_write(http_request, "voice.tendency_write")
     service = get_tendency_service()
     data = service.load(profile_id)
     
     if "core" not in data:
         data["core"] = {}
     
-    updates = payload.model_dump(exclude_none=True)
+    updates = request.model_dump(exclude_none=True)
     data["core"].update(updates)
     
     service.save(profile_id, data)
@@ -205,54 +188,52 @@ async def update_core_info(profile_id: str, payload: CoreUpdateRequest, http_req
 
 
 @router.post("/profile/{profile_id}/track/launch")
-async def track_game_launch(profile_id: str, payload: GameLaunchRequest, http_request: Request):
+async def track_game_launch(profile_id: str, request: GameLaunchRequest):
     """
     Track a game launch for statistics and recommendations.
     
     Call this when a user starts playing a game.
     """
-    _guard_tendency_write(http_request, "voice.tendency_write")
     service = get_tendency_service()
     service.track_game_launch(
         profile_id=profile_id,
-        game_id=payload.game_id,
-        title=payload.title,
-        platform=payload.platform,
-        genre=payload.genre
+        game_id=request.game_id,
+        title=request.title,
+        platform=request.platform,
+        genre=request.genre
     )
     
     return {
         "success": True,
         "profile_id": profile_id,
         "tracked": {
-            "game": payload.title,
-            "platform": payload.platform
+            "game": request.title,
+            "platform": request.platform
         }
     }
 
 
 @router.post("/profile/{profile_id}/track/end")
-async def track_session_end(profile_id: str, payload: SessionEndRequest, http_request: Request):
+async def track_session_end(profile_id: str, request: SessionEndRequest):
     """
     Track a game session ending.
     
     Call this when a user stops playing a game.
     """
-    _guard_tendency_write(http_request, "voice.tendency_write")
     service = get_tendency_service()
     service.track_session_end(
         profile_id=profile_id,
-        game_id=payload.game_id,
-        duration_minutes=payload.duration_minutes,
-        score=payload.score
+        game_id=request.game_id,
+        duration_minutes=request.duration_minutes,
+        score=request.score
     )
     
     return {
         "success": True,
         "profile_id": profile_id,
         "tracked": {
-            "game_id": payload.game_id,
-            "duration_minutes": payload.duration_minutes
+            "game_id": request.game_id,
+            "duration_minutes": request.duration_minutes
         }
     }
 
@@ -283,7 +264,7 @@ async def get_recommendations(
 
 
 @router.delete("/profile/{profile_id}")
-async def delete_profile(profile_id: str, request: Request):
+async def delete_profile(profile_id: str):
     """
     Delete a profile's tendency file.
     
@@ -291,10 +272,8 @@ async def delete_profile(profile_id: str, request: Request):
     """
     import shutil
     
-    _guard_tendency_write(request, "voice.tendency_write")
     service = get_tendency_service()
-    safe_profile_id = "".join(ch for ch in profile_id.lower() if ch.isalnum() or ch in "-_") or "guest"
-    profile_dir = service.profiles_root / safe_profile_id
+    profile_dir = service.profiles_root / profile_id.lower()
     
     if not profile_dir.exists():
         raise HTTPException(status_code=404, detail=f"Profile '{profile_id}' not found")

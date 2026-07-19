@@ -10,8 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from backend.constants.drive_root import get_aa_root, get_identity_root
-
 
 logger = logging.getLogger(__name__)
 
@@ -152,18 +150,17 @@ def _update_env_device_id(env_path: Path, device_id: str) -> None:
 
 
 def _identity_paths(drive_root: Optional[Path]) -> Dict[str, Optional[Path]]:
-    if not drive_root and not os.environ.get("AA_IDENTITY_ROOT", "").strip() and not os.environ.get("AA_DRIVE_ROOT", "").strip():
+    if not drive_root:
         return {
             "device_id": None,
             "cabinet_manifest": None,
             "controls": None,
         }
-    aa_root = get_aa_root()
-    identity_root = get_identity_root()
+    root = Path(drive_root)
     return {
-        "device_id": aa_root / "device_id.txt",
-        "cabinet_manifest": aa_root / "cabinet_manifest.json",
-        "controls": identity_root / CONTROLS_RELATIVE,
+        "device_id": root / DEVICE_ID_RELATIVE,
+        "cabinet_manifest": root / CABINET_MANIFEST_RELATIVE,
+        "controls": root / CONTROLS_RELATIVE,
     }
 
 
@@ -182,7 +179,7 @@ def is_placeholder_device_id(device_id: Optional[str]) -> bool:
 
 def provision_device_id(drive_root: Path) -> str:
     root = Path(drive_root)
-    device_id_path = get_aa_root() / "device_id.txt"
+    device_id_path = root / DEVICE_ID_RELATIVE
     env_path = _resolve_env_path()
 
     current_device_id = _read_device_id(device_id_path)
@@ -293,13 +290,13 @@ def load_cabinet_identity(
 
 
 def ensure_knowledge_base_dir(drive_root: Path) -> Path:
-    knowledge_dir = get_aa_root() / "state" / "knowledge_base"
+    knowledge_dir = Path(drive_root) / KNOWLEDGE_BASE_RELATIVE
     knowledge_dir.mkdir(parents=True, exist_ok=True)
     return knowledge_dir
 
 
 def ensure_controls_json(drive_root: Path) -> Path:
-    controls_path = get_identity_root() / CONTROLS_RELATIVE
+    controls_path = Path(drive_root) / CONTROLS_RELATIVE
     controls_path.parent.mkdir(parents=True, exist_ok=True)
     if not controls_path.exists():
         controls_path.write_text(
@@ -322,10 +319,10 @@ def ensure_local_identity(
         return identity
 
     root = Path(drive_root)
-    aa_root = get_aa_root()
+    aa_root = root / ".aa"
     aa_root.mkdir(parents=True, exist_ok=True)
 
-    original_device_id = _read_device_id(aa_root / "device_id.txt")
+    original_device_id = _read_device_id(root / DEVICE_ID_RELATIVE)
     provisioned_device_id = provision_device_id(root)
     env["AA_DEVICE_ID"] = provisioned_device_id
     auto_generated = is_placeholder_device_id(original_device_id)

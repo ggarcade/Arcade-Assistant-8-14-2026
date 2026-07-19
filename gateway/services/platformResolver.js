@@ -11,7 +11,6 @@ const PLATFORM_TEXT_STOPWORDS = new Set([
 // WHY(DEWEY-GAMECUBE-CONTRACT-01): bare "GC" should not become a generated
 // GameCube platform candidate; use GameCube/Game Cube/GCN for that lock.
 const SHORT_PLATFORM_TERMS = new Set(['32x', 'ds', 'gb', 'n64', 'nes', 'ps1', 'ps2', 'ps3', 'ps4', 'ps5', 'psp', 'snes', 'wii']);
-const BROWSE_ONLY_PLATFORM_TERMS = new Set(['pinball']);
 let platformMetadataCache = null;
 let platformMetadataCacheAt = 0;
 let platformMetadataCacheUrl = null;
@@ -303,11 +302,6 @@ export function resolvePlatform(requestedPlatform, metadata) {
   const aliases = metadata?.aliases && typeof metadata.aliases === 'object' ? metadata.aliases : {};
 
   if (!requestedKey || requestedKey === 'all') {
-    return { canonical: null, candidates: [], ambiguous: false };
-  }
-  if (BROWSE_ONLY_PLATFORM_TERMS.has(requestedKey)) {
-    // WHY(LORA-PINBALL-FX): bare "pinball" means browse/search tables, not
-    // a platform lock to Pinball FX2/FX3 or another pinball implementation.
     return { canonical: null, candidates: [], ambiguous: false };
   }
 

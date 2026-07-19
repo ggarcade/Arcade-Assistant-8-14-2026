@@ -167,11 +167,13 @@ async def check_supabase_status() -> StatusResponse:
     try:
         # Check environment variables without exposing values
         supabase_url = os.getenv("SUPABASE_URL", "")
-        supabase_key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "") or os.getenv("SUPABASE_ANON_KEY", "")
+        supabase_key = os.getenv("SUPABASE_ANON_KEY", "")
 
         # Alternative key names that might be used
         if not supabase_key:
             supabase_key = os.getenv("SUPABASE_KEY", "")
+        if not supabase_key:
+            supabase_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 
         url_set = bool(supabase_url and supabase_url.strip())
         key_set = bool(supabase_key and supabase_key.strip())
@@ -193,7 +195,7 @@ async def check_supabase_status() -> StatusResponse:
             details={
                 "environment": os.getenv("NODE_ENV", "production"),
                 "url_valid": str(url_valid) if url_set else "not_set",
-                "key_type": "publishable" if os.getenv("SUPABASE_PUBLISHABLE_KEY") else "anon" if os.getenv("SUPABASE_ANON_KEY") else "unknown"
+                "key_type": "anon" if os.getenv("SUPABASE_ANON_KEY") else "service" if os.getenv("SUPABASE_SERVICE_ROLE_KEY") else "unknown"
             }
         )
 

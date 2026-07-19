@@ -36,8 +36,6 @@ logger = logging.getLogger(__name__)
 DETECTION_CACHE_TTL = 3.0  # seconds
 POLL_INTERVAL = 1.0  # seconds for async polling
 DETECTION_TIMEOUT = 5.0  # seconds
-UNKNOWN_HID_ENCODER_CONFIDENCE = 0.3
-UNKNOWN_HID_ENCODER_TYPE = "unknown_hid_encoder"
 
 
 class BoardStatus(Enum):
@@ -73,10 +71,6 @@ class BoardInfo:
     manufacturer: str = "Unknown"
     product_string: Optional[str] = None
     manufacturer_string: Optional[str] = None
-    board_type: Optional[str] = None
-    confidence: Optional[float] = None
-    detected_by: Optional[str] = None
-    unverified: bool = False
     detected: bool = True
     status: BoardStatus = BoardStatus.CONNECTED
     detection_time: float = 0.0
@@ -92,10 +86,6 @@ class BoardInfo:
             "manufacturer": self.manufacturer,
             "product_string": self.product_string,
             "manufacturer_string": self.manufacturer_string,
-            "board_type": self.board_type,
-            "confidence": self.confidence,
-            "detected_by": self.detected_by,
-            "unverified": self.unverified,
             "detected": self.detected,
             "status": self.status.value,
             "detection_time": self.detection_time,
@@ -146,27 +136,6 @@ class DefaultUSBBackend:
     ) -> List[Dict[str, Any]]:
         """Detect all USB devices."""
         return detect_usb_devices(include_unknown=include_unknown, use_cache=use_cache)
-
-    def detect_boards(self, include_unknown: bool = True) -> List["BoardInfo"]:
-        """Return list of currently detected boards (real + hot-plug + unknown HID).
-        Added for smoke/API compatibility; re-uses usb list + per-vid detect/fallback.
-        """
-        devices = detect_usb_devices(include_unknown=include_unknown, use_cache=True)
-        boards: List[BoardInfo] = []
-        for d in devices:
-            if not d.get("detected", False):
-                continue
-            vid = str(d.get("vid", "")).replace("0x", "").lower().zfill(4)
-            pid = str(d.get("pid", "")).replace("0x", "").lower().zfill(4)
-            try:
-                b = self.detect_board(vid, pid, use_cache=True)
-                boards.append(b)
-            except Exception:
-                bi = self._build_unknown_hid_board(vid, pid, d)
-                if bi:
-                    boards.append(bi)
-        self._last_detected_boards = {(getattr(b, "vid_pid", None) or f"{getattr(b, 'vid', '')}:{getattr(b, 'pid', '')}"): b for b in boards if getattr(b, "detected", False)}
-        return boards
 
 
 class BoardDetectionService:
@@ -277,28 +246,14 @@ class BoardDetectionService:
         vid_clean, pid_clean, vid_pid_key = self._normalize_vid_pid(vid, pid)
 
         if device_data:
-            product_name = (
-                device_data.get("product_string")
-                or device_data.get("name")
-                or "Unknown Board"
-            )
-            manufacturer_name = (
-                device_data.get("manufacturer_string")
-                or device_data.get("vendor")
-                or device_data.get("manufacturer")
-                or "Unknown"
-            )
             return BoardInfo(
                 vid=f"0x{vid_clean}",
                 pid=f"0x{pid_clean}",
                 vid_pid=vid_pid_key,
-                name=product_name,
-                manufacturer=manufacturer_name,
+                name=device_data.get("product_string", "Unknown Board"),
+                manufacturer=device_data.get("manufacturer_string", "Unknown"),
                 product_string=device_data.get("product_string"),
                 manufacturer_string=device_data.get("manufacturer_string"),
-                board_type=device_data.get("board_type") or device_data.get("type"),
-                confidence=device_data.get("confidence"),
-                detected_by=device_data.get("source"),
                 detected=detected,
                 status=status,
                 detection_time=time.time(),
@@ -316,130 +271,6 @@ class BoardDetectionService:
                 detection_time=time.time(),
                 error=error,
             )
-
-    @staticmethod
-    def _entry_class_value(entry: Dict[str, Any], key: str) -> Optional[int]:
-        value = entry.get(key)
-        if value is None:
-            return None
-        try:
-            if isinstance(value, str):
-                return int(value.lower().replace("0x", ""), 16)
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    @classmethod
-    def _device_entry_is_hid(cls, entry: Dict[str, Any]) -> bool:
-        """Return True only when device metadata indicates a HID device."""
-        if entry.get("is_hid") is True:
-            return True
-
-        for key in ("device_class", "bDeviceClass", "interface_class", "bInterfaceClass"):
-            if cls._entry_class_value(entry, key) == 0x03:
-                return True
-
-        for key in ("interface", "class_name", "device_class_name"):
-            value = entry.get(key)
-            if isinstance(value, str) and "hid" in value.lower():
-                return True
-
-        if entry.get("type") == "keyboard_encoder":
-            return True
-
-        return False
-
-    def _entry_matches_vid_pid(
-        self,
-        entry: Dict[str, Any],
-        vid_clean: str,
-        pid_clean: str,
-    ) -> bool:
-        """Compare USB device metadata to normalized VID/PID values."""
-        vid = entry.get("vid")
-        pid = entry.get("pid")
-        if vid and pid:
-            try:
-                entry_vid, entry_pid, _ = self._normalize_vid_pid(str(vid), str(pid))
-                return entry_vid == vid_clean and entry_pid == pid_clean
-            except ValueError:
-                return False
-
-        vid_pid = entry.get("vid_pid")
-        if isinstance(vid_pid, str) and ":" in vid_pid:
-            entry_vid, entry_pid = vid_pid.split(":", 1)
-            try:
-                normalized_vid, normalized_pid, _ = self._normalize_vid_pid(
-                    entry_vid,
-                    entry_pid,
-                )
-                return normalized_vid == vid_clean and normalized_pid == pid_clean
-            except ValueError:
-                return False
-
-        return False
-
-    def _build_unknown_hid_board(
-        self,
-        vid_clean: str,
-        pid_clean: str,
-        device_data: Dict[str, Any],
-    ) -> BoardInfo:
-        """Build a low-confidence generic profile for an unrecognized HID device."""
-        name = (
-            device_data.get("product_string")
-            or device_data.get("name")
-            or "Unrecognized Encoder"
-        )
-        manufacturer = (
-            device_data.get("manufacturer_string")
-            or device_data.get("vendor")
-            or device_data.get("manufacturer")
-            or "Unknown"
-        )
-        vid_pid_key = f"{vid_clean}:{pid_clean}"
-        logger.info(
-            "Unknown HID device detected: VID=%s PID=%s Name=%s. "
-            "Using generic encoder profile.",
-            vid_clean,
-            pid_clean,
-            name,
-        )
-        return BoardInfo(
-            vid=f"0x{vid_clean}",
-            pid=f"0x{pid_clean}",
-            vid_pid=vid_pid_key,
-            name=name,
-            manufacturer=manufacturer,
-            product_string=device_data.get("product_string"),
-            manufacturer_string=device_data.get("manufacturer_string"),
-            board_type=UNKNOWN_HID_ENCODER_TYPE,
-            confidence=UNKNOWN_HID_ENCODER_CONFIDENCE,
-            detected_by="fallback",
-            unverified=True,
-            detected=True,
-            status=BoardStatus.CONNECTED,
-            detection_time=time.time(),
-        )
-
-    def _detect_unknown_hid_fallback(
-        self,
-        vid_clean: str,
-        pid_clean: str,
-    ) -> Optional[BoardInfo]:
-        """Return a generic BoardInfo when an unknown connected HID matches VID/PID."""
-        devices = self.usb_backend.detect_usb_devices(
-            include_unknown=True,
-            use_cache=True,
-        )
-        for device_data in devices:
-            if not self._entry_matches_vid_pid(device_data, vid_clean, pid_clean):
-                continue
-            if not self._device_entry_is_hid(device_data):
-                return None
-            return self._build_unknown_hid_board(vid_clean, pid_clean, device_data)
-
-        return None
 
     def detect_board(
         self,
@@ -487,14 +318,6 @@ class BoardDetectionService:
                 logger.info(f"Board detected: {vid_pid_key} - {board.name}")
                 return board
             else:
-                fallback_board = self._detect_unknown_hid_fallback(
-                    vid_clean,
-                    pid_clean,
-                )
-                if fallback_board:
-                    self._cache[vid_pid_key] = (time.time(), fallback_board)
-                    return fallback_board
-
                 # Board not found
                 board = self._build_board_info(
                     vid_clean,

@@ -137,13 +137,6 @@ KNOWN_BOARDS: Dict[str, BoardConfig] = {
         device_type=DeviceType.KEYBOARD_ENCODER,
         modes={"dpad": True, "analog": True, "turbo": True},
     ),
-    # brook support for XInput spoofed encoders (from known catalog, recommended_for_chuck)
-    "0c12:0ef8": BoardConfig(
-        name="Brook Universal Fighting Board",
-        vendor="Brook",
-        device_type=DeviceType.KEYBOARD_ENCODER,
-        modes={"xinput": True, "arcade_encoder": True},
-    ),
     "0d62:0002": BoardConfig(
         name="Paxco Tech 5000",
         vendor="Paxco Tech",

@@ -3,7 +3,7 @@ Adapter registry for game launchers.
 
 ARCHITECTURE (2025-12-11): Direct-to-Emulator Model
 ====================================================
-Pegasus (or any frontend) -> Arcade Assistant -> Emulator
+Pegasus (or any frontend) → Arcade Assistant → Emulator
 
 LaunchBox is NOT part of the runtime launch chain.
 RetroArch adapter is ALWAYS registered (no config gating).
@@ -63,7 +63,7 @@ def _register_adapter(adapter_name: str, module_path: str, enabled: bool = None)
 
 
 # Register feature-flagged adapters
-_register_adapter('duckstation', 'backend.services.adapters.duckstation_adapter', enabled=True)
+_register_adapter('duckstation', 'backend.services.adapters.duckstation_adapter')
 _register_adapter('dolphin', 'backend.services.adapters.dolphin_adapter', enabled=True)      # Always: Wii + GameCube -> Dolphin Joystick
 _register_adapter('flycast', 'backend.services.adapters.flycast_adapter')
 _register_adapter('model2', 'backend.services.adapters.model2_adapter')
@@ -71,7 +71,7 @@ _register_adapter('supermodel', 'backend.services.adapters.supermodel_adapter', 
 # RetroArch: ALWAYS enabled (direct-to-emulator model - no config gating)
 _register_adapter('retroarch', 'backend.services.adapters.retroarch_adapter', enabled=True)
 _register_adapter('redream', 'backend.services.adapters.redream_adapter', enabled=True)       # Always: Sega Dreamcast -> Redream standalone
-_register_adapter('pcsx2', 'backend.services.adapters.pcsx2_adapter', enabled=True)          # Always: Sony PlayStation 2 -> PCSX2 standalone
+_register_adapter('pcsx2', 'backend.services.adapters.pcsx2_adapter')
 _register_adapter('rpcs3', 'backend.services.adapters.rpcs3_adapter', enabled=True)
 _register_adapter('ppsspp', 'backend.services.adapters.ppsspp_adapter', enabled=True)         # Always: Sony PSP -> Standalone PPSSPP
 _register_adapter('teknoparrot', 'backend.services.adapters.teknoparrot_adapter', enabled=True)

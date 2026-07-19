@@ -13,23 +13,11 @@ import ttsRouter from '../routes/tts.js';
 describe('TTS Not Configured (P0-04)', () => {
   let app;
   let originalKey;
-  let originalSupabaseUrl;
-  let originalSupabaseRoleKey;
-  let originalSupabaseServiceKey;
-  let originalSupabaseAnonKey;
 
   beforeAll(() => {
     // Save original key and unset it for tests
     originalKey = process.env.ELEVENLABS_API_KEY;
-    originalSupabaseUrl = process.env.SUPABASE_URL;
-    originalSupabaseRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    originalSupabaseServiceKey = process.env.SUPABASE_SERVICE_KEY;
-    originalSupabaseAnonKey = process.env.SUPABASE_ANON_KEY;
     delete process.env.ELEVENLABS_API_KEY;
-    delete process.env.SUPABASE_URL;
-    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
-    delete process.env.SUPABASE_SERVICE_KEY;
-    delete process.env.SUPABASE_ANON_KEY;
 
     // Create minimal test app
     app = express();
@@ -42,10 +30,6 @@ describe('TTS Not Configured (P0-04)', () => {
     if (originalKey !== undefined) {
       process.env.ELEVENLABS_API_KEY = originalKey;
     }
-    if (originalSupabaseUrl !== undefined) process.env.SUPABASE_URL = originalSupabaseUrl;
-    if (originalSupabaseRoleKey !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = originalSupabaseRoleKey;
-    if (originalSupabaseServiceKey !== undefined) process.env.SUPABASE_SERVICE_KEY = originalSupabaseServiceKey;
-    if (originalSupabaseAnonKey !== undefined) process.env.SUPABASE_ANON_KEY = originalSupabaseAnonKey;
   });
 
   describe('POST /api/voice/tts', () => {

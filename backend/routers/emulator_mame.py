@@ -7,7 +7,6 @@ import json
 import logging
 
 from ..services.backup import create_backup
-from ..services.controller_shared import reject_voice_write
 from ..services.diffs import compute_diff, has_changes
 from ..services.policies import require_scope, is_allowed_file, filter_allowed_keys, validate_file_extension
 
@@ -43,9 +42,8 @@ async def apply_mame_config(request: Request, config_req: MAMEConfigRequest):
     """Apply structured patch to MAME config files"""
 
     try:
-        # Validate scope and block voice-triggered config writes.
+        # Validate scope header
         require_scope(request, "config")
-        reject_voice_write(request, "mame config apply")
 
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest

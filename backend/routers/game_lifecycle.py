@@ -16,18 +16,16 @@ import asyncio
 import logging
 import json
 import os
-import re
 import subprocess
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from backend.constants.drive_root import get_drive_root
-from backend.services.runtime_state import update_runtime_state
 from backend.services.score_tracking import CanonicalGameEvent, get_score_tracking_service
 from backend.services.led_blinky_translator import resolve_animation_code, resolve_genre_key
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger("game_lifecycle")
 
@@ -37,100 +35,14 @@ router = APIRouter(
 )
 
 
-def _schedule_task(coro: Any) -> None:
-    """Schedule best-effort cleanup work without exposing asyncio globally in tests."""
-    asyncio.create_task(coro)
-
-
-def _runtime_state_drive_root_for_stamp(request: Request) -> Optional[Path]:
-    state = getattr(getattr(request, "app", None), "state", None)
-    configured = getattr(state, "drive_root", None)
-    if configured:
-        return Path(configured)
-
-    # WHY(RUNTIME-1 R1): fallback roots created the April "Magical Beat" orphan state file;
-    # a skipped stamp is safer than writing a second lying runtime_state.json.
-    logger.warning("[RuntimeState] Skipping lifecycle stamp because request.app.state.drive_root is missing")
-    return None
-
-
-def _stamp_runtime_state_from_lifecycle(request: Request, partial: Dict[str, Any], event: str) -> None:
-    drive_root = _runtime_state_drive_root_for_stamp(request)
-    if drive_root is None:
-        return
-
-    try:
-        update_runtime_state(partial, drive_root)
-    except Exception as exc:
-        logger.warning("[RuntimeState] Failed to stamp lifecycle %s event: %s", event, exc, exc_info=True)
-
-
 # ============================================================================
 # Models
 # ============================================================================
 
 
-_LAUNCHBOX_GUID_RE = re.compile(
-    r"^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$"
-)
-
-
-def _clean_game_text(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    text = str(value).strip().strip('"').strip("'").strip()
-    return text or None
-
-
-def _first_payload_text(values: Dict[str, Any], *keys: str) -> Optional[str]:
-    for key in keys:
-        text = _clean_game_text(values.get(key))
-        if text:
-            return text
-    return None
-
-
-def _looks_like_launchbox_guid(value: Any) -> bool:
-    text = _clean_game_text(value)
-    return bool(text and _LAUNCHBOX_GUID_RE.fullmatch(text))
-
-
-def _normalize_rom_alias(value: Any) -> Optional[str]:
-    text = _clean_game_text(value)
-    if not text:
-        return None
-    try:
-        path = PureWindowsPath(text.replace("/", "\\"))
-        return (path.stem if path.suffix else path.name).strip() or text
-    except Exception:
-        return text
-
-
-def _normalize_ledblinky_emulator(emulator: Any, platform: Any = None) -> Optional[str]:
-    platform_text = _clean_game_text(platform)
-    emulator_text = _clean_game_text(emulator)
-    platform_lower = (platform_text or "").lower()
-    if "mame" in platform_lower or platform_lower in {"arcade", "arcade mame"}:
-        return "MAME"
-    if emulator_text:
-        if "mame" in emulator_text.lower():
-            return "MAME"
-        return emulator_text
-    return platform_text or "MAME"
-
-
-def _rom_alias_from_launchbox_game(game: Any) -> Optional[str]:
-    for attr in ("rom_path", "application_path"):
-        rom_alias = _normalize_rom_alias(getattr(game, attr, None))
-        if rom_alias:
-            return rom_alias
-    return None
-
-
 class GameStartRequest(BaseModel):
     """Payload sent by Playnite or LaunchBox when a game starts."""
-    game_name: Optional[str] = Field(None, description="Name of the game being launched")
-    title: Optional[str] = Field(None, description="LaunchBox plugin title alias for game_name")
+    game_name: str = Field(..., description="Name of the game being launched")
     game_id: Optional[str] = Field(None, description="LaunchBox or local game identifier")
     tags: List[str] = Field(default_factory=list, description="List of tags including LED:* Cinema Logic tags")
     rom_name: Optional[str] = Field(None, description="ROM filename without extension (for direct blinky lookup)")
@@ -141,82 +53,6 @@ class GameStartRequest(BaseModel):
     launch_method: str = Field(default="plugin_event", description="How the launch was initiated")
     player: Optional[str] = Field(None, description="Known player identity for the session")
 
-    @model_validator(mode="before")
-    @classmethod
-    def accept_plugin_title_alias(cls, values: Any) -> Any:
-        if not isinstance(values, dict):
-            return values
-
-        normalized = dict(values)
-        if not _clean_game_text(normalized.get("game_name")):
-            game_name_alias = _first_payload_text(
-                normalized,
-                "game_name",
-                "gameName",
-                "gameTitle",
-                "title",
-                "name",
-            )
-            if game_name_alias:
-                normalized["game_name"] = game_name_alias
-        if not _clean_game_text(normalized.get("title")):
-            title_alias = _first_payload_text(normalized, "title", "gameTitle", "game_name", "gameName", "name")
-            if title_alias:
-                normalized["title"] = title_alias
-        if not _clean_game_text(normalized.get("game_id")):
-            game_id_alias = _first_payload_text(normalized, "game_id", "gameId", "launchbox_game_id", "id")
-            if game_id_alias:
-                normalized["game_id"] = game_id_alias
-        if not _clean_game_text(normalized.get("rom_name")):
-            rom_alias = _first_payload_text(
-                normalized,
-                "rom_name",
-                "romName",
-                "game_rom",
-                "rom",
-                "applicationPath",
-                "application_path",
-                "rom_path",
-                "path",
-            )
-            if rom_alias:
-                normalized["rom_name"] = rom_alias
-        if not _clean_game_text(normalized.get("platform")):
-            platform_alias = _first_payload_text(
-                normalized,
-                "platform",
-                "platformName",
-                "system_id",
-                "systemId",
-                "system",
-            )
-            if platform_alias:
-                normalized["platform"] = platform_alias
-        if not _clean_game_text(normalized.get("emulator")):
-            emulator_alias = _first_payload_text(
-                normalized,
-                "emulator",
-                "emulatorName",
-                "emulator_name",
-                "emulatorId",
-                "emulator_id",
-            )
-            if emulator_alias:
-                normalized["emulator"] = emulator_alias
-
-        game_name = normalized.get("game_name")
-        title = normalized.get("title")
-        has_game_name = isinstance(game_name, str) and bool(game_name.strip())
-        has_title = isinstance(title, str) and bool(title.strip())
-        # WHY(RUNTIME-1b R1): empty names stamp lies into runtime_state.json; reject them at the door.
-        if not has_game_name and not has_title:
-            raise ValueError("game_name or title is required")
-        # WHY(RUNTIME-1b R1): the installed plugin sends title, so alias it before FastAPI can 422 the start.
-        if not has_game_name:
-            normalized["game_name"] = title
-        return normalized
-
-
 class GameLifecycleResponse(BaseModel):
     """Standard response for game lifecycle events."""
     success: bool
@@ -226,59 +62,6 @@ class GameLifecycleResponse(BaseModel):
     ledblinky_status: str = "skipped"
     score_tracking: str = "skipped"
     message: str = ""
-
-
-# ============================================================================
-# Plugin Lifecycle Proof (Read-Only Diagnostics)
-# ============================================================================
-
-_plugin_lifecycle_proof: Dict[str, Any] = {
-    "last_start": None,
-    "last_exit": None,
-    "start_count": 0,
-    "exit_count": 0,
-}
-
-
-def _normalize_lifecycle_proof_payload(payload: Dict[str, Any], event_type: str) -> Dict[str, Any]:
-    """Record plugin lifecycle proof without launching, stopping, or changing LEDs."""
-    now = datetime.now(timezone.utc).isoformat()
-    title = payload.get("title") or payload.get("game_name") or payload.get("gameTitle")
-    event = {
-        "received_at": now,
-        "game_id": payload.get("game_id") or payload.get("gameId") or payload.get("id"),
-        "title": title,
-        "platform": payload.get("platform"),
-        "raw_payload": dict(payload),
-    }
-
-    key = "last_start" if event_type == "start" else "last_exit"
-    count_key = "start_count" if event_type == "start" else "exit_count"
-    _plugin_lifecycle_proof[key] = event
-    _plugin_lifecycle_proof[count_key] = int(_plugin_lifecycle_proof.get(count_key) or 0) + 1
-    return event
-
-
-def _get_lifecycle_proof_status() -> Dict[str, Any]:
-    return {
-        "plugin_lifecycle": {
-            "last_start": _plugin_lifecycle_proof.get("last_start"),
-            "last_exit": _plugin_lifecycle_proof.get("last_exit"),
-            "start_count": int(_plugin_lifecycle_proof.get("start_count") or 0),
-            "exit_count": int(_plugin_lifecycle_proof.get("exit_count") or 0),
-        },
-        "notes": [
-            "Proof only. Does not stop LEDBlinky.",
-            "These endpoints record LaunchBox plugin lifecycle callbacks without changing LED behavior.",
-        ],
-    }
-
-
-def _reset_lifecycle_proof_for_tests() -> None:
-    _plugin_lifecycle_proof["last_start"] = None
-    _plugin_lifecycle_proof["last_exit"] = None
-    _plugin_lifecycle_proof["start_count"] = 0
-    _plugin_lifecycle_proof["exit_count"] = 0
 
 
 # ============================================================================
@@ -317,7 +100,6 @@ CINEMA_TAG_TO_THEME = {
 
 # Default idle LED color (warm amber) when no game is running
 _IDLE_COLOR: Tuple[int, int, int] = (0xFF, 0xBF, 0x00)
-_LED_RESET_TIMEOUT_SECONDS = 1.0
 
 
 def _load_theme_colors(theme_name: str) -> List[Tuple[int, int, int]]:
@@ -365,7 +147,7 @@ async def _apply_genre_theme(cinema_tag: Optional[str]) -> str:
         return "hid_unavailable"
 
 
-def _reset_leds_to_idle_sync() -> str:
+async def _reset_leds_to_idle() -> str:
     """Reset all LED ports to the warm idle amber color.
 
     Called on game stop to return LEDs to attract mode on the HID
@@ -385,158 +167,11 @@ def _reset_leds_to_idle_sync() -> str:
         return "hid_unavailable"
 
 
-async def _reset_leds_to_idle() -> str:
-    """Reset HID LEDs without blocking the FastAPI event loop."""
-    try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_reset_leds_to_idle_sync),
-            timeout=_LED_RESET_TIMEOUT_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(
-            "[ColorTheme] HID idle reset timed out after %.1fs; continuing",
-            _LED_RESET_TIMEOUT_SECONDS,
-        )
-        return "timeout"
-    except Exception as e:
-        logger.debug(f"[ColorTheme] HID idle reset failed (non-fatal): {e}")
-        return "hid_unavailable"
-
-
-async def _resolve_start_payload_context(payload: GameStartRequest) -> Dict[str, Any]:
-    """Fill missing launch fields from LaunchBox metadata before side effects."""
-    game_id = _clean_game_text(payload.game_id)
-    game_name = _clean_game_text(payload.game_name or payload.title)
-    platform = _clean_game_text(payload.platform)
-    emulator = _clean_game_text(payload.emulator)
-    rom_name = _normalize_rom_alias(payload.rom_name)
-    launchbox_game = None
-
-    lookup_game_id = game_id
-    if not lookup_game_id and _looks_like_launchbox_guid(rom_name):
-        lookup_game_id = rom_name
-
-    needs_launchbox_lookup = bool(
-        lookup_game_id
-        and (
-            not game_name
-            or not platform
-            or not rom_name
-            or _looks_like_launchbox_guid(rom_name)
-        )
-    )
-
-    if needs_launchbox_lookup:
-        try:
-            from backend.services.launchbox_parser import parser
-
-            launchbox_game = await asyncio.to_thread(parser.get_game_by_id, lookup_game_id)
-        except Exception as exc:
-            logger.warning("[GameStart] LaunchBox metadata lookup failed for %s: %s", lookup_game_id, exc)
-            launchbox_game = None
-
-    if launchbox_game is not None:
-        game_id = game_id or _clean_game_text(getattr(launchbox_game, "id", None))
-        game_name = game_name or _clean_game_text(getattr(launchbox_game, "title", None))
-        platform = platform or _clean_game_text(getattr(launchbox_game, "platform", None))
-        if not rom_name or _looks_like_launchbox_guid(rom_name):
-            rom_name = _rom_alias_from_launchbox_game(launchbox_game)
-        if not emulator:
-            emulator = _clean_game_text(getattr(launchbox_game, "emulator_id", None))
-
-    emulator = _normalize_ledblinky_emulator(emulator, platform)
-    return {
-        "game_name": game_name or "Unknown",
-        "game_id": game_id,
-        "rom_name": rom_name,
-        "platform": platform,
-        "emulator": emulator,
-        "launchbox_game": launchbox_game,
-    }
-
-
-async def _apply_bound_led_profile_for_start(request: Request, game_id: Optional[str]) -> Dict[str, Any]:
-    """Best-effort direct apply for Arcade Assistant game-bound LED designs."""
-    if not game_id:
-        return {"status": "skipped", "reason": "missing_game_id"}
-
-    app_state = getattr(getattr(request, "app", None), "state", None)
-    drive_root = getattr(app_state, "drive_root", None) if app_state else None
-    if not drive_root:
-        return {"status": "skipped", "reason": "missing_drive_root"}
-    manifest = getattr(app_state, "manifest", {}) or {}
-
-    def _load_binding() -> Dict[str, Any]:
-        from backend.services.led_game_profiles import LEDGameProfileStore
-        from backend.services.led_mapping_service import LEDMappingService
-
-        store = LEDGameProfileStore(Path(drive_root), manifest)
-        binding = store.get_binding(game_id)
-        if not binding:
-            return {"status": "skipped", "reason": "no_binding", "game_id": game_id}
-        profile_name = binding.get("profile_name")
-        if not profile_name:
-            return {"status": "skipped", "reason": "binding_without_profile", "game_id": game_id}
-
-        service = LEDMappingService(Path(drive_root), manifest)
-        profile_doc = service.load_profile_document(profile_name)
-        preview_result = service.preview(profile_doc["document"])
-        write_result = service.apply(
-            profile_doc["document"],
-            dry_run=False,
-            backup_on_write=False,
-            preview=preview_result,
-        )
-        return {
-            "status": "applied",
-            "game_id": game_id,
-            "profile_name": profile_name,
-            "binding": binding,
-            "preview": preview_result.response,
-            "write_result": write_result,
-        }
-
-    try:
-        result = await asyncio.to_thread(_load_binding)
-    except Exception as exc:
-        logger.warning("[GameStart] LED profile binding apply failed for game_id=%s: %s", game_id, exc)
-        return {"status": "error", "game_id": game_id, "message": str(exc)}
-
-    if result.get("status") != "applied":
-        return result
-
-    try:
-        from backend.services.led_engine import get_led_engine
-
-        engine = get_led_engine(request.app.state)
-        await engine.apply_profile(result.get("preview", {}).get("resolved_buttons") or [])
-        result["runtime_engine"] = "applied"
-    except Exception as exc:
-        result["runtime_engine"] = f"error: {exc}"
-        logger.warning(
-            "[GameStart] Bound LED profile loaded but direct engine apply failed for game_id=%s: %s",
-            game_id,
-            exc,
-        )
-
-    logger.info(
-        "[GameStart] LED profile binding %s for game_id=%s profile=%s channels=%s engine=%s",
-        result.get("status"),
-        game_id,
-        result.get("profile_name"),
-        (result.get("preview") or {}).get("total_channels"),
-        result.get("runtime_engine"),
-    )
-    return result
-
-
 async def _call_ledblinky(
     animation_code: Optional[str] = None,
     rom_name: Optional[str] = None,
     cinema_tag: Optional[str] = None,
     genre: Optional[str] = None,
-    emulator: Optional[str] = None,
-    platform: Optional[str] = None,
 ) -> str:
     """Call LEDBlinky.exe with the given animation code.
     
@@ -560,19 +195,10 @@ async def _call_ledblinky(
         return "not_found"
     
     try:
-        resolved_rom = _normalize_rom_alias(rom_name)
-        if resolved_rom and not _looks_like_launchbox_guid(resolved_rom):
-            resolved_emulator = _normalize_ledblinky_emulator(emulator, platform)
-            resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
-            cmd = [str(LEDBLINKY_EXE), resolved_rom]
-            if resolved_emulator:
-                cmd.append(resolved_emulator)
-            command_kind = "game_start"
-        else:
-            resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
-            resolved_emulator = None
-            cmd = [str(LEDBLINKY_EXE), resolved_animation]
-            command_kind = "animation"
+        resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
+        cmd = [str(LEDBLINKY_EXE), resolved_animation]
+        if rom_name:
+            cmd.append(rom_name)
             
         logger.info(f"[LEDBlinky] Calling: {' '.join(cmd)}")
         
@@ -586,13 +212,7 @@ async def _call_ledblinky(
         )
         
         if result.returncode == 0:
-            logger.info(
-                "[LEDBlinky] Success: command=%s animation=%s rom=%s emulator=%s",
-                command_kind,
-                resolved_animation,
-                resolved_rom,
-                resolved_emulator,
-            )
+            logger.info(f"[LEDBlinky] Success: animation={resolved_animation} rom={rom_name}")
             return "ok"
         else:
             logger.warning(f"[LEDBlinky] Non-zero exit: {result.returncode} - {result.stderr}")
@@ -936,127 +556,13 @@ async def _push_marquee_idle_state(source: str) -> None:
         logger.warning("[GameStop] Marquee idle reset failed: %s", exc)
 
 
-async def _stop_commercial_blinky_if_active() -> str:
-    """Best-effort commercial LEDBlinky game-stop for plugin exit events."""
-    try:
-        from backend.services.blinky_service import BlinkyProcessManager
-
-        manager = BlinkyProcessManager.get_existing_instance()
-        if manager is None:
-            return "no_manager"
-
-        if not manager.has_game_lighting_state():
-            return "no_state"
-
-        result = await manager.game_stop()
-        if result.get("success"):
-            return "noop" if result.get("noop") else "stopped"
-
-        message = result.get("message") or "unknown error"
-        logger.warning("[GameStop] Commercial LEDBlinky game_stop failed: %s", message)
-        return f"failed: {message}"
-    except Exception as exc:
-        logger.warning("[GameStop] Commercial LEDBlinky game_stop failed: %s", exc)
-        return f"error: {exc}"
-
-
-async def _run_game_stop_cleanup() -> None:
-    """Run legacy game-stop side effects without blocking the request path."""
-    commercial_status = "skipped"
-    blinky_status = "skipped"
-    led_reset_status = "skipped"
-    score_status = "skipped"
-
-    try:
-        commercial_status = await _stop_commercial_blinky_if_active()
-    except Exception as exc:
-        commercial_status = f"error: {exc}"
-        logger.warning("[GameStop] Commercial LEDBlinky cleanup failed: %s", exc)
-
-    try:
-        blinky_status = await _call_ledblinky("2")
-    except Exception as exc:
-        blinky_status = f"error: {exc}"
-        logger.warning("[GameStop] LEDBlinky quit animation failed: %s", exc)
-
-    try:
-        led_reset_status = await _reset_leds_to_idle()
-    except Exception as exc:
-        led_reset_status = f"error: {exc}"
-        logger.warning("[GameStop] HID idle reset failed: %s", exc)
-
-    try:
-        score_status = await _bridge_on_game_stop()
-    except Exception as exc:
-        score_status = f"error: {exc}"
-        logger.warning("[GameStop] Score cleanup failed: %s", exc)
-
-    try:
-        _schedule_task(_bridge_clear_session())
-        _schedule_task(_push_marquee_idle_state("game_lifecycle_stop"))
-    except Exception as exc:
-        logger.debug("[GameStop] Deferred cleanup scheduling failed: %s", exc)
-
-    logger.info(
-        "[GameStop] Deferred cleanup complete: commercial_blinky=%s ledblinky=%s hid=%s score=%s",
-        commercial_status,
-        blinky_status,
-        led_reset_status,
-        score_status,
-    )
-
-
 # ============================================================================
 # Endpoints
 # ============================================================================
 
 
-async def _read_proof_payload(request: Request) -> Dict[str, Any]:
-    try:
-        payload = await request.json()
-    except Exception:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {"value": payload}
-    return payload
-
-
-@router.get("/lifecycle-proof/status")
-async def lifecycle_proof_status() -> Dict[str, Any]:
-    """Return proof-only plugin lifecycle callback state."""
-    return _get_lifecycle_proof_status()
-
-
-@router.post("/lifecycle-proof/start")
-async def lifecycle_proof_start(request: Request) -> Dict[str, Any]:
-    """Record a LaunchBox plugin start callback without changing lifecycle behavior."""
-    payload = await _read_proof_payload(request)
-    event = _normalize_lifecycle_proof_payload(payload, "start")
-    return {
-        "success": True,
-        "event": "plugin_lifecycle_start_proof",
-        "recorded": event,
-        "plugin_lifecycle": _get_lifecycle_proof_status()["plugin_lifecycle"],
-        "notes": ["Proof only. Does not start LEDBlinky or launch a game."],
-    }
-
-
-@router.post("/lifecycle-proof/exit")
-async def lifecycle_proof_exit(request: Request) -> Dict[str, Any]:
-    """Record a LaunchBox plugin exit callback without stopping LEDBlinky."""
-    payload = await _read_proof_payload(request)
-    event = _normalize_lifecycle_proof_payload(payload, "exit")
-    return {
-        "success": True,
-        "event": "plugin_lifecycle_exit_proof",
-        "recorded": event,
-        "plugin_lifecycle": _get_lifecycle_proof_status()["plugin_lifecycle"],
-        "notes": ["Proof only. Does not stop LEDBlinky."],
-    }
-
-
 @router.post("/start", response_model=GameLifecycleResponse)
-async def game_start(payload: GameStartRequest, request: Request):
+async def game_start(request: GameStartRequest):
     """Handle game start event from Playnite.
     
     Extracts the LED:* Cinema Logic tag from the game's tags,
@@ -1071,134 +577,95 @@ async def game_start(payload: GameStartRequest, request: Request):
             "platform": "Arcade"
         }
     """
-    cinema_tag = _extract_cinema_tag(payload.tags)
-    launch_genre = resolve_genre_key(tags=payload.tags, cinema_tag=cinema_tag)
-    context = await _resolve_start_payload_context(payload)
-    game_name = context["game_name"]
-    game_id = context["game_id"]
-    rom_name = context["rom_name"]
-    platform = context["platform"]
-    emulator = context["emulator"]
+    cinema_tag = _extract_cinema_tag(request.tags)
+    launch_genre = resolve_genre_key(tags=request.tags, cinema_tag=cinema_tag)
     
     logger.info(
-        f"[GameStart] {game_name} | genre={launch_genre or 'default'} | tag={cinema_tag} | "
-        f"rom={rom_name} | platform={platform} | emulator={emulator} | game_id={game_id}"
+        f"[GameStart] {request.game_name} | genre={launch_genre or 'default'} | tag={cinema_tag} | "
+        f"rom={request.rom_name} | platform={request.platform}"
     )
     
-    animation = resolve_animation_code(genre=launch_genre, tags=payload.tags, cinema_tag=cinema_tag)
+    animation = resolve_animation_code(genre=launch_genre, tags=request.tags, cinema_tag=cinema_tag)
     
     # Fire LEDBlinky (per-button ROM-specific layout via CLI)
     # If LEDBlinky fails, falls back to HID genre theme automatically
     blinky_status = await _call_ledblinky(
         animation,
-        rom_name,
+        request.rom_name,
         cinema_tag=cinema_tag,
         genre=launch_genre,
-        emulator=emulator,
-        platform=platform,
     )
     
-    binding_status = await _apply_bound_led_profile_for_start(request, game_id)
-    if binding_status.get("status") == "applied":
-        theme_status = "skipped_bound_profile"
-    elif rom_name:
-        theme_status = "skipped_rom_game_lighting"
-    else:
-        # Apply genre color theme to HID LEDs only when no ROM-specific route exists.
-        theme_status = await _apply_genre_theme(cinema_tag)
+    # Apply genre color theme to HID LEDs (cosmetic overlay, non-blocking)
+    theme_status = await _apply_genre_theme(cinema_tag)
     
     # Bridge to score tracking pipeline (Break 1 fix)
     tracking_status = _bridge_track_game(
-        game_name,
-        rom_name,
-        platform,
-        game_id=game_id,
-        emulator=emulator,
-        pid=payload.pid,
-        source=payload.source,
-        launch_method=payload.launch_method,
-        player=payload.player,
-        tags=payload.tags,
+        request.game_name,
+        request.rom_name,
+        request.platform,
+        game_id=request.game_id,
+        emulator=request.emulator,
+        pid=request.pid,
+        source=request.source,
+        launch_method=request.launch_method,
+        player=request.player,
+        tags=request.tags,
     )
     
     # Bridge to session store (Break 5 fix) - fire-and-forget
     asyncio.create_task(
-        _bridge_update_session(game_name, rom_name, platform)
+        _bridge_update_session(request.game_name, request.rom_name, request.platform)
     )
     asyncio.create_task(
         _push_marquee_game_state(
-            game_name=game_name,
-            game_id=game_id,
-            platform=platform,
-            rom_name=rom_name,
-            source=payload.source,
+            game_name=request.game_name,
+            game_id=request.game_id,
+            platform=request.platform,
+            rom_name=request.rom_name,
+            source=request.source,
         )
-    )
-
-    # WHY(RUNTIME-1 R1): F-Zero GX proved LaunchBox plugin starts carry the cabinet's real game truth.
-    _stamp_runtime_state_from_lifecycle(
-        request,
-        {
-            "frontend": "launchbox",
-            "mode": "in_game",
-            "game_title": game_name,
-            "system_id": platform,
-            "platform": platform,
-            "game_id": game_id,
-            "launchbox_game_id": game_id,
-            "rom_name": rom_name,
-            "game_rom": rom_name,
-            "emulator": emulator,
-            "launch_method": payload.launch_method,
-        },
-        "start",
     )
     
     return GameLifecycleResponse(
         success=True,
         event="game_start",
-        game_name=game_name,
+        game_name=request.game_name,
         cinema_tag=cinema_tag,
         ledblinky_status=blinky_status,
         score_tracking=tracking_status,
-        message=f"Game started: {game_name} [{cinema_tag or 'no tag'}] LED theme={theme_status} binding={binding_status.get('status')}",
+        message=f"Game started: {request.game_name} [{cinema_tag or 'no tag'}]",
     )
 
 
 @router.post("/stop", response_model=GameLifecycleResponse)
-async def game_stop(request: Request):
+async def game_stop():
     """Handle game stop event from Playnite.
     
     Triggers LEDBlinky quit animation (code 2) to reset LEDs
     to attract/idle mode, and triggers hiscore sync + score broadcast.
     """
-    logger.info("[GameStop] Game exited - queueing bounded cleanup")
-    _schedule_task(_run_game_stop_cleanup())
-
-    # WHY(RUNTIME-1 R1): June-10 in_game state lingered after exit; stop must clear the contract fields.
-    _stamp_runtime_state_from_lifecycle(
-        request,
-        {
-            "mode": "browse",
-            "game_title": None,
-            "game_id": None,
-            "system_id": None,
-            "platform": None,
-            "launchbox_game_id": None,
-            "rom_name": None,
-            "game_rom": None,
-            "emulator": None,
-            "launch_method": None,
-        },
-        "stop",
-    )
+    logger.info("[GameStop] Game exited - resetting LEDs to attract mode")
+    
+    # Animation code 2 = Game Quit
+    blinky_status = await _call_ledblinky("2")
+    
+    # Reset HID LEDs to idle amber (separate from LEDBlinky quit animation)
+    await _reset_leds_to_idle()
+    
+    # Bridge to score pipeline (Break 1 fix)
+    score_status = await _bridge_on_game_stop()
+    
+    # Clear session context (Break 5 fix) - fire-and-forget
+    asyncio.create_task(_bridge_clear_session())
+    asyncio.create_task(_push_marquee_idle_state("game_lifecycle_stop"))
     
     return GameLifecycleResponse(
         success=True,
         event="game_stop",
-        ledblinky_status="queued",
-        score_tracking="queued",
-        message="Game stop accepted - cleanup queued",
+        ledblinky_status=blinky_status,
+        score_tracking=score_status,
+        message="Game stopped - LEDs reset, hiscores synced",
     )
 
 

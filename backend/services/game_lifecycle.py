@@ -28,7 +28,6 @@ from backend.constants.drive_root import get_drive_root
 from backend.services.led_priority_arbiter import get_led_arbiter, LEDPriority
 from backend.services.led_blinky_translator import resolve_animation_code
 from backend.services.blinky_service import BlinkyProcessManager
-from backend.services.sam_active_arcade_session import ActiveArcadeSessionService
 from backend.services.score_tracking import CanonicalGameEvent, get_score_tracking_service
 
 logger = logging.getLogger(__name__)
@@ -193,14 +192,7 @@ class GameLifecycleService:
 
         try:
             blinky = BlinkyProcessManager.get_instance()
-            blinky_status = blinky.get_status() if hasattr(blinky, "get_status") else {}
-            commercial_ready = bool(
-                getattr(blinky, "_is_running", False)
-                or blinky_status.get("process_running")
-                or blinky_status.get("is_running")
-                or getattr(blinky, "is_available", False)
-            )
-            if commercial_ready and rom_name:
+            if getattr(blinky, "_is_running", False) and rom_name:
                 asyncio.create_task(blinky.game_launch(rom_name, emulator or "MAME"))
         except Exception as e:
             logger.warning(f"[LED] LEDBlinky game_launch failed: {e}")
@@ -316,7 +308,7 @@ class GameLifecycleService:
 
         try:
             blinky = BlinkyProcessManager.get_instance()
-            if blinky.has_game_lighting_state():
+            if getattr(blinky, "_is_running", False):
                 await blinky.game_stop()
         except Exception as e:
             logger.warning(f"[LED] LEDBlinky game_stop failed: {e}")
@@ -374,12 +366,6 @@ class GameLifecycleService:
                             )
                     except Exception as tracking_error:
                         logger.warning(f"Score tracking early-exit failure recording failed: {tracking_error}")
-                await self._finish_sam_active_arcade_session(
-                    tracked,
-                    play_duration,
-                    metadata={"reason": "early_exit_or_crash"},
-                    auto_apply=False,
-                )
                 await self._log_game_session(tracked, play_duration)
                 return
         except ImportError:
@@ -388,7 +374,6 @@ class GameLifecycleService:
             logger.error(f"Remediation check failed: {exc}")
 
         session = None
-        close_session_returned = False
         try:
             if tracking_service:
                 session = tracking_service.close_session(
@@ -398,17 +383,8 @@ class GameLifecycleService:
                     pid=tracked.pid,
                     rom_name=tracked.rom_name,
                 )
-                close_session_returned = True
         except Exception as tracking_error:
             logger.warning(f"Score tracking close session failed: {tracking_error}")
-
-        if tracking_service and close_session_returned and not session:
-            # session=None means another lifecycle path already finalized this exit.
-            logger.info(
-                "Score session already finalized for %s - skipping PID exit score side effects",
-                tracked.game_title,
-            )
-            return
 
         if tracked.is_mame:
             logger.debug("MAME game - score handled by Lua plugin")
@@ -437,13 +413,6 @@ class GameLifecycleService:
                             "play_duration": play_duration,
                         },
                     )
-            await self._finish_sam_active_arcade_session(
-                tracked,
-                play_duration,
-                metadata={"mame_result": mame_result},
-                # Fighting-game winners stay operator-confirmed until a ROM memory map is cabinet-proven.
-                auto_apply=False,
-            )
             await self._log_game_session(tracked, play_duration)
         else:
             logger.info(f"Non-MAME game exit - triggering Vision capture for {tracked.game_title}")
@@ -488,40 +457,7 @@ class GameLifecycleService:
                             "rom_name": tracked.rom_name,
                         },
                     )
-            await self._finish_sam_active_arcade_session(
-                tracked,
-                play_duration,
-                metadata={"vision_result": vision_result},
-                auto_apply=False,
-            )
             await self._log_game_session(tracked, play_duration)
-
-    async def _finish_sam_active_arcade_session(
-        self,
-        tracked: TrackedGame,
-        play_duration: float,
-        *,
-        metadata: Optional[Dict[str, Any]] = None,
-        auto_apply: bool,
-    ) -> None:
-        """Close SAM's active arcade session without blocking game cleanup."""
-        try:
-            service = ActiveArcadeSessionService(get_drive_root(context="game_lifecycle sam session"))
-            await asyncio.to_thread(
-                service.finish_launch,
-                game_id=tracked.game_id,
-                duration_seconds=int(play_duration),
-                source=tracked.source or "game_lifecycle",
-                metadata={
-                    "pid": tracked.pid,
-                    "emulator": tracked.emulator,
-                    "rom_name": tracked.rom_name,
-                    **(metadata or {}),
-                },
-                auto_apply=auto_apply,
-            )
-        except Exception as exc:
-            logger.debug(f"SAM active arcade session finish failed (non-critical): {exc}")
 
     async def _sync_mame_hiscores(self, tracked: TrackedGame) -> Optional[Dict[str, Any]]:
         """Trigger an immediate MAME hiscore sync on game exit."""
@@ -529,30 +465,11 @@ class GameLifecycleService:
             from backend.services.hiscore_watcher import get_watcher
 
             watcher = get_watcher()
-            result = None
-            targeted_result = None
-            games: List[str] = []
-            if tracked.rom_name:
-                extract_for_rom = getattr(watcher, "extract_for_rom", None)
-                if callable(extract_for_rom):
-                    targeted_result = await asyncio.to_thread(extract_for_rom, tracked.rom_name)
-                    if isinstance(targeted_result, dict):
-                        rom = targeted_result.get("rom") or tracked.rom_name
-                        games = [str(rom)]
-
-            if not targeted_result:
-                result = await asyncio.to_thread(watcher.sync_all)
-                games = list(result.keys()) if isinstance(result, dict) else []
-
+            result = watcher.sync_all()
+            games = list(result.keys()) if isinstance(result, dict) else []
             top_entry = None
             strategy_name = "mame_hiscore"
-            if isinstance(targeted_result, dict) and isinstance(targeted_result.get("entries"), list):
-                entries = targeted_result["entries"]
-                if entries:
-                    top_entry = entries[0]
-                    if str(top_entry.get("source", "")).lower() in {"mame_lua", "arcade_assistant_scores"}:
-                        strategy_name = "mame_lua"
-            elif tracked.rom_name:
+            if tracked.rom_name:
                 entries = watcher.get_game_scores(tracked.rom_name)
                 if entries:
                     top_entry = entries[0]
@@ -693,7 +610,7 @@ class GameLifecycleService:
 
             await asyncio.to_thread(
                 httpx.post,
-                "http://localhost:8787/api/local/scorekeeper/submit/apply",
+                "http://localhost:8787/api/scorekeeper/submit/apply",
                 json=payload,
                 headers=headers,
                 timeout=5.0

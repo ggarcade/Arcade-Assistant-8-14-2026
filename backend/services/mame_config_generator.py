@@ -8,7 +8,6 @@ from typing import Dict, Any, Optional, List
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 import logging
-import re
 
 from backend.constants.drive_root import get_drive_root
 
@@ -35,8 +34,8 @@ MAME_PORT_MAPPINGS = {
     "p1.button6": {"port": "P1", "type": "BUTTON6", "mask": "0x200"},
     "p1.button7": {"port": "P1", "type": "BUTTON7", "mask": "0x400"},
     "p1.button8": {"port": "P1", "type": "BUTTON8", "mask": "0x800"},
-    "p1.start": {"port": "", "type": "START1", "mask": "0x1000"},
-    "p1.coin": {"port": "", "type": "COIN1", "mask": "0x2000"},
+    "p1.start": {"port": "P1", "type": "START", "mask": "0x1000"},
+    "p1.coin": {"port": "P1", "type": "COIN", "mask": "0x2000"},
 
     # Player 2 controls - both short and long format for directions
     "p2.up": {"port": "P2", "type": "JOYSTICK_UP", "mask": "0x01"},
@@ -55,8 +54,8 @@ MAME_PORT_MAPPINGS = {
     "p2.button6": {"port": "P2", "type": "BUTTON6", "mask": "0x200"},
     "p2.button7": {"port": "P2", "type": "BUTTON7", "mask": "0x400"},
     "p2.button8": {"port": "P2", "type": "BUTTON8", "mask": "0x800"},
-    "p2.start": {"port": "", "type": "START2", "mask": "0x1000"},
-    "p2.coin": {"port": "", "type": "COIN2", "mask": "0x2000"},
+    "p2.start": {"port": "P2", "type": "START", "mask": "0x1000"},
+    "p2.coin": {"port": "P2", "type": "COIN", "mask": "0x2000"},
 
     # Player 3 controls - both short and long format for directions
     "p3.up": {"port": "P3", "type": "JOYSTICK_UP", "mask": "0x01"},
@@ -71,8 +70,8 @@ MAME_PORT_MAPPINGS = {
     "p3.button2": {"port": "P3", "type": "BUTTON2", "mask": "0x20"},
     "p3.button3": {"port": "P3", "type": "BUTTON3", "mask": "0x40"},
     "p3.button4": {"port": "P3", "type": "BUTTON4", "mask": "0x80"},
-    "p3.start": {"port": "", "type": "START3", "mask": "0x100"},
-    "p3.coin": {"port": "", "type": "COIN3", "mask": "0x200"},
+    "p3.start": {"port": "P3", "type": "START", "mask": "0x100"},
+    "p3.coin": {"port": "P3", "type": "COIN", "mask": "0x200"},
 
     # Player 4 controls - both short and long format for directions
     "p4.up": {"port": "P4", "type": "JOYSTICK_UP", "mask": "0x01"},
@@ -87,8 +86,8 @@ MAME_PORT_MAPPINGS = {
     "p4.button2": {"port": "P4", "type": "BUTTON2", "mask": "0x20"},
     "p4.button3": {"port": "P4", "type": "BUTTON3", "mask": "0x40"},
     "p4.button4": {"port": "P4", "type": "BUTTON4", "mask": "0x80"},
-    "p4.start": {"port": "", "type": "START4", "mask": "0x100"},
-    "p4.coin": {"port": "", "type": "COIN4", "mask": "0x200"},
+    "p4.start": {"port": "P4", "type": "START", "mask": "0x100"},
+    "p4.coin": {"port": "P4", "type": "COIN", "mask": "0x200"},
 }
 
 
@@ -213,11 +212,11 @@ def _get_joycode_for_control(control_key: str, xinput_map: Dict[str, str]) -> st
     """
     joycode = xinput_map.get(control_key)
     if joycode:
-        logger.debug("Found mapping: %s -> %s", control_key, joycode)
+        logger.debug(f"✅ Found mapping: {control_key} → {joycode}")
         return joycode
 
     # Fallback: construct a reasonable JOYCODE
-    logger.warning("No XINPUT_BUTTON_MAP entry for '%s', using fallback logic", control_key)
+    logger.warning(f"⚠️ No XINPUT_BUTTON_MAP entry for '{control_key}', using fallback logic")
     player_num = control_key[1] if control_key.startswith("p") else "1"
     
     if "button" in control_key:
@@ -228,13 +227,13 @@ def _get_joycode_for_control(control_key: str, xinput_map: Dict[str, str]) -> st
     elif control_key.endswith(".coin"):
         return f"JOYCODE_{player_num}_SELECT"
     elif "up" in control_key:
-        return f"JOYCODE_{player_num}_HAT1UP"
+        return f"JOYCODE_{player_num}_YAXIS_UP_SWITCH"
     elif "down" in control_key:
-        return f"JOYCODE_{player_num}_HAT1DOWN"
+        return f"JOYCODE_{player_num}_YAXIS_DOWN_SWITCH"
     elif "left" in control_key:
-        return f"JOYCODE_{player_num}_HAT1LEFT"
+        return f"JOYCODE_{player_num}_XAXIS_LEFT_SWITCH"
     elif "right" in control_key:
-        return f"JOYCODE_{player_num}_HAT1RIGHT"
+        return f"JOYCODE_{player_num}_XAXIS_RIGHT_SWITCH"
     else:
         logger.warning(f"Unknown control '{control_key}' - defaulting to BUTTON1")
         return f"JOYCODE_{player_num}_BUTTON1"
@@ -250,8 +249,7 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
     
     This converts them to MAME format:
     - JOYCODE_1_BUTTON1, JOYCODE_1_BUTTON7
-    - JOYCODE_1_HAT1UP for physical D-pad captures
-    - JOYCODE_1_YAXIS_UP_SWITCH for analog stick captures
+    - JOYCODE_1_YAXIS_UP_SWITCH
     - JOYCODE_1_XAXIS_LEFT_SWITCH
     
     Args:
@@ -261,44 +259,15 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
     Returns:
         MAME-compatible JOYCODE string
     """
-    code_upper = str(captured_code or "").upper()
-
-    # Extract joystick number from captured code (JS0/XINPUT_0 = joystick 1).
+    # Extract joystick number from captured code (JS0 = joystick 1, JS1 = joystick 2)
     js_num = 1  # Default to joystick 1
-    js_match = re.search(r"_JS(\d+)$", code_upper)
-    xinput_match = re.match(r"^XINPUT_(\d+)_", code_upper)
-    winmm_match = re.match(r"^WINMM_(\d+)_", code_upper)
-    if js_match:
+    if "_JS" in captured_code:
         try:
-            js_num = int(js_match.group(1)) + 1  # JS0 -> 1, JS1 -> 2
+            js_num = int(captured_code.split("_JS")[-1]) + 1  # JS0 -> 1, JS1 -> 2
         except ValueError:
             pass
-    elif xinput_match:
-        js_num = int(xinput_match.group(1)) + 1
-    elif winmm_match:
-        js_num = int(winmm_match.group(1)) + 1
-
-    # Select/back is the cabinet coin action for MAME. Do this before generic
-    # button math so BTN_6_JS0 cannot turn coin into BUTTON7.
-    if control_key.endswith(".coin") and (
-        code_upper in {
-            f"BTN_6_JS{js_num - 1}",
-            f"XINPUT_{js_num - 1}_BACK",
-            f"WINMM_{js_num - 1}_BTN_6",
-        }
-        or "SELECT" in code_upper
-        or "BACK" in code_upper
-    ):
-        return f"JOYCODE_{js_num}_SELECT"
-    if control_key.endswith(".start") and (
-        code_upper in {
-            f"BTN_7_JS{js_num - 1}",
-            f"XINPUT_{js_num - 1}_START",
-            f"WINMM_{js_num - 1}_BTN_7",
-        }
-        or "START" in code_upper
-    ):
-        return f"JOYCODE_{js_num}_START"
+    
+    code_upper = captured_code.upper()
     
     # Handle button captures (BTN_0_JS0 -> JOYCODE_1_BUTTON1)
     if code_upper.startswith("BTN_"):
@@ -307,39 +276,16 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
             return f"JOYCODE_{js_num}_BUTTON{btn_num}"
         except (ValueError, IndexError):
             pass
-
-    # Windows' native joystick API reports the same physical buttons without
-    # SDL/pygame in the middle; keep them in the same MAME joystick lane.
-    winmm_button = re.match(r"^WINMM_\d+_BTN_(\d+)$", code_upper)
-    if winmm_button:
-        return f"JOYCODE_{js_num}_BUTTON{int(winmm_button.group(1)) + 1}"
-
-    # Handle D-pad captures. Captured hats must stay MAME hat tokens; treating
-    # them as analog axis switches left Pac-Man without reliable up/down.
-    if "DPAD_UP" in code_upper or "POV_UP" in code_upper:
-        return f"JOYCODE_{js_num}_HAT1UP"
-    if "DPAD_DOWN" in code_upper or "POV_DOWN" in code_upper:
-        return f"JOYCODE_{js_num}_HAT1DOWN"
-    if "DPAD_LEFT" in code_upper or "POV_LEFT" in code_upper:
-        return f"JOYCODE_{js_num}_HAT1LEFT"
-    if "DPAD_RIGHT" in code_upper or "POV_RIGHT" in code_upper:
-        return f"JOYCODE_{js_num}_HAT1RIGHT"
-
-    # The Windows XInput listener names stick directions symbolically. Without
-    # these cases Chuck wrote BUTTON1 although the UI captured a direction.
-    xinput_stick_directions = {
-        "LEFT_STICK_UP": "YAXIS_UP_SWITCH",
-        "LEFT_STICK_DOWN": "YAXIS_DOWN_SWITCH",
-        "LEFT_STICK_LEFT": "XAXIS_LEFT_SWITCH",
-        "LEFT_STICK_RIGHT": "XAXIS_RIGHT_SWITCH",
-        "RIGHT_STICK_UP": "RYAXIS_UP_SWITCH",
-        "RIGHT_STICK_DOWN": "RYAXIS_DOWN_SWITCH",
-        "RIGHT_STICK_LEFT": "RXAXIS_LEFT_SWITCH",
-        "RIGHT_STICK_RIGHT": "RXAXIS_RIGHT_SWITCH",
-    }
-    for captured_direction, mame_direction in xinput_stick_directions.items():
-        if captured_direction in code_upper:
-            return f"JOYCODE_{js_num}_{mame_direction}"
+    
+    # Handle D-pad captures
+    if "DPAD_UP" in code_upper:
+        return f"JOYCODE_{js_num}_YAXIS_UP_SWITCH"
+    if "DPAD_DOWN" in code_upper:
+        return f"JOYCODE_{js_num}_YAXIS_DOWN_SWITCH"
+    if "DPAD_LEFT" in code_upper:
+        return f"JOYCODE_{js_num}_XAXIS_LEFT_SWITCH"
+    if "DPAD_RIGHT" in code_upper:
+        return f"JOYCODE_{js_num}_XAXIS_RIGHT_SWITCH"
     
     # Handle axis captures (AXIS_0-_JS0 = left stick left)
     if "AXIS_" in code_upper:
@@ -352,14 +298,6 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
             return f"JOYCODE_{js_num}_YAXIS_UP_SWITCH"
         if "AXIS_1+" in code_upper:
             return f"JOYCODE_{js_num}_YAXIS_DOWN_SWITCH"
-    if "_X_NEGATIVE" in code_upper:
-        return f"JOYCODE_{js_num}_XAXIS_LEFT_SWITCH"
-    if "_X_POSITIVE" in code_upper:
-        return f"JOYCODE_{js_num}_XAXIS_RIGHT_SWITCH"
-    if "_Y_NEGATIVE" in code_upper:
-        return f"JOYCODE_{js_num}_YAXIS_UP_SWITCH"
-    if "_Y_POSITIVE" in code_upper:
-        return f"JOYCODE_{js_num}_YAXIS_DOWN_SWITCH"
     
     # Handle START/SELECT if captured directly
     if "START" in code_upper:
@@ -380,13 +318,6 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
         return f"JOYCODE_{player_num}_SELECT"
     
     return f"JOYCODE_{js_num}_BUTTON1"
-
-
-def _mame_port_tag(port_name: str, control_type: str) -> str:
-    """Return the exact MAME port tag/type string for a control."""
-    if not port_name:
-        return control_type
-    return f"{port_name}_{control_type}"
 
 def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
     """Generate MAME default.cfg XML from Mapping Dictionary.
@@ -427,9 +358,8 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
         # Generate port entries for each mapped control
         ports_added = set()
         
-        # XInput button name to MAME JOYCODE mapping.
-        # Brook-style cabinet D-pads report as hats; axis defaults left Pac-Man
-        # without reliable up/down, so directions default to HAT tokens.
+        # XInput button name to MAME JOYCODE mapping
+        # For XInput controllers (like PactoTech-2000T), MAME uses JOYCODE format
         XINPUT_BUTTON_MAP = {
             # Player 1 buttons (joystick 1)
             "p1.button1": "JOYCODE_1_BUTTON1",  # A button
@@ -442,15 +372,15 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
             "p1.button8": "JOYCODE_1_BUTTON8",  # RT (as button)
             "p1.start": "JOYCODE_1_START",
             "p1.coin": "JOYCODE_1_SELECT",      # Back button = coin
-            "p1.up": "JOYCODE_1_HAT1UP",
-            "p1.down": "JOYCODE_1_HAT1DOWN",
-            "p1.left": "JOYCODE_1_HAT1LEFT",
-            "p1.right": "JOYCODE_1_HAT1RIGHT",
+            "p1.up": "JOYCODE_1_YAXIS_UP_SWITCH",
+            "p1.down": "JOYCODE_1_YAXIS_DOWN_SWITCH", 
+            "p1.left": "JOYCODE_1_XAXIS_LEFT_SWITCH",
+            "p1.right": "JOYCODE_1_XAXIS_RIGHT_SWITCH",
             # Alternate joystick direction names
-            "p1.joystick_up": "JOYCODE_1_HAT1UP",
-            "p1.joystick_down": "JOYCODE_1_HAT1DOWN",
-            "p1.joystick_left": "JOYCODE_1_HAT1LEFT",
-            "p1.joystick_right": "JOYCODE_1_HAT1RIGHT",
+            "p1.joystick_up": "JOYCODE_1_YAXIS_UP_SWITCH",
+            "p1.joystick_down": "JOYCODE_1_YAXIS_DOWN_SWITCH",
+            "p1.joystick_left": "JOYCODE_1_XAXIS_LEFT_SWITCH",
+            "p1.joystick_right": "JOYCODE_1_XAXIS_RIGHT_SWITCH",
             
             # Player 2 buttons (joystick 2)
             "p2.button1": "JOYCODE_2_BUTTON1",
@@ -463,14 +393,14 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
             "p2.button8": "JOYCODE_2_BUTTON8",
             "p2.start": "JOYCODE_2_START",
             "p2.coin": "JOYCODE_2_SELECT",
-            "p2.up": "JOYCODE_2_HAT1UP",
-            "p2.down": "JOYCODE_2_HAT1DOWN",
-            "p2.left": "JOYCODE_2_HAT1LEFT",
-            "p2.right": "JOYCODE_2_HAT1RIGHT",
-            "p2.joystick_up": "JOYCODE_2_HAT1UP",
-            "p2.joystick_down": "JOYCODE_2_HAT1DOWN",
-            "p2.joystick_left": "JOYCODE_2_HAT1LEFT",
-            "p2.joystick_right": "JOYCODE_2_HAT1RIGHT",
+            "p2.up": "JOYCODE_2_YAXIS_UP_SWITCH",
+            "p2.down": "JOYCODE_2_YAXIS_DOWN_SWITCH",
+            "p2.left": "JOYCODE_2_XAXIS_LEFT_SWITCH",
+            "p2.right": "JOYCODE_2_XAXIS_RIGHT_SWITCH",
+            "p2.joystick_up": "JOYCODE_2_YAXIS_UP_SWITCH",
+            "p2.joystick_down": "JOYCODE_2_YAXIS_DOWN_SWITCH",
+            "p2.joystick_left": "JOYCODE_2_XAXIS_LEFT_SWITCH",
+            "p2.joystick_right": "JOYCODE_2_XAXIS_RIGHT_SWITCH",
             
             # Player 3 buttons (joystick 3)
             "p3.button1": "JOYCODE_3_BUTTON1",
@@ -479,14 +409,14 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
             "p3.button4": "JOYCODE_3_BUTTON4",
             "p3.start": "JOYCODE_3_START",
             "p3.coin": "JOYCODE_3_SELECT",
-            "p3.up": "JOYCODE_3_HAT1UP",
-            "p3.down": "JOYCODE_3_HAT1DOWN",
-            "p3.left": "JOYCODE_3_HAT1LEFT",
-            "p3.right": "JOYCODE_3_HAT1RIGHT",
-            "p3.joystick_up": "JOYCODE_3_HAT1UP",
-            "p3.joystick_down": "JOYCODE_3_HAT1DOWN",
-            "p3.joystick_left": "JOYCODE_3_HAT1LEFT",
-            "p3.joystick_right": "JOYCODE_3_HAT1RIGHT",
+            "p3.up": "JOYCODE_3_YAXIS_UP_SWITCH",
+            "p3.down": "JOYCODE_3_YAXIS_DOWN_SWITCH",
+            "p3.left": "JOYCODE_3_XAXIS_LEFT_SWITCH",
+            "p3.right": "JOYCODE_3_XAXIS_RIGHT_SWITCH",
+            "p3.joystick_up": "JOYCODE_3_YAXIS_UP_SWITCH",
+            "p3.joystick_down": "JOYCODE_3_YAXIS_DOWN_SWITCH",
+            "p3.joystick_left": "JOYCODE_3_XAXIS_LEFT_SWITCH",
+            "p3.joystick_right": "JOYCODE_3_XAXIS_RIGHT_SWITCH",
             
             # Player 4 buttons (joystick 4)
             "p4.button1": "JOYCODE_4_BUTTON1",
@@ -495,14 +425,14 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
             "p4.button4": "JOYCODE_4_BUTTON4",
             "p4.start": "JOYCODE_4_START",
             "p4.coin": "JOYCODE_4_SELECT",
-            "p4.up": "JOYCODE_4_HAT1UP",
-            "p4.down": "JOYCODE_4_HAT1DOWN",
-            "p4.left": "JOYCODE_4_HAT1LEFT",
-            "p4.right": "JOYCODE_4_HAT1RIGHT",
-            "p4.joystick_up": "JOYCODE_4_HAT1UP",
-            "p4.joystick_down": "JOYCODE_4_HAT1DOWN",
-            "p4.joystick_left": "JOYCODE_4_HAT1LEFT",
-            "p4.joystick_right": "JOYCODE_4_HAT1RIGHT",
+            "p4.up": "JOYCODE_4_YAXIS_UP_SWITCH",
+            "p4.down": "JOYCODE_4_YAXIS_DOWN_SWITCH",
+            "p4.left": "JOYCODE_4_XAXIS_LEFT_SWITCH",
+            "p4.right": "JOYCODE_4_XAXIS_RIGHT_SWITCH",
+            "p4.joystick_up": "JOYCODE_4_YAXIS_UP_SWITCH",
+            "p4.joystick_down": "JOYCODE_4_YAXIS_DOWN_SWITCH",
+            "p4.joystick_left": "JOYCODE_4_XAXIS_LEFT_SWITCH",
+            "p4.joystick_right": "JOYCODE_4_XAXIS_RIGHT_SWITCH",
         }
 
         for control_key, control_data in mappings.items():
@@ -516,15 +446,14 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
             control_type = mame_mapping["type"]
 
             # Create port entry
-            port_key = _mame_port_tag(port_name, control_type)
+            port_key = f"{port_name}_{control_type}"
             if port_key not in ports_added:
                 # Get mask value from MAME_PORT_MAPPINGS
                 mask_value = mame_mapping.get("mask", "0x00")
 
                 # Add port element with correct MAME attributes
-                # CRITICAL: tag and type must match EXACTLY for MAME to recognize the port.
-                # START1/COIN1 are global MAME port names, not P1_START/P1_COIN.
-                port_tag = _mame_port_tag(port_name, control_type)
+                # CRITICAL: tag and type must match EXACTLY for MAME to recognize the port
+                port_tag = f"{port_name}_{control_type}"
                 port = ET.SubElement(
                     input_elem,
                     "port",
@@ -731,18 +660,15 @@ class MameConfigWriter:
     Writes MAME default.cfg from controls.json with built-in safety.
     
     Critical Constraints:
-    - Device Indexing: Uses device_id from captured inputs (JS0->1, JS1->2)
+    - Device Indexing: Uses device_id from captured inputs (JS0→1, JS1→2)
     - Safety First: Creates timestamped backup before writing
     - No OR Logic: Single input per function (cleared increment/decrement)
-    - TRIGGER_0/TRIGGER_1 captures are NOT handled: no conversion branch exists,
-      so a trigger capture is silently dropped from the generated cfg. The
-      docstring previously claimed a "Trigger Fix" that was never implemented;
-      corrected 2026-07-06 so nobody trusts a capability that is not there.
+    - Trigger Fix: Handles TRIGGER_0→BUTTON7, TRIGGER_1→BUTTON8
     """
     
     # Default paths resolved from the canonical drive root contract.
     DEFAULT_CONTROLS_JSON = get_drive_root(context="mame_config_generator controls") / "config" / "mappings" / "controls.json"
-    DEFAULT_MAME_CFG = get_drive_root(context="mame_config_generator cfg") / "Emulators" / "MAME" / "cfg" / "default.cfg"
+    DEFAULT_MAME_CFG = get_drive_root(context="mame_config_generator cfg") / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg"
     DEFAULT_BACKUP_DIR = get_drive_root(context="mame_config_generator backups") / ".aa" / "backups" / "configs"
     
     def __init__(

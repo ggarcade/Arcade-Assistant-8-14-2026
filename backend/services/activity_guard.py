@@ -81,7 +81,7 @@ def _list_process_names() -> list[str]:
 
 import time as _time
 
-# Cache to avoid calling tasklist on every summon-key press
+# Cache to avoid calling tasklist on every F9 press
 _cached_process_names: list[str] = []
 _cache_expires_at: float = 0.0
 _CACHE_TTL_SECONDS = 3.0

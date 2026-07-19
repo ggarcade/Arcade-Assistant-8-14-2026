@@ -22,7 +22,7 @@ import asyncio
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from functools import lru_cache
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -62,8 +62,8 @@ class GunModel(BaseModel):
     vendor: Optional[str] = Field(None, description="Manufacturer name")
     notes: Optional[str] = Field(None, description="Additional notes")
 
-    model_config = ConfigDict(
-        json_schema_extra={
+    class Config:
+        json_schema_extra = {
             "example": {
                 "name": "Sinden Light Gun",
                 "features": {"ir": True, "recoil": False, "rumble": False},
@@ -72,7 +72,6 @@ class GunModel(BaseModel):
                 "notes": "Requires borderless mode for IR tracking"
             }
         }
-    )
 
 
 # ============================================================================
@@ -262,8 +261,6 @@ class MultiGunRegistry:
                 custom = json.load(f)
 
             for vid_pid_str, data in custom.items():
-                if str(vid_pid_str).startswith("_"):
-                    continue
                 try:
                     # Parse "0x16C0:0x05DF" format
                     vid_str, pid_str = vid_pid_str.split(':')
@@ -531,30 +528,26 @@ class MultiGunDetector:
         """
         return [
             {
-                "id": "0483:5750",
-                "name": "Retro Shooter RS3 Reaper (Mock P1)",
-                "vendor": "Retro Shooter (Mock)",
-                "features": {"ir": True, "recoil": True, "rumble": False, "pedal": True},
+                "id": "16c0:05df",
+                "name": "Sinden Light Gun (Mock)",
+                "vendor": "Sinden Technology (Mock)",
+                "features": {"ir": True, "recoil": False, "rumble": False},
                 "calib_adjust": {},
-                "vid": "0x0483",
-                "pid": "0x5750",
+                "vid": "0x16c0",
+                "pid": "0x05df",
                 "connected": True,
-                "notes": "Mock Retro Shooter device for UI testing",
-                "type": "mock",
-                "mock": True,
+                "notes": "Mock device for development"
             },
             {
-                "id": "0483:5751",
-                "name": "Retro Shooter RS3 Reaper (Mock P2)",
-                "vendor": "Retro Shooter (Mock)",
-                "features": {"ir": True, "recoil": True, "rumble": False, "pedal": True},
+                "id": "1209:beef",
+                "name": "Gun4IR (Mock)",
+                "vendor": "DIY Community (Mock)",
+                "features": {"ir": True, "recoil": True, "rumble": True},
                 "calib_adjust": {},
-                "vid": "0x0483",
-                "pid": "0x5751",
+                "vid": "0x1209",
+                "pid": "0xbeef",
                 "connected": True,
-                "notes": "Mock Retro Shooter device for UI testing",
-                "type": "mock",
-                "mock": True,
+                "notes": "Mock device for development"
             }
         ]
 

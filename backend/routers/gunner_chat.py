@@ -20,8 +20,6 @@ from backend.services.policies import require_scope
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["gunner"])
-# User-facing router errors stay generic; logs below keep the raw exception for operators.
-_GUNNER_CHAT_ERROR_DETAIL = "Gunner missed the shot right now - please try again."
 
 
 class ChatTurn(BaseModel):
@@ -100,17 +98,13 @@ async def gunner_chat(request: Request, payload: GunnerChatRequest) -> GunnerCha
             isDiagnosisMode=bool(result.get("isDiagnosisMode", False)),
         )
     except PanelConfigNotFound as exc:
-        logger.exception("panel=gunner route_error route=/api/local/gunner/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_GUNNER_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except PanelDisabled as exc:
-        logger.exception("panel=gunner route_error route=/api/local/gunner/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_GUNNER_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except FileNotFoundError as exc:
-        logger.exception("panel=gunner route_error route=/api/local/gunner/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_GUNNER_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=500, detail=str(exc))
     except ValueError as exc:
-        logger.exception("panel=gunner route_error route=/api/local/gunner/chat status_code=422")
-        raise HTTPException(status_code=422, detail=_GUNNER_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        logger.exception("panel=gunner route_error route=/api/local/gunner/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_GUNNER_CHAT_ERROR_DETAIL) from exc
+        logger.exception("panel=gunner route_error route=/api/local/gunner/chat")
+        raise HTTPException(status_code=500, detail=f"Gunner AI error: {exc}")

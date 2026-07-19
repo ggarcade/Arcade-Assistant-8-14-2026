@@ -1,3 +1,4 @@
+import logging as _logging
 from typing import Any, Dict
 from pathlib import Path
 from .adapter_utils import (
@@ -72,6 +73,8 @@ def _prefer_supermodel_exe_for_platform(game: Any) -> Path | None:
 
 
 def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
+    logger = _logging.getLogger(__name__)
+    logger.info(f"[SUPERMODEL ADAPTER] resolve() called for game={getattr(game, 'title', '?')}")
     exe = _prefer_supermodel_exe_for_platform(game)
     if not exe:
         return {"success": False, "message": "MISSING-EMU: emulators.Supermodel.executable_path"}
@@ -93,11 +96,11 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:
                 p = p.resolve()
 
-    # Fallback: physical ROMs under AA_DRIVE_ROOT/Roms/MODEL3
-    # Uses the environment variable so it resolves correctly on both dev (W:) and cabinet (A:)
+    # Fallback: physical ROMs under DRIVE_LETTER_ROOT/Roms/MODEL3
+    # Uses DRIVE_LETTER_ROOT so it resolves correctly to the drive root (A:\) even if AA_DRIVE_ROOT is the project folder.
     if not p.exists():
-        import os
-        alt = Path(os.getenv('AA_DRIVE_ROOT', '')) / 'Roms' / 'MODEL3' / p.name
+        from backend.constants.a_drive_paths import DRIVE_LETTER_ROOT
+        alt = Path(DRIVE_LETTER_ROOT) / 'Roms' / 'MODEL3' / p.name
         if alt.exists():
             p = alt
 

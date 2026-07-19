@@ -73,30 +73,8 @@ function normalizeRoot(input) {
   return value.replace(/[\\\/]+$/, '')
 }
 
-function isDemoModeAllowed() {
-  return ['1', 'true', 'yes', 'on'].includes(String(process.env.AA_ALLOW_DEMO_MODE || '').trim().toLowerCase())
-}
-
 export function getProjectRoot() {
   return PROJECT_ROOT
-}
-
-export function getIdentityRoot() {
-  const configured = resolveDriveRoot(process.env.AA_IDENTITY_ROOT, { allowProjectFallback: false })
-  if (configured) {
-    return configured
-  }
-
-  const driveRoot = getDriveRoot()
-  if (driveRoot) {
-    return driveRoot
-  }
-
-  return PROJECT_ROOT
-}
-
-export function getAARoot() {
-  return path.join(getIdentityRoot(), '.aa')
 }
 
 export function resolvePathFromBase(input, base = PROJECT_ROOT) {
@@ -132,7 +110,7 @@ export function requireDriveRoot() {
 }
 
 export function getManifestPath(driveRoot = getDriveRoot()) {
-  return path.join(getAARoot(), 'manifest.json')
+  return driveRoot ? path.join(driveRoot, '.aa', 'manifest.json') : null
 }
 
 export function getLaunchBoxRoot(driveRoot = requireDriveRoot()) {
@@ -213,13 +191,10 @@ export function isOnADrive() {
  * the repo root only as an explicit dev/demo fallback.
  */
 export function getADriveRoot() {
+  const root = resolveDriveRoot(process.env.AA_DRIVE_ROOT, { allowProjectFallback: true })
   if (!process.env.AA_DRIVE_ROOT?.trim()) {
-    if (!isDemoModeAllowed()) {
-      throw new Error('AA_DRIVE_ROOT not set. Set AA_ALLOW_DEMO_MODE=1 only for explicit project-root demo fallback.')
-    }
-    console.warn('[driveDetection] AA_DRIVE_ROOT not set - AA_ALLOW_DEMO_MODE=1 permits project-root demo fallback')
+    console.warn('[driveDetection] AA_DRIVE_ROOT not set - using explicit project-root demo fallback')
   }
-  const root = resolveDriveRoot(process.env.AA_DRIVE_ROOT, { allowProjectFallback: isDemoModeAllowed() })
   return root
 }
 

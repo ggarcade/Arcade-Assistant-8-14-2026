@@ -9,42 +9,20 @@ from .adapter_utils import (
     launch_fullscreen_enabled,
     launch_nogui_enabled,
 )
-from backend.constants.a_drive_paths import LaunchBoxPaths
 from backend.services.platform_names import normalize_key
-
-
-_GUN_PLATFORM_MARKERS = ("gun", "light gun", "lightgun", "gun games")
 
 
 def is_enabled(manifest: Dict[str, Any]) -> bool:
     return True
 
 
-def _is_gun_platform(raw_platform: str) -> bool:
-    raw_key = (raw_platform or "").strip().lower()
-    return any(marker in raw_key for marker in _GUN_PLATFORM_MARKERS)
-
-
 def can_handle(game: Any, manifest: Dict[str, Any], return_reason: bool = False):
     raw = (getattr(game, 'platform', None) or (game.get('platform') if isinstance(game, dict) else '') or '')
     key = normalize_key(raw)
-    rejected_gun_lane = _is_gun_platform(raw)
-    ok = key == 'sony playstation' and not rejected_gun_lane
+    ok = key == 'sony playstation'
     if return_reason:
-        return ok, f"platform_key={key}; raw_platform={raw}; rejected_gun_lane={rejected_gun_lane}"
+        return ok, f"platform_key={key}"
     return ok
-
-
-def _absolute_launchbox_path(path: Path) -> Path:
-    if path.is_absolute():
-        return path
-    launchbox_relative = (LaunchBoxPaths.LAUNCHBOX_ROOT / path).resolve()
-    if launchbox_relative.exists():
-        return launchbox_relative
-    drive_relative = (Path(LaunchBoxPaths.AA_DRIVE_ROOT) / path).resolve()
-    if drive_relative.exists():
-        return drive_relative
-    return launchbox_relative
 
 
 def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
@@ -61,13 +39,11 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
             "success": False,
             "message": f"MISSING-ROM: stem='{stem}', tried_exts={tried}"
         }
-    resolved = _absolute_launchbox_path(Path(resolved))
     args = []
     if launch_nogui_enabled():
         args.append('-batch')
     if launch_fullscreen_enabled():
         args.append('-fullscreen')
-    args.append('--')
     args.append(str(resolved))
     return {"exe": str(exe), "args": args, "cwd": str(exe.parent), "extracted_root": str(extracted_root) if extracted_root else None}
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import platform
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -11,31 +10,20 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from backend.constants.drive_root import (
-    get_aa_root,
     get_bios_root,
     get_console_roms_root,
     get_drive_root,
-    get_manifest_path,
     get_emulators_root,
     get_launchbox_root,
     get_roms_root,
     paths_equivalent,
-    relativize_runtime_path,
     resolve_drive_root_input,
     resolve_runtime_path,
 )
 from backend.models.emulator_config import EmulatorDefinition
 from backend.routers.config_ops import log_change
-from backend.services.cabinet_overview_service import CabinetOverviewService
-from backend.services.controller_shared import reject_voice_write
-from backend.services.doc_readiness_service import DocReadinessService
 from backend.services.emulator_detector import EmulatorDetector
-from backend.services.launchbox_emulator_inventory import (
-    classify_emulator_definitions,
-    collect_visible_emulator_usage,
-)
 from backend.services.launchbox_plugin_client import get_plugin_client
-from backend.services.prime_time_readiness import PrimeTimeProofLedger
 from backend.services.system_health import health_service
 
 
@@ -53,6 +41,12 @@ def _is_wsl() -> bool:
 def _get_vault_status() -> dict:
     """Report DPAPI vault state without exposing secret values."""
     import os
+    from pathlib import Path
+
+    vault_path = get_drive_root(allow_cwd_fallback=True, context="health vault status") / ".aa" / "credentials.dat"
+
+    if not vault_path.exists():
+        return {"status": "missing", "path": str(vault_path)}
 
     tier1_keys = [
         "SUPABASE_URL",
@@ -64,24 +58,9 @@ def _get_vault_status() -> dict:
         k for k in tier1_keys
         if os.environ.get(k) not in (None, "", "VAULT_MANAGED")
     ]
-    vault_path = get_aa_root() / "credentials.dat"
-
-    if not vault_path.exists():
-        return {
-            "status": "env_only" if loaded_keys else "missing_optional",
-            "required_for_v1": False,
-            "secrets_active": len(loaded_keys),
-            "path": str(vault_path),
-            "detail": (
-                "DPAPI vault is optional on this build; runtime is using .env Tier 1 secrets."
-                if loaded_keys
-                else "DPAPI vault is optional on this build, but no Tier 1 secrets are currently active."
-            ),
-        }
 
     return {
         "status": "loaded" if loaded_keys else "present_not_loaded",
-        "required_for_v1": False,
         "secrets_active": len(loaded_keys),
         "path": str(vault_path),
     }
@@ -157,16 +136,6 @@ def _check_payload(status: str, summary: str, detail: Optional[str] = None, **ex
     return payload
 
 
-def _dependency_path_label(path: Optional[Path | str], drive_root: Optional[Path]) -> Optional[str]:
-    """Return clone-safe runtime path labels for Doc dependency payloads."""
-    if path is None:
-        return None
-    target = Path(path)
-    if drive_root is None:
-        return str(target)
-    return str(relativize_runtime_path(target, drive_root))
-
-
 def _resolved_drive_root(request: Request) -> Optional[Path]:
     state_root = getattr(request.app.state, "drive_root", None)
     if isinstance(state_root, Path) and _path_exists(state_root):
@@ -202,17 +171,13 @@ def _resolve_emulator_path(
 
 
 def _build_dependency_checks(request: Request) -> Dict[str, Any]:
-    # TODO(panel-v2): surface Supabase health here (audit Issue #4). The backend
-    # already has backend/routers/supabase_health.py with /api/supabase/health;
-    # add a supabase dependency check to this payload so a Supabase outage shows
-    # up in Doc's dependency cards instead of only failing downstream personas.
     drive_root_env = os.getenv("AA_DRIVE_ROOT", "").strip()
     drive_root = _resolved_drive_root(request)
     manifest = getattr(request.app.state, "manifest", {}) or {}
     startup_errors = list(getattr(request.app.state, "startup_errors", []) or [])
     write_block_reason = getattr(request.app.state, "write_block_reason", None)
 
-    manifest_path = get_manifest_path() if drive_root is not None else None
+    manifest_path = drive_root / ".aa" / "manifest.json" if drive_root is not None else None
     manifest_exists = _path_exists(manifest_path)
     sanctioned_paths = manifest.get("sanctioned_paths") or []
     manifest_drive_root = str(manifest.get("drive_root") or "").strip()
@@ -227,16 +192,15 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         configured_root = _check_payload(
             "error",
             "Configured cabinet root is unreachable.",
-            "Expected cabinet root from AA_DRIVE_ROOT is unreachable.",
-            path="AA_DRIVE_ROOT",
+            f"Expected cabinet root: {drive_root_env}",
+            path=drive_root_env,
         )
     else:
-        drive_root_label = _dependency_path_label(drive_root, drive_root)
         configured_root = _check_payload(
             "ok",
             "Configured cabinet root is reachable.",
-            drive_root_label,
-            path=drive_root_label,
+            str(drive_root),
+            path=str(drive_root),
         )
 
     if not _path_exists(drive_root):
@@ -245,12 +209,10 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
             "Manifest cannot be validated until the configured root is reachable.",
         )
     elif not manifest_exists:
-        manifest_label = _dependency_path_label(manifest_path, drive_root)
         manifest_check = _check_payload(
             "error",
             "Cabinet manifest is missing.",
-            f"Expected manifest at {manifest_label}",
-            path=manifest_label,
+            f"Expected manifest at {manifest_path}",
         )
     elif not sanctioned_paths:
         manifest_check = _check_payload(
@@ -262,19 +224,14 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         manifest_check = _check_payload(
             "error",
             "Manifest drive root does not match AA_DRIVE_ROOT.",
-            (
-                "Manifest: "
-                f"{_dependency_path_label(manifest_drive_root, drive_root)} | Environment: "
-                f"{_dependency_path_label(drive_root_env, drive_root)}"
-            ),
+            f"Manifest: {manifest_drive_root} | Environment: {drive_root_env}",
         )
     else:
-        manifest_label = _dependency_path_label(manifest_path, drive_root)
         manifest_check = _check_payload(
             "ok",
             f"Manifest loaded with {len(sanctioned_paths)} sanctioned paths.",
-            manifest_label,
-            path=manifest_label,
+            str(manifest_path),
+            path=str(manifest_path),
         )
 
     if not _path_exists(drive_root):
@@ -290,45 +247,39 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         platform_xml_count = len(list(platforms_dir.glob("*.xml"))) if platforms_dir.exists() else 0
 
         if not launchbox_root.exists():
-            launchbox_label = _dependency_path_label(launchbox_root, drive_root)
             launchbox_check = _check_payload(
                 "error",
                 "LaunchBox folder is missing.",
-                launchbox_label,
-                path=launchbox_label,
+                str(launchbox_root),
+                path=str(launchbox_root),
             )
         elif not (launchbox_root / "LaunchBox.exe").exists():
-            launchbox_exe_label = _dependency_path_label(launchbox_root / "LaunchBox.exe", drive_root)
             launchbox_check = _check_payload(
                 "error",
                 "LaunchBox.exe is missing.",
-                launchbox_exe_label,
-                path=launchbox_exe_label,
+                str(launchbox_root / "LaunchBox.exe"),
+                path=str(launchbox_root / "LaunchBox.exe"),
             )
         elif not platforms_dir.exists():
-            platforms_label = _dependency_path_label(platforms_dir, drive_root)
             launchbox_check = _check_payload(
                 "error",
                 "LaunchBox platform XMLs are missing.",
-                platforms_label,
-                path=platforms_label,
+                str(platforms_dir),
+                path=str(platforms_dir),
             )
         elif not emulators_xml.exists():
-            launchbox_label = _dependency_path_label(launchbox_root, drive_root)
-            platforms_label = _dependency_path_label(platforms_dir, drive_root)
             launchbox_check = _check_payload(
                 "warning",
                 "LaunchBox is installed, but Emulators.xml is missing.",
-                f"{platform_xml_count} platform XMLs detected in {platforms_label}",
-                path=launchbox_label,
+                f"{platform_xml_count} platform XMLs detected in {platforms_dir}",
+                path=str(launchbox_root),
             )
         else:
-            launchbox_label = _dependency_path_label(launchbox_root, drive_root)
             launchbox_check = _check_payload(
                 "ok",
                 "LaunchBox installation looks healthy.",
                 f"{platform_xml_count} platform XMLs and Emulators.xml detected.",
-                path=launchbox_label,
+                path=str(launchbox_root),
                 platform_xml_count=platform_xml_count,
             )
 
@@ -343,20 +294,13 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         plugin_detail = str(exc)
 
     plugin_check = _check_payload(
-        "ok",
-        (
-            "LaunchBox plugin bridge is responding."
-            if plugin_available
-            else "Optional LaunchBox plugin bridge is offline."
-        ),
+        "ok" if plugin_available else "warning",
+        "LaunchBox plugin bridge is responding." if plugin_available else "LaunchBox plugin bridge is offline.",
         plugin_detail or (
-            f"Bridge endpoint: {plugin_url}"
-            if plugin_available
-            else "Core LaunchBox browsing and fallback launch routes remain available; plugin-only features such as native bridge actions stay unavailable."
+            f"Bridge endpoint: {plugin_url}" if plugin_available else "LaunchBox features that require the plugin will fall back or stay unavailable."
         ),
         url=plugin_url,
         available=plugin_available,
-        required_for_v1=False,
     )
 
     if not _path_exists(drive_root):
@@ -371,63 +315,46 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         emulator_defs = list((emulator_config.emulators or {}).values())
 
         if emulator_defs:
-            usage = collect_visible_emulator_usage(launchbox_root / "Data" / "Platforms")
-            inventory = classify_emulator_definitions(
-                emulator_defs,
-                usage,
-                lambda emulator: _resolve_emulator_path(emulator, drive_root, launchbox_root),
+            valid_count = 0
+            missing_titles: List[str] = []
+            for emulator in emulator_defs:
+                resolved = _resolve_emulator_path(emulator, drive_root, launchbox_root)
+                if resolved is not None and resolved.exists():
+                    valid_count += 1
+                else:
+                    missing_titles.append(emulator.title or emulator.id)
+
+            total_count = len(emulator_defs)
+            missing_count = total_count - valid_count
+            status = "ok" if missing_count == 0 else "warning" if valid_count > 0 else "error"
+            detail = (
+                f"Missing: {', '.join(_trim_names(missing_titles))}"
+                if missing_titles
+                else "Every configured emulator executable resolved successfully."
             )
-            valid_count = inventory["active_valid_count"]
-            total_count = inventory["active_configured_count"]
-            missing_count = inventory["active_missing_count"]
-            missing_titles = [item["title"] for item in inventory["active_missing"]]
-            unknown_ids = inventory["active_unknown_ids"]
-            status = inventory["status"]
-            detail_parts = []
-            if missing_titles:
-                detail_parts.append(f"Missing active paths: {', '.join(_trim_names(missing_titles))}.")
-            if unknown_ids:
-                detail_parts.append(
-                    f"{len(unknown_ids)} active emulator reference(s) have no Emulators.xml definition."
-                )
-            if inventory["dormant_configured_count"]:
-                detail_parts.append(
-                    f"{inventory['dormant_configured_count']} dormant donor definitions are tracked separately."
-                )
-            if not detail_parts:
-                detail_parts.append("Every emulator used by a visible, non-broken game resolved successfully.")
             emulators_check = _check_payload(
                 status,
-                f"{valid_count}/{total_count} active emulator paths validated.",
-                " ".join(detail_parts),
+                f"{valid_count}/{total_count} configured emulator paths validated.",
+                detail,
                 configured_count=total_count,
                 valid_count=valid_count,
                 missing_count=missing_count,
                 missing_examples=_trim_names(missing_titles),
-                active_reference_count=inventory["active_reference_count"],
-                unknown_active_ids=unknown_ids,
-                dormant_configured_count=inventory["dormant_configured_count"],
-                dormant_missing_count=inventory["dormant_missing_count"],
-                dormant_missing_examples=inventory["dormant_missing_examples"],
-                inventory_errors=inventory["inventory_errors"],
-                path=_dependency_path_label(emulators_root, drive_root),
-                coverage_scope="visible_non_broken_games",
-                required_for_v1=True,
+                path=str(emulators_root),
             )
         elif emulators_root.exists():
             emulators_check = _check_payload(
                 "warning",
                 "Emulators root exists, but no configured emulator definitions were detected.",
                 "Doc can confirm the folder exists, but it cannot validate per-emulator executables until LaunchBox Emulators.xml or saved emulator_paths.json is available.",
-                path=_dependency_path_label(emulators_root, drive_root),
+                path=str(emulators_root),
             )
         else:
-            emulators_label = _dependency_path_label(emulators_root, drive_root)
             emulators_check = _check_payload(
                 "error",
                 "Emulators root is missing.",
-                emulators_label,
-                path=emulators_label,
+                str(emulators_root),
+                path=str(emulators_root),
             )
 
     if not _path_exists(drive_root):
@@ -454,22 +381,21 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
                 "ok",
                 "ROM folder structure looks healthy.",
                 "Arcade, MAME, and console ROM roots are present.",
-                path=_dependency_path_label(roms_root, drive_root),
+                path=str(roms_root),
             )
         elif present_labels:
             roms_check = _check_payload(
                 "warning",
                 "ROM folder structure is only partially present.",
                 f"Present: {', '.join(present_labels)}",
-                path=_dependency_path_label(roms_root, drive_root),
+                path=str(roms_root),
             )
         else:
-            roms_label = _dependency_path_label(roms_root, drive_root)
             roms_check = _check_payload(
                 "error",
                 "ROM folders are missing.",
-                roms_label,
-                path=roms_label,
+                str(roms_root),
+                path=str(roms_root),
             )
 
     if not _path_exists(drive_root):
@@ -484,37 +410,32 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         system_bios_has_entries = _path_has_entries(system_bios_root)
 
         if system_bios_root.exists() and system_bios_has_entries:
-            system_bios_label = _dependency_path_label(system_bios_root, drive_root)
             bios_check = _check_payload(
                 "ok",
                 "BIOS folder is present.",
-                f"System BIOS files detected in {system_bios_label}",
-                path=system_bios_label,
+                f"System BIOS files detected in {system_bios_root}",
+                path=str(system_bios_root),
             )
         elif bios_root.exists() and bios_has_entries:
-            bios_label = _dependency_path_label(bios_root, drive_root)
-            system_bios_label = _dependency_path_label(system_bios_root, drive_root)
             bios_check = _check_payload(
                 "warning",
                 "BIOS files exist, but the expected system BIOS folder is incomplete.",
-                f"Expected cabinet BIOS folder: {system_bios_label}",
-                path=bios_label,
+                f"Expected cabinet BIOS folder: {system_bios_root}",
+                path=str(bios_root),
             )
         elif bios_root.exists():
-            bios_label = _dependency_path_label(bios_root, drive_root)
             bios_check = _check_payload(
                 "warning",
                 "BIOS folder is present but appears empty.",
-                bios_label,
-                path=bios_label,
+                str(bios_root),
+                path=str(bios_root),
             )
         else:
-            bios_label = _dependency_path_label(bios_root, drive_root)
             bios_check = _check_payload(
                 "error",
                 "BIOS folder is missing.",
-                bios_label,
-                path=bios_label,
+                str(bios_root),
+                path=str(bios_root),
             )
 
     checks = {
@@ -547,30 +468,16 @@ def _build_summary_payload(request: Request, hardware_status: Dict[str, Any], ti
     drive_root: Path = request.app.state.drive_root
     manifest = request.app.state.manifest or {}
     policies = request.app.state.policies or {}
-    manifest_path = get_manifest_path()
-    policies_path = get_aa_root() / "policies.json"
+    manifest_path = drive_root / ".aa" / "manifest.json"
+    policies_path = drive_root / ".aa" / "policies.json"
     sanctioned_paths = manifest.get("sanctioned_paths", [])
-    active_policy_contract = bool(manifest_path.exists() and sanctioned_paths)
     dependency_snapshot = _build_dependency_checks(request)
-    stt_provider = _resolve_stt_provider()
     return {
         "status": "ok",
         "timestamp": timestamp,
         "drive_root": str(drive_root),
         "manifest_exists": manifest_path.exists(),
-        "policies_exists": active_policy_contract,
-        "policy_contract": {
-            "status": "ok" if active_policy_contract else "error",
-            "active_source": "manifest_sanctioned_paths",
-            "legacy_config_policies_exists": policies_path.exists(),
-            "legacy_config_policies_required_for_runtime": False,
-            "sanctioned_paths_ready": bool(sanctioned_paths),
-            "detail": (
-                "Active runtime write policy is enforced by .aa/manifest.json sanctioned_paths."
-                if active_policy_contract
-                else "Active runtime write policy is not ready because .aa/manifest.json sanctioned_paths is empty or missing."
-            ),
-        },
+        "policies_exists": policies_path.exists(),
         "sanctioned_paths": sanctioned_paths,
         "sanctioned_paths_count": len(sanctioned_paths),
         "emulators": list(policies.keys()),
@@ -586,61 +493,28 @@ def _build_summary_payload(request: Request, hardware_status: Dict[str, Any], ti
         "startup_errors": list(getattr(request.app.state, "startup_errors", []) or []),
         "dependencies": dependency_snapshot["checks"],
         "dependency_overview": dependency_snapshot["overview"],
-        "stt_configured": stt_provider != "unconfigured",
-        "stt_provider": stt_provider,
-        "stt_model": os.getenv("STT_MODEL") or os.getenv("WHISPER_MODEL") or "whisper-1",
+        "stt_configured": bool(
+            os.getenv("DEEPGRAM_API_KEY")
+            or os.getenv("WHISPER_LOCAL")
+            or os.getenv("OPENAI_API_KEY")
+            or os.getenv("WHISPER_API_KEY")
+        ),
+        "stt_provider": (
+            "deepgram"
+            if os.getenv("DEEPGRAM_API_KEY")
+            else (
+                "whisper_local"
+                if os.getenv("WHISPER_LOCAL")
+                else (
+                    "whisper_openai"
+                    if (os.getenv("OPENAI_API_KEY") or os.getenv("WHISPER_API_KEY"))
+                    else "unconfigured"
+                )
+            )
+        ),
         "tts_usage": None,
         "llm_provider": "gemini",
     }
-
-
-async def build_doc_readiness_payload(request: Request) -> Dict[str, Any]:
-    performance = health_service.collect_performance_snapshot(request.app.state)
-    hardware = health_service.collect_hardware()
-    summary = _build_summary_payload(request, hardware, performance["timestamp"])
-    drive_root: Path = request.app.state.drive_root
-    alerts = health_service.get_active_alerts(drive_root, performance, hardware)
-    return DocReadinessService().build(
-        summary=summary,
-        performance=performance,
-        hardware=hardware,
-        alerts=alerts,
-        timestamp=performance.get("timestamp"),
-    )
-
-
-def _resolve_stt_provider() -> str:
-    configured_provider = (os.getenv("STT_PROVIDER") or "").strip().lower()
-    if configured_provider in {"whisper", "whisper_openai", "openai_whisper"}:
-        configured_provider = "openai"
-    if configured_provider:
-        if configured_provider == "openai" and _has_openai_stt_credentials():
-            return "openai"
-        if configured_provider == "deepgram" and os.getenv("DEEPGRAM_API_KEY"):
-            return "deepgram"
-        if configured_provider == "local" and os.getenv("WHISPER_LOCAL"):
-            return "local"
-        return "unconfigured"
-    if os.getenv("DEEPGRAM_API_KEY"):
-        return "deepgram"
-    if os.getenv("WHISPER_LOCAL"):
-        return "local"
-    if _has_openai_stt_credentials():
-        return "openai"
-    return "unconfigured"
-
-
-def _has_openai_stt_credentials() -> bool:
-    return bool(
-        os.getenv("OPENAI_API_KEY")
-        or os.getenv("WHISPER_API_KEY")
-        or (
-            os.getenv("SUPABASE_URL")
-            and (os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY"))
-            and (os.getenv("AA_DEVICE_TOKEN") or os.getenv("AA_SERVICE_TOKEN"))
-            and (os.getenv("AA_DEVICE_ID") or os.getenv("AA_CABINET_ID"))
-        )
-    )
 
 
 def _log_health_action(
@@ -666,142 +540,33 @@ def _log_health_action(
 router = APIRouter()
 
 
-def _startup_elapsed_s(request: Request) -> Optional[int]:
-    started_at = getattr(request.app.state, "startup_started_at", None)
-    if not started_at:
-        return None
-    try:
-        return max(0, int(time.time() - float(started_at)))
-    except Exception:
-        return None
-
-
-def _startup_warnings(request: Request) -> List[Dict[str, Any]]:
-    """Return non-fatal startup warnings safe for the gateway health poll.
-
-    Edge case: older app states and focused tests may not define the attribute,
-    so non-list values are treated as no warnings instead of failing /health.
-    """
-    warnings = getattr(request.app.state, "startup_warnings", [])
-    if not isinstance(warnings, list):
-        return []
-    return warnings
-
-
-def _startup_library(request: Request) -> Dict[str, Any]:
-    """Return the current LaunchBox library readiness without doing I/O."""
-    library = getattr(request.app.state, "startup_library", None)
-    default = {
-        "loaded": False,
-        "game_count": 0,
-        "platform_count": 0,
-        "source": "unknown",
-        "cache_source": "unknown",
-        "mock_data": False,
-    }
-    if not isinstance(library, dict):
-        return default
-    return {**default, **library}
-
-
-def _startup_services(request: Request) -> Dict[str, str]:
-    """Return the latest startup service states as health-safe strings."""
-    services = getattr(request.app.state, "startup_services", None)
-    if not isinstance(services, dict):
-        return {}
-    return {str(key): str(value) for key, value in services.items()}
-
-
-def _startup_health_fields(request: Request) -> Dict[str, Any]:
-    """Build the common startup fields included in every /health state."""
-    return {
-        "warmup_progress": str(
-            getattr(request.app.state, "warmup_progress", None)
-            or "Starting local services."
-        ),
-        "library": _startup_library(request),
-        "services": _startup_services(request),
-        "startup_elapsed_s": _startup_elapsed_s(request),
-    }
-
-
-def _build_lightweight_health_payload(request: Request, timestamp: str) -> Dict[str, Any]:
-    """Return fast root /health fields without Doc's deep diagnostics."""
-    drive_root = getattr(request.app.state, "drive_root", None)
-    manifest = getattr(request.app.state, "manifest", {}) or {}
-    policies = getattr(request.app.state, "policies", {}) or {}
-    sanctioned_paths = manifest.get("sanctioned_paths", [])
-    manifest_path = get_manifest_path()
-    policies_path = get_aa_root() / "policies.json"
-    active_policy_contract = bool(manifest_path.exists() and sanctioned_paths)
-    stt_provider = _resolve_stt_provider()
-
-    return {
-        "status": "ok",
-        "timestamp": timestamp,
-        "drive_root": str(drive_root) if drive_root is not None else str(get_drive_root()),
-        "manifest_exists": manifest_path.exists(),
-        "policies_exists": active_policy_contract,
-        "policy_contract": {
-            "status": "ok" if active_policy_contract else "error",
-            "active_source": "manifest_sanctioned_paths",
-            "legacy_config_policies_exists": policies_path.exists(),
-            "legacy_config_policies_required_for_runtime": False,
-            "sanctioned_paths_ready": bool(sanctioned_paths),
-        },
-        "sanctioned_paths_count": len(sanctioned_paths),
-        "emulators": list(policies.keys()),
-        "backup_on_write": bool(getattr(request.app.state, "backup_on_write", False)),
-        "dry_run_default": bool(getattr(request.app.state, "dry_run_default", False)),
-        "platform": platform.system(),
-        "wsl": _is_wsl(),
-        "writes_allowed": bool(getattr(request.app.state, "writes_allowed", False)),
-        "write_block_reason": getattr(request.app.state, "write_block_reason", None),
-        "startup_errors": list(getattr(request.app.state, "startup_errors", []) or []),
-        "stt_configured": stt_provider != "unconfigured",
-        "stt_provider": stt_provider,
-        "stt_model": os.getenv("STT_MODEL") or os.getenv("WHISPER_MODEL") or "whisper-1",
-        "tts_usage": None,
-        "llm_provider": "gemini",
-    }
-
-
 @router.get("")
 async def health_check(request: Request):
-    ready = bool(getattr(request.app.state, "ready", False))
-    startup_status = getattr(request.app.state, "startup_status", None)
-    startup_error = getattr(request.app.state, "startup_error", None)
-    startup_warnings = _startup_warnings(request)
-    startup_fields = _startup_health_fields(request)
-    timestamp = datetime.now().isoformat()
+    ready = getattr(request.app.state, 'ready', False)
+    startup_started = getattr(request.app.state, 'startup_started_at', None)
+    startup_error = getattr(request.app.state, 'startup_error', None)
 
-    if startup_error and not ready:
-        return JSONResponse(content={
-            "status": "error",
-            "ready": False,
-            "startup_error": str(startup_error),
-            "startup_warnings": startup_warnings,
-            **startup_fields,
-            "timestamp": timestamp,
-        })
-
+    # During warmup: return minimal 200 response without touching app.state fields
+    # that may not exist yet (drive_root, manifest, etc.)
     if not ready:
+        elapsed = round(time.time() - startup_started, 1) if startup_started else 0
+        status = "error" if startup_error else "warming_up"
         return JSONResponse(content={
-            "status": startup_status or "warming_up",
+            "status": status,
             "ready": False,
-            "startup_warnings": startup_warnings,
-            **startup_fields,
-            "timestamp": timestamp,
+            "startup_elapsed_s": elapsed,
+            "startup_error": startup_error,
         })
 
-    # WHY: /health is polled by the gateway and StartupGate. Deep Doc
-    # diagnostics can take several seconds and made a ready backend look
-    # disconnected; keep root health cheap and use /health/summary for detail.
-    payload = _build_lightweight_health_payload(request, timestamp)
-    payload["ready"] = True
-    payload["startup_warnings"] = startup_warnings
-    payload.update(startup_fields)
-    return JSONResponse(content=payload)
+    # Fully ready: return the complete health payload with ready flag
+    try:
+        performance = health_service.collect_performance_snapshot(request.app.state)
+        hardware = health_service.collect_hardware()
+        payload = _build_summary_payload(request, hardware, performance["timestamp"])
+        payload["ready"] = True
+        return JSONResponse(content=payload)
+    except Exception as exc:  # pragma: no cover - defensive
+        return JSONResponse(status_code=200, content={"status": "error", "ready": True, "error": str(exc)})
 
 
 @router.get("/summary")
@@ -809,68 +574,6 @@ async def health_summary(request: Request):
     performance = health_service.collect_performance_snapshot(request.app.state)
     hardware = health_service.collect_hardware()
     return _build_summary_payload(request, hardware, performance["timestamp"])
-
-
-@router.get("/appliance-readiness")
-async def health_appliance_readiness(request: Request):
-    return await build_doc_readiness_payload(request)
-
-
-@router.get("/cabinet-overview")
-async def health_cabinet_overview(request: Request):
-    """Return Doc's read-only nine-panel cabinet overview."""
-    drive_root: Path = request.app.state.drive_root
-    doc_readiness = await build_doc_readiness_payload(request)
-    return await CabinetOverviewService().build(
-        drive_root,
-        doc_readiness=doc_readiness,
-        app_state=request.app.state,
-    )
-
-
-def _prime_time_ledger(request: Request) -> PrimeTimeProofLedger:
-    return PrimeTimeProofLedger(get_aa_root().parent, request.app.state.drive_root)
-
-
-@router.get("/proofs")
-async def health_proofs(request: Request):
-    ledger = _prime_time_ledger(request)
-    return {"context": ledger.context(), **ledger.load(), "path": str(ledger.path)}
-
-
-@router.post("/proofs")
-async def health_record_proof(request: Request, payload: Dict[str, Any] = Body(...)):
-    _require_mutation_headers(request)
-    if request.headers.get("x-confirm-physical", "").strip().lower() != "true":
-        raise HTTPException(status_code=400, detail="x-confirm-physical=true required")
-    ledger = _prime_time_ledger(request)
-    context = ledger.context()
-    if request.headers.get("x-device-id") != context["cabinet_id"]:
-        raise HTTPException(status_code=409, detail="x-device-id does not match this cabinet")
-    try:
-        receipt = ledger.record(
-            panel=str(payload.get("panel") or ""),
-            test_id=str(payload.get("test_id") or ""),
-            passed=payload.get("passed") is True,
-            performed_by=str(payload.get("performed_by") or ""),
-            notes=str(payload.get("notes") or ""),
-            evidence=payload.get("evidence") if isinstance(payload.get("evidence"), dict) else {},
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"recorded": True, "receipt": receipt}
-
-
-@router.get("/release-readiness")
-async def health_release_readiness(request: Request):
-    drive_root: Path = request.app.state.drive_root
-    doc_readiness = await build_doc_readiness_payload(request)
-    overview = await CabinetOverviewService().build(
-        drive_root,
-        doc_readiness=doc_readiness,
-        app_state=request.app.state,
-    )
-    return _prime_time_ledger(request).report(overview)
 
 
 @router.get("/performance")
@@ -916,7 +619,6 @@ async def health_alerts_history(request: Request):
 @router.post("/alerts/{alert_id}/dismiss")
 async def dismiss_alert(alert_id: str, request: Request, payload: Dict[str, Any] = Body(default_factory=dict)):
     _require_mutation_headers(request)
-    reject_voice_write(request, "doc.alert_dismiss")
     drive_root: Path = request.app.state.drive_root
     reason = payload.get("reason")
     result = health_service.dismiss_alert(drive_root, alert_id, reason)
@@ -927,7 +629,6 @@ async def dismiss_alert(alert_id: str, request: Request, payload: Dict[str, Any]
 @router.post("/actions/optimize")
 async def optimize_action(request: Request, payload: Dict[str, Any] = Body(default_factory=dict)):
     _require_mutation_headers(request)
-    reject_voice_write(request, "doc.optimize")
     action_payload = {"action": "optimize", "parameters": payload or {}}
     _log_health_action(request, "actions/optimize", action_payload, result="queued")
     return {
@@ -940,11 +641,146 @@ async def optimize_action(request: Request, payload: Dict[str, Any] = Body(defau
 @router.get("/diagnose")
 async def diagnose_all(request: Request):
     """
-    Unified diagnostic endpoint - "What's wrong?".
-
-    The appliance-grade path is backed by DocReadinessService so Doc's
-    diagnosis matches the readiness verdict instead of rechecking stale legacy
-    config paths.
+    Unified diagnostic endpoint - "What's wrong?"
+    
+    Aggregates health status from all panels into a single, human-readable
+    response. This is the endpoint to call when someone at the cabinet
+    asks "What's wrong?" or "Is everything working?"
+    
+    Returns:
+        issues: List of detected problems with suggested fixes
+        status: overall | degraded | critical
+        summary: Human-readable summary for voice/chat
+        panels: Per-panel status breakdown
     """
-    readiness = await build_doc_readiness_payload(request)
-    return DocReadinessService().diagnosis_from_readiness(readiness)
+    issues = []
+    panels = {}
+    
+    drive_root: Path = request.app.state.drive_root
+    
+    # 1. Check Controller Health
+    try:
+        from ..services.usb_detector import detect_usb_devices, USBBackendError, USBPermissionError
+        try:
+            devices = detect_usb_devices(include_unknown=False, use_cache=True)
+            panels["controller"] = {"status": "ok", "devices": len(devices)}
+        except USBBackendError:
+            panels["controller"] = {"status": "degraded", "error": "usb_backend_unavailable"}
+            issues.append({
+                "panel": "Controller Chuck",
+                "severity": "warning",
+                "problem": "USB backend unavailable - controller detection limited",
+                "fix": "Run on Windows or attach USB device via usbipd on WSL"
+            })
+        except USBPermissionError:
+            panels["controller"] = {"status": "degraded", "error": "permission_denied"}
+            issues.append({
+                "panel": "Controller Chuck",
+                "severity": "warning",
+                "problem": "USB permission denied",
+                "fix": "Run as Administrator (Windows) or add user to plugdev (Linux)"
+            })
+    except Exception as e:
+        panels["controller"] = {"status": "unknown", "error": str(e)}
+    
+    # 2. Check LED Status
+    try:
+        led_config = drive_root / "config" / "led" / "led_config.json"
+        if led_config.exists():
+            panels["led"] = {"status": "ok", "config_exists": True}
+        else:
+            panels["led"] = {"status": "ok", "config_exists": False, "note": "simulation_mode"}
+    except Exception as e:
+        panels["led"] = {"status": "unknown", "error": str(e)}
+    
+    # 3. Check Emulator Configs
+    try:
+        emulators_dir = drive_root / "config" / "emulators"
+        if emulators_dir.exists():
+            emulator_configs = list(emulators_dir.glob("*.json"))
+            panels["console_wizard"] = {"status": "ok", "configs": len(emulator_configs)}
+        else:
+            panels["console_wizard"] = {"status": "ok", "configs": 0}
+    except Exception as e:
+        panels["console_wizard"] = {"status": "unknown", "error": str(e)}
+    
+    # 4. Check LaunchBox/LoRa
+    try:
+        launchers_file = drive_root / "config" / "launchers.json"
+        if launchers_file.exists():
+            panels["lora"] = {"status": "ok", "launchers_configured": True}
+        else:
+            panels["lora"] = {"status": "degraded", "launchers_configured": False}
+            issues.append({
+                "panel": "LoRa",
+                "severity": "info",
+                "problem": "Launchers config not found",
+                "fix": "Configure emulator paths in launchers.json"
+            })
+    except Exception as e:
+        panels["lora"] = {"status": "unknown", "error": str(e)}
+    
+    # 5. Check Gunner (Light Guns)
+    try:
+        gun_config = drive_root / "config" / "gun_models.json"
+        panels["gunner"] = {"status": "ok", "custom_config": gun_config.exists()}
+    except Exception as e:
+        panels["gunner"] = {"status": "unknown", "error": str(e)}
+    
+    # 6. Check ScoreKeeper
+    try:
+        scores_file = drive_root / "state" / "scorekeeper" / "scores.jsonl"
+        tournaments_dir = drive_root / "state" / "scorekeeper" / "tournaments"
+        panels["scorekeeper"] = {
+            "status": "ok",
+            "scores_file": scores_file.exists(),
+            "tournaments": len(list(tournaments_dir.glob("*.json"))) if tournaments_dir.exists() else 0
+        }
+    except Exception as e:
+        panels["scorekeeper"] = {"status": "unknown", "error": str(e)}
+    
+    # 7. Check active alerts
+    try:
+        performance = health_service.collect_performance_snapshot(request.app.state)
+        hardware = health_service.collect_hardware()
+        alerts = health_service.get_active_alerts(drive_root, performance, hardware)
+        for alert in alerts:
+            issues.append({
+                "panel": "System",
+                "severity": alert.get("severity", "warning"),
+                "problem": alert.get("message", "Unknown alert"),
+                "fix": alert.get("action", "Check system health panel")
+            })
+    except Exception:
+        pass
+    
+    # Determine overall status
+    if any(i["severity"] == "critical" for i in issues):
+        overall_status = "critical"
+    elif any(i["severity"] == "warning" for i in issues):
+        overall_status = "degraded"
+    elif issues:
+        overall_status = "info"
+    else:
+        overall_status = "ok"
+    
+    # Build human-readable summary
+    if not issues:
+        summary = "Everything looks good! All systems are operational."
+    elif len(issues) == 1:
+        issue = issues[0]
+        summary = f"I found 1 issue: {issue['problem']}. {issue['fix']}"
+    else:
+        summary = f"I found {len(issues)} issues: "
+        summary += "; ".join([f"({i+1}) {issue['problem']}" for i, issue in enumerate(issues[:3])])
+        if len(issues) > 3:
+            summary += f" ...and {len(issues) - 3} more."
+    
+    return {
+        "status": overall_status,
+        "summary": summary,
+        "issues": issues,
+        "issue_count": len(issues),
+        "panels": panels,
+        "timestamp": health_service.collect_performance_snapshot(request.app.state).get("timestamp")
+    }

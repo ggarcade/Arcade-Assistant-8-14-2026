@@ -24,10 +24,6 @@ from ..services.usb_detector import (
     USBBackendError,
     USBPermissionError
 )
-from ..services.chuck_encoder_declarations import (
-    apply_operator_declared_authority,
-    read_chuck_encoder_declarations,
-)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -40,13 +36,11 @@ def _utc_now() -> str:
 
 
 def _normalize_board_entry(board: Dict[str, Any]) -> Dict[str, Any]:
-    detected = bool(board.get("detected", False))
-    requires_declaration = bool(board.get("requires_operator_declaration"))
     return {
         "name": board.get("name") or board.get("board_name") or "Unknown Board",
         "vid": board.get("vid"),
         "pid": board.get("pid"),
-        "detected": detected,
+        "detected": bool(board.get("detected", False)),
         "status": board.get("status") or ("connected" if board.get("detected") else "offline"),
         "manufacturer": board.get("manufacturer"),
         "board_type": board.get("board_type") or board.get("type"),
@@ -59,23 +53,6 @@ def _normalize_board_entry(board: Dict[str, Any]) -> Dict[str, Any]:
         "players": board.get("players"),
         "parent_hub": board.get("parent_hub"),
         "xinput_nodes": board.get("xinput_nodes"),
-        "xinput_interfaces": board.get("xinput_interfaces"),
-        "raw_device_ids": board.get("raw_device_ids"),
-        "usb_descriptor": board.get("usb_descriptor"),
-        "raw_descriptor": board.get("usb_descriptor"),
-        "confidence": board.get("confidence"),
-        "detection_source": board.get("detection_source") or board.get("source"),
-        "registry_id": board.get("registry_id"),
-        "board_class": board.get("board_class"),
-        "authority_status": board.get("authority_status"),
-        "cabinet_authoritative": board.get("cabinet_authoritative"),
-        "arcade_stick_authoritative": board.get("arcade_stick_authoritative"),
-        "requires_operator_declaration": requires_declaration,
-        "board_candidates": board.get("board_candidates") or [],
-        "selected_authority": board.get("selected_authority"),
-        # WHY(CHUCK-BOARD-DECL): hardware inventory can show a likely encoder
-        # before Chuck has operator authority to use it for input learning.
-        "ready_for_input_learn": detected and not requires_declaration,
     }
 
 
@@ -260,7 +237,7 @@ async def get_usb_devices(
 
 
 @router.get("/arcade/boards", response_model=BoardDetectionResponse)
-async def get_arcade_boards(request: Request):
+async def get_arcade_boards():
     """Get all connected arcade controller boards
 
     Returns only known arcade hardware (I-PAC, PacDrive, etc.).
@@ -271,17 +248,6 @@ async def get_arcade_boards(request: Request):
     """
     try:
         boards = detect_arcade_boards()
-        # This endpoint feeds the Chuck panel's expected-learn-source. Without
-        # the operator-declaration override, a declared Brook/Pacto board keeps
-        # authority_status "declaration_required" and the input-learn matcher
-        # silently drops every captured press.
-        declarations = read_chuck_encoder_declarations(
-            request.app.state.drive_root
-        ).get("declarations") or []
-        boards = [
-            apply_operator_declared_authority(board, declarations)
-            for board in boards
-        ]
         detected_count = sum(1 for b in boards if b.get("detected", False))
 
         return BoardDetectionResponse(

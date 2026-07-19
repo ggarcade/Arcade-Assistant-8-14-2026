@@ -1,0 +1,11 @@
+- status [ref=e3]:
+  - region "Arcade Assistant startup status" [ref=e4]:
+    - generic [ref=e5]: Arcade Assistant
+    - heading "Starting local services" [level=1] [ref=e6]
+    - paragraph [ref=e9]: Waiting for the local backend to finish startup.
+    - generic [ref=e10]:
+      - generic [ref=e11]: "Elapsed: 0s"
+      - generic [ref=e12]: "Health: /api/health"
+      - generic [ref=e13]: "Status: warming_up"
+      - generic [ref=e14]: "Library: loading"
+      - generic [ref=e15]: "Panel chunks: preloading"

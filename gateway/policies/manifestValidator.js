@@ -138,7 +138,7 @@ export function validateCorsOptions(options) {
     errors.push('CORS allowedHeaders must be an array')
   } else {
     const lower = new Set(allowedHeaders.map((h) => String(h).toLowerCase()))
-    const required = ['x-device-id', 'x-scope', 'x-turn-mode', 'content-type', 'authorization']
+    const required = ['x-device-id', 'x-scope', 'content-type', 'authorization']
     for (const h of required) {
       if (!lower.has(h)) {
         errors.push(`CORS allowedHeaders missing required header: ${h}`)

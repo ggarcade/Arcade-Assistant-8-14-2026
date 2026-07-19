@@ -39,19 +39,12 @@ def _iter_platform_xmls() -> List[Path]:
 
 
 def _compute_signature() -> str:
-    """Hash filenames + sizes + mtimes for all platform XMLs.
-
-    WHY (clone contract, docs/CLONE_PROTOCOL.md): hash the file NAME, never the
-    full path. The golden drive ships a warm parser cache, and a cloned drive
-    can mount under any letter — a path-based hash invalidated the cache on
-    every clone and cost the first boot a full cold XML reparse (~8 minutes).
-    Sizes+mtimes still change the signature whenever LaunchBox edits a library.
-    """
+    """Hash filenames + sizes + mtimes for all platform XMLs."""
     h = hashlib.sha1()
     for p in _iter_platform_xmls():
         try:
             st = p.stat()
-            h.update(p.name.encode("utf-8", errors="ignore"))
+            h.update(str(p).encode("utf-8", errors="ignore"))
             h.update(str(st.st_size).encode())
             h.update(str(int(st.st_mtime)).encode())
         except Exception:

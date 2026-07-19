@@ -7,7 +7,6 @@
  */
 
 import { getClient } from './supabase_client.js';
-import { getEnvGeminiModel } from './panel_config_resolver.js';
 
 // Cache configuration
 // PAUSED: TTL extended to 24 hours until first customer (was 5 minutes)
@@ -16,18 +15,13 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (no customers yet)
 const configCache = new Map();
 
 // Default configuration (fallback when Supabase unavailable)
-const DEFAULT_FALLBACK_MODELS = ['claude-3-5-sonnet-20241022', 'gpt-4o-mini'];
-
-function buildDefaultConfig(deviceId = 'unknown') {
-    return {
-        // Legacy cabinet_config fallback still honors GEMINI_MODEL so it cannot drift from panel_config resolution.
-        ai_model: process.env.LAUNCHBOX_FORCE_CLAUDE === 'true'
-            ? 'claude-3-5-sonnet-20241022'
-            : getEnvGeminiModel('lora'),
-        fallback_models: DEFAULT_FALLBACK_MODELS,
-        feature_flags: {}
-    };
-}
+const DEFAULT_CONFIG = {
+    ai_model: process.env.LAUNCHBOX_FORCE_CLAUDE === 'true'
+        ? 'claude-3-5-sonnet-20241022'
+        : 'gemini-2.5-flash',
+    fallback_models: ['claude-3-5-sonnet-20241022', 'gpt-4o-mini'],
+    feature_flags: {}
+};
 
 /**
  * Get cached config entry if valid
@@ -56,8 +50,8 @@ async function fetchConfig(deviceId) {
     const client = getClient();
 
     if (!client) {
-        console.log(`[RemoteConfig] Supabase not available for device ${deviceId || 'unknown'}, using defaults`);
-        return buildDefaultConfig(deviceId);
+        console.log('[RemoteConfig] Supabase not available, using defaults');
+        return { ...DEFAULT_CONFIG };
     }
 
     try {
@@ -69,13 +63,13 @@ async function fetchConfig(deviceId) {
 
         if (error) {
             console.error('[RemoteConfig] Fetch error:', error.message);
-            return buildDefaultConfig(deviceId);
+            return { ...DEFAULT_CONFIG };
         }
 
         if (!data) {
             // No config row for this device, use defaults
             console.log(`[RemoteConfig] No config for device ${deviceId}, using defaults`);
-            return buildDefaultConfig(deviceId);
+            return { ...DEFAULT_CONFIG };
         }
 
         // Parse fallback_models if it's a string
@@ -84,20 +78,18 @@ async function fetchConfig(deviceId) {
             try {
                 fallbackModels = JSON.parse(fallbackModels);
             } catch (e) {
-                console.warn('[RemoteConfig] fallback_models JSON parse failed, using defaults:', e.message);
-                fallbackModels = DEFAULT_FALLBACK_MODELS;
+                fallbackModels = DEFAULT_CONFIG.fallback_models;
             }
         }
 
-        const defaultConfig = buildDefaultConfig(deviceId);
         return {
-            ai_model: data.ai_model || defaultConfig.ai_model,
-            fallback_models: Array.isArray(fallbackModels) ? fallbackModels : defaultConfig.fallback_models,
+            ai_model: data.ai_model || DEFAULT_CONFIG.ai_model,
+            fallback_models: Array.isArray(fallbackModels) ? fallbackModels : DEFAULT_CONFIG.fallback_models,
             feature_flags: data.feature_flags || {}
         };
     } catch (error) {
         console.error('[RemoteConfig] Exception:', error.message);
-        return buildDefaultConfig(deviceId);
+        return { ...DEFAULT_CONFIG };
     }
 }
 
@@ -108,7 +100,7 @@ async function fetchConfig(deviceId) {
  */
 export async function getConfig(deviceId) {
     if (!deviceId) {
-        return buildDefaultConfig('unknown');
+        return { ...DEFAULT_CONFIG };
     }
 
     // Check cache first
@@ -132,7 +124,7 @@ export async function getConfig(deviceId) {
 /**
  * Get the AI model for a device
  * @param {string} deviceId - UUID of the device
- * @returns {Promise<string>} Model identifier (e.g., 'gemini-2.5-pro')
+ * @returns {Promise<string>} Model identifier (e.g., 'gemini-3.5-flash')
  */
 export async function getModel(deviceId) {
     const config = await getConfig(deviceId);

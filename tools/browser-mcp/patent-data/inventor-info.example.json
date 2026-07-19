@@ -1,0 +1,19 @@
+{
+  "#inventorFullLegalName": "CHANGE-ME",
+  "#inventorMailingAddressLine1": "CHANGE-ME",
+  "#inventorMailingAddressLine2": "",
+  "#inventorCity": "CHANGE-ME",
+  "#inventorState": {
+    "type": "select",
+    "value": "CHANGE-ME"
+  },
+  "#inventorPostalCode": "CHANGE-ME",
+  "#inventorCountry": {
+    "type": "select",
+    "value": "United States"
+  },
+  "#inventorCitizenship": {
+    "type": "select",
+    "value": "CHANGE-ME"
+  }
+}

@@ -29,7 +29,7 @@ from typing import List, Dict, Optional, Any, AsyncGenerator
 from datetime import datetime, timezone
 from pathlib import Path
 from abc import ABC, abstractmethod
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, validator, model_validator
 
 from backend.constants.drive_root import get_drive_root
 # Import hardware and config services
@@ -206,15 +206,14 @@ class CalibPoint(BaseModel):
     y: float = Field(..., ge=0.0, le=1.0, description="Normalized Y coordinate")
     confidence: float = Field(1.0, ge=0.0, le=1.0, description="Confidence score for ML")
 
-    model_config = ConfigDict(
-        json_schema_extra={
+    class Config:
+        json_schema_extra = {
             "example": {
                 "x": 0.5,
                 "y": 0.5,
                 "confidence": 0.95
             }
         }
-    )
 
 
 class CalibData(BaseModel):
@@ -228,14 +227,13 @@ class CalibData(BaseModel):
     Enables family profiles (multiple users per device).
     """
     device_id: str = Field(..., min_length=1, description="Device identifier")
-    points: List[CalibPoint] = Field(..., min_length=9, max_length=9, description="9-point calibration grid")
+    points: List[CalibPoint] = Field(..., min_items=9, max_items=9, description="9-point calibration grid")
     user_id: str = Field(..., min_length=1, description="User identifier for family profiles")
     game_type: Optional[str] = Field("standard", description="Calibration mode: standard, precision, arcade")
     timestamp: Optional[float] = Field(default_factory=time.time, description="Unix timestamp")
     metadata: Optional[Dict[str, Any]] = Field(None, description="Optional metadata (game, session)")
 
-    @field_validator('points')
-    @classmethod
+    @validator('points')
     def validate_points_count(cls, v):
         """Ensure exactly 9 calibration points."""
         if len(v) != 9:
@@ -250,10 +248,10 @@ class CalibData(BaseModel):
                 raise ValueError(f"Point {idx} has negative coordinates: ({point.x}, {point.y})")
         return self
 
-    model_config = ConfigDict(
-        json_schema_extra={
+    class Config:
+        json_schema_extra = {
             "example": {
-                "device_id": "retro-p1",
+                "device_id": "gun_sinden_01",
                 "user_id": "dad",
                 "points": [
                     {"x": 0.1, "y": 0.1, "confidence": 0.98},
@@ -264,7 +262,6 @@ class CalibData(BaseModel):
                 "metadata": {"game": "area51", "session": "evening"}
             }
         }
-    )
 
 
 class CalibrationResult(BaseModel):
@@ -360,12 +357,14 @@ class GunnerService:
                 **kwargs
             }
 
-            # Always write the local JSONL trail; structlog is an additional
-            # operator sink, not a replacement for cabinet-local evidence.
-            with open(self.telemetry_path, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(log_data) + '\n')
-            if STRUCTLOG_AVAILABLE:
-                self.telem_logger.info(event, **kwargs)
+            # Write to JSONL file
+            with open(self.telemetry_path, 'a') as f:
+                if STRUCTLOG_AVAILABLE:
+                    # structlog handles JSON serialization
+                    self.telem_logger.info(event, **kwargs)
+                else:
+                    # Manual JSON for fallback (json imported at top)
+                    f.write(json.dumps(log_data) + '\n')
 
         except Exception as e:
             logger.error(f"Telemetry logging failed: {e}", exc_info=True)
@@ -443,7 +442,7 @@ class GunnerService:
 
         # Pre-compute metadata and points_dict (avoid redundant conversions)
         metadata = data.metadata or {}
-        points_dict = [p.model_dump() for p in data.points]
+        points_dict = [p.dict() for p in data.points]
 
         self._log_telemetry(
             "calibration_start",
@@ -692,7 +691,7 @@ class GunnerService:
             metadata: Additional metadata
         """
         # Pre-compute points_dict once
-        points_dict = [p.model_dump() for p in data.points]
+        points_dict = [p.dict() for p in data.points]
 
         # Prepare profile data
         profile_data = {

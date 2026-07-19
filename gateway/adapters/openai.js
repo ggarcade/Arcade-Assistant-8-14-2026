@@ -1,8 +1,7 @@
 import { env } from '../config/env.js';
 import { fetchWithRetry } from '../lib/http.js';
 import { errors } from '../lib/errors.js';
-import { getAARoot } from '../utils/driveDetection.js';
-import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
+import { requireDriveRoot } from '../utils/driveDetection.js';
 
 import fs from 'fs';
 import path from 'path';
@@ -10,7 +9,7 @@ import path from 'path';
 // Helper function to read cabinet ID
 function readCabinetId() {
   try {
-    const deviceIdPath = path.join(getAARoot(), 'device_id.txt');
+    const deviceIdPath = path.join(requireDriveRoot(), '.aa', 'device_id.txt');
     return fs.readFileSync(deviceIdPath, 'utf-8').trim();
   } catch (e) {
     console.warn('Warning: Could not read cabinet_id:', e.message);
@@ -25,8 +24,8 @@ export default async function openaiChat({ messages, temperature, max_tokens, ti
   const API = `${process.env.SUPABASE_URL}/functions/v1/openai-proxy`;
 
   // Check for Supabase configuration
-  if (!hasSupabaseProxyAuthConfig()) {
-    throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and Supabase proxy auth required)');
+  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY required)');
   }
 
   const body = {
@@ -56,9 +55,10 @@ export default async function openaiChat({ messages, temperature, max_tokens, ti
   try {
     res = await fetchWithRetry(API, {
       method: 'POST',
-      headers: buildSupabaseProxyHeaders({
+      headers: {
         'content-type': 'application/json',
-      }),
+        'authorization': `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
+      },
       body: JSON.stringify(body),
     }, { timeoutMs: clampTimeout(timeout_ms) });
   } catch (err) {
@@ -149,7 +149,7 @@ export async function chat({ prompt, messages, stream = false, onToken, temperat
   // Streaming path: Supabase Edge Function with stream=true
   if (stream && typeof onToken === 'function') {
     try {
-      if (!hasSupabaseProxyAuthConfig()) {
+      if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
         throw errors.notConfigured('Supabase Edge Functions');
       }
       // Supabase Edge Function URL
@@ -165,9 +165,10 @@ export async function chat({ prompt, messages, stream = false, onToken, temperat
 
       const r = await fetch(API, {
         method: 'POST',
-        headers: buildSupabaseProxyHeaders({
+        headers: {
           'content-type': 'application/json',
-        }),
+          'authorization': `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
+        },
         body: JSON.stringify(body),
       });
 

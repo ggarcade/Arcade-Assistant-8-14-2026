@@ -15,20 +15,18 @@ ControllerChuckPanel and ConsoleWizardPanel depend on:
   • MAME Config           – /mame-config/preview, /mame-config/apply, /mame-config/validate
 
 Hardware endpoints (board sanity, firmware, USB, detection, refresh, health)
-have moved to  ->  routers/chuck_hardware.py
+have moved to  →  routers/chuck_hardware.py
 
 Wizard / mapping endpoints (learn wizard, click-to-map, wiring wizard,
 encoder mode, player identity, genre profiles, MAME per-game fix)
-have moved to  ->  routers/wizard_mapping.py
+have moved to  →  routers/wizard_mapping.py
 
-Shared helpers live in  ->  services/controller_shared.py
+Shared helpers live in  →  services/controller_shared.py
 """
 
 import json
 import logging
 import os
-import shutil
-from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -36,9 +34,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from ..constants.drive_root import DriveRootNotSetError, get_drive_root
 from ..services.policies import require_scope, is_allowed_file
-from ..services.backup import create_backup, restore_from_backup
+from ..services.backup import create_backup
 from ..services.diffs import compute_diff, has_changes
 from ..services.controller_baseline import (
     ControllerBaselineError,
@@ -61,23 +58,16 @@ from ..services.mame_config_generator import (
     get_mame_config_summary,
     validate_mame_config,
 )
-from ..services.mame_config_targets import (
-    MAMEConfigWriteError,
-    get_mame_default_cfg_targets,
-    relative_to_drive_root,
-    write_mame_default_cfg_targets,
-)
 from ..services.mame_hot_swap import (
     write_ephemeral_config,
     clear_ephemeral_config,
     get_ephemeral_status,
 )
-from ..services.controller_shared import log_controller_change, reject_voice_write
+from ..services.controller_shared import log_controller_change
 from ..services.controller_bridge import (
     ControllerBridge,
     ControllerBridgeError,
     ConflictError,
-    validate_sacred_law,
 )
 
 # Board detection – used by GET /mapping for real-time status
@@ -103,17 +93,6 @@ router = APIRouter()
 
 # Audit log (in-memory, capped)
 audit_log: List[Dict[str, Any]] = []
-_DRIVE_ROOT_LOGGED = {"success": False, "failure": False}
-
-BROOK_UFB_FACTORY_BOARD_IDENTITY: Dict[str, Any] = {
-    "vid": "0x0C12",
-    "pid": "0x0EF8",
-    "name": "Brook Universal Fighting Board",
-    "detected": False,
-}
-
-POISONED_FACTORY_BOARD_NAMES = {"pacdrive 2000t"}
-POISONED_FACTORY_BOARD_IDS = {("045e", "028e"), ("d209", "1601")}
 
 
 # ============================================================================
@@ -129,29 +108,6 @@ def _ensure_writes_allowed(request: Request) -> None:
             "AA_DRIVE_ROOT is not set; writes are disabled until it is configured.",
         )
         raise HTTPException(status_code=503, detail=reason)
-
-
-def _drive_root_from_request(request: Request, context: str) -> Path:
-    """Resolve AA_DRIVE_ROOT for controller reset paths instead of trusting app state."""
-    try:
-        drive_root = get_drive_root(context=context)
-    except DriveRootNotSetError as exc:
-        first_use = not _DRIVE_ROOT_LOGGED["failure"]
-        _DRIVE_ROOT_LOGGED["failure"] = True
-        logger.error(
-            "panel=controller_chuck drive_root_unconfigured context=%s first_use=%s err=%s",
-            context,
-            first_use,
-            exc,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail="AA_DRIVE_ROOT is not configured for controller reset routes.",
-        ) from exc
-    if not _DRIVE_ROOT_LOGGED["success"]:
-        logger.info("panel=controller_chuck drive_root_resolved context=%s path=%s", context, drive_root)
-        _DRIVE_ROOT_LOGGED["success"] = True
-    return drive_root
 
 
 def _mapping_paths(drive_root: Path) -> tuple[Path, Path]:
@@ -193,66 +149,6 @@ def _load_mapping_seed(drive_root: Path) -> tuple[Dict[str, Any], bool, Optional
     return _default_mapping_payload(), False, None
 
 
-def _normalize_usb_hex(value: Any) -> str:
-    text = str(value or "").strip().lower()
-    if text.startswith("0x"):
-        text = text[2:]
-    return text.zfill(4) if text else ""
-
-
-def _looks_like_poisoned_factory_board(board: Any) -> bool:
-    if not isinstance(board, dict):
-        return False
-    name = str(board.get("name") or "").strip().lower()
-    vid_pid = (
-        _normalize_usb_hex(board.get("vid")),
-        _normalize_usb_hex(board.get("pid")),
-    )
-    return name in POISONED_FACTORY_BOARD_NAMES or vid_pid in POISONED_FACTORY_BOARD_IDS
-
-
-def _merge_factory_reset_board_identity(
-    factory_data: Dict[str, Any],
-    current_data: Optional[Dict[str, Any]],
-) -> tuple[Dict[str, Any], str, Optional[str]]:
-    """Return reset payload with a truthful cabinet board identity.
-
-    Factory reset should roll back wiring mappings. It must not roll back the
-    cabinet identity to stale PacDrive/AimTrak fiction, because Chuck readiness
-    treats saved board identity as operator-facing truth.
-    """
-    reset_data = deepcopy(factory_data)
-    factory_board = reset_data.get("board") if isinstance(reset_data.get("board"), dict) else {}
-    current_board = (
-        current_data.get("board")
-        if isinstance(current_data, dict) and isinstance(current_data.get("board"), dict)
-        else {}
-    )
-
-    if current_board and not _looks_like_poisoned_factory_board(current_board):
-        chosen_board = dict(current_board)
-        identity_source = "current_controls_json"
-        warning = None
-    elif _looks_like_poisoned_factory_board(factory_board):
-        chosen_board = dict(BROOK_UFB_FACTORY_BOARD_IDENTITY)
-        identity_source = "brook_ufb_factory_identity_seed"
-        warning = (
-            "Factory reset replaced a stale PacDrive/AimTrak board identity "
-            "with the cabinet Brook Universal Fighting Board identity."
-        )
-    else:
-        chosen_board = dict(factory_board)
-        identity_source = "factory-default.json"
-        warning = None
-
-    merged_board = dict(factory_board)
-    merged_board.update(chosen_board)
-    if "modes" in factory_board and "modes" not in merged_board:
-        merged_board["modes"] = factory_board["modes"]
-    reset_data["board"] = merged_board
-    return reset_data, identity_source, warning
-
-
 def _regenerate_mame_default_config(drive_root: Path, mapping_data: Dict[str, Any]) -> Dict[str, Any]:
     """Regenerate MAME default.cfg from mapping data.
 
@@ -265,62 +161,37 @@ def _regenerate_mame_default_config(drive_root: Path, mapping_data: Dict[str, An
     Returns:
         Dict with 'success', 'path', and optional 'error' keys
     """
-    target_paths = get_mame_default_cfg_targets(drive_root)
-    primary_path = target_paths[0]
+    mame_cfg_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
 
     try:
         # Generate clean XInput-only MAME config
         xml_config = generate_mame_config(mapping_data)
 
-        backup_map = write_mame_default_cfg_targets(
-            drive_root,
-            xml_config,
-            backup_existing=True,
-        )
-        primary_backup = backup_map.get(primary_path)
-        backup_paths = [str(path) for path in backup_map.values() if path]
+        # Ensure directory exists
+        mame_cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
-        logger.info(
-            "Regenerated %d MAME default.cfg targets with %d ports",
-            len(target_paths),
-            xml_config.count("<port "),
-        )
+        # Write the config
+        mame_cfg_path.write_text(xml_config, encoding="utf-8")
+
+        logger.info("Regenerated MAME default.cfg with %d ports", xml_config.count("<port "))
 
         return {
             "success": True,
-            "path": str(primary_path),
-            "paths": [str(path) for path in target_paths],
-            "path_relative": relative_to_drive_root(primary_path, drive_root),
-            "paths_relative": [
-                relative_to_drive_root(path, drive_root) for path in target_paths
-            ],
-            "backup_path": str(primary_backup) if primary_backup else None,
-            "backup_paths": backup_paths,
-            "targets_written": len(target_paths),
+            "path": str(mame_cfg_path),
             "ports_count": xml_config.count("<port "),
         }
     except MAMEConfigError as exc:
         logger.error("Failed to generate MAME config: %s", exc)
         return {
             "success": False,
-            "path": str(primary_path),
-            "paths": [str(path) for path in target_paths],
-            "error": str(exc),
-        }
-    except MAMEConfigWriteError as exc:
-        logger.error("Failed to write synced MAME configs: %s", exc)
-        return {
-            "success": False,
-            "path": str(primary_path),
-            "paths": [str(path) for path in target_paths],
+            "path": str(mame_cfg_path),
             "error": str(exc),
         }
     except Exception as exc:
         logger.error("Failed to write MAME config: %s", exc)
         return {
             "success": False,
-            "path": str(primary_path),
-            "paths": [str(path) for path in target_paths],
+            "path": str(mame_cfg_path),
             "error": str(exc),
         }
 
@@ -417,40 +288,12 @@ def validate_mapping_structure(mapping_data: Dict[str, Any]) -> MappingValidatio
         if "type" not in control_data:
             warnings.append(f"Missing type for {control_key}")
 
-        # Sacred Button Law (F-12): enforce the immutable button-numbering doctrine
-        # on every write path, not just the single-control bridge override. Surfaced
-        # as a non-blocking warning to match this validator's warning pattern; the
-        # bridge override path still treats sacred deviations as errors.
-        sacred_conflict = validate_sacred_law(control_key)
-        if sacred_conflict:
-            warnings.append(sacred_conflict["message"])
-
-        if control_data.get("source_matches_cabinet") is False:
-            warning = control_data.get("source_warning") or "Captured input source does not match the cabinet encoder."
-            if not control_data.get("source_override_confirmed"):
-                errors.append(f"Source mismatch for {control_key}: {warning}")
-                continue
-            warnings.append(f"Source override confirmed for {control_key}: {warning}")
-
         # Check for pin conflicts
         pin = control_data["pin"]
-        raw_input = control_data.get("raw_input") if isinstance(control_data.get("raw_input"), dict) else None
-        conflict_key = pin
-        if str(pin) == "0" and raw_input:
-            conflict_key = (
-                "raw",
-                raw_input.get("keycode") or json.dumps(raw_input, sort_keys=True),
-            )
-
-        if conflict_key in pin_usage:
-            conflict_label = (
-                f"raw input {conflict_key[1]}"
-                if isinstance(conflict_key, tuple)
-                else f"pin {pin}"
-            )
-            errors.append(f"Input conflict: {conflict_label} used by both {pin_usage[conflict_key]} and {control_key}")
+        if pin in pin_usage:
+            errors.append(f"Pin conflict: pin {pin} used by both {pin_usage[pin]} and {control_key}")
         else:
-            pin_usage[conflict_key] = control_key
+            pin_usage[pin] = control_key
 
     return MappingValidation(valid=len(errors) == 0, errors=errors, warnings=warnings)
 
@@ -463,26 +306,11 @@ def _mapping_entry_from_event(event, existing: Optional[Dict[str, Any]]) -> Dict
     """Create a mapping entry dict from an InputEvent."""
     label = (existing or {}).get("label") or event.control_key.replace(".", " ").title()
     mapping_type = "joystick" if event.control_type == "joystick" else "button"
-    entry = {
+    return {
         "pin": event.pin,
         "type": mapping_type,
         "label": label,
-        "keycode": event.keycode,
-        "input_mode": getattr(event, "input_mode", "keyboard"),
-        "device_id": getattr(event, "device_id", 1),
-        "learned": True,
-        "timestamp": event.timestamp,
     }
-    if getattr(event, "raw_input", None):
-        entry["raw_input"] = event.raw_input
-    if getattr(event, "device_identity", None):
-        entry["device_identity"] = event.device_identity
-    if getattr(event, "expected_source", None):
-        entry["expected_source"] = event.expected_source
-    entry["source_matches_cabinet"] = getattr(event, "source_matches_cabinet", None)
-    if getattr(event, "source_warning", None):
-        entry["source_warning"] = event.source_warning
-    return entry
 
 
 def _apply_detected_event_to_mapping(request: Request, event) -> Dict[str, Any]:
@@ -611,7 +439,7 @@ async def mapping_override(request: Request, payload: MappingOverrideRequest):
     Decision refs (diagnosis_mode_plan.md):
       Q4  — ControllerBridge is sole merge authority
       Q7  — Hardware truth wins; 4 conflict types returned on proposal
-      Q8  — 5-step atomic flow: validate -> backup -> write -> meta -> return
+      Q8  — 5-step atomic flow: validate → backup → write → meta → return
 
     Two-phase flow:
       Phase 1 (proposal):  POST with confirmed_by='pending'
@@ -623,7 +451,6 @@ async def mapping_override(request: Request, payload: MappingOverrideRequest):
     The frontend ChuckSidebar MUST show the proposal diff before confirming.
     """
     require_scope(request, "config")
-    reject_voice_write(request, "controller mapping override")
     _ensure_writes_allowed(request)
 
     drive_root: Path = request.app.state.drive_root
@@ -717,7 +544,7 @@ async def get_controller_mapping(request: Request):
     """
     # Note: This is a read-only endpoint, no scope required
     try:
-        drive_root = _drive_root_from_request(request, "controller_mapping_read")
+        drive_root = request.app.state.drive_root
         mapping_file, factory_file = _mapping_paths(drive_root)
 
         if not mapping_file.exists():
@@ -818,7 +645,7 @@ async def preview_controller_mapping(request: Request, update: MappingUpdate):
     Returns diff and validation results for proposed changes.
     """
     try:
-        drive_root = _drive_root_from_request(request, "controller_mapping_preview")
+        drive_root = request.app.state.drive_root
         mapping_file, _factory_file = _mapping_paths(drive_root)
         current_data, file_exists, seed_source = _load_mapping_seed(drive_root)
         current_content = (
@@ -908,10 +735,9 @@ async def apply_controller_mapping(
     try:
         # Validate scope header
         require_scope(request, "config")
-        reject_voice_write(request, "controller mapping apply")
         _ensure_writes_allowed(request)
 
-        drive_root = _drive_root_from_request(request, "controller_mapping_apply")
+        drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         mapping_file, _factory_file = _mapping_paths(drive_root)
 
@@ -986,21 +812,6 @@ async def apply_controller_mapping(
         # Write new content
         with open(mapping_file, 'w', encoding='utf-8') as f:
             f.write(new_content)
-
-        # File-check proof: report what actually landed on disk, not what we
-        # intended to write. Learned-capture durability has silently failed
-        # before, so the saved file itself is the only acceptable evidence.
-        written_text = mapping_file.read_text(encoding="utf-8")
-        if written_text != new_content:
-            raise HTTPException(
-                status_code=500,
-                detail="controls.json write verification failed: disk content does not match the applied mapping"
-            )
-        written_mappings = json.loads(written_text).get("mappings", {})
-        learned_controls = sorted(
-            key for key, value in written_mappings.items()
-            if isinstance(value, dict) and value.get("learned") is True
-        )
 
         # === MAME AUTO-REGENERATION ===
         # Keep MAME default.cfg in sync with controls.json
@@ -1086,12 +897,6 @@ async def apply_controller_mapping(
                 "updated_at": baseline_after.get("updated_at"),
             },
             "mame_config": mame_regen_result,
-            "file_check": {
-                "verified": True,
-                "learned_count": len(learned_controls),
-                "learned_controls": learned_controls,
-                "size_bytes": len(written_text.encode("utf-8")),
-            },
         }
         response["cascade_preview"] = cascade_preview
         if cascade_preview.get("prompt"):
@@ -1130,10 +935,9 @@ async def reset_controller_mapping(request: Request):
     try:
         # Validate scope header
         require_scope(request, "config")
-        reject_voice_write(request, "controller mapping reset")
         _ensure_writes_allowed(request)
 
-        drive_root = _drive_root_from_request(request, "controller_mapping_reset")
+        drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         mapping_file = drive_root / "config" / "mappings" / "controls.json"
         factory_file = drive_root / "config" / "mappings" / "factory-default.json"
@@ -1154,21 +958,9 @@ async def reset_controller_mapping(request: Request):
         if mapping_file.exists() and request.app.state.backup_on_write:
             backup_path = create_backup(mapping_file, drive_root)
 
-        current_data = None
-        if mapping_file.exists():
-            try:
-                with open(mapping_file, "r", encoding="utf-8") as f:
-                    current_data = json.load(f)
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("Current controls.json unreadable before reset: %s", exc)
-
         # Read factory defaults
         with open(factory_file, 'r', encoding='utf-8') as f:
             factory_data = json.load(f)
-
-        factory_data, board_identity_source, board_identity_warning = (
-            _merge_factory_reset_board_identity(factory_data, current_data)
-        )
 
         # Update metadata
         factory_data["last_modified"] = datetime.now().isoformat()
@@ -1178,36 +970,9 @@ async def reset_controller_mapping(request: Request):
         with open(mapping_file, 'w', encoding='utf-8') as f:
             json.dump(factory_data, f, indent=2)
 
-        written_text = mapping_file.read_text(encoding="utf-8")
-        written_data = json.loads(written_text)
-        if written_data != factory_data:
-            if backup_path:
-                try:
-                    restore_from_backup(backup_path, mapping_file)
-                except (OSError, shutil.Error) as exc:
-                    logger.error("Factory reset controls rollback failed after readback mismatch: %s", exc)
-            raise HTTPException(
-                status_code=500,
-                detail="controls.json reset verification failed: disk content does not match factory reset payload",
-            )
-
         # === MAME AUTO-REGENERATION ===
         # Keep MAME default.cfg in sync with factory reset
         mame_regen_result = _regenerate_mame_default_config(drive_root, factory_data)
-        if not mame_regen_result.get("success"):
-            if backup_path:
-                try:
-                    restore_from_backup(backup_path, mapping_file)
-                except (OSError, shutil.Error) as exc:
-                    logger.error("Factory reset controls rollback failed after MAME regeneration failure: %s", exc)
-            logger.error("Factory reset MAME regeneration failed: %s", mame_regen_result)
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "MAME config regeneration failed after controls reset: "
-                    f"{mame_regen_result.get('error') or 'unknown error'}"
-                ),
-            )
 
         # Log reset action
         await log_controller_change(
@@ -1216,8 +981,6 @@ async def reset_controller_mapping(request: Request):
                 "action": "factory_reset",
                 "restored_from": "factory-default.json",
                 "mame_regenerated": mame_regen_result.get("success", False),
-                "board_identity_source": board_identity_source,
-                "board_identity_warning": board_identity_warning,
             },
             backup_path
         )
@@ -1227,15 +990,8 @@ async def reset_controller_mapping(request: Request):
             "target_file": "config/mappings/controls.json",
             "backup_path": str(backup_path) if backup_path else None,
             "restored_from": "config/mappings/factory-default.json",
-            "board_identity_source": board_identity_source,
-            "board_identity_warning": board_identity_warning,
             "mapping": factory_data,
             "mame_config": mame_regen_result,
-            "file_check": {
-                "verified": True,
-                "mapping_count": len(factory_data.get("mappings", {})),
-                "size_bytes": len(written_text.encode("utf-8")),
-            },
             "chuck_prompt": "All mappings have been reset to factory defaults. MAME config regenerated. Ready to learn new controls!",
             "message": "Mappings reset to factory default. MAME config synced.",
         }
@@ -1255,18 +1011,17 @@ async def golden_drive_reset(request: Request, payload: GoldenResetRequest):
     """Master wipe for Golden Drive cloning preparation.
 
     Clears ALL cabinet and player state to prepare for drive cloning:
-    - controls.json -> Factory defaults
-    - MAME default.cfg -> Regenerated from factory
-    - player_identity.json -> Deleted
-    - Player profiles/tendencies -> Deleted
-    - (Optional) MAME high scores -> Deleted
+    - controls.json → Factory defaults
+    - MAME default.cfg → Regenerated from factory
+    - player_identity.json → Deleted
+    - Player profiles/tendencies → Deleted
+    - (Optional) MAME high scores → Deleted
 
     CAUTION: This is a destructive operation. Requires confirm=True.
     """
     try:
         # Validate scope header - require config access
         require_scope(request, "config")
-        reject_voice_write(request, "golden drive reset")
         _ensure_writes_allowed(request)
 
         # Require explicit confirmation
@@ -1276,7 +1031,7 @@ async def golden_drive_reset(request: Request, payload: GoldenResetRequest):
                 detail="Golden Reset requires confirm=True. This will wipe ALL cabinet and player data."
             )
 
-        drive_root = _drive_root_from_request(request, "controller_golden_reset")
+        drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         results: Dict[str, Any] = {
             "status": "golden_reset_complete",
@@ -1294,15 +1049,6 @@ async def golden_drive_reset(request: Request, payload: GoldenResetRequest):
                     factory_data = json.load(f)
                 factory_data["last_modified"] = datetime.now().isoformat()
                 factory_data["modified_by"] = "golden-reset"
-
-                # V1.2: snapshot the current controls.json BEFORE the destructive
-                # overwrite. This sits inside the surrounding try/except, so a backup
-                # failure aborts the wipe (existing data is preserved) instead of
-                # destroying an un-backed-up mapping.
-                if mapping_file.exists():
-                    backup_path = create_backup(mapping_file, drive_root)
-                    results["controls_backup"] = str(backup_path)
-
                 with open(mapping_file, 'w', encoding='utf-8') as f:
                     json.dump(factory_data, f, indent=2)
                 results["cleared"].append("controls.json")
@@ -1542,7 +1288,6 @@ async def apply_controller_cascade(
 ):
     """Trigger the controller cascade orchestration (async)."""
     require_scope(request, "config")
-    reject_voice_write(request, "controller cascade apply")
     _ensure_writes_allowed(request)
 
     drive_root = request.app.state.drive_root
@@ -1697,10 +1442,9 @@ async def preview_mame_config(request: Request):
         with open(mapping_file, 'r', encoding='utf-8') as f:
             mapping_data = json.load(f)
 
-        logger.debug("P2.up mapping: %s", mapping_data['mappings'].get('p2.up', 'MISSING'))
-        logger.debug("P2.button1 mapping: %s", mapping_data['mappings'].get('p2.button1', 'MISSING'))
-
-        target_paths = get_mame_default_cfg_targets(drive_root)
+        # DEBUG: Log P2 mappings
+        logger.info(f"🔍 P2.up mapping: {mapping_data['mappings'].get('p2.up', 'MISSING')}")
+        logger.info(f"🔍 P2.button1 mapping: {mapping_data['mappings'].get('p2.button1', 'MISSING')}")
 
         # Generate MAME config XML
         xml_content = generate_mame_config(mapping_data)
@@ -1719,10 +1463,7 @@ async def preview_mame_config(request: Request):
             },
             "summary": summary,
             "source_mapping": "config/mappings/controls.json",
-            "target_file": relative_to_drive_root(target_paths[0], drive_root),
-            "target_files": [
-                relative_to_drive_root(path, drive_root) for path in target_paths
-            ],
+            "target_file": "config/mame/cfg/default.cfg"
         }
 
     except MAMEConfigError as e:
@@ -1742,7 +1483,7 @@ async def apply_mame_config(request: Request):
     """Generate and write MAME config from current Mapping Dictionary
 
     Creates MAME default.cfg XML from current control mappings,
-    validates it, and writes to Emulators/MAME/cfg/default.cfg with backup.
+    validates it, and writes to config/mame/cfg/default.cfg with backup.
 
     Returns:
         Apply status with backup path and summary
@@ -1750,22 +1491,19 @@ async def apply_mame_config(request: Request):
     try:
         # Validate scope header
         require_scope(request, "config")
-        reject_voice_write(request, "MAME config apply")
-        _ensure_writes_allowed(request)
 
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         mapping_file = drive_root / "config" / "mappings" / "controls.json"
-        target_paths = get_mame_default_cfg_targets(drive_root)
-        primary_path = target_paths[0]
+        # MAME config goes to the actual MAME installation folder
+        mame_config_file = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
 
         # Validate paths are in sanctioned areas
-        for target_path in target_paths:
-            if not is_allowed_file(target_path, drive_root, manifest["sanctioned_paths"]):
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"MAME config path not in sanctioned areas: {target_path}"
-                )
+        if not is_allowed_file(mame_config_file, drive_root, manifest["sanctioned_paths"]):
+            raise HTTPException(
+                status_code=403,
+                detail=f"MAME config path not in sanctioned areas: {mame_config_file}"
+            )
 
         # Read current mapping
         if not mapping_file.exists():
@@ -1788,16 +1526,17 @@ async def apply_mame_config(request: Request):
                 detail=f"Generated MAME config failed validation: {', '.join(validation_errors)}"
             )
 
-        backup_map = write_mame_default_cfg_targets(
-            drive_root,
-            xml_content,
-            backup_existing=request.app.state.backup_on_write,
-        )
-        primary_backup = backup_map.get(primary_path)
-        backup_paths = [str(path) for path in backup_map.values() if path]
-        target_files = [
-            relative_to_drive_root(path, drive_root) for path in target_paths
-        ]
+        # Ensure directory exists
+        mame_config_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Create backup if file exists
+        backup_path = None
+        if mame_config_file.exists() and request.app.state.backup_on_write:
+            backup_path = create_backup(mame_config_file, drive_root)
+
+        # Write MAME config
+        with open(mame_config_file, 'w', encoding='utf-8') as f:
+            f.write(xml_content)
 
         # Get summary for response
         summary = get_mame_config_summary(xml_content)
@@ -1809,19 +1548,15 @@ async def apply_mame_config(request: Request):
                 "action": "generate_mame_config",
                 "port_count": summary["port_count"],
                 "player_count": summary["player_count"],
-                "source": "config/mappings/controls.json",
-                "target_files": target_files,
+                "source": "config/mappings/controls.json"
             },
-            primary_backup
+            backup_path
         )
 
         return {
             "status": "applied",
-            "target_file": target_files[0],
-            "target_files": target_files,
-            "backup_path": str(primary_backup) if primary_backup else None,
-            "backup_paths": backup_paths,
-            "targets_written": len(target_files),
+            "target_file": "config/mame/cfg/default.cfg",
+            "backup_path": str(backup_path) if backup_path else None,
             "summary": summary,
             "validation": {
                 "valid": True,
@@ -1834,11 +1569,6 @@ async def apply_mame_config(request: Request):
             status_code=400,
             detail=f"MAME config generation failed: {str(e)}"
         )
-    except MAMEConfigWriteError as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"MAME config write failed: {str(e)}"
-        )
     except HTTPException:
         raise
     except Exception as e:
@@ -1850,7 +1580,7 @@ async def apply_mame_config(request: Request):
 async def validate_existing_mame_config(request: Request):
     """Validate existing MAME config file
 
-    Reads the existing Emulators/MAME/cfg/default.cfg file (if it exists)
+    Reads the existing config/mame/cfg/default.cfg file (if it exists)
     and validates it for well-formed XML and correctness.
 
     Returns:
@@ -1858,70 +1588,37 @@ async def validate_existing_mame_config(request: Request):
     """
     try:
         drive_root = request.app.state.drive_root
-        target_paths = get_mame_default_cfg_targets(drive_root)
-        target_files = [relative_to_drive_root(path, drive_root) for path in target_paths]
-        primary_file = target_files[0]
-        existing_targets = [path for path in target_paths if path.exists()]
+        mame_config_file = drive_root / "config" / "mame" / "cfg" / "default.cfg"
 
-        if not existing_targets:
+        if not mame_config_file.exists():
             return {
                 "exists": False,
-                "file_path": primary_file,
-                "target_files": target_files,
+                "file_path": "config/mame/cfg/default.cfg",
                 "validation": {
                     "valid": False,
                     "errors": ["File does not exist"]
                 },
-                "summary": None,
-                "targets": [
-                    {
-                        "file_path": relative_to_drive_root(path, drive_root),
-                        "exists": False,
-                    }
-                    for path in target_paths
-                ],
+                "summary": None
             }
 
-        target_results = []
-        summary = None
-        validation_errors: List[str] = []
+        # Read existing MAME config
+        with open(mame_config_file, 'r', encoding='utf-8') as f:
+            xml_content = f.read()
 
-        for path in target_paths:
-            target_entry: Dict[str, Any] = {
-                "file_path": relative_to_drive_root(path, drive_root),
-                "exists": path.exists(),
-            }
-            if not path.exists():
-                target_results.append(target_entry)
-                continue
+        # Validate
+        validation_errors = validate_mame_config(xml_content)
 
-            with open(path, 'r', encoding='utf-8') as f:
-                xml_content = f.read()
-
-            target_errors = validate_mame_config(xml_content)
-            target_summary = get_mame_config_summary(xml_content)
-            if summary is None:
-                summary = target_summary
-            validation_errors.extend(
-                f"{target_entry['file_path']}: {error}" for error in target_errors
-            )
-            target_entry["validation"] = {
-                "valid": len(target_errors) == 0,
-                "errors": target_errors,
-            }
-            target_entry["summary"] = target_summary
-            target_results.append(target_entry)
+        # Get summary
+        summary = get_mame_config_summary(xml_content)
 
         return {
             "exists": True,
-            "file_path": primary_file,
-            "target_files": target_files,
+            "file_path": "config/mame/cfg/default.cfg",
             "validation": {
                 "valid": len(validation_errors) == 0,
                 "errors": validation_errors
             },
-            "summary": summary,
-            "targets": target_results,
+            "summary": summary
         }
 
     except Exception as e:
@@ -1946,7 +1643,6 @@ async def hot_swap_mame_config(request: Request):
     """
     try:
         require_scope(request, "config")
-        reject_voice_write(request, "MAME hot-swap apply")
 
         drive_root = request.app.state.drive_root
         mapping_file = drive_root / "config" / "mappings" / "controls.json"
@@ -1993,7 +1689,6 @@ async def clear_hot_swap_config(request: Request):
     """
     try:
         require_scope(request, "config")
-        reject_voice_write(request, "MAME hot-swap clear")
         drive_root = request.app.state.drive_root
 
         result = clear_ephemeral_config(drive_root)

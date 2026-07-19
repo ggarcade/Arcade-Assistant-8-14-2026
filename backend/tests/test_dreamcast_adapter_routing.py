@@ -20,12 +20,6 @@ def test_flycast_claims_dreamcast_only_when_redream_missing(monkeypatch):
     assert flycast_adapter.can_handle(game, {}) is True
 
 
-def test_flycast_does_not_claim_base_naomi_retroarch_lane():
-    game = SimpleNamespace(platform="Sega Naomi")
-
-    assert flycast_adapter.can_handle(game, {}) is False
-
-
 def test_redream_resolve_marks_detached_no_pipe(monkeypatch, tmp_path):
     exe_dir = tmp_path / "redream"
     exe_dir.mkdir()
@@ -49,6 +43,6 @@ def test_redream_resolve_marks_detached_no_pipe(monkeypatch, tmp_path):
     cfg = redream_adapter.resolve(game, {})
 
     assert cfg["exe"] == str(exe_path)
-    assert cfg["args"] == ["--fullscreen", str(rom_path)]
+    assert cfg["args"] == [str(rom_path)]
     assert cfg["cwd"] == str(exe_dir)
     assert cfg["no_pipe"] is True

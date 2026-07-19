@@ -1,126 +1,169 @@
 # Gunner Knowledge Base
 
-## V1 Intent
+## 1. Supported Hardware
 
-Gunner is the cabinet owner for Retro Shooter light-gun readiness and local calibration. The goal is appliance-grade truth: what hardware is detected, whether the detector is healthy, whether calibration storage is usable, and what one safe next action should happen.
+Gunner's active `/api/local/gunner/devices` route uses the legacy HID detector in `backend/services/gunner_hardware.py`.
 
-Gunner is not a general repair bot. He does not write emulator configs, launch games, save LED mappings, manage Vicky profiles, or invent repair endpoints.
+Known USB signatures in that detector:
 
-## Canonical Routes
+- Sinden Light Gun: `VID 0x16C0`, `PID 0x0F38`
+- AimTrak Light Gun: `VID 0xD209`, `PID 0x1601`
+- Gun4IR: `VID 0x2341`, `PID 0x8036`
 
-- `GET /api/local/gunner/devices`
-- `GET /api/local/gunner/readiness`
-- `POST /api/local/gunner/diagnose`
-- `GET /api/local/gunner/profiles?user_id=...`
+Detection is signature-based. The detector scans `hid.enumerate()` and only returns devices whose vendor/product IDs match those entries.
+
+Known quirks from the current code:
+
+- The active detector is the legacy `USBDetector`, not the newer multi-gun registry.
+- Device IDs returned by the legacy detector are numeric (`1`, `2`, etc.), not stable hardware UUIDs.
+- Mock devices can be returned by `MockDetector`, but the active Gunner panel filters them out unless frontend mock hardware is explicitly enabled.
+- The prompt text also mentions emulator guidance for MAME, Dolphin, DemulShooter, recoil solenoids, and IR sensor placement. Those are advisory topics, not direct hardware control features.
+
+## 2. Calibration Workflow
+
+Backend calibration endpoints exist in `backend/routers/gunner.py`:
+
+- `POST /api/local/gunner/calibrate/point`
 - `POST /api/local/gunner/calibrate`
-- `POST /api/local/gunner/profile/save`
-- `POST /api/local/gunner/profile/apply`
-- `POST /api/local/gunner/tendencies/preview`
-- `POST /api/local/gunner/tendencies/apply`
+- `POST /api/local/gunner/calibrate/stream`
 
-Compatibility routes under `/api/local/lightguns/*` still exist for older callers. The canonical V1 surface is `/api/local/gunner/*`.
+Current backend calibration flow:
 
-## Detection Authority
+1. Validate that the target device exists in the current detector results.
+2. Accept exactly 9 calibration points for the full calibration workflow.
+3. Calculate accuracy from point confidence values.
+4. Persist calibration metadata to the local gun profile store.
+5. Save a per-user, per-game local profile as backup.
 
-`backend/services/gunner_detection.py` is the registry-backed detection authority for scan, advice, readiness, and AI context.
+`calibrate/stream` returns server-sent events with:
 
-Retro Shooter is primary:
+- processing progress
+- partial accuracy
+- final accuracy
+- selected calibration mode
+- suggested adjustments
+- optional retro-mode validation results and recommendations
 
-- VID `0x0483` or `0x1A86`
-- PID `0x5750` maps to P1
-- PID `0x5751` maps to P2
-- PID `0x5752` maps to P3
-- PID `0x5753` maps to P4
+Important limitation:
 
-V1 UI actively supports P1 and P2. P3 and P4 may be recognized by the backend but are not a V1 customer workflow.
+- The active modular `CalibrationTab` in the mounted Gunner panel is currently local UI state only and does not call these backend endpoints.
+- The older `LightGunsPanel.jsx` contains the richer wired calibration flow, but it is preserved for rollback and is not the active mounted panel.
 
-Secondary recognized hardware:
-
-- Sinden
-- AimTrak / Ultimarc AimTrak
-- Gun4IR
-
-Secondary hardware may be identified, but the recommended path for customers is Retro Shooter.
-
-## Readiness And Diagnosis
-
-`GunnerReadinessService` returns:
-
-- `status`
-- `summary`
-- `blockers`
-- `warnings`
-- `evidence`
-- `issues`
-- `next_action`
-- `owner_panel`
-- `timestamp`
-
-Evidence covers HID availability, detector mode, mock mode, last scan, Retro Shooter match proof, P1/P2 assignment, profile store health, calibration freshness, active actor, and recent errors.
-
-`POST /api/local/gunner/diagnose` chooses the highest-impact issue and returns one safe next action. It is read-only.
-
-## Calibration Storage
-
-Canonical local calibration profiles live under:
-
-- `.aa/state/gunner/calibration_profiles`
-
-Gunner appends local evidence events to:
-
-- `.aa/state/gunner/events.jsonl`
-
-Legacy compatibility may read:
+Local storage path for saved profiles and calibration metadata:
 
 - `.aa/state/gun_profiles`
-- older `/api/local/lightguns/*` files
 
-New writes should prefer the Gunner-owned canonical path.
+## 3. Profile System
 
-## 9-Point Calibration
+Profile persistence is handled by `backend/services/gunner_config.py`.
 
-The V1 UI uses a guided 9-point workflow:
+Per-game profile files are stored as local JSON under:
 
-1. Select a detected, non-mock P1/P2 Retro Shooter device.
-2. Confirm the nine screen points.
-3. Save the local cabinet profile only after explicit UI/chat confirmation.
+- `.aa/state/gun_profiles/{user_id}_{game}.json`
 
-V1 does not read raw trigger events or raw aiming telemetry. The UI confirmation step is the capture source. Do not describe it as hardware trigger capture.
+Fields written by `GunnerConfigService.save_profile()`:
 
-V1 does not sync a profile to the gun. The result is local cabinet calibration only.
+- `user_id`
+- `game`
+- `points`
+- `sensitivity`
+- `deadzone`
+- `offset_x`
+- `offset_y`
+- `created_at`
 
-## Safety
+Additional metadata written by `GunnerService._save_to_supabase()` despite the method name:
 
-Voice may:
+- `device_id`
+- `accuracy`
+- `metadata`
 
-- scan devices
-- read readiness
-- run diagnosis
-- list and load profiles
-- read advice
-- preview supported changes
+Important limitation:
 
-Voice may not:
+- `POST /api/local/gunner/profile/apply` is only a legacy acknowledgement stub.
+- There is no real "push profile to gun hardware" path in the current `/gunner` router.
 
-- save calibration
-- apply or restore profiles
-- apply tendencies
-- persist diagnostic tests
-- write emulator files
-- write LED mappings
-- change Vicky profile or active actor state
+## 4. Device Detection
 
-Persistent writes require `x-scope` and are rejected when `x-turn-mode: voice`.
+The active scan route is:
 
-## Routing
+- `GET /api/local/gunner/devices`
 
-Route out-of-lane requests clearly:
+It uses `detector_factory()` in `backend/services/gunner_factory.py`.
 
-- Chuck: cabinet controls and button mapping
-- Wiz: console and handheld emulator setup
-- LoRa: LaunchBox library and game launching
-- Blinky: LED lighting
-- Vicky: voice identity and active actor
-- Doc: system health and cross-panel diagnostics
-- Sam: scores and tournaments
-- Dewey: arcade history and general game questions
+Factory behavior:
+
+- If `ENVIRONMENT=dev` and `AA_USE_MOCK_GUNNER=true`, the factory returns `MockDetector`.
+- Otherwise it attempts to use `USBDetector`.
+
+Legacy detector behavior:
+
+- `USBDetector` requires the Python `hid` module.
+- If HID support is available and no matching guns are connected, scan returns an empty list.
+- If HID support is unavailable, `USBDetector` raises during initialization and the route fails.
+
+Graceful behavior at the UI layer:
+
+- The active Gunner panel catches scan failures and shows `Scan failed -- check USB connection`.
+- If the route returns no devices, the panel shows `No light gun hardware detected`.
+
+Mock mode details:
+
+- `AA_USE_MOCK_GUNNER=true` enables `MockDetector` in development.
+- `MockDetector` returns two simulated devices:
+  - Sinden Light Gun (Mock)
+  - AimTrak Light Gun (Mock)
+
+## 5. Retro Modes
+
+The backend exposes a retro mode registry at:
+
+- `GET /api/local/gunner/modes`
+
+Current enum entries in `backend/services/gunner/modes.py`:
+
+- `time_crisis`
+- `house_dead`
+- `operation_wolf`
+- `point_blank`
+- `virtua_cop`
+- `duck_hunt`
+- `lethal_enforcers`
+- `area51`
+
+The `/gunner` router currently publishes descriptive mode metadata for:
+
+- Time Crisis
+- House of the Dead
+- Point Blank
+- Virtua Cop
+- Duck Hunt
+
+`GunnerService.calibrate_stream()` can run mode-specific validation and recommendations during streaming calibration if `game_type` matches a retro mode handler.
+
+Important limitation:
+
+- The active modular `RetroModesTab` is placeholder UI only.
+- There is no active backend endpoint that applies display filters or fleet optimization settings from that tab.
+
+## 6. Troubleshooting
+
+Common failure modes visible in the current code:
+
+- No supported HID device found:
+  - The detector returns an empty list when no matching Sinden, AimTrak, or Gun4IR device is present.
+- HID library missing:
+  - `USBDetector` cannot initialize without `hid`, and the scan route can fail before returning devices.
+- Mock confusion:
+  - Backend mock devices may exist, but the active Gunner panel strips `(Mock)` from names and hides mock model labeling unless frontend mock mode is enabled.
+- Active UI/backend mismatch:
+  - The mounted modular Gunner panel has a real scan path, but calibration, profiles, and retro modes are mostly placeholder UI.
+- Legacy profile apply misunderstanding:
+  - `/api/local/gunner/profile/apply` is not a hardware sync endpoint. It only acknowledges the request.
+
+Practical guidance from the implemented prompt and services:
+
+- Confirm IR sensor placement before calibration.
+- Treat calibration as a physical step-by-step process that requires user action.
+- Use saved per-game local profiles as the current source of truth.
+- If scanning fails, verify USB connection, HID support, and whether mock mode has been explicitly enabled.

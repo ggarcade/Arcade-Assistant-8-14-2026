@@ -381,11 +381,6 @@ class SystemHealthService:
                 }
             )
 
-        # TODO(panel-v2): add disk-full alerting thresholds at 85/90/95% (audit
-        # Issue #3). CPU (>=85%) and memory (>=90%) raise alerts here, but disk
-        # has no threshold, so a full content drive shows a percentage without
-        # ever warning. Add a disk.percent check matching this pattern, ideally
-        # env-tunable via AA_DOC_DISK_ALERT_PCT.
         memory_percent = performance.get("memory", {}).get("percent")
         if isinstance(memory_percent, (int, float)) and memory_percent >= 90:
             alerts.append(

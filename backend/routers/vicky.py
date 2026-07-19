@@ -8,21 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from backend.services.drive_a_ai_client import PanelConfigNotFound, PanelDisabled
 from backend.services.policies import require_scope
-from backend.services.vicky_readiness_service import VickyReadinessService
 from backend.services.vicky_service import chat_with_vicky
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["vicky"])
-# User-facing router errors stay generic; logs below keep the raw exception for operators.
-_VICKY_CHAT_ERROR_DETAIL = "Vicky hit a voice-system snag right now - please try again."
 
 
 class ChatTurn(BaseModel):
@@ -47,11 +44,6 @@ class VickyChatResponse(BaseModel):
     isDiagnosisMode: bool
 
 
-class VickyDiagnoseRequest(BaseModel):
-    context: Dict[str, Any] = Field(default_factory=dict)
-    readiness: Optional[Dict[str, Any]] = None
-
-
 def _normalize_messages(payload: VickyChatRequest) -> List[Dict[str, str]]:
     if payload.messages:
         return [
@@ -66,34 +58,6 @@ def _normalize_messages(payload: VickyChatRequest) -> List[Dict[str, str]]:
     if payload.message:
         normalized_history.append({"role": "user", "content": payload.message})
     return normalized_history
-
-
-def _drive_root_from_request(request: Request):
-    return getattr(request.app.state, "drive_root", None)
-
-
-@router.get("/readiness")
-async def vicky_readiness(request: Request) -> Dict[str, Any]:
-    """Return Vicky's read-only voice/profile readiness verdict."""
-    require_scope(request, "state")
-    drive_root = _drive_root_from_request(request)
-    if drive_root is None:
-        raise HTTPException(status_code=503, detail="Drive root is not configured.")
-    return VickyReadinessService().build(drive_root)
-
-
-@router.post("/diagnose")
-async def vicky_diagnose(request: Request, payload: VickyDiagnoseRequest) -> Dict[str, Any]:
-    """Return one guided Vicky diagnosis issue and one safe next action."""
-    require_scope(request, "state")
-    drive_root = _drive_root_from_request(request)
-    if drive_root is None:
-        raise HTTPException(status_code=503, detail="Drive root is not configured.")
-    return VickyReadinessService().diagnose(
-        drive_root,
-        runtime_context=payload.context,
-        readiness=payload.readiness,
-    )
 
 
 @router.post("/chat")
@@ -134,17 +98,13 @@ async def vicky_chat(request: Request, payload: VickyChatRequest) -> VickyChatRe
             isDiagnosisMode=bool(result.get("isDiagnosisMode", False)),
         )
     except PanelConfigNotFound as exc:
-        logger.exception("panel=vicky route_error route=/api/local/vicky/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_VICKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except PanelDisabled as exc:
-        logger.exception("panel=vicky route_error route=/api/local/vicky/chat status_code=503")
-        raise HTTPException(status_code=503, detail=_VICKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=503, detail=str(exc))
     except FileNotFoundError as exc:
-        logger.exception("panel=vicky route_error route=/api/local/vicky/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_VICKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=500, detail=str(exc))
     except ValueError as exc:
-        logger.exception("panel=vicky route_error route=/api/local/vicky/chat status_code=422")
-        raise HTTPException(status_code=422, detail=_VICKY_CHAT_ERROR_DETAIL) from exc
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        logger.exception("panel=vicky route_error route=/api/local/vicky/chat status_code=500")
-        raise HTTPException(status_code=500, detail=_VICKY_CHAT_ERROR_DETAIL) from exc
+        logger.exception("panel=vicky route_error route=/api/local/vicky/chat")
+        raise HTTPException(status_code=500, detail=f"Vicky AI error: {exc}")

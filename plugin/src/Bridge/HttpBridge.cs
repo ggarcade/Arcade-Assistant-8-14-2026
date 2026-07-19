@@ -8,8 +8,6 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using ArcadeAssistant.Plugin.Models;
-using Unbroken.LaunchBox.Plugins;
 
 namespace ArcadeAssistant.Plugin.Bridge
 {
@@ -21,30 +19,11 @@ namespace ArcadeAssistant.Plugin.Bridge
     private static int _port = 9999;
     private static readonly int _fallbackPort = 10099;
     private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-    private static bool _launchBoxStartupCompleted;
 
     /// <summary>
     /// Gets the current active port (reflects fallback if primary port was unavailable)
     /// </summary>
     public static int CurrentPort => _port;
-
-    /// <summary>
-    /// Marks the LaunchBox database as safe for full-library reads.
-    /// </summary>
-    public static void MarkLaunchBoxStartupCompleted()
-    {
-      _launchBoxStartupCompleted = true;
-      Log("LaunchBox startup completed; library snapshot endpoint can report ready.");
-    }
-
-    /// <summary>
-    /// Clears readiness while LaunchBox is shutting down.
-    /// </summary>
-    public static void MarkLaunchBoxShutdownBeginning()
-    {
-      _launchBoxStartupCompleted = false;
-      Log("LaunchBox shutdown beginning; library snapshot endpoint marked not ready.");
-    }
 
     public static void Start(int? desiredPort = null)
     {
@@ -112,67 +91,6 @@ namespace ArcadeAssistant.Plugin.Bridge
       if (ctx.Request.HttpMethod == "GET" && path == "/health")
       {
         TryWrite(ctx, 200, Json(new { status = "ok", plugin = "Arcade Assistant Bridge", port = _port, version = "1.0.0" }));
-        return;
-      }
-
-      if (ctx.Request.HttpMethod == "GET" && path == "/ready")
-      {
-        try
-        {
-          var readiness = GetLibraryReadiness();
-          TryWrite(ctx, 200, Json(new
-          {
-            ready = _launchBoxStartupCompleted && readiness.gameCount > 0,
-            gameCount = readiness.gameCount,
-            platformCount = readiness.platformCount,
-            startupCompleted = _launchBoxStartupCompleted,
-            timestamp = DateTime.UtcNow.ToString("o")
-          }));
-        }
-        catch (Exception ex)
-        {
-          Log("Ready check error: " + ex);
-          TryWrite(ctx, 503, Json(new { ready = false, error = "DataManager not available" }));
-        }
-        return;
-      }
-
-      if (ctx.Request.HttpMethod == "GET" && path == "/games/all")
-      {
-        try
-        {
-          if (!_launchBoxStartupCompleted)
-          {
-            TryWrite(ctx, 503, Json(new { ready = false, error = "LaunchBox startup has not completed" }));
-            return;
-          }
-
-          var games = GetAllGameInfos();
-          if (games.Count == 0)
-          {
-            TryWrite(ctx, 503, Json(new { ready = false, error = "DataManager not available" }));
-            return;
-          }
-
-          var platformCount = games
-            .Select(g => g.Platform)
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Count();
-
-          TryWrite(ctx, 200, Json(new
-          {
-            total = games.Count,
-            platformCount,
-            timestamp = DateTime.UtcNow.ToString("o"),
-            games
-          }));
-        }
-        catch (Exception ex)
-        {
-          Log("Full game snapshot error: " + ex);
-          TryWrite(ctx, 500, Json(new { ready = false, error = "Failed to serialize game library" }));
-        }
         return;
       }
 
@@ -531,39 +449,6 @@ namespace ArcadeAssistant.Plugin.Bridge
     }
 
     private static string Json(object o) => JsonSerializer.Serialize(o);
-
-    private static (int gameCount, int platformCount) GetLibraryReadiness()
-    {
-      var dataManager = PluginHelper.DataManager;
-      if (dataManager == null) return (0, 0);
-
-      var games = dataManager.GetAllGames()?.Where(g => g != null).ToList();
-      if (games == null || games.Count == 0) return (0, 0);
-
-      var platformCount = games
-        .Select(g => g.Platform)
-        .Where(p => !string.IsNullOrWhiteSpace(p))
-        .Distinct(StringComparer.OrdinalIgnoreCase)
-        .Count();
-
-      return (games.Count, platformCount);
-    }
-
-    private static List<GameInfo> GetAllGameInfos()
-    {
-      var dataManager = PluginHelper.DataManager;
-      if (dataManager == null) return new List<GameInfo>();
-
-      var allGames = dataManager.GetAllGames();
-      if (allGames == null) return new List<GameInfo>();
-
-      return allGames
-        .Where(g => g != null)
-        .Select(GameInfo.FromLaunchBoxGame)
-        .Where(g => !string.IsNullOrWhiteSpace(g.Id) && !string.IsNullOrWhiteSpace(g.Title))
-        .OrderBy(g => g.Title)
-        .ToList();
-    }
 
     private static string ReadBody(HttpListenerContext ctx)
     {

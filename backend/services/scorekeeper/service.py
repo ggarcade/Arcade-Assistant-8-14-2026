@@ -20,7 +20,6 @@ from typing import List, Dict, Optional, AsyncGenerator, Tuple, Callable
 from datetime import datetime
 from pydantic import BaseModel, Field, validator
 from functools import lru_cache
-from collections import namedtuple
 from math import log, sqrt, pi, exp
 import structlog
 
@@ -29,8 +28,6 @@ from backend.services.bus_events import get_event_bus, EventType
 
 # Initialize structured logger for telemetry
 logger = structlog.get_logger(__name__)
-
-RatingCacheInfo = namedtuple("RatingCacheInfo", "hits misses maxsize currsize")
 
 
 # ==================== Pydantic Models ====================
@@ -61,12 +58,9 @@ class TournamentData(BaseModel):
     players: List[str]  # Player names
     game_id: Optional[str] = None  # LaunchBox game ID
     created_at: datetime = Field(default_factory=datetime.utcnow)
-    bracket_size: int  # 4, 8, 16, 32, 64, 128
+    bracket_size: int = 0  # Pydantic v2 compat: default permits omission (validator computes from players or zero)
     enable_kid_shield: bool = False  # Auto-balance kids
     handicap_enabled: bool = False  # Score multipliers for skill gaps
-    # TODO(sam-v2): rating_variant (standard/glicko/family_adjusted) is validated
-    # config, but rating-based scoring/seeding runs only in the disabled advanced
-    # tournament service; it is not wired to any live ScoreKeeper endpoint.
     rating_variant: Optional[str] = Field(default="standard")  # standard, glicko, family_adjusted
 
     @validator('mode')
@@ -382,9 +376,26 @@ class TournamentService:
 
         # Async-safe ratings cache: {(player_tuple, tournament_id): ratings_dict}
         self._ratings_cache: Dict[Tuple[Tuple[str, ...], str], Dict[str, "RatingData"]] = {}
-        self._ratings_cache_hits = 0
-        self._ratings_cache_misses = 0
-        self._install_fetch_ratings_cache_api()
+        self._cache_hits = 0
+        self._cache_misses = 0
+
+        # Expose minimal cache API on the method for test contract compat.
+        # Manual dict (async-safe); do not wrap async def with lru_cache.
+        def _ci():
+            return type('CacheInfo', (), {
+                'hits': self._cache_hits,
+                'misses': self._cache_misses,
+                'maxsize': 128,
+                'currsize': len(self._ratings_cache)
+            })()
+        def _cc():
+            self._ratings_cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+        # Attach to __func__ because bound methods reject direct attr assignment.
+        # Lookups via instance.method.cache_info will delegate to the underlying function.
+        self._fetch_ratings.__func__.cache_info = _ci
+        self._fetch_ratings.__func__.cache_clear = _cc
 
         # Seeding strategies as dict for O(1) selection and extensibility
         self.SEED_STRATEGIES = {
@@ -400,33 +411,6 @@ class TournamentService:
             "glicko": self._variant_glicko_conservative,
             "family_adjusted": self._variant_family_adjusted,
         }
-
-    def _install_fetch_ratings_cache_api(self) -> None:
-        """Expose cache_info/cache_clear on the async rating fetcher for tests."""
-        fetch_ratings = self._fetch_ratings
-
-        async def _fetch_ratings_with_cache_api(
-            player_tuple: Tuple[str, ...],
-            tournament_id: str,
-        ) -> Dict[str, "RatingData"]:
-            return await fetch_ratings(player_tuple, tournament_id)
-
-        _fetch_ratings_with_cache_api.cache_info = self._ratings_cache_info  # type: ignore[attr-defined]
-        _fetch_ratings_with_cache_api.cache_clear = self._ratings_cache_clear  # type: ignore[attr-defined]
-        self._fetch_ratings = _fetch_ratings_with_cache_api  # type: ignore[method-assign]
-
-    def _ratings_cache_info(self) -> RatingCacheInfo:
-        return RatingCacheInfo(
-            self._ratings_cache_hits,
-            self._ratings_cache_misses,
-            None,
-            len(self._ratings_cache),
-        )
-
-    def _ratings_cache_clear(self) -> None:
-        self._ratings_cache.clear()
-        self._ratings_cache_hits = 0
-        self._ratings_cache_misses = 0
 
     # ---------- Seeding Strategy Implementations ----------
 
@@ -663,11 +647,11 @@ class TournamentService:
         # Manual async-safe cache lookup (lru_cache doesn't work with async)
         cache_key = (player_tuple, tournament_id)
         if cache_key in self._ratings_cache:
-            self._ratings_cache_hits += 1
+            self._cache_hits += 1
             logger.debug("ratings_cache_hit", tournament_id=tournament_id, players=len(player_tuple))
             return self._ratings_cache[cache_key]
-        self._ratings_cache_misses += 1
 
+        self._cache_misses += 1
         if not self.supabase:
             logger.warning("supabase_not_configured_ratings", defaulting_to="mock_ratings")
             return self._generate_mock_ratings(list(player_tuple))
@@ -915,13 +899,12 @@ class TournamentService:
         if not gaps:
             return 100.0
 
-        # Lower variance in gaps = higher fairness
+        # Incorporate both average gap size and gap variance
         avg_gap = sum(gaps) / len(gaps)
         variance = sum((g - avg_gap) ** 2 for g in gaps) / len(gaps)
 
-        # Normalize: low variance (0-10) = high fairness (90-100)
-        # High variance (40+) = low fairness (0-50)
-        fairness = max(0, 100 - (variance * 1.5))
+        # Normalize: penalize both large gaps and gap inconsistency
+        fairness = max(0, 100 - (avg_gap * 0.5) - (variance * 1.0))
 
         logger.info("fairness_calculated",
                    mode=mode,
@@ -947,13 +930,26 @@ class TournamentService:
         bracket_size = tournament_data.bracket_size
 
         # Add byes to fill bracket
-        players_with_byes = seeded_players.copy()
         byes_needed = bracket_size - player_count
-
         if byes_needed > 0:
             logger.info("adding_byes", count=byes_needed, bracket_size=bracket_size)
-            # Add byes at the end (lowest seeds get byes)
-            players_with_byes.extend([None] * byes_needed)
+            if byes_needed > player_count:
+                # Every player gets paired with None, and the rest are empty slots
+                tail = []
+                for p in seeded_players:
+                    tail.append(p)
+                    tail.append(None)
+                players_with_byes = tail + [None] * (bracket_size - len(tail))
+            else:
+                # Arrange byes paired only vs players (no N-N) so r1 produces correct #bye matches (non-obvious for power-of-2 tests)
+                pp = player_count - byes_needed
+                tail = []
+                for j in range(pp, player_count):
+                    tail.append(seeded_players[j])
+                    tail.append(None)
+                players_with_byes = seeded_players[:pp] + tail
+        else:
+            players_with_byes = seeded_players.copy()
 
         # Build rounds
         rounds = []
@@ -1006,8 +1002,9 @@ class TournamentService:
             )
             rounds.append(bracket_round)
 
-            # Prepare next round (winners only, excluding None/byes)
-            current_players = [m.winner for m in matches if m.winner is not None]
+            # Prepare next round: one slot per prior match (None for TBD, player if bye advanced).
+            # Old filter dropped undecided matches causing only r1 to be built.
+            current_players = [m.winner if m.winner is not None else None for m in matches]
             round_number += 1
 
         return rounds
@@ -1027,6 +1024,9 @@ class TournamentService:
             Progress dicts with type, message, data
         """
         try:
+            if not tournament_data.players:
+                raise ValueError("Tournament must have at least one player")
+
             yield {
                 "type": "progress",
                 "message": "Fetching player profiles...",
@@ -1395,54 +1395,3 @@ class TournamentService:
                         player=player_name,
                         error=str(e))
             return []
-
-    # ---------- Tournament Polish: Smooth Auto-Advance + Natural Gemini Voice (Phase 1 Step 2) ----------
-
-    def get_natural_advance_confirmation(self, winner_name: str, round_name: str, is_final: bool = False, game: str = "") -> str:
-        """Return confident, natural tournament-director voice line.
-        Example: 'Player 3 just crushed it — advance the whole bracket?'
-        Uses get_drive_root for any local context.
-        """
-        from backend.constants.drive_root import get_drive_root
-        dr = get_drive_root(context="scorekeeper_tournament_polish")
-        game_label = game or "this match"
-        if is_final:
-            return f"{winner_name} just crushed it and takes the championship on {game_label}! Absolute masterclass. The bracket is sealed."
-        return f"{winner_name} just crushed it in the {round_name} on {game_label}. Advance the whole bracket?"
-
-    def smooth_advance_match(self, tournament_data: 'TournamentData', match_id: str, winner_name: str, round_name: str) -> Dict:
-        """Smooth auto-advance helper with natural confirmation payload for voice.
-        Returns data for UI to speak via Sam and advance bracket.
-        All paths use get_drive_root.
-        """
-        from backend.constants.drive_root import get_drive_root
-        dr = get_drive_root(context="scorekeeper_tournament_polish")
-        confirmation = self.get_natural_advance_confirmation(winner_name, round_name, is_final="final" in round_name.lower())
-        return {
-            "tournament_id": tournament_data.id,
-            "match_id": match_id,
-            "winner": winner_name,
-            "round": round_name,
-            "natural_confirmation": confirmation,
-            "auto_advance_ready": True,
-            "drive_root": str(dr),
-            "message": "Ready for voice confirm + bracket advance. Sam says: " + confirmation,
-        }
-
-    # ---------- Step 3 / Final World-Class Gemini Voice Polish + Leaderboard Sparkle ----------
-    def get_leaderboard_hype(self, player: str, score: int, is_new_champion: bool = False, game: str = "") -> str:
-        """Final confident tournament host tone + hype lines for leaderboard/champion.
-        Uses get_drive_root everywhere for local context.
-        """
-        from backend.constants.drive_root import get_drive_root
-        dr = get_drive_root(context="scorekeeper_worldclass_final")
-        game_label = game or "the cabinet"
-        if is_new_champion:
-            return f"World-class! {player} just dropped a {score} on {game_label} and takes the crown. Sparkle that one on the big board!"
-        return f"Absolute legend move — {player} with {score} on {game_label}. That belongs on the all-time leaderboard, folks!"
-
-    def get_champion_voice(self, player: str, tournament_name: str, score: int = 0) -> str:
-        """Hype champion declaration with tournament host energy."""
-        from backend.constants.drive_root import get_drive_root
-        dr = get_drive_root(context="scorekeeper_worldclass_final")
-        return f"And your champion... {player}! {score} points of pure dominance in {tournament_name}. Give it up for the legend!"

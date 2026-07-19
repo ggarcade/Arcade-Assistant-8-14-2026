@@ -4,7 +4,7 @@ Launches Wii U games via Cemu emulator.
 Supports both .wud/.wux disc images and .rpx executables.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from pathlib import Path
 import logging
 
@@ -42,62 +42,6 @@ def can_handle(game: Any, manifest: Dict[str, Any], return_reason: bool = False)
     return ok
 
 
-def _manifest_cemu_flags(manifest: Dict[str, Any]) -> List[str]:
-    """Return operator-provided Cemu flags without hiding malformed config."""
-    if not isinstance(manifest, dict):
-        logger.warning("Ignoring Cemu manifest flags: manifest is %s, expected dict", type(manifest).__name__)
-        return []
-
-    emulators = manifest.get("emulators", {})
-    if not emulators:
-        return []
-    if not isinstance(emulators, dict):
-        logger.warning("Ignoring Cemu manifest flags: emulators block is %s, expected dict", type(emulators).__name__)
-        return []
-
-    cemu_cfg = emulators.get("cemu", {})
-    if not cemu_cfg:
-        return []
-    if not isinstance(cemu_cfg, dict):
-        logger.warning("Ignoring Cemu manifest flags: emulators.cemu is %s, expected dict", type(cemu_cfg).__name__)
-        return []
-
-    raw_flags = cemu_cfg.get("flags", [])
-    if raw_flags in (None, ""):
-        return []
-    if not isinstance(raw_flags, list):
-        logger.warning("Ignoring Cemu manifest flags: emulators.cemu.flags is %s, expected list", type(raw_flags).__name__)
-        return []
-
-    flags: List[str] = []
-    for flag in raw_flags:
-        text = str(flag).strip()
-        if text:
-            flags.append(text)
-    return flags
-
-
-def _build_cemu_args(rom_path: Path, manifest: Dict[str, Any]) -> List[str]:
-    """Build a single Cemu game-launch command shape: flags, then -g <rom>."""
-    manifest_flags = _manifest_cemu_flags(manifest)
-    args: List[str] = []
-    for flag in manifest_flags or ["-f"]:
-        normalized = flag.strip().lower()
-        if normalized in {"-g", "--game"} or "%romfile%" in normalized:
-            # WHY(LORA-WII-U-CEMU): LaunchBox stores Cemu's game switch in the
-            # manifest flags, but the adapter owns the ROM value. Keeping both
-            # created "-f -g -g <rom>", which Cemu cannot audit cleanly.
-            continue
-        args.append(flag)
-
-    normalized_args = {arg.strip().lower() for arg in args}
-    if "-f" not in normalized_args and "--fullscreen" not in normalized_args:
-        args.insert(0, "-f")
-
-    args.extend(["-g", str(rom_path)])
-    return args
-
-
 def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
     """Resolve Cemu launch configuration.
     
@@ -132,21 +76,32 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
         try:
             from backend.constants.a_drive_paths import LaunchBoxPaths
             p = (LaunchBoxPaths.LAUNCHBOX_ROOT / p).resolve()
-        except Exception as exc:
-            logger.warning("Cemu ROM path fallback used for %s: %s", rom_path, exc)
+        except Exception:
             p = p.resolve()
     
     if not p.exists():
         return {"success": False, "message": f"ROM not found: {p}"}
     
-    args = _build_cemu_args(p, manifest)
+    # Build Cemu command line
+    # Cemu uses: Cemu.exe -g "path/to/game.wud" [-f for fullscreen]
+    args = ["-f", "-g", str(p)]
+    
+    # Get flags from manifest if available
+    try:
+        emus = manifest.get("emulators", {}) if isinstance(manifest, dict) else {}
+        cemu_cfg = emus.get("cemu", {}) if isinstance(emus, dict) else {}
+        custom_flags = cemu_cfg.get("flags", [])
+        if custom_flags and isinstance(custom_flags, list):
+            # Replace default flags with custom ones
+            args = custom_flags + ["-g", str(p)]
+    except Exception:
+        pass
     
     return {
         "exe": str(exe),
         "args": args,
         "cwd": str(exe.parent),
-        "notes": f"cemu:rom={p.name}",
-        "no_pipe": True,
+        "notes": f"cemu:rom={p.name}"
     }
 
 

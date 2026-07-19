@@ -19,8 +19,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.services.ai_config import GEMINI_ENDPOINT, GEMINI_MODEL
-
 # Screen capture
 try:
     import mss
@@ -65,8 +63,8 @@ class VisionScoreService:
         
         # Gemini API config - check both common env var names
         self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        self.gemini_model = GEMINI_MODEL
-        self.gemini_endpoint = GEMINI_ENDPOINT
+        self.gemini_model = "gemini-3.5-flash"
+        self.gemini_endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent"
         
         # Ensure directories exist
         self.scores_dir.mkdir(parents=True, exist_ok=True)

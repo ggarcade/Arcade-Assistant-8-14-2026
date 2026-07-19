@@ -1,0 +1,10 @@
+{
+  "#entityStatus": {
+    "type": "select",
+    "value": "Micro Entity"
+  },
+  "#microEntityCertification": true,
+  "#grossIncomeEligibility": true,
+  "#priorApplicationEligibility": true,
+  "#institutionAssignmentEligibility": true
+}

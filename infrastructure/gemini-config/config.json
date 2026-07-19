@@ -1,0 +1,36 @@
+{
+    "userSettings":  {
+                         "browserJsExecutionPolicy":  "BROWSER_JS_EXECUTION_POLICY_TURBO",
+                         "customThemeSeedsDark":  {
+                                                      "background":  "#1A1B26",
+                                                      "foregroundOverride":  "#A9B1D6",
+                                                      "primary":  "#7AA2F7"
+                                                  },
+                         "customThemeSeedsLight":  {
+                                                       "background":  "#EAECF0",
+                                                       "foregroundOverride":  "#4C4F69",
+                                                       "primary":  "#8839EF"
+                                                   },
+                         "globalPermissionGrants":  {
+                                                        "allow":  [
+                                                                      "mcp(Supabase/list_tables)",
+                                                                      "mcp(Supabase/list_edge_functions)",
+                                                                      "mcp(Supabase/get_project_url)",
+                                                                      "mcp(Supabase/execute_sql)",
+                                                                      "mcp(Supabase/get_advisors)",
+                                                                      "mcp(Supabase/list_migrations)",
+                                                                      "execute_url(https://admin.google.com/?utm_source=app_launcher\u0026rapt=AEjHL4NGp96VnIF5faGgwzAdwWbg1wvKz8bj8PBFyU9lGhvknS_1hj0XdxVFk7M3or609H55Lt6dQIbIKscZnRDNZCVmn__-xNnT2sJYXt5fXVvL3VrIbS8)",
+                                                                      "execute_url(https://github.com/)",
+                                                                      "execute_url(https://supabase.com/dashboard/organizations)",
+                                                                      "execute_url(https://me.developers.google.com/benefits)",
+                                                                      "read_url(https://admin.google.com/?utm_source=app_launcher\u0026rapt=AEjHL4NGp96VnIF5faGgwzAdwWbg1wvKz8bj8PBFyU9lGhvknS_1hj0XdxVFk7M3or609H55Lt6dQIbIKscZnRDNZCVmn__-xNnT2sJYXt5fXVvL3VrIbS8)",
+                                                                      "read_url(https://me.developers.google.com/)",
+                                                                      "read_url(https://me.developers.google.com/benefits)",
+                                                                      "read_url(https://me.developers.google.com/projects)",
+                                                                      "read_url(https://me.developers.google.com/learning)",
+                                                                      "read_url(cloudskillsboost.google)"
+                                                                  ]
+                                                    },
+                         "themeMode":  "THEME_MODE_DARK"
+                     }
+}

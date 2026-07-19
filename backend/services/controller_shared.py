@@ -14,10 +14,6 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException, Request
 
 from .chuck.input_detector import InputEvent
-from .chuck_constitution import (
-    ChuckCapabilityFault,
-    reject_voice_write as _constitution_reject_voice_write,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -39,29 +35,31 @@ def ensure_writes_allowed(request: Request) -> None:
         raise HTTPException(status_code=503, detail=reason)
 
 
-def reject_voice_write(request: Request, action: str) -> None:
-    """Reject a mutation route when the turn originates from voice mode.
-
-    Single source of truth for the Chuck voice-write guard, shared by
-    controller.py and chuck.py (replacing the two duplicated local copies).
-    The turn mode is read from the ``x-turn-mode`` request header; an absent
-    header resolves to ``chat`` (fail-open by design — the browser tags the
-    mode via buildStandardHeaders; non-browser callers are out of scope. See
-    docs/audits/panels/controller-chuck-v1-verification.md). The voice rule
-    itself lives in chuck_constitution.reject_voice_write so the write policy
-    stays in one auditable place instead of being duplicated per router.
-    """
-    try:
-        _constitution_reject_voice_write(request.headers.get("x-turn-mode"), action)
-    except ChuckCapabilityFault as fault:
-        raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
-
-
 def require_device_id(request: Request) -> str:
     device_id = request.headers.get("x-device-id")
     if not device_id:
         raise HTTPException(status_code=400, detail="Missing x-device-id header.")
     return device_id
+
+
+def reject_voice_write(request: Request) -> None:
+    """Block persistent writes when the request was triggered by voice input.
+
+    Convention: the frontend sets ``x-source: voice`` on any request that
+    originated from a speech-recognition transcript.  Read-only and ephemeral
+    endpoints should NOT call this guard; only persistent-write endpoints
+    (score submit, tournament create, config patch, etc.) must be protected.
+
+    Raises:
+        HTTPException 403 if the request carries ``x-source: voice``.
+    """
+    source = (request.headers.get("x-source") or "").strip().lower()
+    if source == "voice":
+        raise HTTPException(
+            status_code=403,
+            detail="Voice-triggered writes are not permitted on this endpoint. "
+            "Use the panel UI to perform this action.",
+        )
 
 
 def ensure_controller_panel(panel: Optional[str]) -> None:
@@ -154,7 +152,7 @@ async def record_teach_event(drive_root: Path, event: InputEvent) -> None:
 
         await asyncio.to_thread(_do_record)
     except Exception:  # pragma: no cover - best-effort logging only
-        logger.warning("Failed to persist teach event", exc_info=True)
+        logger.debug("Failed to persist teach event", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -173,13 +171,6 @@ def serialize_input_event(event: InputEvent) -> Dict[str, Any]:
         player: int
         control_type: str
         source_id: str = ""
-        input_mode: str = "keyboard"
-        device_id: int = 1
-        raw_input: Optional[Dict[str, Any]] = None
-        device_identity: Optional[Dict[str, Any]] = None
-        expected_source: Optional[Dict[str, Any]] = None
-        source_matches_cabinet: Optional[bool] = None
-        source_warning: Optional[str] = None
 
     payload = InputDetectionEvent(
         timestamp=event.timestamp,
@@ -189,20 +180,8 @@ def serialize_input_event(event: InputEvent) -> Dict[str, Any]:
         player=event.player,
         control_type=event.control_type,
         source_id=event.source_id,
-        input_mode=getattr(event, "input_mode", "keyboard"),
-        device_id=getattr(event, "device_id", 1),
-        raw_input=getattr(event, "raw_input", None),
-        device_identity=getattr(event, "device_identity", None),
-        expected_source=getattr(event, "expected_source", None),
-        source_matches_cabinet=getattr(event, "source_matches_cabinet", None),
-        source_warning=getattr(event, "source_warning", None),
     )
-    data = payload.dict()
-    raw_input = data.get("raw_input") or {}
-    for field in ("button", "axis", "axis_direction", "trigger", "dpad", "joystick_index"):
-        if field in raw_input:
-            data[field] = raw_input[field]
-    return data
+    return payload.dict()
 
 
 def mapping_entry_from_event(
@@ -216,18 +195,4 @@ def mapping_entry_from_event(
         "type": mapping_type,
         "label": label,
     }
-    if getattr(event, "raw_input", None):
-        entry["raw_input"] = event.raw_input
-    if getattr(event, "device_identity", None):
-        entry["device_identity"] = event.device_identity
-    if getattr(event, "expected_source", None):
-        entry["expected_source"] = event.expected_source
-    entry["source_matches_cabinet"] = getattr(event, "source_matches_cabinet", None)
-    if getattr(event, "source_warning", None):
-        entry["source_warning"] = event.source_warning
-    entry["keycode"] = event.keycode
-    entry["input_mode"] = getattr(event, "input_mode", "keyboard")
-    entry["device_id"] = getattr(event, "device_id", 1)
-    entry["learned"] = True
-    entry["timestamp"] = event.timestamp
     return entry

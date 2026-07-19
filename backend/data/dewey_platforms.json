@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-07-18T02:43:14.293537+00:00",
+  "generated_at": "2026-06-28T13:29:32.787491+00:00",
   "platforms": {
     "American Laser Games": {
       "aliases": [],
@@ -1038,7 +1038,7 @@
       "aliases": [
         "gba"
       ],
-      "game_count": 17225,
+      "game_count": 17227,
       "media_types": [
         "Advertisement Flyer - Back",
         "Arcade - Marquee",

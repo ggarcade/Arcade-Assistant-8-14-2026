@@ -13,12 +13,9 @@ async function proxy(req, res, path, method = 'GET') {
     const headers = { 'content-type': 'application/json' }
     // Forward scope/panel/device headers for auditing/policy
     if (req.headers['x-scope']) headers['x-scope'] = req.headers['x-scope']
-    if (req.headers['x-turn-mode']) headers['x-turn-mode'] = req.headers['x-turn-mode']
     if (req.headers['x-device-id']) headers['x-device-id'] = req.headers['x-device-id']
     if (req.headers['x-panel']) headers['x-panel'] = req.headers['x-panel']
     if (req.headers['x-corr-id']) headers['x-corr-id'] = req.headers['x-corr-id']
-    if (req.headers['x-user-profile']) headers['x-user-profile'] = req.headers['x-user-profile']
-    if (req.headers['x-user-name']) headers['x-user-name'] = req.headers['x-user-name']
     const opts = { method, headers }
     if (method !== 'GET' && req.body) opts.body = JSON.stringify(req.body)
     const r = await fetch(url, opts)
@@ -38,8 +35,6 @@ async function proxy(req, res, path, method = 'GET') {
 router.get('/profile', (req, res) => proxy(req, res, '/profile', 'GET'))
 router.post('/profile/preview', (req, res) => proxy(req, res, '/profile/preview', 'POST'))
 router.post('/profile/apply', (req, res) => proxy(req, res, '/profile/apply', 'POST'))
-router.get('/profile/active-actor', (req, res) => proxy(req, res, '/profile/active-actor', 'GET'))
-router.post('/profile/save-and-broadcast', (req, res) => proxy(req, res, '/profile/save-and-broadcast', 'POST'))
 
 // Consent
 router.get('/consent', (req, res) => proxy(req, res, '/consent', 'GET'))

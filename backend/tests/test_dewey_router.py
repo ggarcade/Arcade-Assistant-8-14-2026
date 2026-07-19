@@ -391,16 +391,11 @@ def test_chat_route_appends_fresh_runtime_truth_context(monkeypatch, tmp_path):
 
     assert response.status_code == 200
     assert "CABINET RUNTIME TRUTH" in captured["system_prompt"]
-    # RUNTIME-2: live phrasing now carries the launch age and the no-sight rule.
-    assert (
-        "Cabinet runtime truth: the player is currently in-game: F-Zero GX (Nintendo GameCube) "
-        "(launched moments ago)."
-    ) in captured["system_prompt"]
+    assert "Cabinet runtime truth: the player is currently in-game: F-Zero GX (Nintendo GameCube)." in captured["system_prompt"]
     assert (
         'If the player asks what game they are playing, what is running, or refers to "this game", '
         "answer from this runtime truth."
     ) in captured["system_prompt"]
-    assert "never say you SEE the game" in captured["system_prompt"]
 
 
 def test_chat_route_omits_stale_runtime_truth_context(monkeypatch, tmp_path):
@@ -504,9 +499,6 @@ def test_chat_route_missing_drive_root_does_not_use_runtime_truth_fallback(monke
         return "Hello from Dewey."
 
     monkeypatch.setattr(dewey_chat, "get_fresh_runtime_game", fail_if_called)
-    # RUNTIME-2: the prompt builder reads via the record accessor now; the
-    # fallback-root guard must trip on that path too.
-    monkeypatch.setattr(dewey_chat, "get_runtime_game_record", fail_if_called)
     monkeypatch.setattr(dewey_chat, "_call_gemini_with_tools", fake_call)
 
     response = _dewey_chat_client().post(
@@ -1558,30 +1550,31 @@ def test_chat_coach_request_appends_live_coaching_context(monkeypatch, tmp_path)
         tmp_path,
         {
             "mode": "in_game",
-            "game_title": "Pac-Man",
+            "game_title": "Street Fighter II: Champion Edition",
             "system_id": "Arcade",
             "last_updated": datetime.now(timezone.utc).isoformat(),
         },
     )
     monkeypatch.setattr(dewey_chat, "_render_system_prompt", lambda user_name, prefs: "BASE PROMPT")
     monkeypatch.setattr(dewey_chat, "_build_player_context_for_prompt", lambda request, user_name: "")
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
 
     async def fake_coach_describe(game_title, platform):
         captured["coach_game_title"] = game_title
         captured["coach_platform"] = platform
         return DeweyVisionResult(
             description=(
-                "I can see Pac-Man near the lower lane. In this game, save the tunnel "
-                "and turn away before the ghosts collapse on you."
+                "I can see a Street Fighter round at mid-screen. The opponent is near jump range, "
+                "so anti-air space matters more than chasing a combo."
             ),
             source="gemini_vision",
             captured_at="2026-06-13T14:30:00Z",
             provenance="from a coaching look at your screen just now",
         )
 
-    def fake_call(messages):
+    def fake_call(messages, tools):
         captured["system_prompt"] = messages[0]["content"]
-        return "Take the lower route first, then use the tunnel if the ghosts pinch in."
+        return "Hold mid-screen, watch for the jump, and anti-air before you walk forward."
 
     monkeypatch.setattr(dewey_chat, "coach_describe_screen_result", fake_coach_describe)
     monkeypatch.setattr(dewey_chat, "_call_gemini_coaching", fake_call)
@@ -1593,13 +1586,270 @@ def test_chat_coach_request_appends_live_coaching_context(monkeypatch, tmp_path)
     )
 
     assert response.status_code == 200
-    assert captured["coach_game_title"] == "Pac-Man"
+    assert captured["coach_game_title"] == "Street Fighter II: Champion Edition"
     assert captured["coach_platform"] == "Arcade"
     assert "LIVE COACHING LOOK" in captured["system_prompt"]
+    assert "DEWEY COACH PACK PROFILE" in captured["system_prompt"]
+    assert "Coach ID: arcade_street_fighter_ii_champion_edition" in captured["system_prompt"]
+    assert "Arcade Fighting Coach" in captured["system_prompt"]
     assert "LIVE SCREEN LOOK" not in captured["system_prompt"]
     assert "from a live look just now, not from memory or general knowledge" in captured["system_prompt"]
     assert "from a coaching look at your screen just now" in captured["system_prompt"]
-    assert "Take the lower route first" in response.text
+    assert "Hold mid-screen" in response.text
+
+
+def test_coach_status_reports_ready_for_curated_runtime_game(monkeypatch, tmp_path):
+    _write_runtime_state(
+        tmp_path,
+        {
+            "mode": "in_game",
+            "game_title": "Street Fighter II: Champion Edition",
+            "system_id": "Arcade",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
+
+    response = _dewey_chat_client(tmp_path).get(
+        "/api/local/dewey/coach/status",
+        headers={"x-scope": "state"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": True,
+        "supportLevel": "coach_ready",
+        "runtimeGame": {"title": "Street Fighter II: Champion Edition", "platform": "Arcade"},
+        "coachId": "arcade_street_fighter_ii_champion_edition",
+        "coachLane": "arcade_fighting",
+        "coachLabel": "Arcade Fighting Coach",
+        "reason": "coach_profile_ready",
+    }
+
+
+def test_coach_status_reports_genesis_ready_for_curated_runtime_game(monkeypatch, tmp_path):
+    _write_runtime_state(
+        tmp_path,
+        {
+            "mode": "in_game",
+            "game_title": "Sonic & Knuckles",
+            "system_id": "Sega Genesis",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
+
+    response = _dewey_chat_client(tmp_path).get(
+        "/api/local/dewey/coach/status",
+        headers={"x-scope": "state"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": True,
+        "supportLevel": "coach_ready",
+        "runtimeGame": {"title": "Sonic & Knuckles", "platform": "Sega Genesis"},
+        "coachId": "genesis_sonic_3_and_knuckles",
+        "coachLane": "genesis_classic",
+        "coachLabel": "Genesis Coach",
+        "reason": "coach_profile_ready",
+    }
+
+
+def test_coach_status_reports_general_only_for_unsupported_runtime_game(monkeypatch, tmp_path):
+    _write_runtime_state(
+        tmp_path,
+        {
+            "mode": "in_game",
+            "game_title": "Magical Beat",
+            "system_id": "Arcade",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
+
+    response = _dewey_chat_client(tmp_path).get(
+        "/api/local/dewey/coach/status",
+        headers={"x-scope": "state"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["supportLevel"] == "general_only"
+    assert response.json()["runtimeGame"] == {"title": "Magical Beat", "platform": "Arcade"}
+    assert response.json()["coachId"] is None
+    assert response.json()["coachLane"] is None
+    assert response.json()["coachLabel"] is None
+    assert response.json()["reason"] == "no_tuned_profile"
+
+
+def test_coach_status_downgrades_non_fighting_arcade_classics(monkeypatch, tmp_path):
+    _write_runtime_state(
+        tmp_path,
+        {
+            "mode": "in_game",
+            "game_title": "Pac-Man",
+            "system_id": "Arcade",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
+
+    response = _dewey_chat_client(tmp_path).get(
+        "/api/local/dewey/coach/status",
+        headers={"x-scope": "state"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["supportLevel"] == "general_only"
+    assert response.json()["runtimeGame"] == {"title": "Pac-Man", "platform": "Arcade"}
+    assert response.json()["coachId"] is None
+    assert response.json()["coachLane"] is None
+    assert response.json()["coachLabel"] is None
+    assert response.json()["reason"] == "no_tuned_profile"
+
+
+def test_coach_status_does_not_tune_missing_super_metroid(monkeypatch, tmp_path):
+    _write_runtime_state(
+        tmp_path,
+        {
+            "mode": "in_game",
+            "game_title": "Super Metroid",
+            "system_id": "Super Nintendo Entertainment System",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
+
+    response = _dewey_chat_client(tmp_path).get(
+        "/api/local/dewey/coach/status",
+        headers={"x-scope": "state"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["supportLevel"] == "general_only"
+    assert response.json()["runtimeGame"] == {
+        "title": "Super Metroid",
+        "platform": "Super Nintendo Entertainment System",
+    }
+    assert response.json()["coachId"] is None
+    assert response.json()["coachLane"] is None
+    assert response.json()["coachLabel"] is None
+    assert response.json()["reason"] == "no_tuned_profile"
+
+
+def test_coach_status_reports_unavailable_without_runtime_game(tmp_path):
+    response = _dewey_chat_client(tmp_path).get(
+        "/api/local/dewey/coach/status",
+        headers={"x-scope": "state"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": True,
+        "supportLevel": "unavailable",
+        "runtimeGame": None,
+        "coachId": None,
+        "coachLane": None,
+        "coachLabel": None,
+        "reason": "no_active_game",
+    }
+
+
+def test_chat_coach_request_for_unsupported_game_uses_general_live_help(monkeypatch, tmp_path):
+    captured = {}
+    _write_runtime_state(
+        tmp_path,
+        {
+            "mode": "in_game",
+            "game_title": "Magical Beat",
+            "system_id": "Arcade",
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    monkeypatch.setattr(dewey_chat, "_render_system_prompt", lambda user_name, prefs: "BASE PROMPT")
+    monkeypatch.setattr(dewey_chat, "_build_player_context_for_prompt", lambda request, user_name: "")
+    monkeypatch.setattr(dewey_chat, "coaching_vision_readiness", lambda: {"available": True, "reason": "ready"})
+
+    async def fake_coach_describe(game_title, platform):
+        captured["coach_game_title"] = game_title
+        captured["coach_platform"] = platform
+        return DeweyVisionResult(
+            description="I can see a rhythm-game playfield with falling prompts.",
+            source="gemini_vision",
+            captured_at="2026-06-13T14:30:00Z",
+            provenance="from a coaching look at your screen just now",
+        )
+
+    def fake_standard_call(messages, tools):
+        captured["system_prompt"] = messages[0]["content"]
+        return "I can help generally from the screen: focus on the next visible prompts first."
+
+    monkeypatch.setattr(dewey_chat, "coach_describe_screen_result", fake_coach_describe)
+    monkeypatch.setattr(dewey_chat, "_call_gemini_with_tools", fake_standard_call)
+    monkeypatch.setattr(
+        dewey_chat,
+        "_call_gemini_coaching",
+        lambda messages, tools: (_ for _ in ()).throw(AssertionError("general-only coaching must not use tuned grounding")),
+    )
+
+    response = _dewey_chat_client(tmp_path).post(
+        "/api/local/dewey/chat",
+        headers={"x-scope": "state"},
+        json={"message": "What move should I make next?", "user_name": "Greg"},
+    )
+
+    assert response.status_code == 200
+    assert captured["coach_game_title"] == "Magical Beat"
+    assert captured["coach_platform"] == "Arcade"
+    assert "Support level: general_only" in captured["system_prompt"]
+    assert "No tuned Coach Pack profile exists" in captured["system_prompt"]
+    assert "DEWEY COACH PACK PROFILE" not in captured["system_prompt"]
+    assert "LIVE COACHING LOOK" in captured["system_prompt"]
+    assert "focus on the next visible prompts" in response.text
+
+
+def test_chat_coach_request_unavailable_does_not_capture_screen(monkeypatch, tmp_path):
+    captured = {}
+    monkeypatch.setattr(dewey_chat, "_render_system_prompt", lambda user_name, prefs: "BASE PROMPT")
+    monkeypatch.setattr(dewey_chat, "_build_player_context_for_prompt", lambda request, user_name: "")
+    monkeypatch.setattr(
+        dewey_chat,
+        "coach_describe_screen_result",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unavailable coaching must not capture")),
+    )
+
+    def fake_standard_call(messages, tools):
+        captured["system_prompt"] = messages[0]["content"]
+        return "I cannot live coach yet because I do not see an active game."
+
+    monkeypatch.setattr(dewey_chat, "_call_gemini_with_tools", fake_standard_call)
+
+    response = _dewey_chat_client(tmp_path).post(
+        "/api/local/dewey/chat",
+        headers={"x-scope": "state"},
+        json={"message": "Guide me through this", "user_name": "Greg"},
+    )
+
+    assert response.status_code == 200
+    assert "Support level: unavailable" in captured["system_prompt"]
+    assert "Reason: no_active_game" in captured["system_prompt"]
+    assert "LIVE COACHING LOOK" not in captured["system_prompt"]
+    assert "do not imply that a live tuned coach profile was used" in captured["system_prompt"]
+    assert "I cannot live coach yet" in response.text
+
+
+def test_coach_request_classifier_covers_natural_help_phrases():
+    phrases = [
+        "what move should I make next",
+        "I need help on this level",
+        "guide me through this",
+        "where should I go",
+        "what am I supposed to do",
+        "how do I get past this part",
+    ]
+
+    for phrase in phrases:
+        assert classifier.classify(phrase)["intent"] == "coach_request"
 
 
 def test_chat_open_chat_does_not_load_optional_context(monkeypatch):

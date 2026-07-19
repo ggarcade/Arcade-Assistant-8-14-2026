@@ -1,0 +1,193 @@
+- generic [ref=e4]:
+  - button "Close Dewey overlay" [ref=e5] [cursor=pointer]: �
+  - navigation "Persona panel switcher":
+    - button "Back to all panels":
+      - text: ⌂
+      - generic: All Panels
+    - button "Refresh current panel":
+      - generic: ⟳
+      - generic: Refresh
+    - generic:
+      - button "Switch to LaunchBox LoRa":
+        - img "LaunchBox LoRa"
+        - generic: LaunchBox LoRa
+      - button "Switch to Dewey":
+        - img "Dewey"
+        - generic: Dewey
+      - button "Switch to ScoreKeeper Sam":
+        - img "ScoreKeeper Sam"
+        - generic: ScoreKeeper Sam
+      - button "Switch to Voice Assistant":
+        - img "Voice Assistant"
+        - generic: Voice Assistant
+      - button "Switch to Arcade Interface":
+        - img "Arcade Interface"
+        - generic: Arcade Interface
+      - button "Switch to Console Wizard":
+        - img "Console Wizard"
+        - generic: Console Wizard
+      - button "Switch to LED Blinky":
+        - img "LED Blinky"
+        - generic: LED Blinky
+      - button "Switch to Light Guns":
+        - img "Light Guns"
+        - generic: Light Guns
+      - button "Switch to System Health":
+        - img "System Health"
+        - generic: System Health
+  - generic [ref=e7]:
+    - generic [ref=e8]:
+      - banner [ref=e9]:
+        - generic [ref=e11]:
+          - generic [ref=e12]: videogame_asset
+          - generic [ref=e13]:
+            - heading "ScoreKeeper Sam" [level=1] [ref=e14]
+            - paragraph [ref=e15]: HIGH SCORE TRACKER // LISTENING...
+        - generic [ref=e17]:
+          - generic [ref=e18]:
+            - button "High Scores" [ref=e19] [cursor=pointer]
+            - button "Tournament" [ref=e20] [cursor=pointer]
+          - button "Sam" [ref=e21] [cursor=pointer]
+      - generic [ref=e25]: Local score source unavailable -- showing cached results
+      - generic [ref=e26]:
+        - generic [ref=e27]:
+          - generic [ref=e28]:
+            - heading "leaderboard ALL-TIME LEGENDS" [level=2] [ref=e29]:
+              - generic [ref=e30]: leaderboard
+              - text: ALL-TIME LEGENDS
+            - generic "Leaderboard scope" [ref=e31]:
+              - generic [ref=e32]: All-Time Local
+          - table [ref=e34]:
+            - rowgroup [ref=e35]:
+              - row "Rank Player Score Date" [ref=e36]:
+                - columnheader "Rank" [ref=e37]
+                - columnheader "Player" [ref=e38]
+                - columnheader "Score" [ref=e39]
+                - columnheader "Date" [ref=e40]
+            - rowgroup [ref=e41]:
+              - row "No scores recorded yet. Submit a score below to get started!" [ref=e42]:
+                - cell "No scores recorded yet. Submit a score below to get started!" [ref=e43]
+        - complementary [ref=e44]:
+          - generic [ref=e45]:
+            - generic [ref=e47]: person
+            - heading "badge Cabinet Snapshot" [level=3] [ref=e48]:
+              - generic [ref=e49]: badge
+              - text: Cabinet Snapshot
+            - generic [ref=e50]:
+              - generic [ref=e51]:
+                - paragraph [ref=e52]: Cabinet Best
+                - paragraph [ref=e53]: "--"
+              - generic [ref=e54]:
+                - paragraph [ref=e55]: Source
+                - paragraph [ref=e56]: Local
+            - paragraph [ref=e58]: No data yet
+            - generic [ref=e59]:
+              - generic [ref=e60]:
+                - paragraph [ref=e61]: Total Games
+                - paragraph [ref=e62]: "0"
+              - generic [ref=e63]:
+                - paragraph [ref=e64]: Status
+                - paragraph [ref=e65]:
+                  - text: Cached local
+                  - generic [ref=e66]: cloud_off
+          - generic [ref=e67]:
+            - generic [ref=e68]:
+              - heading "analytics Score Coverage" [level=3] [ref=e69]:
+                - generic [ref=e70]: analytics
+                - text: Score Coverage
+              - generic [ref=e71]: TRACKING
+            - generic [ref=e72]:
+              - generic [ref=e73]:
+                - generic [ref=e74]: "0"
+                - generic [ref=e75]: Auto
+              - generic [ref=e76]:
+                - generic [ref=e77]: "0"
+                - generic [ref=e78]: Review
+              - generic [ref=e79]:
+                - generic [ref=e80]: "0"
+                - generic [ref=e81]: Unsupported
+            - paragraph [ref=e82]: Loading score coverage...
+          - generic [ref=e83]:
+            - generic [ref=e84]:
+              - heading "sports_score Active Arcade Session" [level=3] [ref=e85]:
+                - generic [ref=e86]: sports_score
+                - text: Active Arcade Session
+              - generic [ref=e87]: IDLE
+            - generic [ref=e89]: No LoRa-launched arcade session is active.
+          - generic [ref=e90]:
+            - generic [ref=e91]:
+              - heading "rule_settings Winner Candidates" [level=3] [ref=e92]:
+                - generic [ref=e93]: rule_settings
+                - text: Winner Candidates
+              - generic [ref=e94]: 0 PENDING
+            - generic [ref=e96]: No tournament winner candidates pending.
+          - generic [ref=e97]:
+            - generic [ref=e98]:
+              - heading "fact_check Manual Review Queue" [level=3] [ref=e99]:
+                - generic [ref=e100]: fact_check
+                - text: Manual Review Queue
+              - generic [ref=e101]: 0 PENDING
+            - generic [ref=e103]: No review items pending.
+          - generic [ref=e104]:
+            - generic [ref=e105]:
+              - heading "new_releases Top Scores" [level=3] [ref=e106]:
+                - generic [ref=e107]: new_releases
+                - text: Top Scores
+              - generic [ref=e108]: LOCAL TOP
+            - generic [ref=e110]: No top scores yet
+          - generic [ref=e111]:
+            - heading "Cabinet Analytics" [level=3] [ref=e112]
+            - generic [ref=e113]:
+              - generic [ref=e114]:
+                - generic [ref=e116]: joystick
+                - paragraph [ref=e117]: "0"
+                - paragraph [ref=e118]: Total Scores
+              - generic [ref=e119]:
+                - generic [ref=e121]: schedule
+                - paragraph [ref=e122]: "0"
+                - paragraph [ref=e123]: Tournaments
+            - generic [ref=e125]:
+              - generic [ref=e126]: SYSTEM STATUS
+              - generic [ref=e127]: Cached
+          - generic [ref=e130]:
+            - generic [ref=e133]: WAITING FOR SCORE SOURCE
+            - generic [ref=e134]:
+              - generic [ref=e135]: sports_esports
+              - generic [ref=e136]: Waiting for MAME output or a submitted score
+              - generic [ref=e137]: Local updates ready
+      - contentinfo [ref=e138]:
+        - generic [ref=e139]:
+          - generic [ref=e140]:
+            - generic: sports_esports
+            - textbox "Game title..." [ref=e141]
+          - generic [ref=e142]:
+            - generic: account_circle
+            - combobox [ref=e143] [cursor=pointer]:
+              - option "Guest" [selected]
+          - generic [ref=e144]:
+            - generic: "PTS:"
+            - textbox "00,000,000" [ref=e145]
+          - button "undo" [disabled] [ref=e146]:
+            - generic [ref=e147]: undo
+          - button "Preview Score visibility" [disabled] [ref=e148]:
+            - generic [ref=e149]: Preview Score
+            - generic [ref=e150]: visibility
+    - dialog "Chat with Sam" [ref=e151]:
+      - generic [ref=e152]:
+        - img "Sam" [ref=e153]
+        - generic [ref=e154]:
+          - heading "ScoreKeeper Sam" [level=3] [ref=e155]
+          - generic [ref=e156]: Ready to assist
+        - button "Close chat" [ref=e157] [cursor=pointer]: x
+      - generic [ref=e158]: Welcome to ScoreKeeper Sam. I track local high scores, help review manual scores, and run basic 4/8/16/32 player brackets. What needs checking?
+      - generic [ref=e159]:
+        - generic [ref=e160]:
+          - generic [ref=e161]: SAM
+          - generic [ref=e163]: ScoreKeeper Sam here. I can help with local high scores, manual score review, and basic 4/8/16/32 player brackets. What needs logging?
+        - generic [ref=e169]:
+          - generic [ref=e170]: YOU
+          - generic [ref=e172]: Listening...
+      - generic [ref=e165]:
+        - button "Voice input" [active] [ref=e166] [cursor=pointer]: Mic
+        - textbox "Type your command..." [ref=e167]
+        - button "EXECUTE" [disabled] [ref=e168]

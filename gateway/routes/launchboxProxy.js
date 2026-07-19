@@ -9,7 +9,6 @@ function buildForwardHeaders(req, defaults = {}) {
     'x-scope': req.headers['x-scope'],
     'x-device-id': req.headers['x-device-id'],
     'x-panel': req.headers['x-panel'],
-    'x-turn-mode': req.headers['x-turn-mode'],
     'x-corr-id': req.headers['x-corr-id'],
     'x-user-profile': req.headers['x-user-profile'],
     'x-user-name': req.headers['x-user-name'],

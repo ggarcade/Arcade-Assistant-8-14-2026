@@ -1,18 +1,18 @@
 /**
  * Gateway-side panel_config resolver
- * Queries the authenticated cabinet Edge API for provider/model configuration.
+ * Queries Supabase panel_config table for provider/model configuration.
  * 60s cache with graceful .env fallback.
  *
  * Part of: Option A — LoRa panel_config migration (2026-05-07)
  */
 
-import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
+import { buildSupabaseProxyHeaders, getSupabaseServiceKey } from '../lib/supabaseProxyAuth.js';
 
 const CACHE_TTL_MS = 60_000;       // Normal cache lifetime
 const FALLBACK_TTL_MS = 15_000;    // Shorter cache for .env fallback (retry sooner)
 const _cache = new Map();
 // Runtime authority is Supabase panel_config plus GEMINI_MODEL; this is only the last-resort hardcoded fallback.
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.0-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash';
 
 function _resolveGeminiModel(panel = 'unknown') {
   const envModel = String(process.env.GEMINI_MODEL || '').trim();
@@ -47,35 +47,48 @@ export function getEnvAnthropicModel() {
 }
 
 /**
- * Query the cabinet API. The Edge Function resolves cabinet override first,
- * then the fleet default, without exposing panel_config to the cabinet.
+ * Query Supabase REST API for panel_config row.
+ * Prefers cabinet-specific row over fleet default.
  * @param {string} panel
  * @param {string|null} cabinetId
  * @returns {Promise<object|null>}
  */
 async function _queryPanelConfig(panel, cabinetId) {
   const supabaseUrl = process.env.SUPABASE_URL;
-  if (!supabaseUrl || !hasSupabaseProxyAuthConfig()) {
+  const serviceKey = getSupabaseServiceKey();
+
+  if (!supabaseUrl || !serviceKey) {
     return null;
   }
 
-  const response = await fetch(`${supabaseUrl}/functions/v1/cabinet-api`, {
-    method: 'POST',
+  const select = 'provider,model,enabled,fallback_provider,fallback_model,cabinet_id';
+  let url = `${supabaseUrl}/rest/v1/panel_config?panel=eq.${encodeURIComponent(panel)}&select=${select}`;
+
+  if (cabinetId) {
+    // Fetch both cabinet-specific and fleet-default; prefer cabinet-specific
+    url += `&or=(cabinet_id.eq.${encodeURIComponent(cabinetId)},cabinet_id.is.null)`;
+  } else {
+    url += `&cabinet_id=is.null`;
+  }
+
+  // cabinet_id DESC NULLS LAST ensures cabinet-specific row sorts first
+  url += `&order=cabinet_id.desc.nullslast&limit=1`;
+
+  const response = await fetch(url, {
+    method: 'GET',
     headers: {
-      ...buildSupabaseProxyHeaders({ 'Content-Type': 'application/json' }),
+      ...buildSupabaseProxyHeaders(),
       'Accept': 'application/json',
     },
-    body: JSON.stringify({ action: 'panel_config', panel }),
   });
 
   if (!response.ok) {
     const errorText = await response.text().catch(() => '');
-    if (response.status === 404) return null;
     throw new Error(`panel_config query HTTP ${response.status}: ${errorText.slice(0, 200)}`);
   }
 
-  const payload = await response.json();
-  return payload && typeof payload.config === 'object' ? payload.config : null;
+  const rows = await response.json();
+  return Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
 }
 
 /**

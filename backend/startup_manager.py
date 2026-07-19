@@ -5,10 +5,8 @@ from fastapi import FastAPI, HTTPException
 
 from backend.constants.drive_root import (
     DriveRootNotSetError,
-    get_aa_root,
     get_drive_root,
     get_drive_root_or_none,
-    get_manifest_path,
     paths_equivalent,
     resolve_drive_root_input,
 )
@@ -57,9 +55,9 @@ async def validate_environment():
 
 def _bootstrap_manifest(drive_root: Path, drive_root_raw: str) -> dict:
     """Create a starter manifest when none exists."""
-    manifest_path = get_manifest_path()
-    manifest_dir = manifest_path.parent
+    manifest_dir = drive_root / ".aa"
     manifest_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifest_dir / "manifest.json"
 
     manifest_template = {
         "manifest_version": "1.0",
@@ -148,7 +146,6 @@ async def initialize_app_state(app: FastAPI):
     policies = {}
     app.state.manifest_missing = True
     early_device_id = ""
-    aa_root = get_aa_root()
 
     if not drive_root.exists():
         print(f"INFO: Development mode - using empty manifest (configured root unavailable: {drive_root})")
@@ -161,9 +158,9 @@ async def initialize_app_state(app: FastAPI):
             startup_errors.append(f"device ID provisioning failed: {exc}")
             print(f"WARNING: Device ID provisioning failed: {exc}")
 
-        print(f"INFO: Configured root resolved to {drive_root} - attempting to load {get_manifest_path()}")
-        manifest_path = get_manifest_path()
-        policies_path = aa_root / "policies.json"
+        print(f"INFO: Configured root resolved to {drive_root} - attempting to load .aa/manifest.json")
+        manifest_path = drive_root / ".aa" / "manifest.json"
+        policies_path = drive_root / ".aa" / "policies.json"
 
         if manifest_path.exists():
             try:
@@ -211,6 +208,7 @@ async def initialize_app_state(app: FastAPI):
     identity = load_cabinet_identity(drive_root if drive_root.exists() else None)
 
     if drive_root.exists():
+        aa_root = drive_root / ".aa"
         aa_root.mkdir(exist_ok=True)
         for dir_name in ["state", "logs", "backups"]:
             (aa_root / dir_name).mkdir(exist_ok=True)

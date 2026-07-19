@@ -8,15 +8,7 @@ import shutil
 
 from ..services.diffs import compute_diff, has_changes
 from ..services.policies import is_allowed_file
-from ..services.gunner_safety import reject_voice_write
 
-# TODO(panel-v2): Consolidate this secondary light-gun CRUD router into
-# backend/routers/gunner.py. Today both routers are mounted (lightguns at
-# /lightguns and /api/local/lightguns; gunner at /gunner and /api/local/gunner)
-# and the Gunner persona spans both, as mapped in
-# backend/services/gunner_constitution.py. V1 keeps them separate and only adds
-# voice-write safety; merging the routers and de-duplicating the calibrate/
-# profile/test endpoints is deferred to V2.
 router = APIRouter()
 
 
@@ -214,9 +206,6 @@ async def preview_calibration(request: Request, payload: CalibrationPayload):
 @router.post("/calibrate/apply")
 async def apply_calibration(request: Request, payload: CalibrationPayload):
     _require_lightgun_scope(request, ["state"])
-    # Applying calibration writes the calibration JSON to disk, so voice turns
-    # must confirm it in chat.
-    reject_voice_write(request, "lightguns.calibrate.apply")
     drive_root = request.app.state.drive_root
     manifest = getattr(request.app.state, "manifest", {}) or {}
     target_file = _calibration_file(drive_root, payload.device_id)
@@ -309,9 +298,6 @@ async def preview_profile(request: Request, payload: ProfilePayload):
 @router.post("/profile/apply")
 async def apply_profile(request: Request, payload: ProfilePayload):
     _require_lightgun_scope(request, ["config", "state"])
-    # Applying a profile writes the profile JSON to disk, so voice turns must
-    # confirm it in chat.
-    reject_voice_write(request, "lightguns.profile.apply")
     drive_root = request.app.state.drive_root
     manifest = getattr(request.app.state, "manifest", {}) or {}
     target_file = _profile_file(drive_root, payload.profile_name)
@@ -372,9 +358,6 @@ async def apply_profile(request: Request, payload: ProfilePayload):
 @router.post("/profile/restore")
 async def restore_profile(request: Request, payload: ProfileRestorePayload):
     _require_lightgun_scope(request, ["state", "backup", "config"])
-    # Restoring overwrites the live profile with a backup copy on disk, so voice
-    # turns must confirm it in chat.
-    reject_voice_write(request, "lightguns.profile.restore")
     drive_root = request.app.state.drive_root
     backup_path = Path(payload.backup_path)
     if not backup_path.is_absolute():
@@ -437,9 +420,6 @@ async def preview_test(request: Request, payload: TestPayload):
 @router.post("/test/apply")
 async def apply_test(request: Request, payload: TestPayload):
     _require_lightgun_scope(request, ["state"])
-    # Applying a test run writes a test record file to disk, so voice turns must
-    # confirm it in chat.
-    reject_voice_write(request, "lightguns.test.apply")
     drive_root = request.app.state.drive_root
     manifest = getattr(request.app.state, "manifest", {}) or {}
     tests_dir = _tests_dir(drive_root)

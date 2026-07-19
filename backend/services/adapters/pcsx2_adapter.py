@@ -3,11 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import configparser
 import re
 
 from backend.constants.drive_root import (
-    resolve_drive_root_input,
     get_emulators_root,
     get_launchbox_root,
     resolve_runtime_path,
@@ -45,13 +43,6 @@ def _get_pcsx2_config(manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _drive_root_from_manifest(manifest: Dict[str, Any]) -> Optional[Path]:
-    """Resolve an optional drive root supplied by the router."""
-    if not isinstance(manifest, dict):
-        return None
-    return resolve_drive_root_input(str(manifest.get("drive_root") or ""))
-
-
 def can_handle(game: Any, manifest: Dict[str, Any]) -> bool:
     plat = (_get(game, "platform") or "").strip().lower()
     return "playstation 2" in plat or "ps2" in plat or plat == "sony playstation 2"
@@ -62,10 +53,10 @@ def is_enabled(manifest: Dict[str, Any]) -> bool:
     return True
 
 
-def _find_pcsx2_exe(drive_root: Optional[Path] = None) -> Optional[Path]:
+def _find_pcsx2_exe() -> Optional[Path]:
     """Find PCSX2 executable in shared runtime locations."""
-    launchbox_root = get_launchbox_root(drive_root)
-    emulators_root = get_emulators_root(drive_root)
+    launchbox_root = get_launchbox_root()
+    emulators_root = get_emulators_root()
     candidates = [
         launchbox_root / "Emulators" / "PCSX2" / "pcsx2-qt.exe",
         launchbox_root / "Emulators" / "PCSX2" / "pcsx2.exe",
@@ -76,50 +67,6 @@ def _find_pcsx2_exe(drive_root: Optional[Path] = None) -> Optional[Path]:
     for candidate in candidates:
         if candidate.exists():
             return candidate
-
-    return None
-
-
-def _resolve_bios_dir(exe: Path) -> Path:
-    """Resolve the portable PCSX2 BIOS folder from PCSX2.ini."""
-    default_bios_dir = exe.parent / "bios"
-    ini_path = exe.parent / "inis" / "PCSX2.ini"
-
-    if not ini_path.exists():
-        return default_bios_dir
-
-    parser = configparser.ConfigParser(strict=False)
-    try:
-        parser.read(ini_path, encoding="utf-8")
-        bios_value = parser.get("Folders", "Bios", fallback="").strip()
-    except Exception:
-        return default_bios_dir
-
-    if not bios_value:
-        return default_bios_dir
-
-    bios_dir = Path(bios_value)
-    if bios_dir.is_absolute():
-        return bios_dir
-    return (exe.parent / bios_dir).resolve()
-
-
-def _find_bios_image(bios_dir: Path) -> Optional[Path]:
-    """Find a main PS2 BIOS image in a resolved PCSX2 BIOS folder."""
-    if not bios_dir.exists() or not bios_dir.is_dir():
-        return None
-
-    minimum_main_bios_size = 4 * 1024 * 1024
-    for candidate in sorted(bios_dir.iterdir()):
-        if not candidate.is_file():
-            continue
-        if candidate.suffix.lower() != ".bin":
-            continue
-        try:
-            if candidate.stat().st_size >= minimum_main_bios_size:
-                return candidate
-        except OSError:
-            continue
 
     return None
 
@@ -174,8 +121,7 @@ def to_command(game: Any, manifest: Dict[str, Any]) -> Optional[List[str]]:
 
 def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
     """Resolve a simple dict config for PCSX2."""
-    drive_root = _drive_root_from_manifest(manifest)
-    exe = _find_pcsx2_exe(drive_root)
+    exe = _find_pcsx2_exe()
     if not exe:
         return {"success": False, "message": "MISSING-EMU: PCSX2 not found"}
 
@@ -185,19 +131,10 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
 
     rom_path = Path(str(rom).replace("\\", "/"))
     if not rom_path.is_absolute():
-        rom_path = (get_launchbox_root(drive_root) / rom_path).resolve()
+        rom_path = (get_launchbox_root() / rom_path).resolve()
 
     if not rom_path.exists():
         return {"success": False, "message": f"MISSING-ROM: {rom_path} does not exist"}
-
-    bios_dir = _resolve_bios_dir(exe)
-    bios_image = _find_bios_image(bios_dir)
-    if not bios_image:
-        return {
-            "success": False,
-            "message": f"MISSING-BIOS: PCSX2 BIOS not found in {bios_dir}",
-            "error_code": "missing_bios",
-        }
 
     args = ["-fullscreen", "-batch", str(rom_path)]
     return {
@@ -213,6 +150,4 @@ def launch(game: Any, manifest: Dict[str, Any], runner) -> Dict[str, Any]:
     cfg = resolve(game, manifest)
     if not cfg:
         return {"success": False, "message": "PCSX2 config unresolved"}
-    if cfg.get("success") is False:
-        return cfg
     return runner.run(cfg)

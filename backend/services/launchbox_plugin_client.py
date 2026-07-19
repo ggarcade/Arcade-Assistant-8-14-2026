@@ -92,7 +92,6 @@ class LaunchBoxPluginClient:
         # Health check caching
         self._health_cache: Optional[Dict[str, Any]] = None
         self._health_cache_time: float = 0
-        self._offline_logged = False
 
         logger.info(f"Plugin client initialized: {self.base_url} (timeout={self.timeout}s)")
 
@@ -169,18 +168,10 @@ class LaunchBoxPluginClient:
 
             version = data.get("version", "unknown")
             logger.info(f"Plugin health check: available={is_available}, version={version}")
-            if is_available:
-                if self._offline_logged:
-                    logger.info("Plugin is back online")
-                self._offline_logged = False
             return is_available
 
         except (LaunchBoxPluginError, ValueError) as e:
-            if not self._offline_logged:
-                logger.info(f"Plugin offline (this is normal when LaunchBox is closed): {e}")
-                self._offline_logged = True
-            else:
-                logger.debug(f"Plugin still offline: {e}")
+            logger.warning(f"Plugin health check failed: {e}")
             # Cache negative result for shorter duration
             self._health_cache = {"available": False}
             self._health_cache_time = now - (self.HEALTH_CACHE_TTL - 5)  # Cache for 5 seconds

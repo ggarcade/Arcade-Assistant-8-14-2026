@@ -24,13 +24,8 @@ logger = logging.getLogger(__name__)
 class PactoTechBoard:
     """Utility wrapper for Pacto Tech encoder boards."""
 
-    # Placeholder VID/PID -- set to 0x0000/0x0000 (USB-IF reserved, never
-    # matches real hardware). Replace with actual PactoTech VID/PID once
-    # hardware-level USB enumeration has been performed against a physical
-    # PactoTech board. Until then, detection relies on the name-based
-    # fallback in matches() ("pacto" substring match).
-    VID = "0x0000"
-    PID = "0x0000"
+    VID = "0x1234"  # Placeholder - replace with vendor provided VID
+    PID = "0x5678"  # Placeholder - replace with vendor provided PID
     BOARD_TYPE = "pactotech"
     MAPPING_FILE = (
         Path(__file__).resolve().parents[2]

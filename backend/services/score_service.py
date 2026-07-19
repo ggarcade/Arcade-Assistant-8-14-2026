@@ -36,14 +36,8 @@ def get_ai_state_file() -> Path:
     return _get_drive_root() / ".aa" / "state" / "scorekeeper" / "mame_scores.json"
 
 
-# Single source of truth for the live score filename.  The Lua plugin writes
-# this file during gameplay; the watcher and /api/scores/live both read it.
-# Pinned cross-language by backend/tests/test_lua_score_pinning.py.
-MAME_LIVE_SCORE_FILENAME = "mame_live_score.json"
-
-
 def get_live_score_file() -> Path:
-    return _get_drive_root() / ".aa" / "state" / "scorekeeper" / MAME_LIVE_SCORE_FILENAME
+    return _get_drive_root() / ".aa" / "state" / "scorekeeper" / "mame_live_score.json"
 
 
 class ScoreService:

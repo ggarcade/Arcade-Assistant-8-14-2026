@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -25,19 +25,12 @@ router = APIRouter(tags=["wiz"])
 class ChatTurn(BaseModel):
     role: str
     content: str
-    mode: Optional[str] = None
-    sessionAudience: Optional[str] = None
-    timestamp: Optional[str] = None
-    turnId: Optional[str] = None
-    capabilityActions: Optional[List[Dict[str, Any]]] = None
 
 
 class WizChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     history: List[ChatTurn] = Field(default_factory=list)
     isDiagnosisMode: bool = False
-    turnMode: Optional[str] = None
-    sessionAudience: Optional[str] = None
     extraContext: Optional[Dict] = None
 
 
@@ -63,15 +56,10 @@ async def wiz_chat(request: Request, payload: WizChatRequest) -> WizChatResponse
         result = await asyncio.to_thread(
             chat_with_wiz,
             message=payload.message,
-            history=[
-                turn.model_dump() if hasattr(turn, "model_dump") else turn.dict()
-                for turn in payload.history
-            ],
+            history=[{"role": turn.role, "content": turn.content} for turn in payload.history],
             cabinet_id=cabinet_id,
             extra_context=payload.extraContext,
             is_diagnosis_mode=payload.isDiagnosisMode,
-            turn_mode=payload.turnMode,
-            session_audience=payload.sessionAudience,
         )
         logger.info(
             "panel=wiz route_complete route=/api/local/wiz/chat cabinet_id=%s provider=%s model=%s",

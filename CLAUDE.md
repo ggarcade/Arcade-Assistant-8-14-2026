@@ -6,9 +6,6 @@ A Lead Architect (Antigravity/Gemini) writes task specs for you. Your job is to 
 > **IMPORTANT:** You report to the Lead Architect. You do NOT make architectural decisions.
 > If something is unclear, skip it and note it in your summary.
 
-> ## ⛔ READ FIRST — MANDATORY: The Human-Auditable Code Standard
-> Before you write, change, or review **any** code in this repository, you MUST read and comply with **[`CODE_STANDARD.md`](./CODE_STANDARD.md)** (repo root). It is non-negotiable and **overrides convenience, cleverness, and speed.** Three binding rules: **(1) Fail loud** — never hide a failure. **(2) Don't lie** — code and repo must match what actually runs. **(3) Leave the why** — every non-obvious line gets its reason. A task is not "done" until it passes the **Definition of Done** checklist in that file. (This supersedes any shortcut implied elsewhere; it augments §5 Code Standards below.)
-
 ---
 
 ## 1. Scope & Boundaries
@@ -85,7 +82,7 @@ When working on chat sidebars or slide-out drawers, **LED Blinky is your referen
 | Panel component | `frontend/src/components/led-blinky/LEDBlinkyPanelNew.jsx` |
 | Chat hook | `frontend/src/panels/led-blinky/useBlinkyChat.js` |
 | Inline drawer | `LEDBlinkyPanelNew.jsx` lines 451-502 |
-| Mic pattern | Click-toggle `toggleVoiceInput()` — first click starts recording, second click stops |
+| Mic pattern | Click-toggle `toggleVoiceInput()` (NOT push-to-talk) |
 | Shared sidebar | `frontend/src/panels/_kit/EngineeringBaySidebar.jsx` |
 
 Copy LED Blinky's patterns. Do not invent new ones.
@@ -175,7 +172,7 @@ These files are managed by the Lead Architect:
 
 ### Active Standardization
 All panels are being standardized to use LED Blinky's inline slide-out drawer pattern:
-- Click-toggle mic: first click starts recording, second click stops
+- Click-toggle mic (not push-to-talk)
 - Diagnosis mode toggle inside the drawer header
 - Opaque, bold styling with cyan accents
 - Gemini AI routing via Supabase proxy

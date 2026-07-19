@@ -26,26 +26,18 @@ except ImportError:  # pragma: no cover - exercised only when dependency is miss
 logger = logging.getLogger(__name__)
 
 
-def _looks_like_jwt(value: Optional[str]) -> bool:
-    token = str(value or "").strip()
-    return token.startswith("eyJ") and len(token.split(".")) == 3
-
-
 class PanelConfigSync:
     def __init__(self, client: SecureAIClient):
         self.client = client
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
-    def start(self) -> bool:
+    def start(self) -> None:
         if self._thread and self._thread.is_alive():
-            logger.info("panel_config sync listener already running")
-            return True
+            return
         if create_async_client is None or RealtimePostgresChangesListenEvent is None:
-            logger.warning(
-                "panel_config sync listener unavailable; Supabase Realtime dependency missing"
-            )
-            return False
+            logger.warning("Supabase Realtime is unavailable; panel_config sync disabled")
+            return
 
         self._stop_event.clear()
         self._thread = threading.Thread(
@@ -54,14 +46,11 @@ class PanelConfigSync:
             daemon=True,
         )
         self._thread.start()
-        logger.info("panel_config sync listener started")
-        return True
 
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
-        logger.info("panel_config sync listener stopped")
 
     def _run_thread(self) -> None:
         try:
@@ -70,11 +59,8 @@ class PanelConfigSync:
             logger.exception("panel_config sync terminated unexpectedly")
 
     async def _run_forever(self) -> None:
-        realtime_key = getattr(self.client, "supabase_realtime_key", None)
-        if not self.client.supabase_url or not _looks_like_jwt(realtime_key):
-            logger.warning(
-                "panel_config sync listener unavailable; Supabase Realtime requires SUPABASE_ANON_KEY JWT"
-            )
+        if not self.client.supabase_url or not self.client.supabase_client_key:
+            logger.warning("Supabase credentials unavailable; panel_config sync disabled")
             return
 
         backoff = 1
@@ -82,16 +68,6 @@ class PanelConfigSync:
             try:
                 await self._subscribe_once()
                 backoff = 1
-            except ConnectionError as exc:
-                if self._stop_event.is_set():
-                    break
-                logger.warning(
-                    "%s; retrying in %ss",
-                    exc,
-                    backoff,
-                )
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30)
             except Exception:
                 if self._stop_event.is_set():
                     break
@@ -105,12 +81,20 @@ class PanelConfigSync:
     async def _subscribe_once(self) -> None:
         async_client = await create_async_client(
             self.client.supabase_url,
-            self.client.supabase_realtime_key,
+            self.client.supabase_client_key,
         )
         disconnect_event = asyncio.Event()
 
         def on_change(payload: Any) -> None:
-            self._invalidate_from_payload(payload)
+            data = getattr(payload, "data", payload) or {}
+            record = data.get("record") or data.get("new") or {}
+            old_record = data.get("old_record") or data.get("old") or {}
+            row = record or old_record
+            panel = row.get("panel")
+            if not panel:
+                return
+            cabinet_id = row.get("cabinet_id")
+            self.client.invalidate_cache(panel, cabinet_id)
 
         def on_subscribe(status: Any, error: Optional[Exception]) -> None:
             if status in {
@@ -148,29 +132,3 @@ class PanelConfigSync:
 
         if disconnect_event.is_set():
             raise ConnectionError("panel_config Realtime channel disconnected")
-
-    def _invalidate_from_payload(self, payload: Any) -> None:
-        data = getattr(payload, "data", payload) or {}
-        record = data.get("record") or data.get("new") or {}
-        old_record = data.get("old_record") or data.get("old") or {}
-        row = record or old_record
-        panel = row.get("panel")
-        if not panel:
-            logger.debug("panel_config change ignored because panel is missing")
-            return
-
-        cabinet_id = row.get("cabinet_id")
-        self.client.invalidate_cache(panel, cabinet_id)
-        logger.info(
-            "panel_config cache invalidated panel=%s cabinet_id=%s",
-            panel,
-            cabinet_id if cabinet_id is not None else "default",
-        )
-
-        if cabinet_id is not None:
-            self.client.invalidate_cache(panel, None)
-            logger.info(
-                "panel_config fleet-default cache invalidated due to cabinet override change panel=%s cabinet_id=%s",
-                panel,
-                cabinet_id,
-            )

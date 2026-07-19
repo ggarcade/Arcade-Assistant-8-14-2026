@@ -29,13 +29,8 @@ def can_handle(game: Any, manifest: Dict[str, Any], return_reason: bool = False)
     raw = (getattr(game, 'platform', None) or (game.get('platform') if isinstance(game, dict) else '') or '')
     key = normalize_key(raw)
     ok = False
-    if key == 'sammy atomiswave':
+    if key in {'sega naomi', 'sammy atomiswave'}:
         ok = True
-    elif key == 'sega naomi':
-        # WHY(LORA-NAOMI-FLYCAST): the cabinet's base Naomi shelf is locked to
-        # RetroArch flycast_libretro with zipped ROMs and overlays; standalone
-        # Flycast must not claim it before the RetroArch adapter.
-        ok = False
     elif key == 'sega dreamcast':
         # Dreamcast should prefer standalone Redream when it exists on disk.
         # Flycast is only the fallback when Redream is genuinely unavailable.

@@ -24,18 +24,6 @@ class Game(BaseModel):
     year: Optional[int] = Field(None, description="Release year")
     region: Optional[str] = Field(None, description="Release region")
 
-    # Search enrichment (internal indexing fields; excluded from normal serialization)
-    notes: Optional[str] = Field(
-        None,
-        exclude=True,
-        description="Game description from LaunchBox <Notes> tag"
-    )
-    search_text: Optional[str] = Field(
-        None,
-        exclude=True,
-        description="Pre-built canonical search document for BM25/embedding indexing"
-    )
-
     # File paths
     rom_path: Optional[str] = Field(None, description="Path to ROM file")
     emulator_id: Optional[str] = Field(None, description="Associated emulator ID")
@@ -101,10 +89,3 @@ class GameCacheStats(BaseModel):
     last_updated: Optional[datetime]
     is_mock_data: bool
     a_drive_status: str
-    cache_source: Optional[str] = None
-    loaded_from_disk: Optional[bool] = None
-    repaired_path_count: Optional[int] = None
-    unrecoverable_stale_path_count: Optional[int] = None
-    repair_persisted: Optional[bool] = None
-    current_drive_root: Optional[str] = None
-    current_launchbox_root: Optional[str] = None

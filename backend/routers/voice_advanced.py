@@ -1,6 +1,6 @@
 """Voice Vicky Advanced NLP router with multi-stage parsing pipeline."""
 
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
@@ -13,11 +13,6 @@ from backend.services.led_priority_arbiter import get_led_arbiter, LEDPriority
 
 from ..services.voice.pipeline import get_pipeline, ParsingPipeline, ParseResult
 from ..services.voice.models import LightingIntent
-from ..services.policies import require_scope
-from ..services.vicky_constitution import (
-    VickyCapabilityFault,
-    reject_voice_write as vicky_reject_voice_write,
-)
 
 logger = structlog.get_logger(__name__)
 
@@ -323,7 +318,6 @@ async def clear_cache(
 
 @router.post("/update-user-vocab")
 async def update_user_vocab(
-    request: Request,
     user_id: str,
     alias: str,
     canonical: str,
@@ -347,14 +341,6 @@ async def update_user_vocab(
     curl -X POST "http://localhost:8000/api/voice/update-user-vocab?user_id=user1&alias=boo&canonical=blue"
     ```
     """
-    # This route mutates per-user vocabulary, so it requires the config scope.
-    # Previously it was unauthenticated; require_scope brings it in line with
-    # the other Vicky write paths.
-    require_scope(request, "config")
-    try:
-        vicky_reject_voice_write(request.headers.get("x-turn-mode"), "voice.vocab_update")
-    except VickyCapabilityFault as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     try:
         pipeline.context_stage.update_user_vocab(user_id, alias, canonical)
 

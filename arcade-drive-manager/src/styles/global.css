@@ -1,0 +1,304 @@
+/* =============================================
+   ARCADE_CLONE — Design System
+   Neo-Brutalist Arcade Theme
+   ============================================= */
+
+/* --- Reset --- */
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+/* --- CSS Variables --- */
+:root {
+  /* Core Colors */
+  --cream: #f5f0e8;
+  --cream-dim: #eee9e0;
+  --cream-high: #e8e3da;
+  --cream-highest: #e2ddd4;
+  --primary: #1a1a1a;
+  --primary-light: #2a2a2a;
+  --yellow: #ffcc00;
+  --yellow-dim: #e6b800;
+  --teal: #00d1b2;
+  --teal-bright: #00ffd9;
+  --blue: #0055ff;
+  --blue-light: #a8c6ff;
+  --red: #e63b2e;
+  --red-dim: #cc0000;
+  --green-terminal: #00ff41;
+  --white: #ffffff;
+
+  /* Semantic */
+  --bg-light: var(--cream);
+  --bg-dark: #0b0f1a;
+  --bg-dark-card: #111827;
+  --text-primary: var(--primary);
+  --text-light: #e0eaf8;
+  --text-muted: #4a6080;
+  --border: var(--primary);
+  --shadow-offset: 4px;
+
+  /* Typography */
+  --font-headline: 'Space Grotesk', sans-serif;
+  --font-body: 'Inter', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+
+/* --- Base --- */
+body {
+  font-family: var(--font-body);
+  background-color: var(--bg-light);
+  color: var(--text-primary);
+  min-height: 100vh;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* --- Typography --- */
+.font-headline { font-family: var(--font-headline); }
+.font-mono { font-family: var(--font-mono); }
+.tracking-tighter { letter-spacing: -0.05em; }
+.tracking-widest { letter-spacing: 0.1em; }
+.uppercase { text-transform: uppercase; }
+
+/* --- Neo-Brutalist Components --- */
+.neo-card {
+  border: 4px solid var(--primary);
+  box-shadow: var(--shadow-offset) var(--shadow-offset) 0px 0px var(--primary);
+  transition: all 0.1s ease;
+}
+
+.neo-card-sm {
+  border: 4px solid var(--primary);
+  box-shadow: 2px 2px 0px 0px var(--primary);
+}
+
+.neo-button {
+  border: 4px solid var(--primary);
+  box-shadow: var(--shadow-offset) var(--shadow-offset) 0px 0px rgba(0,0,0,1);
+  transition: all 0.1s ease;
+  cursor: pointer;
+  font-family: var(--font-headline);
+  font-weight: 900;
+  text-transform: uppercase;
+  font-size: 0.875rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+}
+
+.neo-button:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0px 0px 0px 0px rgba(0,0,0,1);
+}
+
+.neo-button--primary {
+  background-color: var(--yellow);
+  color: var(--primary);
+}
+
+.neo-button--primary:hover {
+  background-color: var(--primary);
+  color: var(--white);
+}
+
+.neo-button--secondary {
+  background-color: var(--white);
+  color: var(--primary);
+}
+
+.neo-button--secondary:hover {
+  background-color: var(--primary);
+  color: var(--white);
+}
+
+.neo-button--danger {
+  background-color: var(--red);
+  color: var(--white);
+}
+
+.neo-button--danger:hover {
+  background-color: var(--primary);
+  color: var(--white);
+}
+
+/* --- Progress Bar --- */
+.progress-bar {
+  width: 100%;
+  height: 4rem;
+  background-color: var(--cream-dim);
+  border: 4px solid var(--primary);
+  position: relative;
+  overflow: hidden;
+}
+
+.progress-bar__fill {
+  height: 100%;
+  background-color: var(--teal);
+  transition: width 0.5s ease;
+  position: relative;
+}
+
+.progress-bar__grid {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(10, 1fr);
+  pointer-events: none;
+}
+
+.progress-bar__grid > div {
+  border-right: 2px solid rgba(26, 26, 26, 0.1);
+}
+
+/* --- Capacity Bar (Drive Cards) --- */
+.capacity-bar {
+  width: 100%;
+  height: 0.5rem;
+  background-color: rgba(26, 26, 26, 0.1);
+}
+
+.capacity-bar__fill {
+  height: 100%;
+  transition: width 0.3s ease;
+}
+
+.capacity-bar__fill--teal { background-color: var(--teal); }
+.capacity-bar__fill--amber { background-color: #a08030; }
+.capacity-bar__fill--primary { background-color: var(--primary); }
+.capacity-bar__fill--red { background-color: var(--red); }
+.capacity-bar__fill--muted { background-color: rgba(26, 26, 26, 0.15); }
+
+/* --- Source Gradient --- */
+.source-gradient {
+  background: linear-gradient(135deg, #1a1a1a 0%, #2a2a2a 100%);
+}
+
+/* --- Terminal Log --- */
+.terminal-log {
+  background-color: var(--primary);
+  color: var(--green-terminal);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  padding: 1rem;
+  border: 4px solid var(--primary);
+  overflow-y: auto;
+}
+
+.terminal-log .line-dim { opacity: 0.5; }
+.terminal-log .cursor-blink {
+  width: 0.5rem;
+  height: 0.5rem;
+  background-color: var(--green-terminal);
+  animation: blink 1s infinite;
+  display: inline-block;
+}
+
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+/* --- Dark Theme (Screen 2) --- */
+.theme-dark {
+  background-color: var(--bg-dark);
+  color: var(--text-light);
+}
+
+.theme-dark .neo-card {
+  box-shadow: var(--shadow-offset) var(--shadow-offset) 0px 0px var(--primary);
+}
+
+/* --- Badge --- */
+.badge {
+  font-family: var(--font-mono);
+  font-size: 0.625rem;
+  font-weight: 700;
+  padding: 0.25rem 0.5rem;
+  text-transform: uppercase;
+}
+
+.badge--locked {
+  background-color: var(--red);
+  color: var(--white);
+}
+
+.badge--drives {
+  background-color: var(--primary);
+  color: var(--white);
+}
+
+.badge--connection {
+  background-color: var(--primary);
+  color: var(--yellow);
+}
+
+.badge--speed {
+  background-color: var(--primary);
+  color: var(--blue);
+}
+
+/* --- Connection Quality --- */
+.connection-optimal { color: var(--teal); }
+.connection-good { color: var(--teal); }
+.connection-slow { color: #f0a030; }
+
+/* --- Material Symbols --- */
+.material-symbols-outlined {
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+
+/* --- Layout --- */
+.app-layout {
+  display: flex;
+  min-height: 100vh;
+}
+
+.sidebar {
+  width: 16rem;
+  border-right: 4px solid var(--primary);
+  display: flex;
+  flex-direction: column;
+  padding-top: 5rem;
+  position: fixed;
+  top: 0;
+  left: 0;
+  height: 100%;
+  z-index: 40;
+}
+
+.main-content {
+  margin-left: 16rem;
+  padding: 7rem 2rem 8rem;
+  min-height: 100vh;
+  flex: 1;
+}
+
+.header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 50;
+  border-bottom: 4px solid var(--primary);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 1rem 1.5rem;
+}
+
+.footer-bar {
+  position: fixed;
+  bottom: 0;
+  left: 16rem;
+  right: 0;
+  z-index: 50;
+  border-top: 4px solid var(--primary);
+  padding: 1.5rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}

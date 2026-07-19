@@ -1,0 +1,67 @@
+{
+  "mcpServers": {
+    "browser-mcp": {
+      "command": "node",
+      "args": ["C:\\Users\\Dad's PC\\Desktop\\AI-Hub\\tools\\browser-mcp\\server.js"],
+      "env": {}
+    },
+    "chrome-devtools": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--autoConnect",
+        "--channel",
+        "stable",
+        "--viewport",
+        "1280x720"
+      ]
+    },
+    "StitchMCP": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://stitch.googleapis.com/mcp",
+        "--header",
+        "X-Goog-Api-Key: YOUR_STITCH_API_KEY-l3mtZBw"
+      ],
+      "env": {},
+      "disabled": true
+    },
+    "GitHub": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-github"
+      ],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "YOUR_GITHUB_PAT"
+      }
+    },
+    "Supabase": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://mcp.supabase.com/mcp?project_ref=zlkhsxacfyxsctqpvbsh&read_only=true"
+      ],
+      "env": {}
+    },
+    "ElevenLabs": {
+      "command": "C:\\Users\\Dad's PC\\.local\\bin\\uvx.exe",
+      "args": ["elevenlabs-mcp"],
+      "env": {
+        "ELEVENLABS_API_KEY": "YOUR_ELEVENLABS_API_KEY"
+      }
+    },
+    "NotebookLM": {
+      "command": "C:\\Users\\Dad's PC\\.local\\bin\\uvx.exe",
+      "args": ["--from", "notebooklm-mcp-server", "notebooklm-mcp"],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      },
+      "disabled": true
+    }
+  }
+}

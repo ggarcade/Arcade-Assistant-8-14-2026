@@ -7,7 +7,22 @@
     {
       "vid": "2dc8",
       "pid": "9018",
-      "description": "8BitDo Pro 2 (USB/Bluetooth)"
+      "description": "8BitDo Pro 2 (DirectInput mode)"
+    },
+    {
+      "vid": "2dc8",
+      "pid": "6002",
+      "description": "8BitDo Pro 2 (XInput mode)"
+    },
+    {
+      "vid": "2dc8",
+      "pid": "3106",
+      "description": "8BitDo Pro 2 (XInput mode, alt firmware)"
+    },
+    {
+      "vid": "2dc8",
+      "pid": "3010",
+      "description": "8BitDo Pro 2 (Bluetooth)"
     }
   ],
   "buttons": {

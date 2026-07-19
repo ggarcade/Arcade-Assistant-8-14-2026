@@ -35,21 +35,8 @@ export function normalizeTitleForMatch(str) {
 
 export function normalizeGameTitleAliases(str) {
     return normalize(str)
-        // WHY(LORA-DREAMCAST): speech often hears the LaunchBox title "Ready 2 Rumble" as "Ready to Rumble".
-        .replace(/\bready[-\s]+to[-\s]+rumble(?:\s*,?\s+boxing)?\s*,?\s+round\s*(?:2|two|too)\b/gi, 'Ready 2 Rumble Boxing: Round 2')
-        .replace(/\bready[-\s]+to[-\s]+rumble\s*,?\s+boxing\s*(?:2|two|too)\b/gi, 'Ready 2 Rumble Boxing: Round 2')
-        .replace(/\bready[-\s]+to[-\s]+rumble\s*(?:2|two|too)\b/gi, 'Ready 2 Rumble Boxing: Round 2')
-        .replace(/\bready[-\s]+to[-\s]+rumble\s*,?\s+boxing\b/gi, 'Ready 2 Rumble Boxing')
-        .replace(/\bready[-\s]+to[-\s]+rumble\b/gi, 'Ready 2 Rumble')
         .replace(/\b(?:ms|miss|miz|mrs)\.?\s*pac[-\s]*man\b/gi, 'Ms. Pac-Man')
         .replace(/\b(?:ms|miss|miz|mrs)\.?\s*pacman\b/gi, 'Ms. Pac-Man');
-}
-
-export function stripTrailingVoiceAside(str) {
-    return normalize(str)
-        // WHY(LORA-VOICE-ASIDE): live STT can append side chatter after a complete command; keep the command clause.
-        .replace(/(?:[.!?]\s+|,\s+)(?=(?:come\s+on|hey\b|no\b|nah\b|nope\b|either\s+way\b|bud\b|buddy\b|man\b|zach\b|zack\b)).+$/i, '')
-        .trim();
 }
 
 function escapeRegexLiteral(str) {
@@ -62,7 +49,7 @@ function escapeRegexLiteral(str) {
  * @returns {{ title: string, platform: string|null, year: number|null }}
  */
 export function parseRequestedGame(str) {
-    const rawInput = normalizeGameTitleAliases(stripTrailingVoiceAside(str));
+    const rawInput = normalizeGameTitleAliases(str);
     const shouldNormalizeSpokenMameAlias = /\b(?:pac\s*man|pacman|ms\.?\s*pac\s*man|jr\.?\s*pac\s*man|super\s+pac\s*man|pac\s*man\s+plus|pac\s*mania|pacmania)\b/i.test(rawInput) ||
         /\b(?:play|launch|start|open|run|load|arcade)\b/i.test(rawInput);
     const raw = shouldNormalizeSpokenMameAlias
@@ -86,7 +73,6 @@ export function parseRequestedGame(str) {
     let title = raw
         .replace(/[\s\.,!?;:]+$/g, '')
         .replace(/\bplease\b/gi, ' ')
-        .replace(/\b(?:thanks|thank\s+you)\b/gi, ' ')
         .replace(/\b(?:from|released|release|in|year)\s+(19\d{2}|20\d{2})\b/gi, ' ')
         .replace(/^(.+?)\s+(19\d{2}|20\d{2})\b\s*$/i, (m, p1) => p1);
 
@@ -94,23 +80,15 @@ export function parseRequestedGame(str) {
     if (platformMatch) {
         const platformPattern = new RegExp(`(^|\\s)${escapeRegexLiteral(platformMatch)}(\\s+version)?\\s*`, 'gi');
         title = title.replace(platformPattern, ' ');
-    } else {
-        // WHY(LORA-PINBALL-FX): bare "Pinball FX" is a family qualifier, not
-        // a hard platform. Strip it from the title so FX2/FX3 candidates can
-        // compete without drifting to NES/arcade pinball.
-        title = title.replace(/\bpinball\s+fx\b(?!\s*(?:2|3|two|three)\b)/gi, ' ');
     }
 
     title = title
-        .replace(/[\s\.,!?;:]+$/g, '')
         .replace(/\s+(?:the\s+)?(?:first|original|classic)\s+(?:game|one|version)\s+(?:on|for)\s*$/i, ' ')
-        .replace(/\s+(?:from|on|for)(?:\s+the)?\s*$/i, ' ')
+        .replace(/\s+(?:from|on|for)\s+(?:the\s+)?$/i, ' ')
         .replace(/\s+(?:arcade|mame)\s+(?:version|edition)\s*$/i, ' ')
         .replace(/\s+(?:version|edition|release)\s*$/i, ' ')
-        .replace(/\s+for\s+(?:me|us)\s*$/i, ' ')
-        .replace(/\s+(?:if|when)\s+you\s+can\s*$/i, ' ')
+        .replace(/\s+for\s+me\s*$/i, ' ')
         .replace(/\s+version\s*$/i, ' ')
-        .replace(/[\s\.,!?;:]+$/g, '')
         .replace(/\s+/g, ' ')
         .trim();
 
@@ -157,6 +135,5 @@ export default {
     parseRequestedGame,
     stringifyCandidates,
     formatCandidateList,
-    normalizeGameTitleAliases,
-    stripTrailingVoiceAside
+    normalizeGameTitleAliases
 };

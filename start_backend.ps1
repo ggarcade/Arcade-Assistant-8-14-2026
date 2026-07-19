@@ -5,10 +5,8 @@
 param(
     [Parameter(Mandatory = $false)]
     [int]$Port,
-    # WHY: FastAPI only serves the local gateway; 0.0.0.0 exposes the API to
-    # the LAN. Set AA_BIND_HOST intentionally if network access is needed.
     [Parameter(Mandatory = $false)]
-    [string]$BindHost = $(if ($env:AA_BIND_HOST) { $env:AA_BIND_HOST } else { "127.0.0.1" }),
+    [string]$BindHost = "0.0.0.0",
     [Parameter(Mandatory = $false)]
     [switch]$Reload
 )

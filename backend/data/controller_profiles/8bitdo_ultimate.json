@@ -166,13 +166,6 @@
     "gyro_capable": true,
     "rumble_capable": true
   },
-  "compatible_aliases": [
-    {
-      "id": "apex",
-      "label": "APEX compatible",
-      "note": "Manual compatibility label; not VID/PID hardware detection."
-    }
-  ],
   "notes": "8BitDo Ultimate Controller (Ultimate 2C / Ultimate Bluetooth). Xbox-style ergonomic layout with offset analog sticks. Supports 2.4G dongle, Bluetooth, and USB-C. Hall effect sticks on newer revisions. Button layout is standard XInput when in XInput mode.",
   "version": "1.0"
 }

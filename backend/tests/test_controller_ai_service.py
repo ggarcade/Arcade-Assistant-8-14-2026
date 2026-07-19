@@ -93,45 +93,6 @@ def test_build_context_collects_mapping_and_devices(
     assert context["handheld_devices"][0]["name"] == "Xbox Pad"
 
 
-def test_build_context_uses_encoder_topology_when_usb_cache_is_empty(
-    drive_root, diagnostics_service, monkeypatch
-):
-    monkeypatch.setattr("backend.services.chuck.ai.detect_arcade_boards", lambda: [])
-    monkeypatch.setattr(
-        "backend.services.encoder_detector.detect_encoder_boards",
-        lambda: [
-            {
-                "vid": "0x045e",
-                "pid": "0x028e",
-                "vid_pid": "045e:028e",
-                "name": "PactoTech 2000T",
-                "manufacturer": "PactoTech",
-                "vendor": "PactoTech",
-                "type": "keyboard_encoder",
-                "board_type": "Pacto_2000T",
-                "players": 2,
-                "xinput_interfaces": ["IG_00", "IG_01"],
-                "detected": True,
-                "source": "encoder_detector_pnp_topology",
-            }
-        ],
-    )
-    monkeypatch.setattr("backend.services.chuck.ai.detect_controllers", lambda use_cache=True: [])
-
-    service = ControllerAIService(
-        diagnostics_service=diagnostics_service,
-        llm_client=lambda payload, system: "ok",
-    )
-
-    context = service.build_context(drive_root).to_dict()
-
-    assert context["board_status"]["detected"] is True
-    assert context["board_status"]["source"] == "canonical_board_lane"
-    assert context["board_status"]["details"]["name"] == "PactoTech 2000T"
-    assert context["mapping_summary"]["board"]["name"] == "PactoTech 2000T"
-    assert context["mapping_summary"]["board"]["source"] == "canonical_board_lane"
-
-
 def test_chat_returns_reply_with_history(
     drive_root, detection_service, diagnostics_service, monkeypatch
 ):

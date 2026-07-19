@@ -6,30 +6,16 @@ import geminiChat from '../adapters/gemini.js';
 import ollamaChat, { checkActivation, isOllamaAvailable, OFFLINE_PANELS } from '../adapters/ollama.js';
 import { sendTelemetry } from '../services/supabase_client.js';
 
-function legacyRouteDisabledBody() {
-  return {
-    code: 'LEGACY_AI_CHAT_DISABLED',
-    message: 'Legacy AI chat route is disabled.',
-    guidance: {
-      dewey: '/api/local/dewey/chat',
-      chuck: '/api/local/chuck/chat',
-      vicky: '/api/local/vicky/chat',
-    },
-  };
-}
-
-function legacyAiChatEnabled() {
-  return String(process.env.AA_LEGACY_AI_CHAT_ENABLED || '').toLowerCase() === 'true';
-}
 
 // Function-style registration per spec
 export default function registerAIRoutes(app) {
+
   /**
    * Try local Ollama as last-resort fallback.
    * Returns response object if successful, null if local AI unavailable/not applicable.
    */
   async function tryLocalOllama(input, req) {
-    const panel = input.panel || req.body?.panel || req.headers['x-panel'] || 'unknown';
+    const panel = req.body?.panel || req.headers['x-panel'] || 'unknown';
 
     // 1. Check if Ollama is even running
     const ollamaUp = await isOllamaAvailable();
@@ -52,7 +38,7 @@ export default function registerAIRoutes(app) {
         message: {
           role: 'assistant',
           content: "I'm sorry, I need an internet connection to help you with that right now. " +
-                   "The games still work perfectly \u2014 feel free to keep playing! " +
+                   "The games still work perfectly — feel free to keep playing! " +
                    "I'll be back to full power once the connection is restored."
         },
         model: 'offline-decline',
@@ -79,20 +65,13 @@ export default function registerAIRoutes(app) {
     }
   }
 
-  // Legacy generic AI compatibility endpoint.
-  // Current panel traffic should use FastAPI persona routes such as /api/local/{persona}/chat.
-  // Keep this surface only for tests, external/manual clients, and older bridge callers until
-  // those consumers are retired deliberately.
+  // Primary unified AI chat endpoint
   app.post('/api/ai/chat', async (req, res) => {
-    if (!legacyAiChatEnabled()) {
-      return res.status(410).json(legacyRouteDisabledBody());
-    }
-
     try {
       // x-scope is preferred but not required (legacy clients may omit it)
       const scope = req.header('x-scope') || 'state';
 
-      let { provider = env.AI_DEFAULT_PROVIDER, messages, message, systemPrompt, temperature, max_tokens, timeout_ms, metadata, tools, system, panel: explicitPanel, agentId, deviceId: bodyDeviceId, cabinet_id: explicitCabinetId } = req.body || {};
+      let { provider = env.AI_DEFAULT_PROVIDER, messages, message, systemPrompt, temperature, max_tokens, timeout_ms, metadata, tools, system } = req.body || {};
 
       // Support legacy clients that send { message: "text" } instead of { messages: [...] }
       if (!Array.isArray(messages) || messages.length === 0) {
@@ -119,9 +98,7 @@ export default function registerAIRoutes(app) {
         if (!ensureConfigured(provider)) throw errors.notConfigured(provider);
       }
 
-      const panel = explicitPanel || metadata?.panel || agentId || 'legacy_api';
-      const cabinet_id = explicitCabinetId || bodyDeviceId || req.headers['x-device-id'] || process.env.AA_DEVICE_ID || null;
-      const input = { messages, temperature, max_tokens, timeout_ms, metadata, tools, system, panel, cabinet_id };
+      const input = { messages, temperature, max_tokens, timeout_ms, metadata, tools, system };
       let out;
       const startTime = Date.now();
 
@@ -159,7 +136,7 @@ export default function registerAIRoutes(app) {
       const latencyMs = Date.now() - startTime;
 
       // Send AI telemetry (fire-and-forget)
-      const cabinetId = cabinet_id;
+      const cabinetId = req.headers['x-device-id'] || process.env.AA_DEVICE_ID;
       if (cabinetId) {
         sendTelemetry(cabinetId, 'INFO', 'AI_CALL', `${provider} chat: ${latencyMs}ms`, {
           provider,
@@ -167,7 +144,7 @@ export default function registerAIRoutes(app) {
           latency_ms: latencyMs,
           input_tokens: out.usage?.prompt_tokens || out.usage?.input_tokens || null,
           output_tokens: out.usage?.completion_tokens || out.usage?.output_tokens || null
-        }, panel).catch(() => { });
+        }, req.body.panel || 'api').catch(() => { });
       }
 
       res.status(200).json(out);
@@ -232,13 +209,8 @@ export default function registerAIRoutes(app) {
     }
   });
 
-  // Legacy generic SSE compatibility endpoint.
-  // Current persona traffic does not use this; preserve it only for older/demo callers.
+  // SSE endpoint (streams via provider; falls back to 501 when not configured)
   app.get('/api/ai/chat/stream', async (req, res) => {
-    if (!legacyAiChatEnabled()) {
-      return res.status(410).json(legacyRouteDisabledBody());
-    }
-
     const configured = !!(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY);
     if (!configured) {
       res.status(501).json({ code: 'NOT_CONFIGURED' });

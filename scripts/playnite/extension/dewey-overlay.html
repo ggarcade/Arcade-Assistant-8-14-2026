@@ -516,10 +516,7 @@
                 // Try the Dewey chat endpoint first
                 const r = await fetch(`${BACKEND}/api/local/dewey/chat`, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-scope': 'state'
-                    },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ message: text, history: history.slice(-10) }),
                     signal: AbortSignal.timeout(30000)
                 });
@@ -530,15 +527,21 @@
                     addMessage('assistant', reply);
                     history.push({ role: 'assistant', content: reply });
                 } else {
-                    let detail = `Backend returned ${r.status}.`;
-                    try {
-                        const errorData = await r.json();
-                        const errorText = errorData?.detail || errorData?.message || JSON.stringify(errorData);
-                        if (errorText) detail += ` ${errorText}`;
-                    } catch {
-                        // Leave the generic status message if the error body is not JSON.
+                    // Fallback: try generic AI chat
+                    const r2 = await fetch(`${BACKEND}/api/ai/chat`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ message: text, agentId: 'dewey', context: {} }),
+                        signal: AbortSignal.timeout(30000)
+                    });
+                    if (r2.ok) {
+                        const data = await r2.json();
+                        const reply = data.reply || data.response || JSON.stringify(data);
+                        addMessage('assistant', reply);
+                        history.push({ role: 'assistant', content: reply });
+                    } else {
+                        addMessage('system', `Backend returned ${r.status}. Is the Arcade Assistant backend running?`);
                     }
-                    addMessage('system', `${detail} Is the Arcade Assistant backend running?`);
                 }
             } catch (err) {
                 addMessage('system', `Connection error: ${err.message}. Start the backend with: python -m backend.app`);

@@ -135,24 +135,13 @@ export async function resolveTitleOnPlatform(backendUrl, headers = {}, title, pl
   const resolveData = await resolveResp.json().catch(() => ({}));
   const resolvedOutcome = getPrimaryResolvedCandidate(resolveData);
   const resolvePool = getResolveCandidatePool(resolveData);
-  const outcomePool = dedupeCandidatesById([
+  const outcomePool = [
     ...(resolvedOutcome?.candidate ? [resolvedOutcome.candidate] : []),
     ...resolvePool
-  ].filter(candidate => candidate?.id));
-  const platformPool = dedupeCandidatesById(filterCandidatesByPlatform(outcomePool, platform));
+  ].filter(candidate => candidate?.id);
+  const platformPool = filterCandidatesByPlatform(outcomePool, platform);
   const exactResolved = findExactTitleCandidate(platformPool, requestedTitle, platform) ||
     pickExactRequestedTitleCandidate(platformPool, requestedTitle);
-
-  if (!exactResolved && platformPool.length > 1) {
-    // WHY(LORA-PS2): Explicit platform ambiguity must stay inside that platform;
-    // returning null lets generic fallback offer unrelated NES/RetroArch matches.
-    return {
-      candidates: platformPool,
-      source: resolvedOutcome?.source || 'backend_resolve_platform_pool_ambiguous',
-      confidence: 0,
-      cameFromSingleCandidate: false
-    };
-  }
 
   if (exactResolved) {
     return {
@@ -188,20 +177,10 @@ export async function resolveTitleOnPlatform(backendUrl, headers = {}, title, pl
   const games = Array.isArray(payload)
     ? payload
     : (Array.isArray(payload?.games) ? payload.games : []);
-  const platformGames = dedupeCandidatesById(filterCandidatesByPlatform(games, platform));
+  const platformGames = filterCandidatesByPlatform(games, platform);
   const exactGame = findExactTitleCandidate(platformGames, requestedTitle, platform) ||
     pickExactRequestedTitleCandidate(platformGames, requestedTitle) ||
     (platformGames.length === 1 ? platformGames[0] : null);
-  if (!exactGame && platformGames.length > 1) {
-    // WHY(LORA-PS2): The games endpoint is the backup resolver, but it still
-    // must preserve platform-scoped ambiguity instead of enabling fallback.
-    return {
-      candidates: platformGames,
-      source: 'backend_games_platform_pool_ambiguous',
-      confidence: 0,
-      cameFromSingleCandidate: false
-    };
-  }
   return exactGame?.id
     ? {
       candidate: exactGame,

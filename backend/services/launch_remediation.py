@@ -25,18 +25,14 @@ from typing import Any, Dict, Optional
 import httpx
 
 from backend.constants.drive_root import get_drive_root
-from backend.services.ai_config import GEMINI_MODEL
-from backend.services.supabase_proxy_auth import build_supabase_proxy_headers, get_supabase_proxy_key
 logger = logging.getLogger(__name__)
 
 # â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Configuration
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-# Route through Supabase Edge Function (gemini-proxy) â€” keeps raw API key
-# in Supabase secrets rather than local .env.
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_SERVICE_KEY = get_supabase_proxy_key()
-GEMINI_PROXY_URL = f"{SUPABASE_URL}/functions/v1/gemini-proxy" if SUPABASE_URL else ""
+# ─────────────────────────────────────────────────────────
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+GEMINI_MODEL = "gemini-3.5-flash"
+GEMINI_ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 MAX_REMEDIATION_ATTEMPTS = 2
 CRASH_THRESHOLD_SECONDS = 10.0  # Exit faster than this = probable crash
@@ -150,7 +146,6 @@ async def _query_gemini_for_fix(
 
     # Build payload in the proxy's Claude-compatible format
     payload = {
-        "model": GEMINI_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
         "max_tokens": 256,
@@ -161,7 +156,11 @@ async def _query_gemini_for_fix(
             response = await client.post(
                 GEMINI_PROXY_URL,
                 json=payload,
-                headers=build_supabase_proxy_headers({"Content-Type": "application/json"}),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+                    "apikey": SUPABASE_SERVICE_KEY,
+                },
             )
             response.raise_for_status()
             result = response.json()

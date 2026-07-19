@@ -7,11 +7,6 @@ Watch the cabinet and note which LED lights up for each port number.
 
 Usage:
     python roll_call.py
-
-TODO(blinky-v2): expose this script as an API endpoint
-(POST /api/led/roll-call/start, GET /api/led/roll-call/status) so the
-LEDBlinkyPanel hardware tab can drive a port-by-port wiring walkthrough from
-the UI instead of requiring an SSH/script launch on the cabinet.
 """
 from __future__ import annotations
 

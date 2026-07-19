@@ -268,11 +268,6 @@ export function getResolveCandidatePool(resolveData) {
   if (Array.isArray(resolveData?.candidates)) {
     return flattenResolveSuggestions(resolveData.candidates);
   }
-  if (Array.isArray(resolveData?.suggestions)) {
-    // WHY(LORA-PS2): FastAPI returns multi-match platform-scoped results as
-    // suggestions; dropping them let LoRa fall through to cross-platform NES.
-    return flattenResolveSuggestions(resolveData.suggestions);
-  }
   return [];
 }
 
@@ -313,8 +308,6 @@ export function candidateMatchesExplicitHints(candidate, platformHint, yearHint)
   return true;
 }
 
-const AUTO_LAUNCH_CONFIDENCE_FLOOR = 0.81;
-
 export function shouldAutoLaunchResolvedCandidate({
   candidate,
   requestedTitle,
@@ -343,12 +336,10 @@ export function shouldAutoLaunchResolvedCandidate({
   const safeByResolver =
     trustedResolveSources.has(source) ||
     titleMatches ||
-    // User-approved launch rule: a resolved candidate above 81% confidence should launch,
-    // not ask for another confirmation after LoRa already heard a launch command.
-    numericConfidence > AUTO_LAUNCH_CONFIDENCE_FLOOR;
+    numericConfidence >= 0.97;
   const safeSingleCandidate =
     cameFromSingleCandidate &&
-    (titleMatches || hasExplicitDisambiguation || numericConfidence > AUTO_LAUNCH_CONFIDENCE_FLOOR);
+    (titleMatches || hasExplicitDisambiguation || numericConfidence >= 0.9);
 
   if (!(safeByResolver || safeSingleCandidate)) return false;
   if (!isVoiceInput) return true;
@@ -358,5 +349,5 @@ export function shouldAutoLaunchResolvedCandidate({
   return titleMatches ||
     hasExplicitDisambiguation ||
     trustedResolveSources.has(source) ||
-    numericConfidence > AUTO_LAUNCH_CONFIDENCE_FLOOR;
+    numericConfidence >= 0.97;
 }

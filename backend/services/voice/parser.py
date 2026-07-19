@@ -1,12 +1,4 @@
-"""Voice lighting command parser with regex patterns.
-
-This is the primitive, low-latency regex parser for voice lighting commands.
-It is NOT dead code: `KeywordStage` in `nlp_parser.py` wraps it as the first
-(fast) stage of the parsing pipeline. `KeywordStage.__init__` calls
-`get_parser()` from this module and delegates to `regex_parser.parse()` for
-high-confidence, low-latency matches before the slower spaCy and context
-stages run. Removing this module would break the keyword stage.
-"""
+"""Voice lighting command parser with regex patterns."""
 
 import re
 from typing import Optional

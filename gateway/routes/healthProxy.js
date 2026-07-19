@@ -22,11 +22,7 @@ function buildHeaders(req, scope = 'state', isPost = false) {
   if (req.headers['x-panel']) headers['x-panel'] = req.headers['x-panel'];
   else headers['x-panel'] = 'doc';
   headers['x-scope'] = req.headers['x-scope'] || scope;
-  headers['x-turn-mode'] = req.headers['x-turn-mode'] || 'chat';
   if (req.headers['x-corr-id']) headers['x-corr-id'] = req.headers['x-corr-id'];
-  if (req.headers['x-user-profile']) headers['x-user-profile'] = req.headers['x-user-profile'];
-  if (req.headers['x-user-name']) headers['x-user-name'] = req.headers['x-user-name'];
-  if (req.headers['x-session-owner']) headers['x-session-owner'] = req.headers['x-session-owner'];
   return headers;
 }
 
@@ -60,13 +56,6 @@ async function proxyRequest(req, res, path, options = {}) {
 }
 
 router.get('/summary', (req, res) => proxyRequest(req, res, '/health/summary'));
-router.get('/appliance-readiness', (req, res) =>
-  proxyRequest(req, res, '/health/appliance-readiness'),
-);
-router.get('/cabinet-overview', (req, res) =>
-  proxyRequest(req, res, '/health/cabinet-overview'),
-);
-router.get('/diagnose', (req, res) => proxyRequest(req, res, '/health/diagnose'));
 router.get('/performance', (req, res) => proxyRequest(req, res, '/health/performance'));
 router.get('/performance/timeseries', (req, res) =>
   proxyRequest(req, res, '/health/performance/timeseries'),

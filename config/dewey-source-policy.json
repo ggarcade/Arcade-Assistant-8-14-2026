@@ -1,0 +1,43 @@
+{
+  "_comment": "Dewey Source Policy — controls which external sources Dewey may reference",
+  "_version": "1.0",
+  "_lastUpdated": "2026-06-16",
+
+  "allowlist": {
+    "_comment": "Approved external sources Dewey CAN reference for supplemental knowledge",
+    "domains": [
+      {
+        "domain": "wikipedia.org",
+        "useCase": "Game history, developer info, release dates, gameplay descriptions",
+        "trustLevel": "high"
+      },
+      {
+        "domain": "launchbox-app.com",
+        "useCase": "Community metadata downloads, platform packs, game database",
+        "trustLevel": "high"
+      }
+    ]
+  },
+
+  "blocklist": {
+    "_comment": "BLOCKED sources — Dewey must NEVER scrape, crawl, or reference these. Sites known for incomplete/inaccurate info or that monitor arcade build communities.",
+    "domains": [
+      {
+        "domain": "EXAMPLE-ADD-YOUR-DOMAINS-HERE.com",
+        "reason": "PLACEHOLDER — Replace with actual blocked domains"
+      }
+    ]
+  },
+
+  "rules": {
+    "defaultPolicy": "deny",
+    "checkBeforeEveryRequest": true,
+    "logBlockedAttempts": true,
+    "notes": [
+      "Default policy is DENY — only allowlisted domains are permitted",
+      "Dewey must check this file before making ANY external HTTP request",
+      "Blocked attempts are logged for audit",
+      "Greg can add/remove domains at any time — no rebuild required"
+    ]
+  }
+}

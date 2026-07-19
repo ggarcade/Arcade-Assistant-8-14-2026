@@ -1,8 +1,5 @@
 import express from 'express';
 import { errors } from '../lib/errors.js';
-import { Readable } from 'stream';
-import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
-import { DEFAULT_TTS_VOICE_ID, getVoiceProfiles, resolveVoiceId } from '../lib/ttsVoices.js';
 
 const router = express.Router();
 
@@ -27,70 +24,29 @@ function hasElevenLabsApiKey() {
   return hasConfiguredValue(process.env.ELEVENLABS_API_KEY);
 }
 
-function getSupabaseProxyAuth() {
-  if (!hasSupabaseProxyAuthConfig()) return null;
-  return { mode: 'scoped_device', headers: buildSupabaseProxyHeaders() };
-}
-
 function hasSupabaseTtsProxy() {
-  return !!getSupabaseProxyAuth();
+  return hasConfiguredValue(process.env.SUPABASE_URL) && hasConfiguredValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
 }
 
 // ElevenLabs configuration
 const ELEVENLABS_CONFIG = {
   baseUrl: 'https://api.elevenlabs.io/v1',
-  defaultVoiceId: DEFAULT_TTS_VOICE_ID,
+  defaultVoiceId: 'pNInz6obpgDQGcFmaJgB', // Adam voice
   maxTextLength: 2500,
-  timeoutMs: 30000
-};
-
-function ttsProviderLabel(apiUrl = '') {
-  const url = String(apiUrl || '');
-  if (url.includes('/functions/v1/elevenlabs-proxy')) return 'supabase-elevenlabs-proxy';
-  if (url.includes('api.elevenlabs.io')) return 'elevenlabs-direct';
-  return 'unknown-tts-provider';
-}
-
-function safeProviderDetail(text = '') {
-  return String(text || '')
-    .replace(/\s+/g, ' ')
-    .slice(0, 500);
-}
-
-router.post('/lighting-command', async (req, res) => {
-  try {
-    const backendUrl = req.app.locals.fastapiUrl || process.env.FASTAPI_URL || 'http://127.0.0.1:8000';
-    const response = await fetch(`${backendUrl}/api/voice/lighting-command`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(req.headers['x-device-id'] ? { 'x-device-id': req.headers['x-device-id'] } : {}),
-        ...(req.headers['x-panel'] ? { 'x-panel': req.headers['x-panel'] } : {}),
-        ...(req.headers['x-scope'] ? { 'x-scope': req.headers['x-scope'] } : {}),
-        ...(req.headers['x-turn-mode'] ? { 'x-turn-mode': req.headers['x-turn-mode'] } : {}),
-        ...(req.headers['x-corr-id'] ? { 'x-corr-id': req.headers['x-corr-id'] } : {})
-      },
-      body: JSON.stringify(req.body || {})
-    });
-
-    res.status(response.status);
-    response.headers.forEach((value, key) => {
-      res.setHeader(key, value);
-    });
-
-    if (!response.body) {
-      return res.end();
-    }
-
-    return Readable.fromWeb(response.body).pipe(res);
-  } catch (err) {
-    console.error('[Voice Route] lighting-command proxy failed:', err);
-    return res.status(503).json({
-      error: 'Voice lighting command unavailable',
-      message: err?.message || 'Failed to reach local voice service'
-    });
+  timeoutMs: 30000,
+  voiceProfiles: {
+    vicky: process.env.VICKY_VOICE_ID || '21m00Tcm4TlvDq8ikWAM',
+    lora: process.env.LORA_VOICE_ID || 'pFZP5JQG7iQjIQuC4Bku',
+    sam: process.env.SAM_VOICE_ID || 'bIHbv24MWmeRgasZH58o', // Scorekeeper Sam - enthusiastic referee voice
+    doc: process.env.DOC_VOICE_ID || 'pNInz6obpgDQGcFmaJgB', // Doc health assistant voice (defaults to Adam)
+    adam: 'pNInz6obpgDQGcFmaJgB',
+    blinky: process.env.BLINKY_VOICE_ID || 'DTKMou8ccj1ZaWGBiotd',
+    godot: process.env.GODOT_VOICE_ID || 'OYWwCdDHouzDwiZJWOOu', // Godot voice
+    chuck: process.env.CHUCK_VOICE_ID || '5Q0t7uMcjvnagumLfvZi',
+    gunner: process.env.GUNNER_VOICE_ID || '5Q0t7uMcjvnagumLfvZi',
+    wiz: process.env.WIZ_VOICE_ID || 'CwhRBWXzGAHq8TQ4Fs17' // Console Wizard voice
   }
-});
+};
 
 router.post('/tts', async (req, res) => {
   console.log('[TTS Route] Request received:', {
@@ -106,7 +62,7 @@ router.post('/tts', async (req, res) => {
 
   try {
     // Use turbo_v2_5 for lowest latency (faster response time)
-    const { text, voice_id, voice_profile, model_id = 'eleven_flash_v2_5' } = req.body;
+    const { text, voice_id, voice_profile, model_id = 'eleven_turbo_v2_5' } = req.body;
 
     if (!text || typeof text !== 'string') {
       return res.status(400).json({
@@ -116,10 +72,10 @@ router.post('/tts', async (req, res) => {
     }
 
     // Resolve voice ID: support named profiles (e.g., 'lora') or direct IDs
-    const resolvedVoiceId = resolveVoiceId({
-      voiceId: voice_id,
-      voiceProfile: voice_profile
-    });
+    let resolvedVoiceId = voice_id || ELEVENLABS_CONFIG.defaultVoiceId;
+    if (voice_profile && ELEVENLABS_CONFIG.voiceProfiles[voice_profile]) {
+      resolvedVoiceId = ELEVENLABS_CONFIG.voiceProfiles[voice_profile];
+    }
 
     if (text.length > ELEVENLABS_CONFIG.maxTextLength) {
       return res.status(400).json({
@@ -142,12 +98,12 @@ router.post('/tts', async (req, res) => {
     const forceDirect = ['1', 'true', 'yes', 'on'].includes(String(process.env.TTS_FORCE_DIRECT || '').trim().toLowerCase())
 
     if (!forceDirect && hasSupabaseTtsProxy()) {
-      const supabaseAuth = getSupabaseProxyAuth();
       // Use Supabase Edge Function
       apiUrl = `${process.env.SUPABASE_URL}/functions/v1/elevenlabs-proxy`;
       headers = {
         'Content-Type': 'application/json',
-        ...supabaseAuth.headers
+        'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY,
+        'Authorization': `Bearer ${process.env.SUPABASE_ANON_KEY}`
       };
       body = {
         text,
@@ -185,7 +141,6 @@ router.post('/tts', async (req, res) => {
         optimize_streaming_latency: 4
       };
     }
-    const provider = ttsProviderLabel(apiUrl);
 
     // Call API
     const elevenLabsResponse = await Promise.race([
@@ -201,48 +156,20 @@ router.post('/tts', async (req, res) => {
 
     if (!elevenLabsResponse.ok) {
       const error = await elevenLabsResponse.text();
-      const detail = safeProviderDetail(error);
-      console.error('TTS provider error:', {
-        provider,
-        status: elevenLabsResponse.status,
-        voice_profile: voice_profile || null,
-        voice_id: resolvedVoiceId,
-        detail
-      });
+      console.error('ElevenLabs API error:', error);
 
       return res.status(elevenLabsResponse.status).json({
         error: 'TTS API error',
-        code: 'TTS_PROVIDER_ERROR',
-        message: `${provider} failed to generate speech`,
-        provider,
-        provider_status: elevenLabsResponse.status,
-        voice_profile: voice_profile || null,
-        voice_id: resolvedVoiceId,
-        detail
-      });
-    }
-
-    // Pipe the audio stream directly to response
-    const audioBuffer = await elevenLabsResponse.arrayBuffer();
-    if (!audioBuffer || audioBuffer.byteLength === 0) {
-      console.error('TTS provider returned empty audio:', {
-        provider,
-        voice_profile: voice_profile || null,
-        voice_id: resolvedVoiceId
-      });
-      return res.status(502).json({
-        error: 'TTS API error',
-        code: 'TTS_EMPTY_AUDIO',
-        message: `${provider} returned empty audio`,
-        provider,
-        voice_profile: voice_profile || null,
-        voice_id: resolvedVoiceId
+        message: 'Failed to generate speech'
       });
     }
 
     // Stream audio response back to client
     res.setHeader('Content-Type', 'audio/mpeg');
     res.setHeader('Content-Disposition', 'attachment; filename="speech.mp3"');
+
+    // Pipe the audio stream directly to response
+    const audioBuffer = await elevenLabsResponse.arrayBuffer();
     // Update usage after success; warn at 80%
     const used = bump(deviceId, text.length);
     if (used / DAILY_LIMIT >= 0.8) res.setHeader('X-TTS-Quota-Warn', '80%');
@@ -254,14 +181,12 @@ router.post('/tts', async (req, res) => {
     if (err.message === 'Request timeout') {
       res.status(408).json({
         error: 'Request timeout',
-        code: 'TTS_REQUEST_TIMEOUT',
         message: 'TTS request timed out'
       });
     } else {
       res.status(500).json({
         error: 'Internal error',
-        code: 'TTS_PROXY_ERROR',
-        message: err?.message || 'Failed to process TTS request'
+        message: 'Failed to process TTS request'
       });
     }
   }
@@ -269,16 +194,9 @@ router.post('/tts', async (req, res) => {
 
 // List available voices
 router.get('/voices', async (req, res) => {
-  if (!hasElevenLabsApiKey() && !hasSupabaseTtsProxy()) {
+  // Guard: Return 501 if ELEVENLABS_API_KEY is not configured
+  if (!hasElevenLabsApiKey()) {
     return res.status(501).json({ code: 'NOT_CONFIGURED', service: 'tts' });
-  }
-
-  if (!hasElevenLabsApiKey() && hasSupabaseTtsProxy()) {
-    const profiles = getVoiceProfiles();
-    return res.json({
-      source: 'configured_profiles',
-      voices: Object.entries(profiles).map(([profile, voice_id]) => ({ profile, voice_id })),
-    });
   }
 
   try {

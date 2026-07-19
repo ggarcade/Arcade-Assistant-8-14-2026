@@ -8,29 +8,16 @@ Provides endpoints for ScoreKeeper Sam to access and manage high scores.
 @status: active
 """
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import json
 import logging
 
 from backend.services.hiscore_watcher import get_hiscore_watcher
-from backend.services.mame_supported_games import load_mame_supported_games, normalize_rom_name
-from backend.services.policies import require_scope
-from backend.services.sam_constitution import (
-    SamCapabilityFault,
-    reject_voice_write as sam_reject_voice_write,
-)
 
 router = APIRouter(prefix="/api/local/hiscore", tags=["hiscore"])
 logger = logging.getLogger(__name__)
-
-
-def reject_voice_write(request: Request, action: str) -> None:
-    try:
-        sam_reject_voice_write(request.headers.get("x-turn-mode"), action)
-    except SamCapabilityFault as fault:
-        raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
 
 
 @router.get("/game/{rom_name}")
@@ -49,15 +36,12 @@ async def get_game_hiscores(rom_name: str) -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail="Hiscore watcher not initialized")
     
     scores = watcher.get_game_scores(rom_name)
-    matrix = load_mame_supported_games()
-    rom_key = normalize_rom_name(rom_name)
-    matrix_row = matrix.get("by_rom", {}).get(rom_key)
     
     return {
         "game": rom_name,
         "scores": scores,
         "count": len(scores),
-        "supported": bool(matrix_row and matrix_row.get("v1_status") != "unsupported"),
+        "supported": watcher.dat_parser.has_game(rom_name) if watcher.dat_parser else False
     }
 
 
@@ -175,14 +159,16 @@ async def get_supported_games(
     search: Optional[str] = Query(default=None, description="Search filter for ROM names")
 ) -> Dict[str, Any]:
     """
-    List games in the MAME supported-game matrix.
+    List games supported by hiscore.dat.
     
-    Returns the matrix-backed capability map instead of the dead dat_parser.
+    Returns:
+        List of ROM names that have hiscore definitions
     """
-    matrix = load_mame_supported_games()
-    rows = matrix.get("rows", [])
+    watcher = get_hiscore_watcher()
+    if not watcher or not watcher.dat_parser:
+        raise HTTPException(status_code=503, detail="Hiscore watcher not initialized")
     
-    games = [row["rom_name"] for row in rows]
+    games = list(watcher.dat_parser.game_definitions.keys())
     
     if search:
         search_lower = search.lower()
@@ -191,22 +177,19 @@ async def get_supported_games(
     games.sort()
     
     return {
-        "supported_games": games[:500],
-        "total_in_matrix": len(rows),
-        "filtered_count": len(games),
-        "source_of_truth": matrix.get("source_of_truth"),
+        "supported_games": games[:500],  # Limit response size
+        "total_supported": len(watcher.dat_parser.game_definitions),
+        "filtered_count": len(games)
     }
 
 
 @router.post("/refresh")
-async def refresh_all_hiscores(request: Request) -> Dict[str, Any]:
+async def refresh_all_hiscores() -> Dict[str, Any]:
     """
     Manually refresh and re-parse all hiscore files.
     
     Useful after bulk imports or manual file changes.
     """
-    reject_voice_write(request, "sam.hiscore_refresh.refresh")
-    require_scope(request, "state")
     watcher = get_hiscore_watcher()
     if not watcher:
         raise HTTPException(status_code=503, detail="Hiscore watcher not initialized")
@@ -276,7 +259,7 @@ class ManualScoreRequest(BaseModel):
 
 
 @router.post("/vision/game-exit")
-async def vision_process_game_exit(http_request: Request, payload: GameExitRequest) -> Dict[str, Any]:
+async def vision_process_game_exit(request: GameExitRequest) -> Dict[str, Any]:
     """
     Process a game exit event with AI Vision.
     
@@ -287,8 +270,6 @@ async def vision_process_game_exit(http_request: Request, payload: GameExitReque
     
     Call this endpoint when MAME exits.
     """
-    reject_voice_write(http_request, "sam.vision_score.game_exit")
-    require_scope(http_request, "state")
     from backend.services.vision_score_service import get_vision_score_service
     
     service = get_vision_score_service()
@@ -299,14 +280,14 @@ async def vision_process_game_exit(http_request: Request, payload: GameExitReque
         )
     
     result = await service.process_game_exit(
-        game_rom=payload.rom_name,
-        player_name=payload.player_name
+        game_rom=request.rom_name,
+        player_name=request.player_name
     )
     
     if result:
         return {
             "status": "success",
-            "game": payload.rom_name,
+            "game": request.rom_name,
             "score_extracted": result.get("score"),
             "initials": result.get("initials"),
             "confidence": result.get("confidence"),
@@ -315,20 +296,18 @@ async def vision_process_game_exit(http_request: Request, payload: GameExitReque
     else:
         return {
             "status": "failed",
-            "game": payload.rom_name,
+            "game": request.rom_name,
             "message": "Could not extract score from screenshot"
         }
 
 
 @router.post("/vision/capture")
-async def vision_capture_screenshot(http_request: Request, payload: GameExitRequest) -> Dict[str, Any]:
+async def vision_capture_screenshot(request: GameExitRequest) -> Dict[str, Any]:
     """
     Capture a screenshot for a game (without AI processing).
     
     Useful for testing or manual extraction later.
     """
-    reject_voice_write(http_request, "sam.vision_score.capture")
-    require_scope(http_request, "state")
     from backend.services.vision_score_service import get_vision_score_service
     
     service = get_vision_score_service()
@@ -338,12 +317,12 @@ async def vision_capture_screenshot(http_request: Request, payload: GameExitRequ
             detail="Vision score service not initialized"
         )
     
-    screenshot_path = service.capture_screen(payload.rom_name)
+    screenshot_path = service.capture_screen(request.rom_name)
     
     if screenshot_path:
         return {
             "status": "captured",
-            "game": payload.rom_name,
+            "game": request.rom_name,
             "screenshot_path": str(screenshot_path)
         }
     else:
@@ -380,14 +359,12 @@ async def vision_get_game_scores(rom_name: str) -> Dict[str, Any]:
 
 
 @router.post("/vision/manual")
-async def vision_manual_score_entry(http_request: Request, payload: ManualScoreRequest) -> Dict[str, Any]:
+async def vision_manual_score_entry(request: ManualScoreRequest) -> Dict[str, Any]:
     """
     Manually enter a score (fallback when AI can't extract).
     
     Useful for user corrections or games AI struggles with.
     """
-    reject_voice_write(http_request, "sam.vision_score.manual")
-    require_scope(http_request, "state")
     from backend.services.vision_score_service import get_vision_score_service
     from datetime import datetime, timezone
     
@@ -399,24 +376,24 @@ async def vision_manual_score_entry(http_request: Request, payload: ManualScoreR
         )
     
     score_data = {
-        "score": payload.score,
-        "initials": payload.initials.upper()[:3],
+        "score": request.score,
+        "initials": request.initials.upper()[:3],
         "screen_type": "manual_entry",
         "confidence": 1.0,
-        "game_rom": payload.rom_name,
+        "game_rom": request.rom_name,
         "extracted_at": datetime.now(timezone.utc).isoformat(),
         "source": "manual"
     }
     
-    if payload.player_name:
-        score_data["player_name"] = payload.player_name
+    if request.player_name:
+        score_data["player_name"] = request.player_name
     
-    await service.save_score(payload.rom_name, score_data)
+    await service.save_score(request.rom_name, score_data)
     
     return {
         "status": "saved",
-        "game": payload.rom_name,
-        "score": payload.score,
+        "game": request.rom_name,
+        "score": request.score,
         "initials": score_data["initials"]
     }
 

@@ -1,0 +1,185 @@
+- generic [ref=e4]:
+  - button "Close Dewey overlay" [ref=e5] [cursor=pointer]: �
+  - navigation "Persona panel switcher":
+    - button "Back to all panels":
+      - text: ⌂
+      - generic: All Panels
+    - button "Refresh current panel":
+      - generic: ⟳
+      - generic: Refresh
+    - generic:
+      - button "Switch to LaunchBox LoRa":
+        - img "LaunchBox LoRa"
+        - generic: LaunchBox LoRa
+      - button "Switch to Dewey":
+        - img "Dewey"
+        - generic: Dewey
+      - button "Switch to ScoreKeeper Sam":
+        - img "ScoreKeeper Sam"
+        - generic: ScoreKeeper Sam
+      - button "Switch to Voice Assistant":
+        - img "Voice Assistant"
+        - generic: Voice Assistant
+      - button "Switch to Arcade Interface":
+        - img "Arcade Interface"
+        - generic: Arcade Interface
+      - button "Switch to Console Wizard":
+        - img "Console Wizard"
+        - generic: Console Wizard
+      - button "Switch to LED Blinky":
+        - img "LED Blinky"
+        - generic: LED Blinky
+      - button "Switch to Light Guns":
+        - img "Light Guns"
+        - generic: Light Guns
+      - button "Switch to System Health":
+        - img "System Health"
+        - generic: System Health
+  - generic [ref=e7]:
+    - generic [ref=e8]:
+      - generic [ref=e9]:
+        - heading "LED Blinky" [level=1] [ref=e10]
+        - generic [ref=e11]: Gateway Disconnected
+      - generic [ref=e13]:
+        - generic [ref=e14]:
+          - button "B" [ref=e15] [cursor=pointer]
+          - button "G" [ref=e16] [cursor=pointer]
+          - button "+3" [ref=e17] [cursor=pointer]
+        - generic [ref=e18]: Bobby
+    - generic [ref=e19]: FastAPI unavailable
+    - generic [ref=e20]:
+      - strong [ref=e21]: "Offline:"
+      - text: The LED gateway is disconnected. Refresh to pull the latest backend state.
+    - generic [ref=e22]:
+      - generic [ref=e23]:
+        - generic [ref=e24]: "Layout:"
+        - combobox [ref=e25] [cursor=pointer]:
+          - option "4-Player" [selected]
+          - option "2-Player"
+      - button "Calibrate" [ref=e27] [cursor=pointer]
+      - button "Design" [ref=e29] [cursor=pointer]
+      - generic [ref=e30]:
+        - generic [ref=e31]: "Effect:"
+        - combobox [ref=e32] [cursor=pointer]:
+          - option "Rainbow" [selected]
+          - option "Pulse"
+          - option "Chase"
+          - option "Solid"
+      - button "Run Effect" [ref=e34] [cursor=pointer]
+      - button "All Channels" [ref=e36] [cursor=pointer]
+      - generic [ref=e37]:
+        - generic [ref=e38]: Brightness
+        - slider [ref=e39] [cursor=pointer]: "75"
+        - generic [ref=e40]: 75%
+    - generic [ref=e42]:
+      - generic [ref=e43]:
+        - generic [ref=e44]: P3
+        - generic [ref=e45]:
+          - generic [ref=e47]:
+            - generic: ST
+          - generic [ref=e49]:
+            - generic: SE
+        - generic [ref=e50]:
+          - generic [ref=e52]:
+            - generic: "1"
+          - generic [ref=e54]:
+            - generic: "2"
+        - generic [ref=e55]:
+          - generic [ref=e57]:
+            - generic: "3"
+          - generic [ref=e59]:
+            - generic: "4"
+      - generic [ref=e61]: TRACK
+      - generic [ref=e62]:
+        - generic [ref=e63]: P4
+        - generic [ref=e64]:
+          - generic [ref=e66]:
+            - generic: ST
+          - generic [ref=e68]:
+            - generic: SE
+        - generic [ref=e69]:
+          - generic [ref=e71]:
+            - generic: "1"
+          - generic [ref=e73]:
+            - generic: "2"
+        - generic [ref=e74]:
+          - generic [ref=e76]:
+            - generic: "3"
+          - generic [ref=e78]:
+            - generic: "4"
+      - generic [ref=e79]:
+        - generic [ref=e80]: P1
+        - generic [ref=e81]:
+          - generic [ref=e83]:
+            - generic: ST
+          - generic [ref=e85]:
+            - generic: SE
+        - generic [ref=e86]:
+          - generic [ref=e88]:
+            - generic: "1"
+          - generic [ref=e90]:
+            - generic: "2"
+          - generic [ref=e92]:
+            - generic: "3"
+          - generic [ref=e94]:
+            - generic: "7"
+        - generic [ref=e95]:
+          - generic [ref=e97]:
+            - generic: "4"
+          - generic [ref=e99]:
+            - generic: "5"
+          - generic [ref=e101]:
+            - generic: "6"
+          - generic [ref=e103]:
+            - generic: "8"
+      - generic [ref=e104]:
+        - generic [ref=e105]: P2
+        - generic [ref=e106]:
+          - generic [ref=e108]:
+            - generic: ST
+          - generic [ref=e110]:
+            - generic: SE
+        - generic [ref=e111]:
+          - generic [ref=e113]:
+            - generic: "1"
+          - generic [ref=e115]:
+            - generic: "2"
+          - generic [ref=e117]:
+            - generic: "3"
+          - generic [ref=e119]:
+            - generic: "7"
+        - generic [ref=e120]:
+          - generic [ref=e122]:
+            - generic: "4"
+          - generic [ref=e124]:
+            - generic: "5"
+          - generic [ref=e126]:
+            - generic: "6"
+          - generic [ref=e128]:
+            - generic: "8"
+    - button "Close Blinky chat" [active] [ref=e156] [cursor=pointer]: 💬 Close
+    - generic [ref=e131]:
+      - button "Close Blinky chat" [ref=e132] [cursor=pointer]: ✕
+      - complementary "BLINKY AI Sidebar" [ref=e133]:
+        - generic [ref=e134]:
+          - generic [ref=e135]:
+            - generic [ref=e136]: 💡
+            - generic [ref=e137]: BLINKY
+            - generic [ref=e138]: 🎮
+          - button "Standard" [ref=e139] [cursor=pointer]:
+            - generic [ref=e142]: Standard
+        - generic [ref=e143]:
+          - generic [ref=e144]: "Profile: Guest"
+          - generic [ref=e145]: guest
+        - generic [ref=e146]:
+          - generic [ref=e147]: Chat mode
+          - generic [ref=e148]: Ready
+        - log [ref=e149]:
+          - generic [ref=e150]:
+            - generic [ref=e151]: 💡
+            - text: Ask Blinky about LED colors, game profiles, calibration, or wiring.
+        - generic [ref=e152]:
+          - textbox "Chat input" [ref=e153]:
+            - /placeholder: Ask BLINKY... (Enter to send)
+          - button "Voice input" [ref=e154] [cursor=pointer]: Mic
+          - button "Send message" [disabled] [ref=e155]: Send

@@ -5,7 +5,7 @@ Endpoints for managing tournament mode integration between
 MAME's Tab menu plugin and ScoreKeeper Sam.
 """
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 import json
@@ -14,20 +14,8 @@ from pathlib import Path
 
 from backend.constants.drive_root import get_drive_root
 from backend.services.match_watcher import get_match_watcher
-from backend.services.policies import require_scope
-from backend.services.sam_constitution import (
-    SamCapabilityFault,
-    reject_voice_write as sam_reject_voice_write,
-)
 
 router = APIRouter(prefix="/api/tournament", tags=["Tournament"])
-
-
-def reject_voice_write(request: Request, action: str) -> None:
-    try:
-        sam_reject_voice_write(request.headers.get("x-turn-mode"), action)
-    except SamCapabilityFault as fault:
-        raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
 
 
 class SetMatchRequest(BaseModel):
@@ -49,7 +37,7 @@ class MatchResult(BaseModel):
 
 
 @router.post("/match/set")
-async def set_current_match(http_request: Request, payload: SetMatchRequest):
+async def set_current_match(request: SetMatchRequest):
     """
     **Set Current Match for MAME**
     
@@ -57,14 +45,12 @@ async def set_current_match(http_request: Request, payload: SetMatchRequest):
     MAME's Tab menu will read this and display:
     "Current Match: [P1 Name] vs [P2 Name]"
     """
-    reject_voice_write(http_request, "sam.tournament_plugin.match_set")
-    require_scope(http_request, "state")
     watcher = get_match_watcher()
     match_data = watcher.set_current_match(
-        p1_name=payload.p1_name,
-        p2_name=payload.p2_name,
-        tournament_id=payload.tournament_id,
-        match_id=payload.match_id
+        p1_name=request.p1_name,
+        p2_name=request.p2_name,
+        tournament_id=request.tournament_id,
+        match_id=request.match_id
     )
     
     return {
@@ -93,14 +79,12 @@ async def get_current_match():
 
 
 @router.delete("/match/clear")
-async def clear_current_match(request: Request):
+async def clear_current_match():
     """
     **Clear Current Match**
     
     Clears the current match. Call this when moving to next match.
     """
-    reject_voice_write(request, "sam.tournament_plugin.match_clear")
-    require_scope(request, "state")
     watcher = get_match_watcher()
     watcher.clear_current_match()
     
@@ -143,28 +127,24 @@ async def get_watcher_status():
 
 
 @router.post("/watcher/start")
-async def start_watcher(request: Request):
+async def start_watcher():
     """
     **Start Tournament Watcher**
     
     Starts the background watcher for match results.
     """
-    reject_voice_write(request, "sam.tournament_plugin.watcher_start")
-    require_scope(request, "state")
     watcher = get_match_watcher()
     watcher.start()
     return {"status": "started"}
 
 
 @router.post("/watcher/stop")
-async def stop_watcher(request: Request):
+async def stop_watcher():
     """
     **Stop Tournament Watcher**
     
     Stops the background watcher.
     """
-    reject_voice_write(request, "sam.tournament_plugin.watcher_stop")
-    require_scope(request, "state")
     watcher = get_match_watcher()
     watcher.stop()
     return {"status": "stopped"}

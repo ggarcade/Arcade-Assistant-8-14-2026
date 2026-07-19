@@ -35,36 +35,6 @@ namespace ArcadeAssistant.Plugin
     // Cache the last launched game so OnGameExited() can reference it
     private static IGame? _lastLaunchedGame;
 
-    private static async Task PostLifecycleProofAsync(string endpoint, object payload, string label)
-    {
-      try
-      {
-        var json = JsonSerializer.Serialize(payload);
-        var content = new StringContent(json, Encoding.UTF8, "application/json");
-        var response = await _backendHttp.PostAsync($"/api/game/lifecycle-proof/{endpoint}", content);
-        SafeLog($"Lifecycle proof {label} notified (HTTP {(int)response.StatusCode})");
-      }
-      catch (Exception ex)
-      {
-        SafeLog($"Lifecycle proof {label} notify failed (non-fatal): {ex.Message}");
-      }
-    }
-
-    private static async Task PostLegacyLifecycleAsync(string endpoint, object payload, string label)
-    {
-      try
-      {
-        var json = JsonSerializer.Serialize(payload);
-        var content = new StringContent(json, Encoding.UTF8, "application/json");
-        var response = await _backendHttp.PostAsync(endpoint, content);
-        SafeLog($"{label} notified (HTTP {(int)response.StatusCode})");
-      }
-      catch (Exception ex)
-      {
-        SafeLog($"{label} notify failed (non-fatal): {ex.Message}");
-      }
-    }
-
     // ----------------------------------------------------------------
     // ISystemEventsPlugin
     // ----------------------------------------------------------------
@@ -73,66 +43,46 @@ namespace ArcadeAssistant.Plugin
     {
       try
       {
-        if (eventType == SystemEventTypes.LaunchBoxStartupCompleted)
+        // Start on plugin initialization
+        if (eventType == "PluginInitialized" || eventType == "SystemStarted")
         {
-          Bridge.HttpBridge.MarkLaunchBoxStartupCompleted();
-        }
+          SafeLog("Plugin starting...");
+          // Ensure config exists and load desired port
+          var cfg = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Plugins", "ArcadeAssistant", "config.json");
+          Directory.CreateDirectory(Path.GetDirectoryName(cfg)!);
+          if (!File.Exists(cfg))
+          {
+            File.WriteAllText(cfg, "{\"port\":9999,\"logLevel\":\"info\"}");
+            SafeLog("Created default config.json with port 9999");
+          }
 
-        if (eventType == "PluginInitialized" || eventType == "SystemStarted" || eventType == SystemEventTypes.LaunchBoxStartupCompleted)
-        {
-          StartBridgeFromConfig();
+          int desiredPort = 9999;
+          try
+          {
+            var json = File.ReadAllText(cfg);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("port", out var pe) && pe.TryGetInt32(out var p) && p > 0 && p < 65536)
+            {
+              desiredPort = p;
+            }
+          }
+          catch (Exception ex)
+          {
+            SafeLog("Config parse error; defaulting port 9999. " + ex.Message);
+          }
+
+          // Start HTTP bridge with configured port (bridge will fall back if busy)
+          SafeLog($"Starting HTTP bridge on desired port {desiredPort}...");
+          Bridge.HttpBridge.Start(desiredPort);
+          SafeLog("Plugin started successfully.");
         }
         else if (eventType == "LaunchBoxShutdownBeginning" || eventType == "SystemShutdown")
         {
-          Bridge.HttpBridge.MarkLaunchBoxShutdownBeginning();
           Bridge.HttpBridge.Stop();
           SafeLog("Plugin stopped successfully.");
         }
       }
       catch (Exception ex) { SafeLog($"Event '{eventType}' error: " + ex); }
-    }
-
-    /// <summary>
-    /// Starts the HTTP bridge on the configured port.
-    /// </summary>
-    private static void StartBridgeFromConfig()
-    {
-      SafeLog("Plugin starting...");
-      int desiredPort = ReadDesiredPort();
-      SafeLog($"Starting HTTP bridge on desired port {desiredPort}...");
-      Bridge.HttpBridge.Start(desiredPort);
-      SafeLog("Plugin started successfully.");
-    }
-
-    /// <summary>
-    /// Reads the bridge port from the plugin config, creating a default if needed.
-    /// </summary>
-    private static int ReadDesiredPort()
-    {
-      var cfg = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Plugins", "ArcadeAssistant", "config.json");
-      Directory.CreateDirectory(Path.GetDirectoryName(cfg)!);
-      if (!File.Exists(cfg))
-      {
-        File.WriteAllText(cfg, "{\"port\":9999,\"logLevel\":\"info\"}");
-        SafeLog("Created default config.json with port 9999");
-      }
-
-      return ReadPortFromConfig(cfg);
-    }
-
-    private static int ReadPortFromConfig(string configPath)
-    {
-      try
-      {
-        var json = File.ReadAllText(configPath);
-        using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.TryGetProperty("port", out var pe) && pe.TryGetInt32(out var p) && p > 0 && p < 65536) return p;
-      }
-      catch (IOException ex) { SafeLog("Config read error; defaulting port 9999. " + ex.Message); }
-      catch (JsonException ex) { SafeLog("Config parse error; defaulting port 9999. " + ex.Message); }
-      catch (UnauthorizedAccessException ex) { SafeLog("Config access error; defaulting port 9999. " + ex.Message); }
-
-      return 9999;
     }
 
     // ----------------------------------------------------------------
@@ -165,8 +115,11 @@ namespace ArcadeAssistant.Plugin
             timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
           };
 
-          await PostLifecycleProofAsync("start", payload, $"start '{game.Title}'");
-          await PostLegacyLifecycleAsync("/api/game/start", payload, $"Game start '{game.Title}'");
+          var json = JsonSerializer.Serialize(payload);
+          var content = new StringContent(json, Encoding.UTF8, "application/json");
+          var response = await _backendHttp.PostAsync("/api/game/start", content);
+
+          SafeLog($"Game start notified: '{game.Title}' (HTTP {(int)response.StatusCode})");
         }
         catch (Exception ex)
         {
@@ -186,16 +139,7 @@ namespace ArcadeAssistant.Plugin
       {
         try
         {
-          var proofPayload = new
-          {
-            game_id = game?.Id,
-            title = game?.Title,
-            platform = game?.Platform,
-            source = "launchbox",
-            timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-          };
-
-          var legacyPayload = new
+          var payload = new
           {
             game_id = game?.Id,
             title = game?.Title,
@@ -203,8 +147,11 @@ namespace ArcadeAssistant.Plugin
             timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
           };
 
-          await PostLifecycleProofAsync("exit", proofPayload, $"exit '{game?.Title ?? "unknown"}'");
-          await PostLegacyLifecycleAsync("/api/game/stop", legacyPayload, $"Game exit '{game?.Title ?? "unknown"}'");
+          var json = JsonSerializer.Serialize(payload);
+          var content = new StringContent(json, Encoding.UTF8, "application/json");
+          var response = await _backendHttp.PostAsync("/api/game/stop", content);
+
+          SafeLog($"Game exit notified: '{game?.Title ?? "unknown"}' (HTTP {(int)response.StatusCode})");
         }
         catch (Exception ex)
         {

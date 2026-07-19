@@ -16,7 +16,7 @@ import { WebSocketServer } from 'ws';
 import fs from 'fs';
 import cors from 'cors';
 
-import { validateEnvironment, initializeApp, isDemoModeAllowed } from './startup_manager.js';
+import { validateEnvironment, initializeApp } from './startup_manager.js';
 import { loadCabinetIdentity } from './utils/cabinetIdentity.js';
 import { getDriveRoot, warnIfManifestMissing } from './utils/driveDetection.js';
 import { loadManifest, validateManifest, validateCorsOptions, installNoLocalWritesGuard, preflightNoLocalWritesInConfig } from './policies/manifestValidator.js';
@@ -53,6 +53,8 @@ import cabinetRoutes from './routes/cabinet.js';
 // Dewey search V2 owns the live /api/local/dewey/search contract and the
 // legacy /api/dewey/search alias. It must mount before the generic local proxy.
 import deweySearchRoutes from './routes/deweySearch.js';
+import deweyImagesRoutes from './routes/deweyImages.js';
+import prospectsRouter from './routes/prospects.js';
 
 function extractSpaBuildId(indexHtml) {
   const jsMatch = indexHtml.match(/\/assets\/index-([a-f0-9]{8})\.js/i);
@@ -68,16 +70,6 @@ function applySpaShellHeaders(res, buildId) {
   res.setHeader('Expires', '0');
   res.setHeader('Surrogate-Control', 'no-store');
   res.setHeader('X-AA-SPA-Build', buildId);
-}
-
-function installUnknownApiRouteGuard(app) {
-  // Unknown API paths must fail loud, not return the SPA shell as a fake 200 (finding Q4).
-  app.all('/api/*', (req, res) => {
-    res.status(404).json({
-      error: 'unknown API route',
-      path: req.path
-    });
-  });
 }
 
 function injectRuntimeBootstrap(indexHtml, identity, buildId) {
@@ -98,116 +90,13 @@ function injectRuntimeBootstrap(indexHtml, identity, buildId) {
   return `${script}${indexHtml}`;
 }
 
-function sendMissingSpaAsset(req, res) {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  res.type('text/plain');
-  res.status(404).send(`Frontend asset not found: ${req.path}. Reload the page to get the current build.`);
-}
-
-function sendDeweyResolverUnavailable(res, error, extra = {}) {
-  res.status(503).json({
-    found: false,
-    game: null,
-    images: [],
-    source: 'none',
-    error,
-    ...extra
-  });
-}
-
-function mountDeweyResolver(app, configuredRoot, options = {}) {
-  if (!configuredRoot) {
-    app.use('/api/dewey/resolve', (_req, res) => {
-      sendDeweyResolverUnavailable(res, 'AA_DRIVE_ROOT is not set');
-    });
-    console.warn('[Gateway] Dewey media resolver disabled because AA_DRIVE_ROOT is not set');
-    return;
-  }
-
-  if (options.mountDeweyResolver === false) {
-    app.use('/api/dewey/resolve', (_req, res) => {
-      sendDeweyResolverUnavailable(res, 'Dewey media resolver disabled for this gateway instance');
-    });
-    console.warn('[Gateway] Dewey media resolver disabled for this gateway instance');
-    return;
-  }
-
-  let deweyResolveRoutes = null;
-  let deweyResolveError = null;
-  let deweyResolveStarting = false;
-  let deweyResolvePromise = null;
-  const startedAt = Date.now();
-
-  const startDeweyResolver = () => {
-    if (deweyResolveRoutes) return Promise.resolve();
-    if (deweyResolveError) return Promise.reject(new Error(deweyResolveError));
-    if (deweyResolvePromise) return deweyResolvePromise;
-    deweyResolveStarting = true;
-
-    // WHY: Dewey image resolution depends on a large LaunchBox media index.
-    // Initialize it only when Dewey resolve is actually requested; otherwise
-    // LoRa, health checks, voice, and launch recovery inherit the indexing hold.
-    // The first resolver request awaits this shared promise so it is not lost.
-    deweyResolvePromise = (async () => {
-      try {
-        const [{ default: routes }, { initIndex }] = await Promise.all([
-          import('./routes/deweyResolve.js'),
-          import('./services/launchboxIndex.js')
-        ]);
-        await initIndex({ fastapiUrl: app.locals.fastapiUrl });
-        deweyResolveRoutes = routes;
-        console.log('[INFO] Dewey media resolver mounted at /api/dewey/resolve');
-      } catch (err) {
-        deweyResolveError = err?.message || String(err);
-        console.warn('[Gateway] Dewey media resolver unavailable:', deweyResolveError);
-        throw err;
-      } finally {
-        deweyResolveStarting = false;
-      }
-    })();
-    return deweyResolvePromise;
-  };
-
-  app.use('/api/dewey/resolve', async (req, res, next) => {
-    if (deweyResolveRoutes) {
-      deweyResolveRoutes(req, res, next);
-      return;
-    }
-    if (deweyResolveError) {
-      sendDeweyResolverUnavailable(res, 'Dewey media resolver unavailable', {
-        detail: deweyResolveError
-      });
-      return;
-    }
-    try {
-      await startDeweyResolver();
-      if (deweyResolveRoutes) {
-        deweyResolveRoutes(req, res, next);
-        return;
-      }
-    } catch {
-      // The structured unavailable response below owns the public error detail.
-    }
-    sendDeweyResolverUnavailable(res, 'Dewey media resolver unavailable', {
-      detail: deweyResolveError || 'Resolver initialization did not complete',
-      elapsed_ms: Date.now() - startedAt,
-    });
-  });
-}
-
 async function createServer(options = {}) {
     try {
       const configuredRoot = getDriveRoot();
       if (configuredRoot) {
         warnIfManifestMissing(configuredRoot);
       } else {
-        if (!isDemoModeAllowed()) {
-          console.error('[Gateway] AA_DRIVE_ROOT is not set. Set AA_ALLOW_DEMO_MODE=1 only for explicit demo/read-only startup.');
-          process.exit(78);
-        }
-        console.warn('[Gateway] AA_DRIVE_ROOT is not set; AA_ALLOW_DEMO_MODE=1 permits demo/read-only mode.');
+        console.warn('[Gateway] AA_DRIVE_ROOT is not set; starting in demo/read-only mode until configured.');
       }
 
     try {
@@ -235,7 +124,7 @@ async function createServer(options = {}) {
 
     const app = express();
     await initializeApp(app);
-    app.locals.cabinetIdentity = loadCabinetIdentity();
+    app.locals.cabinetIdentity = loadCabinetIdentity(app.locals.driveRoot || undefined);
 
     app.disable('x-powered-by');
     app.set('trust proxy', 1);
@@ -264,8 +153,8 @@ async function createServer(options = {}) {
       origin: Array.from(new Set([...defaultOrigins, ...flintOrigins])),
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['x-device-id', 'x-scope', 'x-turn-mode', 'content-type', 'authorization', 'x-panel', 'x-corr-id', 'x-user-profile', 'x-user-name', 'cache-control', 'x-session-owner'],
-      exposedHeaders: ['x-device-id', 'x-scope', 'x-turn-mode', 'x-panel', 'x-corr-id', 'x-tts-quota-warn', 'x-aa-spa-build']
+      allowedHeaders: ['x-device-id', 'x-scope', 'content-type', 'authorization', 'x-panel', 'x-corr-id', 'x-user-profile', 'x-user-name', 'cache-control', 'x-session-owner'],
+      exposedHeaders: ['x-device-id', 'x-scope', 'x-panel', 'x-corr-id', 'x-tts-quota-warn', 'x-aa-spa-build']
     };
     const corsErrors = validateCorsOptions(corsOptions);
     if (corsErrors.length) {
@@ -301,6 +190,12 @@ async function createServer(options = {}) {
     app.use('/api/session', sessionBroadcastRoutes);
     app.use('/api/scores', localProxyRoutes);
     app.use('/api', profileRoutes);
+    app.use('/api/launchbox', launchboxProxyRoutes);
+    app.use('/api/cabinet', cabinetRoutes);
+    app.use('/api/dewey/search', deweySearchRoutes);
+    app.use('/api/dewey/image', deweyImagesRoutes);
+    app.use('/api/prospects', prospectsRouter);
+
     const launchboxImages = app.locals.runtimePaths?.launchboxImages;
     if (launchboxImages && fs.existsSync(launchboxImages)) {
       console.log('[INFO] Serving LaunchBox images at /api/launchbox/image from:', launchboxImages);
@@ -337,7 +232,50 @@ async function createServer(options = {}) {
     }
     app.use('/api/launchbox', launchboxProxyRoutes);
     app.use('/api/cabinet', cabinetRoutes);
-    mountDeweyResolver(app, configuredRoot, options);
+    try {
+      if (configuredRoot && options.mountDeweyResolver !== false) {
+        const [{ default: deweyResolveRoutes }, { initIndex }] = await Promise.all([
+          import('./routes/deweyResolve.js'),
+          import('./services/launchboxIndex.js')
+        ]);
+        await initIndex({ fastapiUrl: app.locals.fastapiUrl });
+        app.use('/api/dewey/resolve', deweyResolveRoutes);
+        console.log('[INFO] Dewey media resolver mounted at /api/dewey/resolve');
+      } else if (configuredRoot) {
+        app.use('/api/dewey/resolve', (_req, res) => {
+          res.status(503).json({
+            found: false,
+            game: null,
+            images: [],
+            source: 'none',
+            error: 'Dewey media resolver disabled for this gateway instance'
+          });
+        });
+        console.warn('[Gateway] Dewey media resolver disabled for this gateway instance');
+      } else {
+        app.use('/api/dewey/resolve', (_req, res) => {
+          res.status(503).json({
+            found: false,
+            game: null,
+            images: [],
+            source: 'none',
+            error: 'AA_DRIVE_ROOT is not set'
+          });
+        });
+        console.warn('[Gateway] Dewey media resolver disabled because AA_DRIVE_ROOT is not set');
+      }
+    } catch (err) {
+      console.warn('[Gateway] Dewey media resolver unavailable:', err?.message || err);
+      app.use('/api/dewey/resolve', (_req, res) => {
+        res.status(503).json({
+          found: false,
+          game: null,
+          images: [],
+          source: 'none',
+          error: 'Dewey media resolver unavailable'
+        });
+      });
+    }
 // Compatibility alias for callers that still use the older gateway path.
 app.use('/api/dewey/search', deweySearchRoutes);
 
@@ -356,7 +294,7 @@ app.use('/api/dewey/search', deweySearchRoutes);
 
       const indexHtml = fs.readFileSync(indexPath, 'utf8');
       const buildId = extractSpaBuildId(indexHtml);
-      const identity = loadCabinetIdentity();
+      const identity = loadCabinetIdentity(app.locals.driveRoot || undefined);
       app.locals.cabinetIdentity = identity;
       const hydratedHtml = injectRuntimeBootstrap(indexHtml, identity, buildId);
       applySpaShellHeaders(res, buildId);
@@ -387,7 +325,7 @@ app.use('/api/dewey/search', deweySearchRoutes);
           const fileName = path.basename(filePath);
           const extension = path.extname(filePath).toLowerCase();
           const normalizedPath = filePath.replace(/\\/g, '/');
-          const isHashedAsset = /\/assets\/.+[-\.][a-f0-9]{8}\.(js|css)$/.test(normalizedPath);
+          const isHashedAsset = /\/assets\/.+\.[a-f0-9]{8}\.(js|css)$/.test(normalizedPath);
 
           if (fileName === 'index.html') {
             applySpaShellHeaders(res, 'static-index');
@@ -411,15 +349,11 @@ app.use('/api/dewey/search', deweySearchRoutes);
           }
         }
       }));
-
-      app.get('/assets/*', sendMissingSpaAsset);
     }
 
     app.get('/healthz', (req, res) => {
       res.status(200).json({ status: 'ok' });
     });
-
-    installUnknownApiRouteGuard(app);
 
     app.get('*', (req, res) => {
       sendSpaShell(res);
@@ -461,21 +395,7 @@ app.use('/api/dewey/search', deweySearchRoutes);
     }
 
     const wss = new WebSocketServer({ server });
-    server.aaWebSocketServer = wss;
-    setupAudioWebSocket(wss, {
-      resolveDeviceId: () => {
-        if (app.locals.cabinetIdentity?.deviceId) {
-          return app.locals.cabinetIdentity.deviceId;
-        }
-        try {
-          const identity = loadCabinetIdentity();
-          app.locals.cabinetIdentity = identity;
-          return identity.deviceId || '';
-        } catch {
-          return '';
-        }
-      }
-    });
+    setupAudioWebSocket(wss);
     setupControllerHardwareWebSocket(wss);
     setupLEDWebSocket(wss);
     setupGunnerWebSocket(wss);
@@ -505,9 +425,7 @@ app.use('/api/dewey/search', deweySearchRoutes);
       console.log('[OK] Ready for requests');
     });
 
-    if (options.installShutdownHandlers !== false) {
-      setupGracefulShutdown(server, wss);
-    }
+    setupGracefulShutdown(server, wss);
 
     return server;
 
@@ -522,4 +440,4 @@ if (isDirectRun) {
   createServer();
 }
 
-export { createServer, extractSpaBuildId, injectRuntimeBootstrap, installUnknownApiRouteGuard };
+export { createServer, extractSpaBuildId, injectRuntimeBootstrap };

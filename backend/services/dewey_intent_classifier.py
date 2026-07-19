@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -139,59 +138,24 @@ _SCREEN_LOOK_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-# WHY(DEWEY-COACH-SHAPE-01): coaching costs a screenshot + Gemini Vision call,
-# so every alternation must be an EXPLICIT first-person gameplay-help ask.
-# Patterns run on normalize() text: apostrophes become spaces ("can't" -> "can t").
 _COACH_REQUEST_RE = re.compile(
     r"\b("
     r"help\s+me|"
+    r"i\s+need\s+help\s+(?:on|with|in)\s+this\s+(?:level|stage|part|boss|fight)|"
     r"what\s+should\s+i\s+do|"
     r"what\s+do\s+i\s+do\s+here|"
-    r"what\s+now|"
-    r"tell\s+me\s+what\s+to\s+do|"
-    r"where\s+do\s+i\s+go|"
-    r"walk\s+me\s+through\s+this|"
-    r"get\s+me\s+through\s+this|"
+    r"what\s+am\s+i\s+supposed\s+to\s+do|"
+    r"where\s+should\s+i\s+go|"
+    r"what\s+(?:move|step|route)\s+should\s+i\s+(?:make|take|do)(?:\s+next)?|"
     r"how\s+do\s+i\s+(?:beat|win|survive|clear|get\s+past)\s+(?:this|it|the\s+\w+)|"
-    r"how\s+do\s+i\s+(?:dodge|avoid|escape|handle|fight|kill|defeat)\s+(?:this|it|the\s+\w+)|"
-    r"when\s+should\s+i\s+(?:jump|shoot|move|attack|dodge|block)|"
+    r"how\s+do\s+i\s+get\s+past\s+(?:this|it|the\s+\w+)|"
+    r"(?:can\s+you\s+)?guide\s+me\s+through\s+this|"
     r"give\s+me\s+(?:a\s+)?(?:tip|tips|advice|strategy)|"
     r"any\s+(?:tips|advice|strategy)|"
     r"coach\s+me|"
     r"i\s*m\s+stuck|"
     r"what\s*s\s+the\s+(?:strategy|trick|move)|"
-    r"how\s+do\s+i\s+play\s+this|"
-    r"i\s+keep\s+dying|"
-    r"i\s+can\s*t\s+(?:beat|get\s+past|win|clear|survive)|"
-    r"what\s+am\s+i\s+doing\s+wrong|"
-    r"(?:this|the)\s+(?:boss|level|stage|game)\s+is\s+(?:too\s+hard|killing\s+me|impossible)"
-    r")\b",
-    re.IGNORECASE,
-)
-_COACH_SOFT_TRUE_VALUES = {"1", "true", "yes", "on"}
-# WHY(2026-07-06 DC-1+DC-3+SOFT approved): natural frustration phrases are
-# useful in live play, but they are fuzzier than explicit asks; the env gate
-# keeps the paid/privacy-sensitive screenshot lane opt-in.
-_COACH_SOFT_REQUEST_RE = re.compile(
-    r"\b("
-    r"i\s+(?:am|m)\s+(?:lost|confused|getting\s+(?:destroyed|wrecked|crushed|owned|smoked)|"
-    r"getting\s+my\s+(?:butt|tail)\s+kicked)|"
-    r"i\s+(?:have\s+)?(?:no\s+idea|don\s*t\s+know)\s+(?:what\s+to\s+do|where\s+to\s+go|how\s+to\s+survive)|"
-    r"i\s+can\s*t\s+(?:do\s+this|figure\s+this\s+out|handle\s+this|keep\s+up)|"
-    r"i\s+(?:keep\s+getting|am\s+getting|m\s+getting)\s+(?:hit|killed|destroyed|wrecked|crushed|smoked|owned)|"
-    r"this\s+(?:part|section|room|wave|fight|boss|level|stage|game)\s+(?:is|feels)\s+"
-    r"(?:impossible|brutal|rough|hard|unfair)|"
-    r"this\s+(?:part|section|room|wave|fight|boss|level|stage)\s+(?:keeps\s+)?"
-    r"(?:wrecking|destroying|crushing|killing)\s+me|"
-    r"this\s+is\s+(?:impossible|brutal)"
-    r")\b",
-    re.IGNORECASE,
-)
-_COACH_SOFT_NEGATIVE_GUARD_RE = re.compile(
-    r"\b("
-    r"tell\s+me\s+about|history|who\s+made|who\s+created|compare|"
-    r"players|people|kids|everyone|they|speedrunners?|"
-    r"controller|joystick|buttons?|wiring|encoder|microphone|leds?|launchbox|leaderboard|tournament"
+    r"how\s+do\s+i\s+play\s+this"
     r")\b",
     re.IGNORECASE,
 )
@@ -489,8 +453,8 @@ def _extract_title_phrase_with_platform_context(user_message: str) -> str:
     return _apply_speech_title_alias(candidate)
 
 
-def _extract_explicit_media_candidate_title(user_message: str, *, require_show_prefix: bool = False) -> str:
-    candidate = _extract_candidate_title_after_show_verb(user_message, require_show_prefix=require_show_prefix)
+def _extract_explicit_media_candidate_title(user_message: str) -> str:
+    candidate = _extract_candidate_title_after_show_verb(user_message)
     if _extract_hardware_platform_title(user_message):
         candidate = _strip_platform_words(candidate)
     candidate = _strip_media_request_words(candidate)
@@ -607,36 +571,6 @@ def _image_title_aliases(normalized_title: str) -> List[str]:
     return aliases
 
 
-# Sequel numbering 2-13 covers every real franchise on the cabinet; 1 is left
-# out because a bare "i" token almost never means "one" in a title.
-_ROMAN_NUMERAL_TOKENS = {
-    "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
-    "viii": "8", "ix": "9", "x": "10", "xi": "11", "xii": "12", "xiii": "13",
-}
-_ARABIC_NUMERAL_TOKENS = {arabic: roman for roman, arabic in _ROMAN_NUMERAL_TOKENS.items()}
-
-
-def numeral_title_variants(normalized_title: str) -> List[str]:
-    """Sequel-number respellings of a normalized title key (arabic<->roman, whole tokens).
-
-    WHY(DEWEY-SEQUEL-01): users say "street fighter 2" while the artwork catalog
-    labels the title "street fighter ii" (and the reverse: the catalog label is
-    "fatal fury 2" for the game people call Fatal Fury II). Callers MUST treat
-    these as gap-fillers only - added after every real catalog title has claimed
-    its own name - because cross-numbered REAL pairs are different games
-    (mega man x vs mega man 10) and must never hijack each other.
-    """
-    tokens = str(normalized_title or "").split()
-    if not tokens:
-        return []
-    variants: List[str] = []
-    for token_map in (_ROMAN_NUMERAL_TOKENS, _ARABIC_NUMERAL_TOKENS):
-        swapped = [token_map.get(token, token) for token in tokens]
-        if swapped != tokens:
-            variants.append(" ".join(swapped))
-    return variants
-
-
 @lru_cache(maxsize=1)
 def _image_title_patterns() -> List[tuple[str, str, re.Pattern[str]]]:
     try:
@@ -651,16 +585,6 @@ def _image_title_patterns() -> List[tuple[str, str, re.Pattern[str]]]:
     patterns: List[tuple[str, str, re.Pattern[str]]] = []
     for title in titles:
         for alias in (title, *_image_title_aliases(title)):
-            if not alias or alias in seen:
-                continue
-            seen.add(alias)
-            patterns.append((alias, title, re.compile(rf"(?:^|\b){re.escape(alias)}(?:\b|$)")))
-    # WHY(DEWEY-SEQUEL-01): numeral respellings run as a second pass so they
-    # only fill spellings no real catalog title owns; "mega man 10" and
-    # "mega man x" are different games and both already claimed their own
-    # names above.
-    for title in titles:
-        for alias in numeral_title_variants(title):
             if not alias or alias in seen:
                 continue
             seen.add(alias)
@@ -793,11 +717,10 @@ def _resolve_numbered_title_shorthand(normalized_message: str) -> str:
             return "Street Fighter II: Champion Edition"
         if re.search(r"\b(hyper|turbo)\b", normalized_message):
             return "Street Fighter II: Hyper Fighting"
-        # WHY(DEWEY-SEQUEL-01): the slot names the game the user asked for;
-        # mapping to the subtitled arcade catalog cell ("...: The World
-        # Warrior") is the media-lookup layer's job (dewey_chat
-        # _numbered_title_shorthand_from_message), not the intent slot's.
-        return "Street Fighter II"
+        # WHY(DEWEY-MEDIA-LOOKUP-10): the arcade index stores the original
+        # Street Fighter II under its subtitle; leaving the short title lets
+        # fuzzy matching attach the first Street Fighter cabinet instead.
+        return "Street Fighter II: The World Warrior"
     return ""
 
 
@@ -834,17 +757,11 @@ def _extract_media_game_title(message: str, active_subject: Optional[Any]) -> st
     return ""
 
 
-def _extract_candidate_title_after_show_verb(user_message: str, *, require_show_prefix: bool = False) -> str:
+def _extract_candidate_title_after_show_verb(user_message: str) -> str:
     """Extract raw text after a show-verb phrase to use as explicit game title candidate.
 
     Used for garbled or unknown titles from speech-to-text so they are treated as explicit
     rather than inheriting previous active subject. Full words, no abbreviations.
-
-    require_show_prefix=True returns "" when no show-verb phrase anchors the
-    extraction instead of falling back to the whole message.
-    WHY(DEWEY-FRONTDOOR-02): the whole-message fallback turned casual mentions
-    ("The cabinet looks great tonight.") into fake titles like "looks great
-    tonight", hijacking open chat into a media request.
     """
     if not user_message:
         return ""
@@ -885,8 +802,6 @@ def _extract_candidate_title_after_show_verb(user_message: str, *, require_show_
             if re.match(r'^(from |of |for |that |it |this |the game|artwork)\b', cleaned, re.IGNORECASE) or cleaned.lower() in ['it', 'this', 'that', 'the game', 'artwork']:
                 return ""
             return cleaned
-    if require_show_prefix:
-        return ""
     return user_message.strip()
 
 
@@ -1166,12 +1081,7 @@ def _classify_catalog_lookup(message: str, normalized_text: str) -> Optional[Dic
     if not game_title:
         game_title = _extract_media_game_title(message, active_subject=None)
     if not game_title:
-        # WHY(DEWEY-FRONTDOOR-02): without a show-verb anchor, this fallback
-        # invented titles out of casual sentences ("The cabinet looks great
-        # tonight." -> "looks great tonight") and a bare media noun then
-        # hijacked open chat into a media request. A catalog lookup needs a
-        # real title, a platform, or an anchored explicit phrase.
-        game_title = _extract_explicit_media_candidate_title(message, require_show_prefix=True)
+        game_title = _extract_explicit_media_candidate_title(message)
     if _title_phrase_is_generic(game_title):
         return None
     if not game_title:
@@ -1239,20 +1149,10 @@ def _is_screen_look_request(normalized_text: str) -> bool:
     return bool(_SCREEN_LOOK_RE.search(normalized_text))
 
 
-def _coach_soft_enabled() -> bool:
-    return os.getenv("AA_DEWEY_COACH_SOFT", "").strip().lower() in _COACH_SOFT_TRUE_VALUES
-
-
 def _is_coach_request(normalized_text: str) -> bool:
     # WHY(COACH-1): live coaching also costs a screenshot plus Gemini Vision call,
     # so it needs an explicit gameplay-help phrase after route/media/look priority.
-    if _COACH_REQUEST_RE.search(normalized_text):
-        return True
-    if not _coach_soft_enabled():
-        return False
-    if _COACH_SOFT_NEGATIVE_GUARD_RE.search(normalized_text):
-        return False
-    return bool(_COACH_SOFT_REQUEST_RE.search(normalized_text))
+    return bool(_COACH_REQUEST_RE.search(normalized_text))
 
 
 def _is_trivia_request(normalized_text: str) -> bool:

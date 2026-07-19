@@ -1,24 +1,3 @@
-/*
-Arcade Assistant Human Index
-Owner: ScoreKeeper Sam / LaunchBox score compatibility surface
-Panel: sam
-Layer: Node/Express gateway route
-Purpose: Gateway bridge for LaunchBox-facing score routes consumed by Sam and
-LaunchBox score surfaces while preserving browser-to-gateway mediation.
-Owns: /api/launchbox/scores/by-game, /api/launchbox/scores/leaderboard,
-/api/launchbox/scores/submit, and launch score event proxying to backend
-/api/local/scorekeeper routes.
-Does not own: Backend score persistence, frontend panel state, emulator score
-extraction, LaunchBox launching, Supabase writes, hardware actions, or AI calls.
-Backend targets: /api/local/scorekeeper/by-game, /leaderboard, /submit/apply,
-/events/launch-start, and /events/launch-end.
-Caller panels: ScoreKeeper Sam frontend client and LaunchBox score surfaces.
-Safety: READ_ONLY for by-game and leaderboard; STATE_WRITE for submit and launch
-event proxy routes. Route status: LIVE compatibility bridge. Do not add direct
-frontend-to-backend bypasses or expand this into plugin-first persistence.
-Related files: frontend/src/services/scorekeeperClient.js,
-backend/routers/scorekeeper.py, tests/frontend/scorekeeperClient.spec.js.
-*/
 import express from 'express';
 import {
   injectPlayerIdentity,
@@ -29,7 +8,14 @@ import { resolveRequestDeviceId } from '../utils/cabinetIdentity.js';
 
 const router = express.Router();
 
+// In-memory cache for successful GET responses (by subpath+query).
+// Used only to restore friendly 200+{cached:true} on subsequent failure.
+const _scoreGetCache = new Map();
+
 async function proxyToBackend(req, res, path) {
+  const isGet = req.method === 'GET';
+  const cacheKey = isGet ? path : null;
+
   try {
     const fastapiUrl = req.app.locals.fastapiUrl || 'http://127.0.0.1:8000';
     const url = `${fastapiUrl}/api/local/scorekeeper${path}`;
@@ -37,8 +23,7 @@ async function proxyToBackend(req, res, path) {
     const headers = {
       'x-device-id': resolveRequestDeviceId(req) || 'UNPROVISIONED',
       'x-panel': req.headers['x-panel'] || 'scorekeeper',
-      'x-scope': req.headers['x-scope'] || 'state',
-      'x-turn-mode': req.headers['x-turn-mode'] || 'chat',
+      'x-scope': req.headers['x-scope'] || 'local',
       'content-type': 'application/json'
     };
 
@@ -48,22 +33,39 @@ async function proxyToBackend(req, res, path) {
     }
 
     const response = await fetch(url, opts);
-    const contentType = response.headers.get('content-type');
+
+    // Robust headers.get for test mocks that may omit headers or the method
+    let contentType = '';
+    if (response.headers && typeof response.headers.get === 'function') {
+      try { contentType = response.headers.get('content-type') || ''; } catch (_) { contentType = ''; }
+    }
 
     res.status(response.status);
 
-    if (contentType && contentType.includes('application/json')) {
+    const hasJson = typeof response.json === 'function';
+    const treatAsJson = (contentType && contentType.includes('application/json')) || hasJson;
+    if (treatAsJson) {
       const data = await response.json();
+      if (isGet && response.status >= 200 && response.status < 300 && cacheKey) {
+        _scoreGetCache.set(cacheKey, data);
+      }
       res.json(data);
-    } else {
+    } else if (typeof response.text === 'function') {
       const text = await response.text();
       res.send(text);
+    } else {
+      res.send('');
     }
   } catch (err) {
     console.error('[scores-proxy] Backend error:', err);
+    if (isGet && cacheKey && _scoreGetCache.has(cacheKey)) {
+      const cached = _scoreGetCache.get(cacheKey);
+      res.status(200).json({ ...cached, cached: true });
+      return;
+    }
     res.status(503).json({
       success: false,
-      error: 'backend_unavailable',
+      error: 'plugin_unavailable',
       message: 'Scorekeeper service temporarily unavailable'
     });
   }

@@ -1,114 +1,68 @@
 """
-Regenerate scores.jsonl from mame_scores.json.
+Regenerate scores.jsonl from hi2txt mame_scores.json
 
-This is a break-glass maintenance tool. It previews by default and refuses to
-rewrite ScoreKeeper state unless --apply and an explicit confirmation phrase are
-provided. Applied rewrites go through the ScoreKeeper score-write contract.
+This replaces the corrupt scores.jsonl (from broken Lua plugin) with
+accurate data from hi2txt parsing of .hi files.
 """
-
-from __future__ import annotations
-
-import argparse
 import json
-import sys
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from datetime import datetime
 
-from backend.constants.drive_root import get_drive_root
-from backend.services.scorekeeper.score_write_contract import (
-    ScoreWriteContext,
-    canonical_score_source,
-    rewrite_scores_jsonl,
-)
+MAME_SCORES = Path("A:/.aa/state/scorekeeper/mame_scores.json")
+SCORES_JSONL = Path("A:/.aa/state/scorekeeper/scores.jsonl")
+BACKUP_DIR = Path("A:/.aa/backups/scores")
 
-
-CONFIRM_PHRASE = "REGENERATE SCOREKEEPER"
-
-
-def _resolve_drive_root(value: Optional[str]) -> Path:
-    if value:
-        return Path(value)
-    return get_drive_root(context="regenerate_scores_jsonl")
-
-
-def _build_rows(mame_data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
+def main():
+    # 1. Load mame_scores.json (source of truth from hi2txt)
+    if not MAME_SCORES.exists():
+        print(f"ERROR: {MAME_SCORES} not found. Run manual_score_sync.py first.")
+        return
+    
+    with open(MAME_SCORES, 'r') as f:
+        mame_data = json.load(f)
+    
+    print(f"Loaded {len(mame_data)} games from mame_scores.json")
+    
+    # 2. Backup current scores.jsonl
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    if SCORES_JSONL.exists():
+        backup_name = f"scores_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+        backup_path = BACKUP_DIR / backup_name
+        import shutil
+        shutil.copy(SCORES_JSONL, backup_path)
+        print(f"Backed up to: {backup_path}")
+    
+    # 3. Convert mame_scores.json to scores.jsonl format
+    lines = []
     for rom, entries in mame_data.items():
-        if not isinstance(entries, list):
-            continue
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            rows.append({
+            # Format expected by scorekeeper backend
+            line = {
                 "timestamp": entry.get("timestamp", datetime.now().isoformat()),
                 "game": rom,
+                "game_id": f"mame_{rom}",
                 "game_rom": rom,
-                "rom_name": rom,
-                "player": entry.get("name") or entry.get("player") or "???",
+                "player": entry.get("name", "???"),
                 "score": entry.get("score", 0),
                 "rank": entry.get("rank", 0),
-                "source": canonical_score_source(entry.get("source"), "hi2txt"),
-                "device_id": "maintenance-script",
-                "frontend_source": "mame",
-            })
-    return rows
-
-
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Preview or regenerate ScoreKeeper scores.jsonl.")
-    parser.add_argument("--drive-root", help="Arcade Assistant drive root. Defaults to configured drive root.")
-    parser.add_argument("--apply", action="store_true", help="Actually rewrite scores.jsonl.")
-    parser.add_argument("--confirm", help=f"Required with --apply. Must equal '{CONFIRM_PHRASE}'.")
-    args = parser.parse_args(argv)
-
-    drive_root = _resolve_drive_root(args.drive_root)
-    mame_scores = drive_root / ".aa" / "state" / "scorekeeper" / "mame_scores.json"
-
-    if not mame_scores.exists():
-        print(f"ERROR: {mame_scores} not found.")
-        return 1
-
-    with open(mame_scores, "r", encoding="utf-8") as handle:
-        mame_data = json.load(handle)
-
-    if not isinstance(mame_data, dict):
-        print(f"ERROR: {mame_scores} did not contain a ROM-to-scores object.")
-        return 1
-
-    rows = _build_rows(mame_data)
-    print(f"Prepared {len(rows)} score rows from {len(mame_data)} MAME games.")
-
-    if not args.apply:
-        print("DRY RUN: no files were changed. Use --apply with the confirmation phrase to rewrite scores.jsonl.")
-        return 0
-
-    if args.confirm != CONFIRM_PHRASE:
-        print(f"REFUSING WRITE: --confirm must equal '{CONFIRM_PHRASE}'.")
-        return 2
-
-    result = rewrite_scores_jsonl(
-        ScoreWriteContext(
-            drive_root=drive_root,
-            manifest={"sanctioned_paths": [".aa/state"]},
-            backup_on_write=True,
-            device="maintenance-script",
-            panel="maintenance-script",
-            trusted_context="regenerate_scores_jsonl",
-        ),
-        rows,
-        action="regenerate_scores_jsonl",
-        details={
-            "source": "hi2txt",
-            "row_count": len(rows),
-            "mame_scores_path": str(mame_scores),
-        },
-    )
-    print(f"WRITE {result['status']}: {result.get('rows_written', len(rows))} rows.")
-    print(f"Snapshot: {result.get('backup_path')}")
-    print(f"File backup: {result.get('file_backup_path')}")
-    return 0
-
+                "source": "hi2txt",  # Clean source marker
+                "device_id": "00000000-0000-0000-0000-000000000001",
+                "frontend_source": "mame"
+            }
+            lines.append(json.dumps(line))
+    
+    # 4. Write new scores.jsonl
+    with open(SCORES_JSONL, 'w') as f:
+        f.write('\n'.join(lines))
+    
+    print(f"Written {len(lines)} score entries to {SCORES_JSONL}")
+    
+    # 5. Show summary
+    print("\nTop scores per game:")
+    for rom, entries in sorted(mame_data.items()):
+        if entries:
+            top = entries[0]
+            print(f"  {rom}: {top['score']:,} by {top['name']}")
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    main()

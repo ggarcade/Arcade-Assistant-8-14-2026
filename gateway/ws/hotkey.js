@@ -1,6 +1,6 @@
 /**
  * Gateway WebSocket bridge for hotkey events
- * Forwards configured summon-key presses from backend to frontend clients
+ * Forwards A key presses from backend to frontend clients
  */
 
 import WebSocket from 'ws';

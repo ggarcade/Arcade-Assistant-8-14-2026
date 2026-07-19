@@ -11,31 +11,21 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.constants.drive_root import get_drive_root_or_none
-from backend.services.doc_constitution import capability_registry_for_prompt
+from backend.constants.drive_root import get_drive_root
 from backend.services.drive_a_ai_client import SecureAIClient
 
 logger = logging.getLogger(__name__)
 
+_CANONICAL_DRIVE_ROOT = get_drive_root(context="doc_service")
 _PROMPT_CACHE: Optional[str] = None
-# Gemini 2.5 Pro spends hidden reasoning tokens; 4096 is the proven visible-reply floor.
-_DOC_CHAT_MAX_TOKENS = 4096
-# One retry gets extra headroom before falling back for the cabinet user.
-_DOC_EMPTY_RETRY_MAX_TOKENS = 8192
-_DOC_EMPTY_FALLBACK_REPLY = (
-    "I'm having trouble reading the system right now -- give me a moment and ask again."
-)
 
 
 def _prompt_candidates() -> List[Path]:
     project_root = Path(__file__).resolve().parents[2]
-    candidates = [project_root / "prompts" / "doc.prompt"]
-    drive_root = get_drive_root_or_none()
-    if drive_root is not None:
-        # WHY: first-boot clones may not have AA_DRIVE_ROOT yet; Doc chat must
-        # still import and load the repo prompt before identity provisioning.
-        candidates.append(drive_root / "prompts" / "doc.prompt")
-    return candidates
+    return [
+        project_root / "prompts" / "doc.prompt",
+        _CANONICAL_DRIVE_ROOT / "prompts" / "doc.prompt",
+    ]
 
 
 def _load_prompt() -> str:
@@ -53,13 +43,10 @@ def _load_prompt() -> str:
 
 def _build_system_prompt(extra_context: Optional[Dict[str, Any]]) -> str:
     prompt = _load_prompt()
-    merged_context: Dict[str, Any] = {
-        "docConstitution": capability_registry_for_prompt(),
-    }
-    if extra_context:
-        merged_context["cabinet"] = extra_context
+    if not extra_context:
+        return prompt
 
-    context_text = json.dumps(merged_context, indent=2, default=str)
+    context_text = json.dumps(extra_context, indent=2, default=str)
     return f"{prompt}\n\n--- CURRENT CABINET CONTEXT ---\n{context_text}"
 
 
@@ -96,20 +83,6 @@ def _extract_reply(result: Dict[str, Any]) -> str:
     return ""
 
 
-def _extract_stop_reason(result: Dict[str, Any]) -> str:
-    stop_reason = result.get("stop_reason") or result.get("finish_reason")
-    if isinstance(stop_reason, str) and stop_reason.strip():
-        return stop_reason.strip()
-
-    candidates = result.get("candidates")
-    if isinstance(candidates, list) and candidates:
-        candidate_stop_reason = candidates[0].get("finishReason")
-        if isinstance(candidate_stop_reason, str) and candidate_stop_reason.strip():
-            return candidate_stop_reason.strip()
-
-    return "unknown"
-
-
 def chat_with_doc(
     *,
     message: str,
@@ -138,50 +111,18 @@ def chat_with_doc(
             messages.append({"role": role, "content": content.strip()})
     messages.append({"role": "user", "content": message.strip()})
 
-    system_prompt = _build_system_prompt(extra_context)
-
     result = client.call_ai(
         panel="doc",
         messages=messages,
         cabinet_id=resolved_cabinet_id,
-        system=system_prompt,
-        max_tokens=_DOC_CHAT_MAX_TOKENS,
+        system=_build_system_prompt(extra_context),
+        max_tokens=220,
         temperature=0.4,
     )
 
     reply = _extract_reply(result)
     if not reply:
-        first_stop_reason = _extract_stop_reason(result)
-        logger.warning(
-            "panel=doc empty_response_retry cabinet_id=%s provider=%s model=%s stop_reason=%s max_tokens=%s retry_max_tokens=%s",
-            resolved_cabinet_id,
-            result.get("provider", "unknown"),
-            result.get("model", "unknown"),
-            first_stop_reason,
-            _DOC_CHAT_MAX_TOKENS,
-            _DOC_EMPTY_RETRY_MAX_TOKENS,
-        )
-        result = client.call_ai(
-            panel="doc",
-            messages=messages,
-            cabinet_id=resolved_cabinet_id,
-            system=system_prompt,
-            max_tokens=_DOC_EMPTY_RETRY_MAX_TOKENS,
-            temperature=0.4,
-        )
-        reply = _extract_reply(result)
-        if not reply:
-            logger.warning(
-                "panel=doc empty_response_fallback cabinet_id=%s provider=%s model=%s first_stop_reason=%s retry_stop_reason=%s retry_max_tokens=%s",
-                resolved_cabinet_id,
-                result.get("provider", "unknown"),
-                result.get("model", "unknown"),
-                first_stop_reason,
-                _extract_stop_reason(result),
-                _DOC_EMPTY_RETRY_MAX_TOKENS,
-            )
-            # Keep the cabinet user out of a hard 422 while logs retain the model failure trail.
-            reply = _DOC_EMPTY_FALLBACK_REPLY
+        raise ValueError("panel=doc SecureAIClient returned an empty response")
 
     provider = result.get("provider", "unknown")
     model = result.get("model", "unknown")

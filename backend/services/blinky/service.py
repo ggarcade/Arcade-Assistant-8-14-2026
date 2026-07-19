@@ -158,19 +158,15 @@ class BlinkyService:
             if overrides:
                 pattern = self._apply_overrides(pattern, overrides)
 
-            # Preview is a UI/audit operation; it must not block on live HID hardware.
-            if preview_only:
-                referenced_ports = list(pattern.active_leds.keys()) + list(pattern.inactive_leds)
-                total_leds = max([32, *referenced_ports]) if referenced_ports else 32
-            else:
-                devices = get_devices()
-                if not devices:
-                    raise ValueError("No LED devices found")
+            # Get combined LED updates (active + inactive)
+            devices = get_devices()
+            if not devices:
+                raise ValueError("No LED devices found")
 
-                device = devices[0] if len(devices) == 1 else next(
-                    (d for d in devices if d['id'] == device_id), devices[0]
-                )
-                total_leds = device['ports']
+            device = devices[0] if len(devices) == 1 else next(
+                (d for d in devices if d['id'] == device_id), devices[0]
+            )
+            total_leds = device['ports']
 
             updates = pattern.get_combined_updates(total_leds)
 
@@ -223,9 +219,8 @@ class BlinkyService:
                 }
             }
 
-            # Emit applied events only when hardware writes were actually attempted.
-            if not preview_only:
-                await self._emit_pattern_applied_async(pattern)
+            # Emit bus event for ecosystem
+            await self._emit_pattern_applied_async(pattern)
 
             # If tutor mode enabled, run coaching sequence
             if tutor_mode:

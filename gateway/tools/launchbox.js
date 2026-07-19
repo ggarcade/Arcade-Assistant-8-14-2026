@@ -10,9 +10,10 @@
  * Get the FastAPI URL from app.locals (injected at runtime)
  */
 let fastapiUrl = null;
-let clientContext = { deviceId: 'unknown', panel: 'launchbox', turnMode: 'chat' };
-import { normalizePlatformName } from '../services/platformResolver.js';
-import { applyTitleAlias } from '../services/titleAliasResolver.js';
+let clientContext = { deviceId: 'unknown', panel: 'launchbox' };
+import fs from 'fs';
+import path from 'path';
+import { getDriveRoot } from '../utils/driveDetection.js';
 
 // Simple circuit breaker for plugin-backed calls
 const pluginBreaker = {
@@ -27,16 +28,10 @@ function breakerOpen() { return nowMs() < pluginBreaker.openedUntil; }
 function recordFailure() {
   pluginBreaker.failureCount += 1;
   if (pluginBreaker.failureCount >= pluginBreaker.threshold) {
-    if (!pluginBreaker.openedUntil) {
-      console.log('[Plugin] Circuit breaker opened - plugin offline (using backend fallback)');
-    }
     pluginBreaker.openedUntil = nowMs() + pluginBreaker.cooldownMs;
   }
 }
 function recordSuccess() {
-  if (pluginBreaker.failureCount > 0) {
-    console.log('[Plugin] Circuit breaker closed - plugin back online');
-  }
   pluginBreaker.failureCount = 0;
   pluginBreaker.openedUntil = 0;
 }
@@ -48,13 +43,108 @@ export function setFastapiUrl(url) {
 export function setClientContext(ctx = {}) {
   clientContext.deviceId = ctx.deviceId || clientContext.deviceId || 'unknown';
   clientContext.panel = ctx.panel || clientContext.panel || 'launchbox';
-  clientContext.turnMode = ctx.turnMode || clientContext.turnMode || 'chat';
-  clientContext.userProfile = ctx.userProfile || '';
-  clientContext.userName = ctx.userName || '';
-  clientContext.sessionOwner = ctx.sessionOwner || ctx.userProfile || '';
 }
 
-// Platform-name resolution lives in services/platformResolver.js so gateway tools and later LoRa paths share one implementation.
+// -------------------- Query Normalization Helpers --------------------
+const platformSynonyms = {
+  // Nintendo Consoles
+  'nes': 'Nintendo Entertainment System',
+  'famicom': 'Nintendo Entertainment System',
+  'nintendo entertainment system': 'Nintendo Entertainment System',
+  'snes': 'Super Nintendo Entertainment System',
+  'super nintendo': 'Super Nintendo Entertainment System',
+  'n64': 'Nintendo 64',
+  'nintendo 64': 'Nintendo 64',
+  'gamecube': 'Nintendo GameCube',
+  'gc': 'Nintendo GameCube',
+  'wii': 'Nintendo Wii',
+  // Nintendo Handhelds
+  'gameboy': 'Nintendo Game Boy',
+  'game boy': 'Nintendo Game Boy',
+  'gba': 'Nintendo Game Boy Advance',
+  'game boy advance': 'Nintendo Game Boy Advance',
+  'ds': 'Nintendo DS',
+  // Sony
+  'ps1': 'Sony Playstation',
+  'psx': 'Sony Playstation',
+  'playstation': 'Sony Playstation',
+  'playstation 1': 'Sony Playstation',
+  'ps2': 'Sony Playstation 2',
+  'playstation 2': 'Sony Playstation 2',
+  'playstation2': 'Sony Playstation 2',
+  'ps3': 'Sony Playstation 3',
+  'ps 3': 'Sony Playstation 3',
+  'playstation 3': 'Sony Playstation 3',
+  'sony playstation 3': 'Sony Playstation 3',
+  'rpcs3': 'Sony Playstation 3',
+  // Sega
+  'genesis': 'Sega Genesis',
+  'mega drive': 'Sega Genesis',
+  'megadrive': 'Sega Genesis',
+  'master system': 'Sega Master System',
+  'game gear': 'Sega Game Gear',
+  'saturn': 'Sega Saturn',
+  'dreamcast': 'Sega Dreamcast',
+  'naomi': 'Sega Naomi',
+  'sega naomi': 'Sega Naomi',
+  'model 2': 'Sega Model 2',
+  'sega model 2': 'Sega Model 2',
+  'model 3': 'Sega Model 3',
+  'sega model 3': 'Sega Model 3',
+  // Arcade / MAME
+  'arcade': 'Arcade',
+  'mame': 'Arcade',
+  'arcade mame': 'Arcade',
+  // Sammy / SNK
+  'atomiswave': 'Sammy Atomiswave',
+  'sammy atomiswave': 'Sammy Atomiswave',
+  'neo geo': 'SNK Neo Geo AES',
+  'neogeo': 'SNK Neo Geo AES',
+  // Atari
+  'atari': 'Atari 2600',
+  'atari 2600': 'Atari 2600',
+  // NEC
+  'turbografx': 'TurboGrafx-16',
+  'tg16': 'TurboGrafx-16',
+  'pc engine': 'TurboGrafx-16',
+  // Specialty
+  'teknoparrot': 'TeknoParrot',
+  'tekno parrot': 'TeknoParrot',
+  'daphne': 'Daphne',
+  'hypseus': 'Daphne',
+  'laserdisc': 'Daphne',
+  'laser disc': 'Daphne',
+  'american laser games': 'American Laser Games',
+  'alg': 'American Laser Games',
+};
+
+function normalizePlatformName(p) {
+  if (!p) return undefined;
+  const key = String(p).trim().toLowerCase();
+  return platformSynonyms[key] || p;
+}
+
+let aliasCache = null;
+function loadTitleAliases() {
+  if (aliasCache) return aliasCache;
+  try {
+    const drive = getDriveRoot();
+    if (!drive) {
+      aliasCache = {};
+      return aliasCache;
+    }
+    const p = path.join(drive, 'configs', 'title_aliases.json');
+    if (fs.existsSync(p)) {
+      const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+      aliasCache = (data && data.aliases) || {};
+    } else {
+      aliasCache = {};
+    }
+  } catch (_) {
+    aliasCache = {};
+  }
+  return aliasCache;
+}
 
 function extractGamesList(payload) {
   if (Array.isArray(payload)) return payload;
@@ -69,6 +159,23 @@ function appendDecadeRange(queryParams, decade) {
   queryParams.append('year_max', String(parsed + 9));
 }
 
+function applyTitleAlias(title) {
+  try {
+    const builtins = {
+      'miss pac-man': 'ms. pac-man',
+      'miss pacman': 'ms. pac-man',
+      'ms pacman': 'ms. pac-man',
+      'mspacman': 'ms. pac-man',
+      'ms pac-man': 'ms. pac-man',
+    };
+    const aliases = { ...(loadTitleAliases() || {}), ...builtins };
+    const key = String(title || '').trim().toLowerCase();
+    // exact alias match
+    if (aliases[key]) return aliases[key];
+    return title;
+  } catch { return title; }
+}
+
 function extractPlatformFromQuery(q) {
   if (!q) return { cleanedTitle: q, platformHint: undefined };
   const s = String(q).trim();
@@ -78,7 +185,7 @@ function extractPlatformFromQuery(q) {
   const m = t.match(/\s+(?:on|for|from|in)\s+(?:the\s+)?([^,.;]+)$/i);
   let platformHint;
   if (m && m[1]) {
-    platformHint = m[1].trim();
+    platformHint = normalizePlatformName(m[1]);
     t = t.slice(0, m.index).trim();
   }
   // strip trailing polite words
@@ -270,8 +377,7 @@ export const launchboxTools = {
    * Filter games by genre, decade, or platform
    */
   filter_games: async (params) => {
-    const { genre, decade, sort_by, limit = 50 } = params;
-    const platform = await normalizePlatformName(params.platform, fastapiUrl);
+    const { genre, decade, platform, sort_by, limit = 50 } = params;
 
     const queryParams = new URLSearchParams();
     if (genre) queryParams.append('genre', genre);
@@ -337,7 +443,7 @@ export const launchboxTools = {
     // Normalize user query into title + platform
     const { cleanedTitle, platformHint } = extractPlatformFromQuery(query);
     const normalizedTitle = applyTitleAlias(cleanedTitle);
-    const platform = await normalizePlatformName(params.platform || platformHint, fastapiUrl);
+    const platform = normalizePlatformName(params.platform || platformHint);
 
     // Helper to apply "original" filter heuristic
     const filterOriginals = (list) => {
@@ -435,9 +541,7 @@ export const launchboxTools = {
    * Get a random game suggestion
    */
   get_random_game: async (params) => {
-    const { genre } = params;
-    // LIB-2C Step 1: random suggestions must resolve spoken platform terms the same way browse/search do.
-    const platform = await normalizePlatformName(params.platform, fastapiUrl);
+    const { genre, platform } = params;
 
     const queryParams = new URLSearchParams();
     if (genre) queryParams.append('genre', genre);
@@ -483,11 +587,7 @@ export const launchboxTools = {
           'Content-Type': 'application/json',
           'x-panel': 'launchbox',
           'x-device-id': clientContext.deviceId || 'unknown',
-          'x-turn-mode': clientContext.turnMode || 'chat',
-          'x-corr-id': `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          'x-user-profile': clientContext.userProfile || '',
-          'x-user-name': clientContext.userName || '',
-          'x-session-owner': clientContext.sessionOwner || clientContext.userProfile || ''
+          'x-corr-id': `${Date.now()}-${Math.random().toString(36).slice(2)}`
         }
       });
 

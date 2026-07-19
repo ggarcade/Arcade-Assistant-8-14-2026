@@ -21,9 +21,6 @@ const LOCAL_CACHE_TTL_MS = 30 * 1000; // 30 seconds local cache
 // Session TTL (matches the trigger in Supabase)
 const SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const LORA_SESSION_PAYLOAD_TYPE = 'aa_lora_session_v1';
-const PENDING_SELECTION_CHAT_STATE = 'PENDING_SELECTION';
-const IDLE_CONVERSATION_STATE = 'IDLE';
-const CANCELLED_CONVERSATION_STATE = 'CANCELLED';
 
 // Default session structure (matches launchboxAI.js structure)
 const DEFAULT_SESSION = {
@@ -60,32 +57,7 @@ function getFromLocalCache(deviceId) {
         return null;
     }
 
-    return restorePendingLaunchChatState(entry.session);
-}
-
-function hasLaunchablePendingCandidates(pendingLaunch = null) {
-    const candidates = [
-        ...(Array.isArray(pendingLaunch?.candidates) ? pendingLaunch.candidates : []),
-        ...(Array.isArray(pendingLaunch?.originalCandidates) ? pendingLaunch.originalCandidates : []),
-        pendingLaunch?.selectedCandidate
-    ];
-    return candidates.some(candidate => candidate?.id);
-}
-
-function restorePendingLaunchChatState(session = {}) {
-    if (
-        session?.pendingLaunch &&
-        session.pendingLaunch.state !== CANCELLED_CONVERSATION_STATE &&
-        hasLaunchablePendingCandidates(session.pendingLaunch) &&
-        (!session.chatState || session.chatState === IDLE_CONVERSATION_STATE)
-    ) {
-        // WHY(LORA-PENDING-HYDRATION): pending_launch is the actionable truth when the status column lags.
-        session.chatState = PENDING_SELECTION_CHAT_STATE;
-        if (!session.loraConversationState || session.loraConversationState === IDLE_CONVERSATION_STATE) {
-            session.loraConversationState = session.pendingLaunch.state || 'ASKING_TITLE_VARIANT';
-        }
-    }
-    return session;
+    return entry.session;
 }
 
 /**
@@ -94,9 +66,8 @@ function restorePendingLaunchChatState(session = {}) {
  * @param {object} session 
  */
 function updateLocalCache(deviceId, session) {
-    const normalizedSession = restorePendingLaunchChatState(session);
     localCache.set(deviceId, {
-        session: normalizedSession,
+        session,
         cachedAt: Date.now()
     });
 }
@@ -142,7 +113,7 @@ export function __hydrateLoRaSessionFromPersistence(data = {}) {
         ? richState.lastCandidates
         : (Array.isArray(pendingLaunch?.candidates) ? pendingLaunch.candidates : []);
 
-    return restorePendingLaunchChatState({
+    return {
         chatState: data.chat_state || 'IDLE',
         history: Array.isArray(data.history) ? data.history : [],
         lastCandidates,
@@ -158,7 +129,7 @@ export function __hydrateLoRaSessionFromPersistence(data = {}) {
         activeGameSubject: richState?.activeGameSubject || null,
         lastAccess: Date.now(),
         activePlayer: data.active_player || null
-    });
+    };
 }
 
 /**

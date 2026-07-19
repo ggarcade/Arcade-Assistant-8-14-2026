@@ -94,7 +94,7 @@ class TournamentConfig(BaseModel):
     players: List[str]
     game_id: Optional[str] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
-    bracket_size: int
+    bracket_size: int = 0  # Pydantic v2 compat: default permits omission (validator computes from players or zero)
     enable_kid_shield: bool = False
     handicap_enabled: bool = False
     rating_variant: Optional[str] = Field(default="standard")

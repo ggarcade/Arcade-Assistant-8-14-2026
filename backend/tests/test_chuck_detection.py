@@ -142,55 +142,6 @@ def test_detect_board_not_found(detection_service, sample_board_vid_pid):
         detection_service.detect_board(vid, pid, use_cache=False)
 
 
-def test_detect_board_unknown_hid_uses_generic_fallback(detection_service, mock_usb_backend):
-    """Unknown HID devices are surfaced as low-confidence generic encoders."""
-    mock_usb_backend.get_board_by_vid_pid = Mock(return_value=None)
-    mock_usb_backend.detect_usb_devices = Mock(
-        return_value=[
-            {
-                "vid": "0x1209",
-                "pid": "0x0001",
-                "vid_pid": "1209:0001",
-                "product_string": "Mystery HID Encoder",
-                "manufacturer_string": "Cabinet Vendor",
-                "is_hid": True,
-            }
-        ]
-    )
-
-    board = detection_service.detect_board("1209", "0001", use_cache=False)
-
-    assert board.detected is True
-    assert board.board_type == "unknown_hid_encoder"
-    assert board.detected_by == "fallback"
-    assert board.confidence == 0.3
-    assert board.unverified is True
-
-
-def test_detect_board_unknown_non_hid_still_not_found(
-    detection_service,
-    mock_usb_backend,
-):
-    """Unknown non-HID devices are not promoted to encoder boards."""
-    mock_usb_backend.get_board_by_vid_pid = Mock(return_value=None)
-    mock_usb_backend.detect_usb_devices = Mock(
-        return_value=[
-            {
-                "vid": "0x1209",
-                "pid": "0x0002",
-                "vid_pid": "1209:0002",
-                "product_string": "USB Storage Device",
-                "manufacturer_string": "Storage Vendor",
-                "device_class": 0x08,
-                "is_hid": False,
-            }
-        ]
-    )
-
-    with pytest.raises(BoardNotFoundError):
-        detection_service.detect_board("1209", "0002", use_cache=False)
-
-
 def test_detect_board_caching(detection_service, mock_usb_backend, sample_board_vid_pid):
     """Test that detection results are cached."""
     vid, pid = sample_board_vid_pid

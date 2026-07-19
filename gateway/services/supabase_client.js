@@ -4,7 +4,6 @@
  */
 
 import { createClient } from '@supabase/supabase-js';
-import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
 
 let supabaseClient = null;
 let lastHeartbeat = {};
@@ -58,17 +57,23 @@ function getClient() {
  * @returns {Promise<boolean>}
  */
 async function healthCheck() {
-  if (!hasSupabaseProxyAuthConfig()) {
+  const client = getClient();
+  if (!client) {
     return false;
   }
 
   try {
-    const response = await fetch(`${process.env.SUPABASE_URL}/functions/v1/cabinet-api`, {
-      method: 'POST',
-      headers: buildSupabaseProxyHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ action: 'status' }),
-    });
-    return response.ok;
+    const { data, error } = await client
+      .from('cabinet')
+      .select('id')
+      .limit(1);
+
+    if (error) {
+      console.error('Supabase health check failed:', error);
+      return false;
+    }
+
+    return true;
   } catch (error) {
     console.error('Supabase health check error:', error);
     return false;
@@ -81,7 +86,8 @@ async function healthCheck() {
  * @returns {Promise<boolean>}
  */
 async function updateHeartbeat(deviceId) {
-  if (!hasSupabaseProxyAuthConfig() || !deviceId) {
+  const client = getClient();
+  if (!client || !deviceId) {
     return false;
   }
 
@@ -95,14 +101,16 @@ async function updateHeartbeat(deviceId) {
   }
 
   try {
-    const response = await fetch(`${process.env.SUPABASE_URL}/functions/v1/cabinet-api`, {
-      method: 'POST',
-      headers: buildSupabaseProxyHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ action: 'heartbeat', status: 'online' }),
-    });
+    const { error } = await client
+      .from('cabinet')
+      .update({
+        last_seen: new Date().toISOString(),
+        status: 'online'
+      })
+      .eq('id', deviceId);
 
-    if (!response.ok) {
-      console.error('Error updating heartbeat: cabinet API rejected request');
+    if (error) {
+      console.error('Error updating heartbeat:', error);
       return false;
     }
 
@@ -125,7 +133,8 @@ async function updateHeartbeat(deviceId) {
  * @returns {Promise<boolean>}
  */
 async function sendTelemetry(deviceId, level, code, message, payload = null, panel = 'system') {
-  if (!hasSupabaseProxyAuthConfig() || !deviceId) {
+  const client = getClient();
+  if (!client || !deviceId) {
     return false;
   }
 
@@ -135,22 +144,21 @@ async function sendTelemetry(deviceId, level, code, message, payload = null, pan
       ...(payload || {})
     });
     const insertData = {
-      action: 'telemetry',
+      cabinet_id: deviceId,
       level: level || 'INFO',
       // WHY(DEWEY-HANDOFF): Google grounding metadata can contain NUL bytes that PostgreSQL rejects in JSON/text fields.
       message: sanitizeTelemetryForSupabase(message || ''),
       panel: panel,
+      occurred_at: new Date().toISOString(),
       payload: sanitizedPayload
     };
 
-    const response = await fetch(`${process.env.SUPABASE_URL}/functions/v1/cabinet-api`, {
-      method: 'POST',
-      headers: buildSupabaseProxyHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(insertData),
-    });
+    const { error } = await client
+      .from('cabinet_telemetry')
+      .insert(insertData);
 
-    if (!response.ok) {
-      console.error('Error sending telemetry: cabinet API rejected request');
+    if (error) {
+      console.error('Error sending telemetry:', error);
       return false;
     }
 
@@ -243,29 +251,28 @@ async function updateCommandStatus(commandId, status, result = null) {
  * @returns {Promise<boolean>}
  */
 async function insertScore(deviceId, gameId, player, score, meta = null) {
-  if (!hasSupabaseProxyAuthConfig() || !deviceId || !gameId || !player) {
+  const client = getClient();
+  if (!client || !deviceId || !gameId || !player) {
     return false;
   }
 
   try {
-    const numericScore = Number.parseInt(score, 10);
-    if (!Number.isSafeInteger(numericScore) || numericScore < 0) return false;
-    const response = await fetch(`${process.env.SUPABASE_URL}/functions/v1/cabinet-api`, {
-      method: 'POST',
-      headers: buildSupabaseProxyHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        action: 'score_insert',
+    const { error } = await client
+      .from('cabinet_game_score')
+      .insert({
+        cabinet_id: deviceId,
         game_id: gameId,
         player,
-        score: numericScore,
-        game_title: meta?.game_title || meta?.game_name || gameId,
-        source: meta?.source || 'gateway',
-      }),
-    });
-    if (!response.ok) {
-      console.error('Error inserting score: cabinet API rejected request');
+        score: parseInt(score, 10),
+        meta: meta || {},
+        created_at: new Date().toISOString()
+      });
+
+    if (error) {
+      console.error('Error inserting score:', error);
       return false;
     }
+
     return true;
   } catch (error) {
     console.error('Score insert error:', error);

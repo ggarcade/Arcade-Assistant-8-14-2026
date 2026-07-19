@@ -94,7 +94,7 @@ async def restore_backup(
 
 
 @router.post("/sync")
-async def sync_hiscores(request: Request):
+async def sync_hiscores():
     """
     **Sync MAME High Scores from .hi Files**
     
@@ -104,7 +104,6 @@ async def sync_hiscores(request: Request):
     This is the reliable approach - reads from files that MAME already saves.
     """
     try:
-        require_scope(request, "state")
         from backend.services.hiscore_watcher import get_watcher
         watcher = get_watcher()
         result = watcher.sync_all()
@@ -268,65 +267,32 @@ async def get_live_score():
     try:
         with open(live_score_file, 'r') as f:
             data = json.load(f)
-
-        raw_score = data.get("score")
-        try:
-            score = int(raw_score)
-        except (TypeError, ValueError):
-            score = None
-
-        if score is None or score <= 0:
-            return {
-                "status": "waiting_for_score",
-                "rom": data.get("rom"),
-                "score": None,
-                "player": data.get("player"),
-                "timestamp": data.get("timestamp"),
-                "source": data.get("source", "unknown"),
-                "message": "MAME live output is present but has no positive score yet"
-            }
         
+        # Check timestamp freshness (within last 10 seconds = considered live)
         from datetime import datetime, timezone
-
-        timestamp = data.get("timestamp")
-        if not timestamp:
-            return {
-                "status": "stale",
-                "age_seconds": None,
-                "rom": data.get("rom"),
-                "score": score,
-                "player": data.get("player"),
-                "timestamp": None,
-                "source": data.get("source", "unknown"),
-                "message": "MAME live output has a positive score but no timestamp"
-            }
-
-        try:
-            ts = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            age = (datetime.now(timezone.utc) - ts).total_seconds()
-        except Exception:
-            return {
-                "status": "stale",
-                "age_seconds": None,
-                "rom": data.get("rom"),
-                "score": score,
-                "player": data.get("player"),
-                "timestamp": timestamp,
-                "source": data.get("source", "unknown"),
-                "message": "MAME live output has an invalid timestamp"
-            }
-
-        is_fresh = 0 <= age < 10
+        if "timestamp" in data:
+            try:
+                ts = datetime.fromisoformat(data["timestamp"].replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - ts).total_seconds()
+                
+                return {
+                    "status": "live" if age < 10 else "stale",
+                    "age_seconds": round(age, 1),
+                    "rom": data.get("rom"),
+                    "score": data.get("score"),
+                    "player": data.get("player", 1),
+                    "timestamp": data.get("timestamp"),
+                    "source": data.get("source", "unknown")
+                }
+            except:
+                pass
+        
         return {
-            "status": "live" if is_fresh else "stale",
-            "age_seconds": round(age, 1),
+            "status": "live",
             "rom": data.get("rom"),
-            "score": score,
-            "player": data.get("player"),
-            "timestamp": timestamp,
-            "source": data.get("source", "unknown")
+            "score": data.get("score"),
+            "player": data.get("player", 1),
+            "timestamp": data.get("timestamp")
         }
     except Exception as e:
         return {

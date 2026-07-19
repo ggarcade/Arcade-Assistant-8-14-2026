@@ -11,17 +11,13 @@ const readHeader = (req, headerName) => {
 export const normalizeWebSocketIdentityValue = (value) =>
   typeof value === 'string' ? value.trim() : ''
 
-export const extractWebSocketIdentity = (
-  req,
-  { defaultPanel = '', corrPrefix = 'ws', defaultDeviceId = '' } = {}
-) => {
+export const extractWebSocketIdentity = (req, { defaultPanel = '', defaultDeviceId = '', corrPrefix = 'ws' } = {}) => {
   const host = readHeader(req, 'host') || 'localhost'
   const url = new URL(req.url, `http://${host}`)
-  const fallbackDeviceId = normalizeWebSocketIdentityValue(defaultDeviceId)
 
   const deviceId = normalizeWebSocketIdentityValue(
     url.searchParams.get('device') || readHeader(req, 'x-device-id')
-  ) || fallbackDeviceId
+  )
   const panel =
     normalizeWebSocketIdentityValue(url.searchParams.get('panel') || readHeader(req, 'x-panel')) ||
     normalizeWebSocketIdentityValue(defaultPanel)
@@ -29,7 +25,14 @@ export const extractWebSocketIdentity = (
     normalizeWebSocketIdentityValue(url.searchParams.get('corr_id') || readHeader(req, 'x-corr-id')) ||
     `${corrPrefix}-${randomUUID()}`
 
-  return { url, deviceId, panel, corrId }
+  return {
+    url,
+    // WHY(VOICE-WS-IDENTITY-01): test/dev audio sockets may rely on the caller's
+    // local device resolver instead of repeating the device id in the URL.
+    deviceId: deviceId || normalizeWebSocketIdentityValue(defaultDeviceId),
+    panel,
+    corrId
+  }
 }
 
 export const attachWebSocketIdentity = (socket, identity, extra = {}) => {
