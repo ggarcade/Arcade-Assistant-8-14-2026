@@ -65,6 +65,9 @@ class ImageScanner:
     CACHE_DIR = Path(__file__).parent.parent / "cache"
     CACHE_FILE = CACHE_DIR / "image_cache.json"
     CACHE_MAX_AGE_DAYS = 30
+    # WHY: save/load stamp and compare this version; the shipped image_cache.json
+    # on cabinet drives is version "1.1" and must keep loading without a rescan.
+    CACHE_VERSION = "1.1"
 
     # Image type mappings (directory names in LaunchBox)
     IMAGE_TYPES = {

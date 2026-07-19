@@ -184,8 +184,14 @@ if /I "%AA_MARQUEE_ENABLED%"=="0" (
     )
 )
 
-echo [INFO] Opening Arcade Assistant UI...
-start "" "http://127.0.0.1:8787/assistants"
+echo [INFO] Launching Arcade Assistant Electron shell...
+call "%REPOROOT%scripts\run-dewey-overlay.bat" --check
+if errorlevel 1 (
+    echo [WARN] Electron shell dependencies missing - opening browser UI instead.
+    start "" "http://127.0.0.1:8787/assistants"
+) else (
+    start "AA-Electron-Shell" /min %ComSpec% /c call "%REPOROOT%scripts\run-dewey-overlay.bat"
+)
 
 echo.
 echo ============================================================
