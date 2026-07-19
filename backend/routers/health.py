@@ -540,6 +540,37 @@ def _log_health_action(
 router = APIRouter()
 
 
+def _startup_library_status(request: Request) -> Dict[str, Any]:
+    # WHY: the frontend StartupGate blocks until /health carries
+    # library.loaded === true; app.state.startup_library is preferred when the
+    # startup pipeline maintains it, else derive from the in-memory parser.
+    library = getattr(request.app.state, "startup_library", None)
+    if isinstance(library, dict):
+        return library
+    try:
+        from backend.routers.launchbox import parser
+        stats = parser.get_cache_stats(exclude_lora_specialized=False)
+        game_count = int(stats.get("total_games") or 0)
+        cache_source = str(stats.get("cache_source") or "unknown")
+        return {
+            "loaded": game_count > 0,
+            "game_count": game_count,
+            "platform_count": int(stats.get("platforms_count") or 0),
+            "source": "disk" if stats.get("loaded_from_disk") else cache_source,
+            "cache_source": cache_source,
+        }
+    except Exception:
+        # Library still parsing (or parser unavailable): report not-loaded so
+        # the gate keeps waiting instead of erroring the whole health payload.
+        return {
+            "loaded": False,
+            "game_count": 0,
+            "platform_count": 0,
+            "source": "unknown",
+            "cache_source": "unknown",
+        }
+
+
 @router.get("")
 async def health_check(request: Request):
     ready = getattr(request.app.state, 'ready', False)
@@ -564,6 +595,7 @@ async def health_check(request: Request):
         hardware = health_service.collect_hardware()
         payload = _build_summary_payload(request, hardware, performance["timestamp"])
         payload["ready"] = True
+        payload["library"] = _startup_library_status(request)
         return JSONResponse(content=payload)
     except Exception as exc:  # pragma: no cover - defensive
         return JSONResponse(status_code=200, content={"status": "error", "ready": True, "error": str(exc)})
