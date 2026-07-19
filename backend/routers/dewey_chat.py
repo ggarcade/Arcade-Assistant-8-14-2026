@@ -4736,11 +4736,8 @@ def _call_gemini_custom(
 ) -> str:
     """Call Dewey's Gemini-backed AI path and return visible assistant text."""
     client = SecureAIClient()
-    result = client.call_gemini(
-        messages=messages,
-        model=os.getenv("DEWEY_GEMINI_MODEL", "gemini-2.5-flash"),
-        max_tokens=1024,
-        temperature=0.7,
+    cabinet_id = os.environ.get("AA_DEVICE_ID") or client.cabinet_id or "unknown-cabinet"
+    result = client.call_ai(
         panel="dewey",
         messages=messages,
         cabinet_id=cabinet_id,

@@ -124,6 +124,12 @@ if exist "%CTRL_SRC%\*.png" (
 )
 echo.
 
+echo [INFO] Starting FastAPI backend on 127.0.0.1:8000...
+start "AA-Backend" /min %ComSpec% /c call "%REPOROOT%scripts\run-backend.bat"
+
+echo [INFO] Waiting 8 seconds for backend initialization...
+timeout /t 8 >nul
+
 echo [INFO] Waiting for backend to be ready (port 8000)...
 set BACKEND_READY=0
 for /L %%i in (1,1,90) do (
@@ -148,12 +154,6 @@ if !BACKEND_READY! EQU 0 (
     powershell -Command "Get-Content '%LOGDIR%\backend.log' -Tail 20 -ErrorAction SilentlyContinue"
     exit /b 1
 )
-
-echo [INFO] Starting FastAPI backend on 127.0.0.1:8000...
-start "AA-Backend" /min %ComSpec% /c call "%REPOROOT%scripts\run-backend.bat"
-
-echo [INFO] Waiting 8 seconds for backend initialization...
-timeout /t 8 >nul
 echo [INFO] Backend startup window elapsed. Continuing to gateway startup.
 
 echo [INFO] Starting Gateway server on 127.0.0.1:8787...
