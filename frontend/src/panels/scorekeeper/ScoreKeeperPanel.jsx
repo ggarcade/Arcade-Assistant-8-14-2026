@@ -1,56 +1,29 @@
-/**
- * Arcade Assistant Human Index
- * Owner: ScoreKeeper Sam
- * Panel: sam
- * Layer: Frontend panel/component
- * Purpose: Canonical mounted ScoreKeeper Sam panel for cabinet score,
- * tournament, review, and Sam interaction workflows.
- * Owns: High-score dashboard UI, tournament UI, manual score submission UI,
- * score review UI, profile-aware Sam panel state, and Sam chat/voice surface.
- * Does not own: LaunchBox game launching, emulator score extraction, local file
- * writes, Supabase persistence, controller mapping, LED hardware, light-gun
- * hardware, gateway routing, or backend score/tournament persistence.
- * Primary routes called: Indirectly through scorekeeperClient for
- * /api/local/scorekeeper/..., /api/launchbox/scores/..., /api/scores/live,
- * plus Sam chat path /api/local/sam/chat where used by this panel.
- * Safety: UI must call client/gateway/backend contracts and must not write
- * local files directly. Persistent score and tournament changes must remain
- * preview/apply mediated.
- * Related files: frontend/src/services/scorekeeperClient.js,
- * frontend/src/panels/scorekeeper/LiveScoreWidget.jsx,
- * frontend/src/panels/scorekeeper/CabinetHighScoresPanel.jsx,
- * gateway/routes/launchboxScores.js, backend/routers/scorekeeper.py.
- */
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { getMicButtonState } from '../_kit/EngineeringBaySidebar'
-import { getLeaderboard, getTopScore, getCurrentGameContext, getMameCaptureStatus, getByGame, previewScoreSubmit, applyScoreSubmit, getTournament, resolveGameByTitle, undoScorekeeper, restoreScorekeeper, getScoreTrackingCoverage, getScoreReviewQueue, reviewScoreAttempt, getActiveArcadeSession, listWinnerCandidates, applyWinnerCandidate, rejectWinnerCandidate } from '../../services/scorekeeperClient'
+import { getLeaderboard, getTopScore, getByGame, applyTournamentCreate, previewScoreSubmit, applyScoreSubmit, previewTournamentReport, applyTournamentReport, getTournament, listTournaments, submitScoreViaPlugin, resolveGameByTitle, undoScorekeeper, restoreScorekeeper, getScoreTrackingCoverage, getScoreReviewQueue, reviewScoreAttempt } from '../../services/scorekeeperClient'
 import { useLocation } from 'react-router-dom'
 import { getConsent, getProfile } from '../../services/profileClient'
 import { useProfileContext } from '../../context/ProfileContext'
 import { subscribeToScores } from '../../services/supabaseClient'
 import { speakAsSam, stopSpeaking, isSpeaking } from '../../services/ttsClient'
 import { buildStandardHeaders, resolveDeviceId } from '../../utils/identity'
-import useGemSpeech from '../../hooks/useGemSpeech'
+import { getGatewayWsUrl } from '../../services/gateway'
 import LiveScoreWidget from './LiveScoreWidget'
-import { useTournament } from './useTournament'
-import { PLAYER_COUNTS } from './bracketHelpers'
-import { GUEST_SCORE_WARNING, isGuestScoreSubmission, scoreGuestConfirmationKey } from './scoreSubmitSafety'
-import {
-  classifySamFreeformIntent,
-  getSamActionConfirmLabel,
-  isSamConfirmableAction,
-  normalizeSamAIAction,
-  samActionSafetyMessage,
-} from './samActionSafety'
 import './scorekeeper.css'
-
+import useGemSpeech from '../../hooks/useGemSpeech' // ponytail: migrated from browser SpeechRecognition to server-side useGemSpeech for Electron compat
 
 // Constants
+const PLAYER_COUNTS = [4, 8, 16, 32]
 const SAM_CHAT_CONFIG = {
   chatEndpoint: '/api/local/sam/chat',
   voiceProfile: 'sam',
 }
-const SAM_CHAT_HISTORY_LIMIT = 12
+
+const ROUND_KEY_MAP = {
+  4: ['semifinals', 'finals'],
+  8: ['quarterfinals', 'semifinals', 'finals'],
+  16: ['round1', 'quarterfinals', 'semifinals', 'finals'],
+  32: ['round1', 'round2', 'quarterfinals', 'semifinals', 'finals']
+}
 
 function formatScoreValue(value, fallback = '--') {
   if (value === '' || value === null || value === undefined) return fallback
@@ -58,121 +31,273 @@ function formatScoreValue(value, fallback = '--') {
   return Number.isFinite(n) ? n.toLocaleString() : fallback
 }
 
-const EMPTY_SCORE_FORM = { game: '', player: '', score: '' }
-const SCORE_PLACEHOLDER_VALUES = new Set(['', '--', 'n/a', 'na', 'none', 'null', 'unknown'])
-const SCORE_TITLE_FALLBACK_NOTICE = 'Sam could not verify the LaunchBox game ID, so this score will be saved using the typed title.'
-
-function cleanScoreFormValue(value) {
-  if (value === null || value === undefined) return ''
-  const text = String(value).trim()
-  return SCORE_PLACEHOLDER_VALUES.has(text.toLowerCase()) ? '' : text
+function roundKeyFor(playerCount, roundNumber) {
+  const keys = ROUND_KEY_MAP[playerCount]
+  if (!keys) return `round${roundNumber}`
+  return keys[roundNumber - 1] || `round${roundNumber}`
 }
 
-function parseManualScoreValue(value) {
-  const text = cleanScoreFormValue(value).replace(/,/g, '')
-  if (!text) return null
-  const score = Number(text)
-  return Number.isFinite(score) ? Math.trunc(score) : null
-}
-
-function isMameLikePlatform(value) {
-  const text = String(value || '').trim().toLowerCase()
-  return text === 'mame' || text === 'arcade' || text.includes('mame')
-}
-
-function currentGameRomName(currentGameContext) {
-  const game = currentGameContext?.current_game || {}
-  const explicitRom = cleanScoreFormValue(game.game_rom || game.rom_name || game.rom)
-  if (explicitRom) return explicitRom
-
-  const gameId = cleanScoreFormValue(game.game_id || game.launchbox_game_id)
-  if (gameId.toLowerCase().startsWith('mame_')) return gameId.slice(5)
-  return ''
-}
-
-function scorePreviewToApplyPayload(preview) {
-  const source = preview?.submission || preview?.entry || null
-  if (!source) return null
-  const payload = {
-    game: source.game,
-    player: source.player,
-    score: source.score
+function createPlayerObject(name, fallbackId) {
+  if (!name || name === 'TBD') {
+    return { id: `${fallbackId}-tbd`, name: 'TBD' }
   }
-  ;['game_id', 'system', 'platform', 'game_rom', 'rom_name', 'player_userId', 'player_source', 'publicLeaderboardEligible'].forEach((key) => {
-    if (source[key] !== undefined && source[key] !== null) payload[key] = source[key]
+  return { id: `${fallbackId}-${encodeURIComponent(name)}`, name }
+}
+
+function inferPlayerCount(data) {
+  if (data?.player_count && PLAYER_COUNTS.includes(data.player_count)) {
+    return data.player_count
+  }
+  const matches = Array.isArray(data?.matches) ? data.matches.length : 0
+  if (matches > 0) {
+    const candidate = matches + 1
+    if (PLAYER_COUNTS.includes(candidate)) return candidate
+    const pow = Math.pow(2, Math.ceil(Math.log2(candidate)))
+    if (PLAYER_COUNTS.includes(pow)) return pow
+  }
+  return 8
+}
+
+function deriveCurrentRound(matches, playerCount) {
+  const keys = ROUND_KEY_MAP[playerCount] || []
+  if (!Array.isArray(matches) || matches.length === 0) {
+    return keys[0] || 'round1'
+  }
+
+  const roundProgress = new Map()
+  matches.forEach((match) => {
+    const key = roundKeyFor(playerCount, match.round || 1)
+    if (!roundProgress.has(key)) {
+      roundProgress.set(key, { total: 0, completed: 0 })
+    }
+    const info = roundProgress.get(key)
+    info.total += 1
+    if (match.status === 'completed' || (match.winner && match.winner !== 'TBD')) {
+      info.completed += 1
+    }
   })
-  return payload
+
+  for (const key of keys) {
+    const info = roundProgress.get(key)
+    if (!info) return key
+    if (info.completed < info.total) return key
+  }
+
+  return keys[keys.length - 1] || 'finals'
 }
 
-function scorekeeperErrorMessage(err, fallback) {
-  if (typeof err?.detail === 'string') return err.detail
-  if (err?.detail?.message) return err.detail.message
-  return err?.message || err?.error || fallback
+function extractPlayersFromMatches(matches, playerCount) {
+  const firstRound = Array.isArray(matches)
+    ? matches.filter(match => (match.round || 1) === 1).sort((a, b) => (a.match_index ?? 0) - (b.match_index ?? 0))
+    : []
+  const names = []
+
+  firstRound.forEach(match => {
+    const p1 = match.player1 && match.player1 !== 'TBD' ? match.player1 : `Player ${names.length + 1}`
+    const p2 = match.player2 && match.player2 !== 'TBD' ? match.player2 : `Player ${names.length + 2}`
+    names.push(p1)
+    names.push(p2)
+  })
+
+  while (names.length < playerCount) {
+    names.push(`Player ${names.length + 1}`)
+  }
+
+  return names.slice(0, playerCount)
 }
 
-// Memoized BracketMatch component - polished for Step 2: clean animations, live highlight, trophy sparkle support
-const BracketMatch = React.memo(({ match, roundType, onPlayerClick, isLive = false }) => (
-  <div className={`bracket-match ${isLive ? 'live-highlight' : ''} ${match.winner ? 'match-complete' : ''}`}>
+function buildBracketFromMatches(matches, playerCount) {
+  if (!Array.isArray(matches) || matches.length === 0) return null
+
+  const grouped = {}
+  matches.forEach(match => {
+    const key = roundKeyFor(playerCount, match.round || 1)
+    if (!grouped[key]) grouped[key] = []
+    grouped[key].push(match)
+  })
+
+  Object.keys(grouped).forEach(key => {
+    grouped[key].sort((a, b) => (a.match_index ?? 0) - (b.match_index ?? 0))
+  })
+
+  const bracket = {}
+  Object.entries(grouped).forEach(([key, list]) => {
+    bracket[key] = list.map(match => {
+      const baseId = `${key}-${match.match_index ?? 0}`
+      const player1 = createPlayerObject(match.player1, `${baseId}-p1`)
+      const player2 = createPlayerObject(match.player2, `${baseId}-p2`)
+      let winner = null
+      if (match.winner) {
+        if (player1.name === match.winner) {
+          winner = player1
+        } else if (player2.name === match.winner) {
+          winner = player2
+        } else {
+          winner = createPlayerObject(match.winner, `${baseId}-winner`)
+        }
+      }
+      return {
+        id: `${baseId}`,
+        matchIndex: match.match_index ?? 0,
+        player1,
+        player2,
+        winner,
+        status: match.status || (winner ? 'completed' : 'pending')
+      }
+    })
+  })
+
+  return bracket
+}
+
+function buildLocalBracket(playerCount, names) {
+  const players = names.slice(0, playerCount).map((name, index) => ({
+    id: index + 1,
+    name: name || `Player ${index + 1}`,
+    active: true
+  }))
+
+  let bracket = {}
+
+  if (playerCount === 4) {
+    bracket = {
+      semifinals: [
+        { id: 's1', player1: players[0], player2: players[1], winner: null },
+        { id: 's2', player1: players[2], player2: players[3], winner: null }
+      ],
+      finals: [
+        { id: 'f1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ]
+    }
+  } else if (playerCount === 8) {
+    bracket = {
+      quarterfinals: [
+        { id: 'q1', player1: players[0], player2: players[1], winner: null },
+        { id: 'q2', player1: players[2], player2: players[3], winner: null },
+        { id: 'q3', player1: players[4], player2: players[5], winner: null },
+        { id: 'q4', player1: players[6], player2: players[7], winner: null }
+      ],
+      semifinals: [
+        { id: 's1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null },
+        { id: 's2', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ],
+      finals: [
+        { id: 'f1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ]
+    }
+  } else if (playerCount === 16) {
+    const round1 = []
+    for (let i = 0; i < 16; i += 2) {
+      round1.push({
+        id: `r1-${Math.floor(i / 2)}`,
+        player1: players[i],
+        player2: players[i + 1],
+        winner: null
+      })
+    }
+
+    bracket = {
+      round1: round1,
+      quarterfinals: Array.from({ length: 4 }, (_, i) => ({
+        id: `q${i + 1}`,
+        player1: { name: 'TBD' },
+        player2: { name: 'TBD' },
+        winner: null
+      })),
+      semifinals: [
+        { id: 's1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null },
+        { id: 's2', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ],
+      finals: [
+        { id: 'f1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ]
+    }
+  } else if (playerCount === 32) {
+    const round1 = []
+    for (let i = 0; i < 32; i += 2) {
+      round1.push({
+        id: `r1-${Math.floor(i / 2)}`,
+        player1: players[i],
+        player2: players[i + 1],
+        winner: null
+      })
+    }
+
+    bracket = {
+      round1: round1,
+      round2: Array.from({ length: 8 }, (_, i) => ({
+        id: `r2-${i}`,
+        player1: { name: 'TBD' },
+        player2: { name: 'TBD' },
+        winner: null
+      })),
+      quarterfinals: Array.from({ length: 4 }, (_, i) => ({
+        id: `q${i + 1}`,
+        player1: { name: 'TBD' },
+        player2: { name: 'TBD' },
+        winner: null
+      })),
+      semifinals: [
+        { id: 's1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null },
+        { id: 's2', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ],
+      finals: [
+        { id: 'f1', player1: { name: 'TBD' }, player2: { name: 'TBD' }, winner: null }
+      ]
+    }
+  }
+
+  return bracket
+}
+
+// Memoized BracketMatch component
+const BracketMatch = React.memo(({ match, roundType, onPlayerClick }) => (
+  <div className="bracket-match">
     <div
-      className={`player ${match.winner?.id === match.player1.id ? 'winner animate-pop' : ''}`}
+      className={`player ${match.winner?.id === match.player1.id ? 'winner' : '--'}`}
       onClick={() => match.player1.id && onPlayerClick(match.id, match.player1.id, roundType)}
-      style={{ transition: 'all 0.25s ease-out' }}
     >
       {match.player1.name}
     </div>
     <div
-      className={`player ${match.winner?.id === match.player2.id ? 'winner animate-pop' : ''}`}
+      className={`player ${match.winner?.id === match.player2.id ? 'winner' : '--'}`}
       onClick={() => match.player2.id && onPlayerClick(match.id, match.player2.id, roundType)}
-      style={{ transition: 'all 0.25s ease-out' }}
     >
       {match.player2.name}
     </div>
-    {isLive && <div className="live-dot" style={{ animation: 'pulse 1.5s infinite' }} />}
   </div>
 ))
 
-// Memoized leaderboard podium row (top 3). Consolidates the verbatim
-// Gold/Silver/Bronze blocks (formerly the idx===0/1/2 branches of the
-// leaderboard .map) into one rank-driven component. rank is 1|2|3.
-const LeaderboardRankRow = React.memo(({ rank, playerName, score, dateStr, gid, onSelectGame, isNewRecord = false }) => (
-  <tr className={`sam-rank-row rank-${rank} ${rank === 1 ? 'leaderboard-sparkle' : ''} ${isNewRecord ? 'champion-glow' : ''}`} onClick={() => gid && onSelectGame(gid)} style={{ cursor: gid ? 'pointer' : 'default' }}>
-    <td colSpan="4">
-      <div className="rank-row-inner">
-        <div className="rank-info-left">
-          <div className="rank-badge">
-            <span className="material-symbols-outlined" style={{ fontSize: rank === 1 ? '1.125rem' : '1rem' }}>{rank === 1 ? 'emoji_events' : 'military_tech'}</span>
-          </div>
-          <span className="rank-number">#{rank}</span>
-          <div className="rank-player-section">
-            <span className="rank-player-name">{playerName}</span>
-            {rank === 1 && <span className="rank-tag">MVP</span>}
-          </div>
-        </div>
-        <div className="rank-info-right">
-          <div className="rank-score-section">
-            <span className="rank-score">{score}</span>
-            {rank === 1 && <div className="rank-new-record sparkle">RECORD HOLDER ✨</div>}
-          </div>
-          <span className="rank-date">{dateStr}</span>
-        </div>
-      </div>
-    </td>
-  </tr>
-))
-
-// TODO(sam-v2): Extract this ~2,755-line monolith into focused sub-components
-// (LeaderboardView, TournamentView, ScoreSubmitForm, BracketDisplay) so each
-// view can be unit-tested and read on its own. V1 keeps the single component.
 export default function ScoreKeeperPanel() {
   const location = useLocation()
   const searchParams = new URLSearchParams(location.search)
   const bigBoard = searchParams.get('display') === 'bigboard'
   const { profile: sharedProfile } = useProfileContext()
+  // Tournament State Management
+  const [selectedPlayerCount, setSelectedPlayerCount] = useState(8)
+  const [playerNames, setPlayerNames] = useState({
+    4: ['Player 1', 'Player 2', 'Player 3', 'Player 4'],
+    8: ['Mom', 'Dad', 'Sarah', 'Mike', 'Tommy', 'Lisa', 'Alex', 'Jordan'],
+    16: Array.from({ length: 16 }, (_, i) => `Player ${i + 1}`),
+    32: Array.from({ length: 32 }, (_, i) => `Player ${i + 1}`)
+  })
+
+  const [tournament, setTournament] = useState({
+    id: null,
+    name: `Tournament (8 Players)`,
+    status: 'active',
+    players: ['Mom', 'Dad', 'Sarah', 'Mike', 'Tommy', 'Lisa', 'Alex', 'Jordan'],
+    bracket: null,
+    currentRound: 'quarterfinals',
+    winner: null,
+    createdAt: null
+  })
+
   const [chatMessages, setChatMessages] = useState([
     {
       id: 1,
       type: 'assistant',
-      content: "ScoreKeeper Sam here. I can help with local high scores, manual score review, and basic 4/8/16/32 player brackets. What needs logging?",
+      content: "ScoreKeeper Sam here! I'm your Tournament Commander with AI-powered bracket management and Elo/Glicko-2 ratings. What would you like to create?",
       timestamp: new Date()
     }
   ])
@@ -181,31 +306,24 @@ export default function ScoreKeeperPanel() {
   const [isProcessing, setIsProcessing] = useState(false)
   const [aiStatus, setAiStatus] = useState('AI Ready')
   const [chatOpen, setChatOpen] = useState(false)
-  const [activeView, setActiveView] = useState(() => searchParams.get('tournaments') === '1' ? 'tournament' : 'highscores') // 'highscores' or 'tournament'
-  const [pendingSamActionIntent, setPendingSamActionIntent] = useState(null)
+  const [activeView, setActiveView] = useState('highscores') // 'highscores' or 'tournament'
 
   // Leaderboard state
   const [leaderboardData, setLeaderboardData] = useState([])
-  const [leaderboardLoading, setLeaderboardLoading] = useState(true)
   const [topScoreBanner, setTopScoreBanner] = useState(null)
-  const [currentGameContext, setCurrentGameContext] = useState(null)
-  const [mameCaptureStatus, setMameCaptureStatus] = useState(null)
   const [topScoreLoading, setTopScoreLoading] = useState(true)
   const [scoresCached, setScoresCached] = useState(false)
   const [pluginPaused, setPluginPaused] = useState(false)
+  const [gameFilter, setGameFilter] = useState('')
   const [coverage, setCoverage] = useState(null)
   const [reviewQueue, setReviewQueue] = useState([])
   const [reviewBusyId, setReviewBusyId] = useState(null)
-  const [activeArcadeSession, setActiveArcadeSession] = useState(null)
-  const [winnerCandidates, setWinnerCandidates] = useState([])
-  const [winnerCandidateBusyId, setWinnerCandidateBusyId] = useState(null)
 
   // Per-game summary
   const [byGame, setByGame] = useState(null)
   const [paused, setPaused] = useState(false)
   const [consent, setConsent] = useState({ accepted: false, scopes: [] })
-  const [fallbackProfileData, setFallbackProfileData] = useState(null)
-  const profileData = sharedProfile || fallbackProfileData
+  const { profile: profileData } = useProfileContext()
   const [useProfileForScore, setUseProfileForScore] = useState(false)
 
   // Reactive profile sync: auto-enable profile for scores when broadcast arrives
@@ -213,266 +331,598 @@ export default function ScoreKeeperPanel() {
     if (profileData?.displayName) {
       setUseProfileForScore(true)
       setScoreForm(prev => ({ ...prev, player: prev.player || profileData.displayName }))
-      setScorePreview(null)
-      setGuestScoreConfirmKey(null)
     }
   }, [profileData?.displayName])
+  const [tournamentList, setTournamentList] = useState([])
+
   // Score submission state
-  const [scoreForm, setScoreForm] = useState(EMPTY_SCORE_FORM)
+  const [scoreForm, setScoreForm] = useState({ game: '--', player: '--', score: '--' })
   const [scorePreview, setScorePreview] = useState(null)
-  const [scoreIdentityNotice, setScoreIdentityNotice] = useState('')
-  const [guestScoreConfirmKey, setGuestScoreConfirmKey] = useState(null)
 
   // Undo state for tracking last backup
   const [lastBackup, setLastBackup] = useState(null)
 
-  const submitChatMessageRef = useRef(null)
-  const sendGuardRef = useRef(false)
+  // Voice / Speech Recognition state
+  // ponytail: isListening replaced by isRecording from useGemSpeech hook below
   const [isSamSpeaking, setIsSamSpeaking] = useState(false)
-  const [voiceDraftMessage, setVoiceDraftMessage] = useState('')
-  const [voiceDraftStatus, setVoiceDraftStatus] = useState('')
-  const voiceSessionRef = useRef({ id: 0, transcript: '', sent: false, error: false })
-  const voiceAutoSendInFlightRef = useRef('')
-  const voiceAutoSendTimerRef = useRef(null)
-  const lastAutoSentTranscriptRef = useRef({ sessionId: 0, transcript: '' })
-
-  const clearVoiceAutoSendTimer = useCallback(() => {
-    if (!voiceAutoSendTimerRef.current) return
-    clearTimeout(voiceAutoSendTimerRef.current)
-    voiceAutoSendTimerRef.current = null
-  }, [])
-
-  const handleSamVoiceTranscript = useCallback((text) => {
-    const transcript = String(text || '').trim()
-    if (!transcript) return
-
-    const session = voiceSessionRef.current
-    session.transcript = transcript
-    if (session.sent) return
-
-    session.sent = true
-    setInputMessage(transcript)
-    setVoiceDraftStatus('final')
-    setVoiceDraftMessage(transcript)
-    setAiStatus('Transcribing...')
-
-    clearVoiceAutoSendTimer()
-    voiceAutoSendInFlightRef.current = transcript
-    const sessionId = session.id
-    voiceAutoSendTimerRef.current = setTimeout(async () => {
-      voiceAutoSendTimerRef.current = null
-      if (voiceAutoSendInFlightRef.current !== transcript) return
-      if (
-        lastAutoSentTranscriptRef.current.sessionId === sessionId &&
-        lastAutoSentTranscriptRef.current.transcript === transcript
-      ) {
-        voiceAutoSendInFlightRef.current = ''
-        return
-      }
-      const submitVoiceTranscript = submitChatMessageRef.current
-      if (!submitVoiceTranscript) {
-        console.warn('[ScoreKeeper] Sam voice transcript bridge was not ready.')
-        voiceAutoSendInFlightRef.current = ''
-        setVoiceDraftStatus('error')
-        setVoiceDraftMessage('Voice input failed. Try again when Sam is ready.')
-        setAiStatus('Voice input failed')
-        return
-      }
-      const sent = await submitVoiceTranscript(transcript, { source: 'voice', sessionId })
-      if (!sent && voiceAutoSendInFlightRef.current === transcript) {
-        voiceAutoSendInFlightRef.current = ''
-      }
-    }, 150)
-  }, [clearVoiceAutoSendTimer])
-
-  const handleSamVoiceError = useCallback((message) => {
-    const warning = String(message || 'Voice input failed. Try again when you are ready.').trim()
-    voiceSessionRef.current.error = true
-    console.warn('[ScoreKeeper] Sam voice transcription failed:', warning)
-    setVoiceDraftStatus('error')
-    setVoiceDraftMessage(warning)
-    setAiStatus('Voice input failed')
-  }, [])
-
-  const handleSamVoiceNoAudio = useCallback(() => {
-    voiceSessionRef.current.error = true
-    console.warn('[ScoreKeeper] Sam voice transcription returned no audio.')
-    setVoiceDraftStatus('no-audio')
-    setVoiceDraftMessage('No speech detected. Try again when you are ready.')
-    setAiStatus('No speech detected')
-  }, [])
-
-  const handleSamVoiceRecordingStop = useCallback(() => {
-    const session = voiceSessionRef.current
-    if (session.sent || session.error) return
-    setVoiceDraftStatus('transcribing')
-    setVoiceDraftMessage('Transcribing...')
-  }, [])
-
-  const {
-    isRecording: isListening,
-    wsConnected: samVoiceWsConnected,
-    warning: samVoiceWarning,
-    startRecording: startSamRecording,
-    stopRecording: stopSamRecording
-  } = useGemSpeech({
-    panelName: 'sam',
-    autoStopEnabled: true,
-    silenceDurationMs: 1200,
-    minSpeechMs: 350,
-    maxRecordingMs: 28000,
-    onTranscript: handleSamVoiceTranscript,
-    onError: handleSamVoiceError,
-    onNoAudio: handleSamVoiceNoAudio,
-    onRecordingStop: handleSamVoiceRecordingStop
-  })
-
-  const handleSamMicToggle = useCallback(() => {
-    if (isListening) {
-      setVoiceDraftStatus('transcribing')
-      setVoiceDraftMessage('Transcribing...')
-      stopSamRecording()
-      return
-    }
-
-    if (isSamSpeaking) {
-      stopSpeaking()
-      setIsSamSpeaking(false)
-      return
-    }
-
-    if (isProcessing) {
-      setVoiceDraftStatus('blocked')
-      setVoiceDraftMessage('Sam is still responding. Try the mic again when he is ready.')
-      setAiStatus('Sam is still responding')
-      return
-    }
-
-    voiceSessionRef.current = { id: voiceSessionRef.current.id + 1, transcript: '', sent: false, error: false }
-    clearVoiceAutoSendTimer()
-    voiceAutoSendInFlightRef.current = ''
-    setInputMessage('')
-    setVoiceDraftStatus('listening')
-    setVoiceDraftMessage('Listening...')
-    setAiStatus('Listening...')
-
-    startSamRecording().catch((err) => {
-      const warning = err?.message || 'Voice input failed. Try again when you are ready.'
-      console.warn('[ScoreKeeper] Failed to start Sam voice capture:', err)
-      voiceSessionRef.current.error = true
-      setVoiceDraftStatus('error')
-      setVoiceDraftMessage(warning)
-      setAiStatus('Voice input failed')
-    })
-  }, [clearVoiceAutoSendTimer, isListening, isProcessing, isSamSpeaking, startSamRecording, stopSamRecording])
-
-  useEffect(() => () => {
-    clearVoiceAutoSendTimer()
-  }, [clearVoiceAutoSendTimer])
 
   // Refs
   const chatMessagesRef = useRef(null)
-  const chatMessageSeqRef = useRef(1)
 
-  const addChatMessage = useCallback((type, content, extra = {}) => {
+  const initialBracketInit = useRef(false)
+  const suppressAutoBracket = useRef(false)
+
+  const addChatMessage = useCallback((type, content) => {
     setChatMessages(prev => [...prev, {
-      id: `${Date.now()}-${chatMessageSeqRef.current++}`,
+      id: Date.now(),
       type,
       content,
-      timestamp: new Date(),
-      ...extra
+      timestamp: new Date()
     }])
   }, [])
 
-  const queueSamActionIntent = useCallback((intent, { source = 'chat' } = {}) => {
-    if (!intent) return false
+  const generateBracket = useCallback((playerCount, names) => buildLocalBracket(playerCount, names), [])
 
-    if (intent.ok === false) {
-      console.warn('[ScoreKeeper] Ignored Sam action intent:', intent)
-      addChatMessage('assistant', samActionSafetyMessage(intent, { source }))
-      setAiStatus('AI Ready')
-      return true
-    }
+  const adaptTournamentFromBackend = useCallback((data) => {
+    if (!data || !Array.isArray(data.matches)) return null
+    const playerCount = inferPlayerCount(data)
+    const players = extractPlayersFromMatches(data.matches, playerCount)
+    const bracket = buildBracketFromMatches(data.matches, playerCount) || buildLocalBracket(playerCount, players)
+    const currentRound = deriveCurrentRound(data.matches, playerCount)
 
-    if (intent.type === 'switch_view' && intent.classification === 'view_only') {
-      const view = intent.payload?.view
-      if (view === 'tournament' || view === 'highscores') {
-        setActiveView(view)
-        addChatMessage('assistant', view === 'tournament'
-          ? 'Switched to Tournament view.'
-          : 'Switched to High Scores view.'
-        )
-      } else {
-        addChatMessage('assistant', 'Sam ignored a view action with no valid ScoreKeeper target.')
+    const finalKey = ROUND_KEY_MAP[playerCount] ? ROUND_KEY_MAP[playerCount][ROUND_KEY_MAP[playerCount].length - 1] : 'finals'
+    const finalMatch = Array.isArray(bracket?.[finalKey]) ? bracket[finalKey][0] : null
+    const winnerObject = finalMatch?.winner || (data.winner ? createPlayerObject(data.winner, 'winner') : null)
+
+    return {
+      playerCount,
+      playerNames: players,
+      tournamentState: {
+        id: data.id,
+        name: data.name || `Tournament (${playerCount} Players)`,
+        status: data.status || 'active',
+        players,
+        bracket,
+        currentRound,
+        winner: winnerObject,
+        createdAt: data.created_at ? new Date(data.created_at) : null,
+        game: data.game || 'General'
       }
-      setAiStatus('AI Ready')
-      return true
     }
+  }, [])
 
-    if (intent.classification === 'requires_preview' || intent.classification === 'requires_confirm') {
-      const queuedIntent = {
-        ...intent,
-        id: `sam-action-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        source,
-      }
-      setPendingSamActionIntent(queuedIntent)
-      addChatMessage(
-        'assistant',
-        samActionSafetyMessage(queuedIntent, { source }),
-        { actionType: 'samActionIntent', actionId: queuedIntent.id }
-      )
-      setAiStatus(intent.classification === 'requires_confirm' ? 'Awaiting confirmation' : 'Preview required')
-      return true
+  const applyBackendTournament = useCallback((serverData, options = {}) => {
+    const adapted = adaptTournamentFromBackend(serverData)
+    if (!adapted) return false
+    suppressAutoBracket.current = true
+    initialBracketInit.current = true
+    setTournament({
+      ...adapted.tournamentState
+    })
+    setPlayerNames(prev => ({
+      ...prev,
+      [adapted.playerCount]: adapted.playerNames
+    }))
+    setSelectedPlayerCount(adapted.playerCount)
+    setTournamentList(prev => Array.isArray(prev)
+      ? prev.map(item => item.id === serverData.id
+        ? {
+          ...item,
+          status: adapted.tournamentState.status,
+          player_count: adapted.playerCount,
+          created_at: serverData.created_at ?? item.created_at
+        }
+        : item)
+      : prev
+    )
+    setTimeout(() => {
+      suppressAutoBracket.current = false
+    }, 0)
+    if (!options?.silent) {
+      addChatMessage('system', `Resumed tournament: ${adapted.tournamentState.name}`)
     }
-
-    addChatMessage('assistant', samActionSafetyMessage(intent, { source }))
-    setAiStatus('AI Ready')
     return true
-  }, [addChatMessage])
+  }, [adaptTournamentFromBackend, addChatMessage])
 
-  const updateScoreField = useCallback((field, value) => {
-    setScoreForm(prev => ({ ...prev, [field]: value }))
-    setScorePreview(null)
-    setGuestScoreConfirmKey(null)
-    setScoreIdentityNotice('')
-  }, [])
-
-  const scorePreviewGuestKey = useMemo(() => scoreGuestConfirmationKey(scorePreview), [scorePreview])
-  const scorePreviewIsGuest = useMemo(() => isGuestScoreSubmission(scorePreview), [scorePreview])
-  const guestScoreConfirmed = Boolean(scorePreviewIsGuest && scorePreviewGuestKey && guestScoreConfirmKey === scorePreviewGuestKey)
-  const guestScoreNeedsConfirmation = Boolean(scorePreviewIsGuest && scorePreviewGuestKey && !guestScoreConfirmed)
-  const scorePreviewNotice = useMemo(() => {
-    const notices = []
-    if (scoreIdentityNotice) notices.push(scoreIdentityNotice)
-    if (scorePreviewIsGuest) {
-      notices.push(guestScoreConfirmed
-        ? 'Guest confirmed. This score will be saved as Guest.'
-        : `${GUEST_SCORE_WARNING} Confirm Guest before logging.`
-      )
-    }
-    return notices.join(' ')
-  }, [guestScoreConfirmed, scoreIdentityNotice, scorePreviewIsGuest])
-
-  const confirmGuestScore = useCallback(() => {
-    if (!scorePreviewIsGuest || !scorePreviewGuestKey) return
-    setGuestScoreConfirmKey(scorePreviewGuestKey)
-    setScoreIdentityNotice(GUEST_SCORE_WARNING)
-    addChatMessage('assistant', 'Guest confirmed. The next Log Score action will save this score as Guest.')
-  }, [addChatMessage, scorePreviewGuestKey, scorePreviewIsGuest])
-
-  const refreshScorekeeperLeaderboard = useCallback(async () => {
-    const leaderboard = await getLeaderboard({ limit: 10 })
-    setLeaderboardData(leaderboard.scores || [])
-    setLeaderboardLoading(false)
-    setScoresCached(!!leaderboard.cached)
-    setPluginPaused(!!leaderboard.cached)
+  const refreshTrackingDashboard = useCallback(async () => {
     try {
-      const context = await getCurrentGameContext()
-      setCurrentGameContext(context)
-    } catch {
-      // Current-game context is helpful after writes, but leaderboard refresh is the primary local truth.
+      const [coverageResult, queueResult] = await Promise.all([
+        getScoreTrackingCoverage(),
+        getScoreReviewQueue(8)
+      ])
+      setCoverage(coverageResult)
+      setReviewQueue(Array.isArray(queueResult?.items) ? queueResult.items : [])
+    } catch (err) {
+      console.warn("[ScoreKeeper] Tracking dashboard unavailable:", err)
     }
   }, [])
+
+  const handleReviewAction = useCallback(async (attemptId, action, attempt) => {
+    setReviewBusyId(attemptId)
+    try {
+      await reviewScoreAttempt(attemptId, {
+        action,
+        score: attempt?.raw_score ?? attempt?.final_score ?? null,
+        player: attempt?.player || undefined
+      })
+      await refreshTrackingDashboard()
+      const leaderboard = await getLeaderboard({ limit: 10 })
+      setLeaderboardData(leaderboard.scores || [])
+      setScoresCached(!!leaderboard.cached)
+      setPluginPaused(!!leaderboard.cached)
+    } catch (err) {
+      console.warn("[ScoreKeeper] Review action failed:", err)
+    } finally {
+      setReviewBusyId(null)
+    }
+  }, [])
+
+  const refreshTopScoreBanner = useCallback(async () => {
+    setTopScoreLoading(true)
+    try {
+      const result = await getTopScore()
+      const numericScore = Number(result?.score)
+      if (Number.isFinite(numericScore) && numericScore > 0) {
+        setTopScoreBanner({
+          score: numericScore,
+          player: result?.player || null,
+          game: result?.game || null,
+          date: result?.date || null
+        })
+      } else {
+        setTopScoreBanner(null)
+      }
+    } catch (err) {
+      console.warn('[ScoreKeeper] Top score banner unavailable:', err)
+      setTopScoreBanner(null)
+    } finally {
+      setTopScoreLoading(false)
+    }
+  }, [])
+
+  // Auto-scroll chat to bottom
+  useEffect(() => {
+    if (chatMessagesRef.current) {
+      chatMessagesRef.current.scrollTop = chatMessagesRef.current.scrollHeight
+    }
+  }, [chatMessages])
+
+  // Load leaderboard on mount (read-only via gateway)
+  useEffect(() => {
+    (async () => {
+      try {
+        const result = await getLeaderboard({ limit: 10 })
+        setLeaderboardData(result.scores || [])
+        setScoresCached(!!result.cached)
+        setPluginPaused(!!result.cached)
+        await refreshTrackingDashboard()
+        // Auto-load per-game summary for the first game if available
+        const first = (result.scores || [])[0]
+        if (first && (first.gameId || first.game_id)) {
+          const gid = first.gameId || first.game_id
+          try {
+            const details = await getByGame({ gameId: gid })
+            setPaused(Boolean(details.cached))
+            setByGame(details)
+          } catch {
+            setPaused(true)
+            setByGame(null)
+          }
+        }
+        // Load consent & profile for prefill
+        try {
+          const c = await getConsent()
+          setConsent(c?.consent || { accepted: false, scopes: [] })
+        } catch { /* ignore */ }
+        // Legacy profile fetch as fallback (reactive sync via useEffect below)
+        try {
+          const p = await getProfile()
+          const prof = p?.profile || null
+          if (prof && prof.displayName) {
+            setProfileData(prof)
+            setUseProfileForScore(true)
+            setScoreForm(prev => ({ ...prev, player: prev.player || prof.displayName }))
+          }
+        } catch { /* ignore */ }
+        // List tournaments (for Resume Last)
+        try {
+          const lt = await listTournaments()
+          const tournaments = Array.isArray(lt?.tournaments) ? lt.tournaments : []
+          setTournamentList(tournaments)
+
+          // Auto-resume most recent active tournament
+          if (tournaments.length > 0) {
+            const mostRecent = tournaments[0] // Already sorted newest first
+            if (mostRecent.status === 'active') {
+              try {
+                const tournamentData = await getTournament(mostRecent.id)
+                applyBackendTournament(tournamentData)
+              } catch (err) {
+                console.error('[ScoreKeeper] Failed to resume tournament:', err)
+              }
+            }
+          }
+        } catch { /* ignore */ }
+      } catch (err) {
+        // If plugin offline (503), show paused banner but do not block UI
+        setPluginPaused(true)
+      }
+    })()
+  }, [applyBackendTournament, refreshTrackingDashboard])
+
+  useEffect(() => {
+    let cancelled = false
+
+    const loadTopScore = async () => {
+      if (cancelled) return
+      await refreshTopScoreBanner()
+    }
+
+    loadTopScore()
+    const intervalId = window.setInterval(loadTopScore, 60000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(intervalId)
+    }
+  }, [refreshTopScoreBanner])
+
+  // Reactive profile sync: when Vicky or another panel updates the profile, Sam knows immediately
+  useEffect(() => {
+    if (sharedProfile?.displayName) {
+      setProfileData(prev => ({
+        ...prev,
+        displayName: sharedProfile.displayName,
+        initials: sharedProfile.initials || '--',
+        userId: sharedProfile.userId || 'guest'
+      }))
+      setUseProfileForScore(true)
+      setScoreForm(prev => ({ ...prev, player: sharedProfile.displayName }))
+      console.log('[ScoreKeeper] Profile synced from context:', sharedProfile.displayName)
+    }
+  }, [sharedProfile])
+
+  async function fetchByGame(gameId) {
+    try {
+      const j = await getByGame({ gameId })
+      setPaused(Boolean(j.cached))
+      setByGame(j)
+    } catch {
+      setPaused(true)
+      setByGame(null)
+    }
+  }
+
+  // WebSocket subscription for live score updates
+  useEffect(() => {
+    let refreshTimer = null
+
+    const deferredRefresh = () => {
+      if (refreshTimer) return
+      refreshTimer = setTimeout(async () => {
+        refreshTimer = null
+        try {
+          const result = await getLeaderboard({ limit: 10 })
+          setLeaderboardData(result.scores || [])
+          setScoresCached(!!result.cached)
+          setPluginPaused(!!result.cached)
+          await refreshTrackingDashboard()
+        } catch { /* ignore background refresh errors */ }
+      }, 800)
+    }
+
+    const channel = subscribeToScores((entry) => {
+      if (entry && typeof entry === 'object') {
+        setLeaderboardData(prev => {
+          const next = [entry, ...prev]
+          next.sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+          return next.slice(0, 10)
+        })
+      }
+      deferredRefresh()
+    })
+
+    const pollId = setInterval(deferredRefresh, 30_000)
+
+    return () => {
+      clearInterval(pollId)
+      if (refreshTimer) clearTimeout(refreshTimer)
+      if (channel) {
+        try { channel.unsubscribe() } catch { /* ignore */ }
+      }
+    }
+  }, [refreshTrackingDashboard])
+
+  // Gateway WebSocket connection for real-time tournament & score updates
+  useEffect(() => {
+    let ws = null;
+    let reconnectTimeout = null;
+
+    const connect = () => {
+      try {
+        const wsUrl = `${getGatewayWsUrl()}/scorekeeper/ws`;
+        ws = new WebSocket(wsUrl);
+
+        ws.onopen = () => {
+          console.log('[ScoreKeeper Panel] WebSocket connected');
+        };
+
+        ws.onmessage = async (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg.type === 'bracket_updated' || msg.type === 'bracket_update') {
+              console.log('[ScoreKeeper Panel] Bracket update received:', msg);
+              if (msg.tournament_id) {
+                // Fetch the updated tournament state
+                const tournamentData = await getTournament(msg.tournament_id);
+                applyBackendTournament(tournamentData, { silent: true });
+              }
+            } else if (msg.type === 'score_updated') {
+              console.log('[ScoreKeeper Panel] Score update received:', msg);
+              // Trigger leaderboard reload
+              const result = await getLeaderboard({ limit: 10 });
+              setLeaderboardData(result.scores || []);
+              setScoresCached(!!result.cached);
+              setPluginPaused(!!result.cached);
+              refreshTopScoreBanner();
+              refreshTrackingDashboard();
+            }
+          } catch (err) {
+            console.error('[ScoreKeeper Panel] WebSocket message process error:', err);
+          }
+        };
+
+        ws.onclose = () => {
+          console.log('[ScoreKeeper Panel] WebSocket closed, reconnecting...');
+          reconnectTimeout = setTimeout(connect, 3000);
+        };
+
+        ws.onerror = (err) => {
+          console.error('[ScoreKeeper Panel] WebSocket error:', err);
+          ws.close();
+        };
+      } catch (err) {
+        console.error('[ScoreKeeper Panel] WebSocket connection setup failed:', err);
+        reconnectTimeout = setTimeout(connect, 5000);
+      }
+    };
+
+    connect();
+
+    return () => {
+      if (ws) {
+        ws.onclose = null;
+        ws.close();
+      }
+      if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+      }
+    };
+  }, [applyBackendTournament, refreshTopScoreBanner, refreshTrackingDashboard]);
+
+  // Initialize view-switch listener
+  useEffect(() => {
+    // Listen for external view-switch events (from persona card buttons)
+    const handleViewSwitch = (e) => {
+      if (e.detail === 'tournament') setActiveView('tournament')
+      else if (e.detail === 'highscores') setActiveView('highscores')
+    }
+    window.addEventListener('sam-view', handleViewSwitch)
+    return () => window.removeEventListener('sam-view', handleViewSwitch)
+  }, [])
+
+  // ========================================
+  // useGemSpeech — server-side Whisper STT
+  // ponytail: migrated from browser SpeechRecognition to server-side useGemSpeech for Electron compat
+  // ========================================
+  const handleGemTranscript = useCallback((text) => {
+    if (text) {
+      setInputMessage(text)
+      // Auto-send after transcript arrives, matching original onend behavior
+      setTimeout(() => {
+        document.querySelector('.panel-chat-sidebar .execute-btn')?.click()
+      }, 300)
+    }
+  }, [])
+
+  const { isRecording, startRecording, stopRecording } = useGemSpeech({
+    onTranscript: handleGemTranscript
+  })
+
+  const toggleListening = useCallback(() => {
+    if (isRecording) {
+      stopRecording()
+    } else {
+      startRecording()
+    }
+  }, [isRecording, startRecording, stopRecording])
+
+  // Initialize bracket on component mount
+  useEffect(() => {
+    if (suppressAutoBracket.current) return
+    if (initialBracketInit.current) return
+    if (tournament.id) return
+    initialBracketInit.current = true
+    const bracket = generateBracket(selectedPlayerCount, playerNames[selectedPlayerCount])
+    setTournament(prev => ({
+      ...prev,
+      players: playerNames[selectedPlayerCount].slice(0, selectedPlayerCount),
+      bracket,
+      status: prev.status === 'setup' ? 'setup' : 'active',
+      currentRound: roundKeyFor(selectedPlayerCount, 1),
+      winner: null
+    }))
+  }, [generateBracket, playerNames, selectedPlayerCount, tournament.id])
+
+  // Update bracket when player count changes
+  useEffect(() => {
+    const bracket = generateBracket(selectedPlayerCount, playerNames[selectedPlayerCount])
+    setTournament(prev => {
+      if (suppressAutoBracket.current) return prev
+      if (prev.id) return prev
+      return {
+        ...prev,
+        name: `Tournament (${selectedPlayerCount} Players)`,
+        players: playerNames[selectedPlayerCount].slice(0, selectedPlayerCount),
+        bracket,
+        status: 'active',
+        winner: null,
+        currentRound: roundKeyFor(selectedPlayerCount, 1)
+      }
+    })
+  }, [selectedPlayerCount, generateBracket, playerNames])
+
+  // Helper: map UI bracket location to backend match_index ordering
+  const computeMatchIndex = useCallback((roundType, matchLocalIndex) => {
+    // Offsets per player count (single elimination)
+    if (selectedPlayerCount === 4) {
+      if (roundType === 'semifinals') return matchLocalIndex // 0..1
+      if (roundType === 'finals') return 2
+    }
+    if (selectedPlayerCount === 8) {
+      if (roundType === 'quarterfinals') return matchLocalIndex // 0..3
+      if (roundType === 'semifinals') return 4 + matchLocalIndex // 4..5
+      if (roundType === 'finals') return 6
+    }
+    if (selectedPlayerCount === 16) {
+      if (roundType === 'round1') return matchLocalIndex // 0..7
+      if (roundType === 'quarterfinals') return 8 + matchLocalIndex // 8..11
+      if (roundType === 'semifinals') return 12 + matchLocalIndex // 12..13
+      if (roundType === 'finals') return 14
+    }
+    if (selectedPlayerCount === 32) {
+      if (roundType === 'round1') return matchLocalIndex // 0..15
+      if (roundType === 'round2') return 16 + matchLocalIndex // 16..23
+      if (roundType === 'quarterfinals') return 24 + matchLocalIndex // 24..27
+      if (roundType === 'semifinals') return 28 + matchLocalIndex // 28..29
+      if (roundType === 'finals') return 30
+    }
+    return null
+  }, [selectedPlayerCount])
+
+  const advancePlayer = useCallback((matchId, playerId, roundType) => {
+    setTournament(prev => {
+      const newTournament = { ...prev }
+      const bracket = { ...newTournament.bracket }
+
+      let match, winner
+      if (roundType === 'round1') {
+        match = bracket.round1.find(m => m.id === matchId)
+        winner = playerId === match.player1.id ? match.player1 : match.player2
+        match.winner = winner
+
+        const matchIndex = bracket.round1.findIndex(m => m.id === matchId)
+        if (selectedPlayerCount === 16) {
+          const nextMatchIndex = Math.floor(matchIndex / 2)
+          const position = matchIndex % 2 === 0 ? 'player1' : 'player2'
+          bracket.quarterfinals[nextMatchIndex][position] = winner
+        } else if (selectedPlayerCount === 32) {
+          const nextMatchIndex = Math.floor(matchIndex / 2)
+          const position = matchIndex % 2 === 0 ? 'player1' : 'player2'
+          bracket.round2[nextMatchIndex][position] = winner
+        }
+
+      } else if (roundType === 'round2') {
+        match = bracket.round2.find(m => m.id === matchId)
+        winner = playerId === match.player1.id ? match.player1 : match.player2
+        match.winner = winner
+
+        const matchIndex = bracket.round2.findIndex(m => m.id === matchId)
+        const nextMatchIndex = Math.floor(matchIndex / 2)
+        const position = matchIndex % 2 === 0 ? 'player1' : 'player2'
+        bracket.quarterfinals[nextMatchIndex][position] = winner
+
+      } else if (roundType === 'quarterfinals') {
+        match = bracket.quarterfinals.find(m => m.id === matchId)
+        winner = playerId === match.player1.id ? match.player1 : match.player2
+        match.winner = winner
+
+        const matchIndex = bracket.quarterfinals.findIndex(m => m.id === matchId)
+        const nextMatchIndex = Math.floor(matchIndex / 2)
+        const position = matchIndex % 2 === 0 ? 'player1' : 'player2'
+        bracket.semifinals[nextMatchIndex][position] = winner
+
+      } else if (roundType === 'semifinals') {
+        match = bracket.semifinals.find(m => m.id === matchId)
+        winner = playerId === match.player1.id ? match.player1 : match.player2
+        match.winner = winner
+
+        const matchIndex = bracket.semifinals.findIndex(m => m.id === matchId)
+        const position = matchIndex === 0 ? 'player1' : 'player2'
+        bracket.finals[0][position] = winner
+
+      } else if (roundType === 'finals') {
+        match = bracket.finals[0]
+        winner = playerId === match.player1.id ? match.player1 : match.player2
+        match.winner = winner
+        newTournament.winner = winner
+        newTournament.status = 'completed'
+      }
+
+      newTournament.bracket = bracket
+
+      // Persist to backend if tournament exists
+      try {
+        if (newTournament.id) {
+          // Compute match index for backend from local position
+          let localIdx = -1
+          if (roundType === 'round1') localIdx = bracket.round1.findIndex(m => m.id === matchId)
+          else if (roundType === 'round2') localIdx = bracket.round2.findIndex(m => m.id === matchId)
+          else if (roundType === 'quarterfinals') localIdx = bracket.quarterfinals.findIndex(m => m.id === matchId)
+          else if (roundType === 'semifinals') localIdx = bracket.semifinals.findIndex(m => m.id === matchId)
+          else if (roundType === 'finals') localIdx = 0
+          const mi = computeMatchIndex(roundType, Math.max(0, localIdx))
+          if (mi != null) {
+            // Fire-and-forget preview (optional), then apply
+            previewTournamentReport({ tournament_id: newTournament.id, match_index: mi, winner_player: winner.name })
+              .catch(() => { })
+            applyTournamentReport({ tournament_id: newTournament.id, match_index: mi, winner_player: winner.name })
+              .then(async (result) => {
+                if (result?.backup_path) {
+                  setLastBackup(result.backup_path)
+                }
+                try {
+                  const serverData = await getTournament(newTournament.id)
+                  applyBackendTournament(serverData, { silent: true })
+                  setTournamentList(prev => Array.isArray(prev)
+                    ? prev.map(item => item.id === serverData.id
+                      ? { ...item, status: serverData.status, player_count: serverData.player_count, created_at: serverData.created_at }
+                      : item)
+                    : prev
+                  )
+                  // Sam personality commentary
+                  const roundLabels = { round1: 'Round 2', round2: 'the Quarterfinals', quarterfinals: 'the Semifinals', semifinals: 'the Finals', finals: 'the Championship' }
+                  const loserName = winner.id === match.player1.id ? match.player2.name : match.player1.name
+                  const nextLabel = roundLabels[roundType] || 'the next round'
+
+                  if (serverData.status === 'completed') {
+                    const finalWinner = typeof serverData.winner === 'string'
+                      ? serverData.winner
+                      : serverData.winner?.name || winner.name
+                    const champMsg = `And the champion is ${finalWinner}! What a tournament!`
+                    addChatMessage('assistant', champMsg)
+                    speakAsSam(champMsg).catch(() => { })
+                  } else {
+                    const advanceMsg = `${winner.name} takes it over ${loserName}! They advance to ${nextLabel}.`
+                    addChatMessage('assistant', advanceMsg)
+                    speakAsSam(advanceMsg).catch(() => { })
+                  }
+                } catch (err) {
+                  console.error('[ScoreKeeper] Failed to fetch updated tournament:', err)
+                }
+              })
+              .catch(() => { })
+          } else {
+            // No index mapping available; skip persist
+          }
+        } else {
+          addChatMessage('assistant', 'Tip: Click "Create Custom Bracket" to persist results to backend.')
+        }
+      } catch { }
+
+      return newTournament
+    })
+  }, [selectedPlayerCount, computeMatchIndex, previewTournamentReport, applyTournamentReport, getTournament, addChatMessage, applyBackendTournament])
 
   // Undo last score submission
   const undoLast = useCallback(async () => {
@@ -515,488 +965,6 @@ export default function ScoreKeeperPanel() {
     }
   }, [lastBackup, addChatMessage])
 
-  const {
-    selectedPlayerCount,
-    setSelectedPlayerCount,
-    playerNames,
-    setPlayerNames,
-    tournament,
-    setTournament,
-    pendingTournamentAction,
-    setPendingTournamentAction,
-    tournamentList,
-    setTournamentList,
-    archivedTournamentList,
-    setArchivedTournamentList,
-    tournamentSaveWarning,
-    setTournamentSaveWarning,
-    tournamentPersistPending,
-    setTournamentPersistPending,
-    generateBracket,
-    applyBackendTournament,
-    refreshTournamentLists,
-    advancePlayer: rawAdvancePlayer,
-    createCustomBracket,
-    archiveCurrentTournament,
-    resetTournamentLocally,
-    computeMatchIndex,
-    getPlayableTournamentMatches,
-    parseTournamentWinnerIntent,
-    applyConfirmedTournamentResult,
-    confirmPendingSamAction,
-    currentMatchInfo,
-    savedTournamentList,
-  } = useTournament({ addChatMessage, setActiveView, setLastBackup, setAiStatus, setIsProcessing, lastBackup, speakAsSam, undoLast, restoreFromBackup, setPendingSamActionIntent })
-
-  // Step 2 polish: wrap advance with natural Gemini-style director voice confirmation
-  const advancePlayer = useCallback((matchId, playerId, roundType) => {
-    rawAdvancePlayer(matchId, playerId, roundType)
-    // Natural voice example (in real flow, call backend service.get_natural_advance_confirmation via Sam)
-    const naturalLine = `${playerId} just crushed it in the ${roundType} — advance the bracket?`
-    try { speakAsSam(naturalLine) } catch (e) { /* voice optional */ }
-  }, [rawAdvancePlayer, speakAsSam])
-
-  const buildManualScorePayload = useCallback(({ allowGuestDefault = false } = {}) => {
-    const game = cleanScoreFormValue(scoreForm.game)
-    const score = parseManualScoreValue(scoreForm.score)
-    const eligible = Boolean(consent?.accepted && (consent?.scopes || []).includes('leaderboard_public'))
-    const profilePlayer = useProfileForScore && profileData?.displayName ? profileData.displayName : ''
-    const typedPlayer = cleanScoreFormValue(scoreForm.player)
-    const player = profilePlayer || typedPlayer || (allowGuestDefault ? 'Guest' : '')
-
-    if (!game) throw new Error('Enter a game title first.')
-    if (score === null) throw new Error('Enter a valid score first.')
-    if (!player) throw new Error('Enter a player name first.')
-
-    return {
-      game,
-      player,
-      score,
-      ...(profilePlayer && profileData ? {
-        player_userId: profileData.userId,
-        player_source: 'profile',
-        publicLeaderboardEligible: eligible
-      } : {
-        player_source: 'guest',
-        publicLeaderboardEligible: false
-      })
-    }
-  }, [consent, profileData, scoreForm, useProfileForScore])
-
-  const resolveManualScorePayload = useCallback(async (payload) => {
-    let matches = []
-    try {
-      matches = await resolveGameByTitle(payload.game)
-    } catch (err) {
-      console.warn('[ScoreKeeper] LaunchBox title resolution unavailable; using typed title:', err)
-      return { payload, notice: SCORE_TITLE_FALLBACK_NOTICE }
-    }
-
-    const candidates = Array.isArray(matches)
-      ? matches.filter((match) => match?.id || match?.game_id || match?.gameId)
-      : []
-
-    if (candidates.length > 1) {
-      throw new Error('Multiple LaunchBox matches found. Refine the game title before previewing this score.')
-    }
-
-    const match = candidates[0]
-    if (!match) return { payload, notice: SCORE_TITLE_FALLBACK_NOTICE }
-
-    return {
-      payload: {
-        ...payload,
-        game: match.title || match.game_title || match.gameTitle || payload.game,
-        game_id: match.id || match.game_id || match.gameId,
-        system: match.system || match.platform || payload.system,
-        platform: match.platform || payload.platform
-      },
-      notice: ''
-    }
-  }, [])
-
-  const handleManualScorePreview = useCallback(async (options = {}) => {
-    try {
-      setScoreIdentityNotice('')
-      setGuestScoreConfirmKey(null)
-      const payload = buildManualScorePayload(options)
-      const { payload: resolvedPayload, notice } = await resolveManualScorePayload(payload)
-      const result = await previewScoreSubmit(resolvedPayload)
-      setScorePreview(result)
-      setScoreIdentityNotice(notice || '')
-      addChatMessage('assistant', notice ? `Score preview ready. ${notice}` : 'Score preview ready!')
-    } catch (err) {
-      setScoreIdentityNotice('')
-      addChatMessage('assistant', `Preview failed: ${scorekeeperErrorMessage(err, 'Preview failed')}`)
-    }
-  }, [addChatMessage, buildManualScorePayload, resolveManualScorePayload])
-
-  const handleManualScoreApply = useCallback(async () => {
-    try {
-      const payload = scorePreviewToApplyPayload(scorePreview)
-      if (!payload) throw new Error('Preview this score before applying it.')
-      if (isGuestScoreSubmission(scorePreview)) {
-        const guestKey = scoreGuestConfirmationKey(scorePreview)
-        if (!guestKey || guestScoreConfirmKey !== guestKey) {
-          setScoreIdentityNotice(GUEST_SCORE_WARNING)
-          addChatMessage('assistant', `${GUEST_SCORE_WARNING} Confirm Guest before logging.`)
-          return
-        }
-      }
-      const result = await applyScoreSubmit(payload)
-      if (result?.backup_path) setLastBackup(result.backup_path)
-      setScoreForm(EMPTY_SCORE_FORM)
-      setScorePreview(null)
-      setGuestScoreConfirmKey(null)
-      setScoreIdentityNotice('')
-      await refreshScorekeeperLeaderboard()
-      addChatMessage('assistant', `Score submitted for ${payload.player}!`)
-    } catch (err) {
-      addChatMessage('assistant', `Submit failed: ${scorekeeperErrorMessage(err, 'Submit failed')}`)
-    }
-  }, [addChatMessage, guestScoreConfirmKey, refreshScorekeeperLeaderboard, scorePreview])
-
-  const handleQuickScoreAction = useCallback(async () => {
-    if (!scorePreview) {
-      await handleManualScorePreview({ allowGuestDefault: true })
-      return
-    }
-    if (guestScoreNeedsConfirmation) {
-      confirmGuestScore()
-      return
-    }
-    await handleManualScoreApply()
-  }, [confirmGuestScore, guestScoreNeedsConfirmation, handleManualScoreApply, handleManualScorePreview, scorePreview])
-
-  const manualScorePlayer = useProfileForScore && profileData?.displayName ? profileData.displayName : cleanScoreFormValue(scoreForm.player)
-  const canPreviewManualScore = Boolean(cleanScoreFormValue(scoreForm.game) && manualScorePlayer && parseManualScoreValue(scoreForm.score) !== null)
-  const canPreviewQuickScore = Boolean(cleanScoreFormValue(scoreForm.game) && parseManualScoreValue(scoreForm.score) !== null)
-
-  useEffect(() => {
-    const params = new URLSearchParams(location.search)
-    if (params.get('tournaments') === '1') {
-      setActiveView('tournament')
-    }
-  }, [location.search])
-
-  const refreshTrackingDashboard = useCallback(async () => {
-    try {
-      const [coverageResult, queueResult, arcadeSessionResult, winnerCandidateResult] = await Promise.all([
-        getScoreTrackingCoverage(),
-        getScoreReviewQueue(8),
-        getActiveArcadeSession(),
-        listWinnerCandidates(8)
-      ])
-      setCoverage(coverageResult)
-      setReviewQueue(Array.isArray(queueResult?.items) ? queueResult.items : [])
-      setActiveArcadeSession(arcadeSessionResult?.active_arcade_session || null)
-      setWinnerCandidates(Array.isArray(winnerCandidateResult?.items) ? winnerCandidateResult.items : [])
-    } catch (err) {
-      console.warn("[ScoreKeeper] Tracking dashboard unavailable:", err)
-    }
-  }, [])
-
-  const handleReviewAction = useCallback(async (attemptId, action, attempt) => {
-    setReviewBusyId(attemptId)
-    try {
-      await reviewScoreAttempt(attemptId, {
-        action,
-        score: attempt?.raw_score ?? attempt?.final_score ?? null,
-        player: attempt?.player || undefined
-      })
-      await refreshTrackingDashboard()
-      const leaderboard = await getLeaderboard({ limit: 10 })
-      setLeaderboardData(leaderboard.scores || [])
-      setScoresCached(!!leaderboard.cached)
-      setPluginPaused(!!leaderboard.cached)
-    } catch (err) {
-      console.warn("[ScoreKeeper] Review action failed:", err)
-    } finally {
-      setReviewBusyId(null)
-    }
-  }, [refreshTrackingDashboard])
-
-  const handleWinnerCandidateAction = useCallback(async (candidate, action) => {
-    const candidateId = candidate?.candidate_id
-    if (!candidateId) return
-    setWinnerCandidateBusyId(candidateId)
-    try {
-      const result = action === 'apply'
-        ? await applyWinnerCandidate(candidateId)
-        : await rejectWinnerCandidate(candidateId, { reason: 'operator_rejected' })
-      if (result?.tournament) {
-        applyBackendTournament(result.tournament, { silent: true })
-        await refreshTournamentLists()
-      }
-      await refreshTrackingDashboard()
-      addChatMessage('assistant', action === 'apply'
-        ? `Winner candidate confirmed: ${candidate.winner_player}.`
-        : 'Winner candidate rejected. Sam will leave the bracket unchanged.'
-      )
-    } catch (err) {
-      console.warn('[ScoreKeeper] Winner candidate action failed:', err)
-      addChatMessage('assistant', `Winner candidate ${action} failed: ${scorekeeperErrorMessage(err, 'action failed')}`)
-    } finally {
-      setWinnerCandidateBusyId(null)
-    }
-  }, [addChatMessage, applyBackendTournament, refreshTournamentLists, refreshTrackingDashboard])
-
-  const refreshTopScoreBanner = useCallback(async () => {
-    setTopScoreLoading(true)
-    try {
-      const result = await getTopScore()
-      const numericScore = Number(result?.score)
-      if (Number.isFinite(numericScore) && numericScore > 0) {
-        setTopScoreBanner({
-          score: numericScore,
-          player: result?.player || null,
-          game: result?.game || null,
-          date: result?.date || null
-        })
-      } else {
-        setTopScoreBanner(null)
-      }
-    } catch (err) {
-      console.warn('[ScoreKeeper] Top score banner unavailable:', err)
-      setTopScoreBanner(null)
-    } finally {
-      setTopScoreLoading(false)
-    }
-  }, [])
-
-  const refreshCurrentGameContext = useCallback(async () => {
-    try {
-      const result = await getCurrentGameContext()
-      setCurrentGameContext(result || null)
-    } catch (err) {
-      console.warn('[ScoreKeeper] Current game context unavailable:', err)
-      setCurrentGameContext(null)
-    }
-  }, [])
-
-  useEffect(() => {
-    let cancelled = false
-    const currentGame = currentGameContext?.current_game || {}
-    const romName = currentGameRomName(currentGameContext)
-    const platform = currentGame.platform || currentGame.system_id
-
-    if (!currentGameContext?.has_current_game || !romName || !isMameLikePlatform(platform)) {
-      setMameCaptureStatus(null)
-      return () => { cancelled = true }
-    }
-
-    getMameCaptureStatus({ romName })
-      .then((status) => {
-        if (!cancelled) setMameCaptureStatus(status || null)
-      })
-      .catch((err) => {
-        console.warn('[ScoreKeeper] MAME capture status unavailable:', err)
-        if (!cancelled) setMameCaptureStatus(null)
-      })
-
-    return () => { cancelled = true }
-  }, [currentGameContext])
-
-  const scoreTargetBanner = useMemo(() => {
-    const rawPointsToBeat = currentGameContext?.points_to_beat
-    const pointsToBeat = rawPointsToBeat === null || rawPointsToBeat === undefined || rawPointsToBeat === ''
-      ? NaN
-      : Number(rawPointsToBeat)
-
-    if (
-      currentGameContext?.has_current_game === true &&
-      currentGameContext?.fresh === true &&
-      Number.isFinite(pointsToBeat)
-    ) {
-      const currentGame = currentGameContext.current_game || {}
-      const gameTitle = currentGame.title || currentGame.platform || 'current game'
-      const topScore = currentGameContext.top_score || null
-      const topScoreValue = topScore?.score === null || topScore?.score === undefined ? NaN : Number(topScore.score)
-      const detailParts = []
-      if (topScore?.player) detailParts.push(`${topScore.player} leads`)
-      if (Number.isFinite(topScoreValue)) detailParts.push(`top score ${formatScoreValue(topScoreValue)}`)
-
-      return {
-        mode: 'current-game',
-        main: `Points to beat for ${gameTitle}: ${formatScoreValue(pointsToBeat)}`,
-        detail: detailParts.length > 0 ? detailParts.join(' - ') : 'Current game from LaunchBox'
-      }
-    }
-
-    if (topScoreBanner) {
-      return {
-        mode: 'cabinet-wide',
-        main: `Cabinet-wide top score: ${formatScoreValue(topScoreBanner.score)}`,
-        detail: [topScoreBanner.player, topScoreBanner.game].filter(Boolean).join(' - ') || 'All tracked games'
-      }
-    }
-
-    return null
-  }, [currentGameContext, topScoreBanner])
-
-  // Auto-scroll chat to bottom
-  useEffect(() => {
-    if (chatMessagesRef.current) {
-      chatMessagesRef.current.scrollTop = chatMessagesRef.current.scrollHeight
-    }
-  }, [chatMessages])
-
-  // Load leaderboard on mount (read-only via gateway)
-  useEffect(() => {
-    (async () => {
-      setLeaderboardLoading(true)
-      try {
-        const result = await getLeaderboard({ limit: 10 })
-        setLeaderboardData(result.scores || [])
-        setLeaderboardLoading(false)
-        setScoresCached(!!result.cached)
-        setPluginPaused(!!result.cached)
-        await refreshTrackingDashboard()
-        // Auto-load per-game summary for the first game if available
-        const first = (result.scores || [])[0]
-        if (first && (first.gameId || first.game_id)) {
-          const gid = first.gameId || first.game_id
-          try {
-            const details = await getByGame({ gameId: gid })
-            setPaused(false)
-            setByGame(details)
-          } catch (err) {
-            console.warn('[ScoreKeeper] Per-game score summary unavailable:', err)
-            setByGame(null)
-          }
-        }
-        // Load consent & profile for prefill
-        try {
-          const c = await getConsent()
-          setConsent(c?.consent || { accepted: false, scopes: [] })
-        } catch { /* ignore */ }
-        // Legacy profile fetch as fallback (reactive sync via useEffect below)
-        try {
-          const p = await getProfile()
-          const prof = p?.profile || null
-          if (prof && prof.displayName) {
-            setFallbackProfileData(prof)
-            setUseProfileForScore(true)
-            setScoreForm(prev => ({ ...prev, player: prev.player || prof.displayName }))
-            setScorePreview(null)
-            setGuestScoreConfirmKey(null)
-          }
-        } catch { /* ignore */ }
-        // List tournaments (for Resume Last)
-        try {
-          const tournaments = await refreshTournamentLists()
-
-          // Auto-resume most recent active tournament
-          const mostRecent = tournaments.find(item => item.status === 'active')
-          if (mostRecent) {
-              try {
-                const tournamentData = await getTournament(mostRecent.id)
-                applyBackendTournament(tournamentData)
-              } catch (err) {
-                console.error('[ScoreKeeper] Failed to resume tournament:', err)
-              }
-          }
-        } catch { /* ignore */ }
-      } catch (err) {
-        // If the local score source/proxy is unavailable, show a cached-state banner but do not block UI.
-        setLeaderboardLoading(false)
-        setPluginPaused(true)
-      }
-    })()
-  }, [applyBackendTournament, refreshTournamentLists, refreshTrackingDashboard])
-
-  useEffect(() => {
-    let cancelled = false
-
-    const loadTopScore = async () => {
-      if (cancelled) return
-      await Promise.all([
-        refreshTopScoreBanner(),
-        refreshCurrentGameContext()
-      ])
-    }
-
-    loadTopScore()
-    const intervalId = window.setInterval(loadTopScore, 60000)
-
-    return () => {
-      cancelled = true
-      window.clearInterval(intervalId)
-    }
-  }, [refreshCurrentGameContext, refreshTopScoreBanner])
-
-  // Reactive profile sync: when Vicky or another panel updates the profile, Sam knows immediately
-  useEffect(() => {
-    if (sharedProfile?.displayName) {
-      setFallbackProfileData(prev => ({
-        ...prev,
-        displayName: sharedProfile.displayName,
-        initials: sharedProfile.initials || '--',
-        userId: sharedProfile.userId || 'guest'
-      }))
-      setUseProfileForScore(true)
-      setScoreForm(prev => ({ ...prev, player: sharedProfile.displayName }))
-      setScorePreview(null)
-      setGuestScoreConfirmKey(null)
-      console.log('[ScoreKeeper] Profile synced from context:', sharedProfile.displayName)
-    }
-  }, [sharedProfile])
-
-  async function fetchByGame(gameId) {
-    try {
-      const j = await getByGame({ gameId })
-      setPaused(false)
-      setByGame(j)
-    } catch (err) {
-      console.warn('[ScoreKeeper] Per-game score summary unavailable:', err)
-      setByGame(null)
-    }
-  }
-
-  // WebSocket subscription for live score updates
-  useEffect(() => {
-    let refreshTimer = null
-
-    const deferredRefresh = () => {
-      if (refreshTimer) return
-      refreshTimer = setTimeout(async () => {
-        refreshTimer = null
-        try {
-          const result = await getLeaderboard({ limit: 10 })
-          setLeaderboardData(result.scores || [])
-          setLeaderboardLoading(false)
-          setScoresCached(!!result.cached)
-          setPluginPaused(!!result.cached)
-          await Promise.all([
-            refreshTrackingDashboard(),
-            refreshCurrentGameContext()
-          ])
-        } catch { /* ignore background refresh errors */ }
-      }, 800)
-    }
-
-    const channel = subscribeToScores((event) => {
-      if (event?.kind === 'score' && event.score && typeof event.score === 'object') {
-        setLeaderboardData(prev => {
-          const next = [event.score, ...prev]
-          next.sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
-          return next.slice(0, 10)
-        })
-      }
-      deferredRefresh()
-    })
-
-    const pollId = setInterval(deferredRefresh, 30_000)
-
-    return () => {
-      clearInterval(pollId)
-      if (refreshTimer) clearTimeout(refreshTimer)
-      if (channel) {
-        try { channel.unsubscribe() } catch { /* ignore */ }
-      }
-    }
-  }, [refreshCurrentGameContext, refreshTrackingDashboard])
-
   const updatePlayerName = useCallback((index, name) => {
     setPlayerNames(prev => ({
       ...prev,
@@ -1006,88 +974,129 @@ export default function ScoreKeeperPanel() {
     }))
   }, [selectedPlayerCount])
 
-  const submitChatMessage = useCallback(async (messageText, { source = 'typed', sessionId = null } = {}) => {
-    const userMessage = String(messageText || '').trim()
-    if (!userMessage) return false
+  const createCustomBracket = useCallback(async () => {
+    const currentNames = playerNames[selectedPlayerCount]
+    const bracket = generateBracket(selectedPlayerCount, currentNames)
 
-    if (source !== 'voice' && voiceAutoSendInFlightRef.current === userMessage) {
-      if (voiceAutoSendTimerRef.current) {
-        clearTimeout(voiceAutoSendTimerRef.current)
-        voiceAutoSendTimerRef.current = null
+    // Try to create tournament in backend
+    try {
+      const result = await applyTournamentCreate({
+        name: tournament.name || `Tournament (${selectedPlayerCount} Players)`,
+        game: 'General',
+        player_count: selectedPlayerCount
+      })
+
+      if (result?.tournament && applyBackendTournament(result.tournament, { silent: true })) {
+        setTournamentList(prev => {
+          const existing = Array.isArray(prev) ? prev.filter(item => item.id !== result.tournament.id) : []
+          return [
+            {
+              id: result.tournament.id,
+              name: result.tournament.name,
+              status: result.tournament.status,
+              player_count: result.tournament.player_count,
+              created_at: result.tournament.created_at,
+              path: '--'
+            },
+            ...existing
+          ]
+        })
+        if (result?.backup_path) {
+          setLastBackup(result.backup_path)
+        }
+        addChatMessage('assistant', `Created ${selectedPlayerCount} player tournament! (ID: ${result.tournament.id})`)
+      } else {
+        setTournament({
+          id: result.tournament_id || Date.now().toString(),
+          name: `Tournament (${selectedPlayerCount} Players)`,
+          status: 'active',
+          players: currentNames.slice(0, selectedPlayerCount),
+          bracket,
+          currentRound: roundKeyFor(selectedPlayerCount, 1),
+          winner: null,
+          createdAt: new Date()
+        })
+        addChatMessage('assistant', `Created ${selectedPlayerCount} player tournament locally.`)
       }
-      voiceAutoSendInFlightRef.current = ''
-      lastAutoSentTranscriptRef.current = {
-        sessionId: voiceSessionRef.current.id,
-        transcript: userMessage
-      }
+    } catch (err) {
+      // Fallback to local-only if backend fails
+      setTournament({
+        id: Date.now().toString(),
+        name: `Tournament (${selectedPlayerCount} Players)`,
+        status: 'active',
+        players: currentNames.slice(0, selectedPlayerCount),
+        bracket,
+        currentRound: roundKeyFor(selectedPlayerCount, 1),
+        winner: null,
+        createdAt: new Date()
+      })
+
+      setPlayerNames(prev => ({
+        ...prev,
+        [selectedPlayerCount]: currentNames.slice(0, selectedPlayerCount)
+      }))
+
+      addChatMessage('assistant', `Created ${selectedPlayerCount} player bracket locally! Backend unavailable.`)
     }
+  }, [selectedPlayerCount, playerNames, generateBracket, addChatMessage, tournament.name, applyBackendTournament])
 
-    if (isProcessing || sendGuardRef.current) {
-      if (source === 'voice') {
-        setInputMessage(userMessage)
-        setVoiceDraftStatus('blocked')
-        setVoiceDraftMessage('Sam is still responding. I saved that transcript in the input box.')
-        setAiStatus('Sam is still responding')
-      }
-      return false
+  // Derive current match info for status bar
+  const currentMatchInfo = useMemo(() => {
+    if (!tournament.bracket || tournament.status !== 'active') return null
+    const roundKey = tournament.currentRound
+    const roundMatches = tournament.bracket[roundKey]
+    if (!Array.isArray(roundMatches)) return null
+    const pendingMatch = roundMatches.find(m => !m.winner)
+    const completedCount = roundMatches.filter(m => m.winner).length
+    const totalCount = roundMatches.length
+    const roundLabels = { round1: 'Round 1', round2: 'Round 2', quarterfinals: 'Quarterfinals', semifinals: 'Semifinals', finals: 'Finals' }
+    return {
+      roundLabel: roundLabels[roundKey] || roundKey,
+      matchNumber: completedCount + 1,
+      totalMatches: totalCount,
+      player1: pendingMatch?.player1?.name || 'TBD',
+      player2: pendingMatch?.player2?.name || 'TBD',
+      allComplete: completedCount === totalCount
     }
+  }, [tournament.bracket, tournament.currentRound, tournament.status])
 
+  const processCommand = useCallback((message) => {
+    const lowerMessage = message.toLowerCase()
+
+    if (lowerMessage.includes('create tournament') || lowerMessage.includes('new tournament')) {
+      createCustomBracket()
+    } else if (lowerMessage.includes('reset') || lowerMessage.includes('clear')) {
+      const resetPlayers = playerNames[selectedPlayerCount].slice(0, selectedPlayerCount)
+      setTournament({
+        id: null,
+        name: `Tournament (${selectedPlayerCount} Players)`,
+        status: 'setup',
+        players: resetPlayers,
+        bracket: generateBracket(selectedPlayerCount, resetPlayers),
+        currentRound: roundKeyFor(selectedPlayerCount, 1),
+        winner: null,
+        createdAt: null
+      })
+      addChatMessage('assistant', 'Tournament reset! Ready to create a new tournament.')
+    } else {
+      addChatMessage('assistant', 'I can help you create tournaments and manage brackets. Try "Create tournament" or click "Create Custom Bracket" to get started!')
+    }
+  }, [selectedPlayerCount, createCustomBracket, addChatMessage, generateBracket, playerNames])
+
+  const sendGuardRef = useRef(false)
+  const handleSendMessage = useCallback(async () => {
+    if (!inputMessage.trim() || isProcessing) return
+    if (sendGuardRef.current) return
     sendGuardRef.current = true
 
-    setInputMessage(prev => (source === 'typed' || prev.trim() === userMessage ? '' : prev))
-    if (source === 'voice') {
-      lastAutoSentTranscriptRef.current = {
-        sessionId: sessionId || voiceSessionRef.current.id,
-        transcript: userMessage
-      }
-      setVoiceDraftMessage('')
-      setVoiceDraftStatus('')
-    }
+    const userMessage = inputMessage.trim()
+    setInputMessage('')
     setIsProcessing(true)
     setAiStatus('Processing...')
 
     addChatMessage('user', userMessage)
 
     try {
-      const proposedResult = parseTournamentWinnerIntent(userMessage)
-      if (proposedResult) {
-        const action = {
-          id: `winner-${Date.now()}`,
-          tournamentId: tournament.id,
-          tournamentName: tournament.name,
-          matchIndex: proposedResult.matchIndex,
-          roundType: proposedResult.roundType,
-          winnerName: proposedResult.winnerName,
-          loserName: proposedResult.loserName,
-          scoreText: proposedResult.scoreText
-        }
-        setPendingTournamentAction(action)
-        setActiveView('tournament')
-        addChatMessage(
-          'assistant',
-          `Sam heard: ${action.winnerName} beat ${action.loserName}${action.scoreText ? `, ${action.scoreText}` : ''}. Apply this result?`,
-          { actionType: 'confirmTournamentResult', actionId: action.id }
-        )
-        setAiStatus('Awaiting confirmation')
-        return true
-      }
-
-      // ScoreKeeper Sam capability-action dispatch (V1).
-      // Sam is a bespoke chat panel and does NOT mount EngineeringBaySidebar,
-      // so the shared onCapabilityAction prop is intentionally N/A here (the
-      // same architecture decision documented for Dewey). Sam instead routes
-      // capability actions in-panel through samActionSafety.js: freeform chat
-      // is classified by classifySamFreeformIntent and AI action payloads by
-      // normalizeSamAIAction, then dispatched via queueSamActionIntent to the
-      // existing panel functions (switch_view, create_tournament, undo,
-      // restore, score_submit). The backend stays authoritative: persistent
-      // writes are hard-guarded by reject_voice_write in backend/routers/scorekeeper.py.
-      const guardedIntent = classifySamFreeformIntent(userMessage)
-      if (guardedIntent) {
-        queueSamActionIntent(guardedIntent, { source: source === 'voice' ? 'voice' : 'chat' })
-        return true
-      }
-
       // Build tournament context for AI
       const context = {
         panel: 'scorekeeper',
@@ -1106,17 +1115,14 @@ export default function ScoreKeeperPanel() {
       console.log('[ScoreKeeper] Context:', context)
 
       const deviceId = resolveDeviceId()
-      const recentChatHistory = chatMessages
-        .filter((message) => message?.type === 'user' || message?.type === 'assistant')
-        .map((message) => ({
-          role: message.type === 'assistant' ? 'assistant' : 'user',
-          content: String(message.content ?? '').trim(),
-        }))
-        .filter((message) => message.content)
-        .slice(-(SAM_CHAT_HISTORY_LIMIT - 1))
-
       const messages = [
-        ...recentChatHistory,
+        ...chatMessages
+          .filter((message) => message?.type === 'user' || message?.type === 'assistant')
+          .map((message) => ({
+            role: message.type === 'assistant' ? 'assistant' : 'user',
+            content: String(message.content ?? '').trim(),
+          }))
+          .filter((message) => message.content),
         { role: 'user', content: userMessage },
       ]
 
@@ -1156,13 +1162,15 @@ export default function ScoreKeeperPanel() {
         .catch(() => { })
         .finally(() => setIsSamSpeaking(false))
 
-      const rawAction = result?.action || result?.tool_action || result?.actionEnvelope || result?.message?.action
-      if (rawAction !== undefined) {
-        queueSamActionIntent(normalizeSamAIAction(rawAction), { source: 'ai' })
-      } else {
-        setAiStatus('AI Ready')
+      // Check if AI suggested an action and execute it
+      const lowerResponse = responseText.toLowerCase()
+      if (lowerResponse.includes('create') && (lowerResponse.includes('tournament') || lowerResponse.includes('bracket'))) {
+        setTimeout(() => createCustomBracket(), 500)
+      } else if (lowerResponse.includes('reset') || lowerResponse.includes('clear')) {
+        setTimeout(() => processCommand('reset'), 500)
       }
-      return true
+
+      setAiStatus('AI Ready')
     } catch (error) {
       console.error('[ScoreKeeper] AI chat error:', error)
       console.error('[ScoreKeeper] Error details:', error?.message, error?.code, error)
@@ -1171,60 +1179,14 @@ export default function ScoreKeeperPanel() {
       const errorMsg = error?.message || error?.code || 'Unknown error'
       addChatMessage('assistant', `Chat error: ${errorMsg}. Please check console for details.`)
       setAiStatus(`AI Error: ${errorMsg}`)
-      return false
     } finally {
       setIsProcessing(false)
-      setTimeout(() => {
-        sendGuardRef.current = false
-        if (source === 'voice' && voiceAutoSendInFlightRef.current === userMessage) {
-          voiceAutoSendInFlightRef.current = ''
-        }
-      }, 500)
+      setTimeout(() => { sendGuardRef.current = false }, 500)
     }
-  }, [isProcessing, addChatMessage, tournament, selectedPlayerCount, leaderboardData, chatMessages, parseTournamentWinnerIntent, queueSamActionIntent])
-
-  useEffect(() => {
-    submitChatMessageRef.current = submitChatMessage
-  }, [submitChatMessage])
-
-  const handleSendMessage = useCallback(async () => {
-    await submitChatMessage(inputMessage, { source: 'typed' })
-  }, [inputMessage, submitChatMessage])
-
-  const handleChatInputChange = useCallback((event) => {
-    const nextValue = event.target.value
-    if (voiceAutoSendInFlightRef.current && nextValue.trim() !== voiceAutoSendInFlightRef.current) {
-      if (voiceAutoSendTimerRef.current) {
-        clearTimeout(voiceAutoSendTimerRef.current)
-        voiceAutoSendTimerRef.current = null
-      }
-      voiceAutoSendInFlightRef.current = ''
-    }
-    setInputMessage(nextValue)
-    if (voiceDraftStatus && !isListening) {
-      setVoiceDraftMessage('')
-      setVoiceDraftStatus('')
-    }
-  }, [isListening, voiceDraftStatus])
+  }, [inputMessage, isProcessing, addChatMessage, tournament, selectedPlayerCount, leaderboardData, chatMessages])
 
   const handleChatOpen = useCallback(() => setChatOpen(true), [])
-  const handleChatClose = useCallback(() => {
-    setChatOpen(false)
-    if (!isListening) return
-    setVoiceDraftStatus('transcribing')
-    setVoiceDraftMessage('Transcribing...')
-    stopSamRecording()
-  }, [isListening, stopSamRecording])
-
-  const samVoiceReliabilityText = samVoiceWarning || (samVoiceWsConnected ? 'Voice connected' : 'Voice connecting')
-  const samVoiceReliabilityClass = samVoiceWarning || !samVoiceWsConnected ? 'is-warning' : 'is-ready'
-  const samVoiceButtonState = getMicButtonState({
-    isRecording: isListening,
-    isBusy: !isSamSpeaking && (isProcessing || voiceDraftStatus === 'transcribing' || voiceDraftStatus === 'final'),
-    isUnavailable: !isSamSpeaking && samVoiceWsConnected === false,
-    busyReason: voiceDraftStatus === 'transcribing' ? 'Transcribing...' : 'Sam is still responding',
-    unavailableReason: samVoiceWarning || 'Voice connecting',
-  })
+  const handleChatClose = useCallback(() => setChatOpen(false), [])
 
   // Big Board full-screen display (read-only)
   if (bigBoard) {
@@ -1232,10 +1194,10 @@ export default function ScoreKeeperPanel() {
       <div className="scorekeeper-panel-wrapper" style={{ padding: 24 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div style={{ fontSize: 32, fontWeight: 800 }}>SAM</div>
+            <div style={{ fontSize: 48 }}>🎮</div>
             <div>
-              <div style={{ fontSize: 28, fontWeight: 700, color: '#c8ff00' }}>ScoreKeeper Sam - Big Board</div>
-              <div style={{ color: '#9ca3af' }}>Cabinet leaderboard (read-only)</div>
+              <div style={{ fontSize: 28, fontWeight: 700, color: '#c8ff00' }}>ScoreKeeper Sam — Big Board</div>
+              <div style={{ color: '#9ca3af' }}>Live leaderboard (read-only)</div>
             </div>
           </div>
           <div style={{ color: '#9ca3af' }}>{new Date().toLocaleString()}</div>
@@ -1294,19 +1256,17 @@ export default function ScoreKeeperPanel() {
               </div>
             </div>
             <div className="sam-header-divider" />
-            {(topScoreLoading || scoreTargetBanner) && (
+            {(topScoreLoading || topScoreBanner) && (
               <div
-                className={`sam-header-ticker ${scoreTargetBanner?.mode || ''}`}
-                style={topScoreLoading && !scoreTargetBanner ? { opacity: 0.55 } : undefined}
+                className="sam-header-ticker"
+                style={topScoreLoading ? { opacity: 0.55 } : undefined}
               >
                 <span className="material-symbols-outlined">bolt</span>
-                <span className="sam-header-ticker-copy">
-                  <span className="sam-header-ticker-main">
-                    {topScoreLoading && !scoreTargetBanner ? '... PTS TO BEAT!' : scoreTargetBanner?.main}
-                  </span>
-                  {!topScoreLoading && scoreTargetBanner?.detail && (
-                    <span className="sam-header-ticker-detail">
-                      {scoreTargetBanner.detail}
+                <span style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.15 }}>
+                  <span>{topScoreLoading ? '... PTS TO BEAT!' : `${formatScoreValue(topScoreBanner?.score)} PTS TO BEAT!`}</span>
+                  {!topScoreLoading && (topScoreBanner?.player || topScoreBanner?.game) && (
+                    <span style={{ fontSize: '0.7rem', fontWeight: 500, letterSpacing: '0.03em', opacity: 0.85 }}>
+                      {[topScoreBanner?.player, topScoreBanner?.game].filter(Boolean).join(' — ')}
                     </span>
                   )}
                 </span>
@@ -1330,12 +1290,12 @@ export default function ScoreKeeperPanel() {
               </button>
             </div>
             {/* Resume Last Tournament */}
-            {savedTournamentList.length > 0 && (
+            {tournamentList.length > 0 && (
               <button
                 className="chat-toggle-btn"
                 onClick={async () => {
                   try {
-                    const last = savedTournamentList.find(item => item.status === 'active') || savedTournamentList[0]
+                    const last = tournamentList[0]
                     if (!last?.id) return
                     const srv = await getTournament(last.id)
                     applyBackendTournament(srv, { silent: false })
@@ -1361,31 +1321,10 @@ export default function ScoreKeeperPanel() {
           </div>
         </header>
 
-        {/* Local score source status */}
+        {/* Plugin Paused Banner */}
         {(pluginPaused || scoresCached || paused) && (
           <div className="scorekeeper-paused-banner">
-            Local score source unavailable -- showing cached results
-          </div>
-        )}
-        {mameCaptureStatus && (
-          <div
-            className="scorekeeper-paused-banner"
-            style={{ borderColor: 'rgba(96,165,250,0.45)', color: '#bfdbfe' }}
-          >
-            MAME capture: {mameCaptureStatus.ui_label || 'Manual scoring available'}
-          </div>
-        )}
-        {tournamentPersistPending && (
-          <div className="scorekeeper-paused-banner">
-            Saving tournament result to the local tournament file...
-          </div>
-        )}
-        {tournamentSaveWarning && (
-          <div
-            className="scorekeeper-paused-banner"
-            style={{ borderColor: 'rgba(248,113,113,0.55)', color: '#fecaca' }}
-          >
-            {tournamentSaveWarning}
+            Plugin offline -- showing cached results
           </div>
         )}
 
@@ -1399,14 +1338,13 @@ export default function ScoreKeeperPanel() {
                   <span className="material-symbols-outlined">leaderboard</span>
                   ALL-TIME LEGENDS
                 </h2>
-                <div className="sam-time-filters" aria-label="Leaderboard scope">
-                  {/* TODO(sam-v2): Only All-Time scope is shown today. Add Today
-                      and Weekly time-scoped leaderboards (the backend has no
-                      time-window query yet); keep All-Time as the default. */}
-                  <span className="active">All-Time Local</span>
+                <div className="sam-time-filters">
+                  <button className="inactive">Today</button>
+                  <button className="inactive">Weekly</button>
+                  <button className="active">All-Time</button>
                 </div>
               </div>
-              <div className={`sam-leaderboard-body ${leaderboardData.length > 0 ? 'leaderboard-refresh-sparkle' : ''}`}>
+              <div className="sam-leaderboard-body">
                 <table className="sam-leaderboard-table">
                   <thead>
                     <tr>
@@ -1423,10 +1361,87 @@ export default function ScoreKeeperPanel() {
                       const dateStr = entry.timestamp ? new Date(entry.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '--'
                       const gid = entry.gameId || entry.game_id
 
-                      // Top 3 podium rows (Gold/Silver/Bronze)
-                      if (idx < 3) {
-                        const isNewRecord = idx === 0 && !leaderboardLoading; // sparkle on top #1
-                        return (<LeaderboardRankRow key={idx} rank={idx + 1} playerName={playerName} score={score} dateStr={dateStr} gid={gid} onSelectGame={fetchByGame} isNewRecord={isNewRecord} />)
+                      // Rank 1 -- Gold
+                      if (idx === 0) {
+                        return (
+                          <tr key={idx} className="sam-rank-row rank-1" onClick={() => gid && fetchByGame(gid)} style={{ cursor: gid ? 'pointer' : 'default' }}>
+                            <td colSpan="4">
+                              <div className="rank-row-inner">
+                                <div className="rank-info-left">
+                                  <div className="rank-badge">
+                                    <span className="material-symbols-outlined" style={{ fontSize: '1.125rem' }}>emoji_events</span>
+                                  </div>
+                                  <span className="rank-number">#1</span>
+                                  <div className="rank-player-section">
+                                    <span className="rank-player-name">{playerName}</span>
+                                    <span className="rank-tag">MVP</span>
+                                  </div>
+                                </div>
+                                <div className="rank-info-right">
+                                  <div className="rank-score-section">
+                                    <span className="rank-score">{score}</span>
+                                    <div className="rank-new-record">RECORD HOLDER</div>
+                                  </div>
+                                  <span className="rank-date">{dateStr}</span>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      }
+
+                      // Rank 2 -- Silver
+                      if (idx === 1) {
+                        return (
+                          <tr key={idx} className="sam-rank-row rank-2" onClick={() => gid && fetchByGame(gid)} style={{ cursor: gid ? 'pointer' : 'default' }}>
+                            <td colSpan="4">
+                              <div className="rank-row-inner">
+                                <div className="rank-info-left">
+                                  <div className="rank-badge">
+                                    <span className="material-symbols-outlined" style={{ fontSize: '1rem' }}>military_tech</span>
+                                  </div>
+                                  <span className="rank-number">#2</span>
+                                  <div className="rank-player-section">
+                                    <span className="rank-player-name">{playerName}</span>
+                                  </div>
+                                </div>
+                                <div className="rank-info-right">
+                                  <div className="rank-score-section">
+                                    <span className="rank-score">{score}</span>
+                                  </div>
+                                  <span className="rank-date">{dateStr}</span>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      }
+
+                      // Rank 3 -- Bronze
+                      if (idx === 2) {
+                        return (
+                          <tr key={idx} className="sam-rank-row rank-3" onClick={() => gid && fetchByGame(gid)} style={{ cursor: gid ? 'pointer' : 'default' }}>
+                            <td colSpan="4">
+                              <div className="rank-row-inner">
+                                <div className="rank-info-left">
+                                  <div className="rank-badge">
+                                    <span className="material-symbols-outlined" style={{ fontSize: '1rem' }}>military_tech</span>
+                                  </div>
+                                  <span className="rank-number">#3</span>
+                                  <div className="rank-player-section">
+                                    <span className="rank-player-name">{playerName}</span>
+                                  </div>
+                                </div>
+                                <div className="rank-info-right">
+                                  <div className="rank-score-section">
+                                    <span className="rank-score">{score}</span>
+                                  </div>
+                                  <span className="rank-date">{dateStr}</span>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )
                       }
 
                       // Standard rows (#4+)
@@ -1439,14 +1454,7 @@ export default function ScoreKeeperPanel() {
                         </tr>
                       )
                     })}
-                    {leaderboardLoading && leaderboardData.length === 0 && (
-                      <tr>
-                        <td colSpan="4" style={{ textAlign: 'center', padding: '2rem', color: 'var(--sam-text-muted)' }}>
-                          Loading local scores...
-                        </td>
-                      </tr>
-                    )}
-                    {!leaderboardLoading && leaderboardData.length === 0 && (
+                    {leaderboardData.length === 0 && (
                       <tr>
                         <td colSpan="4" style={{ textAlign: 'center', padding: '2rem', color: 'var(--sam-text-muted)' }}>
                           No scores recorded yet. Submit a score below to get started!
@@ -1456,18 +1464,6 @@ export default function ScoreKeeperPanel() {
                   </tbody>
                 </table>
               </div>
-              {byGame && (
-                <div className="sam-selected-game-summary" style={{ padding: '0.75rem 1rem', borderTop: '1px solid rgba(148,163,184,0.18)', color: 'var(--sam-text-muted)', fontSize: '0.85rem' }}>
-                  <strong style={{ color: 'white' }}>{byGame.gameTitle || byGame.gameId || 'Selected game'}</strong>
-                  {byGame.scores?.length > 0 ? (
-                    <span>
-                      {' '}top score: {byGame.scores[0]?.player || 'Unknown'} - {formatScoreValue(byGame.scores[0]?.score)}
-                    </span>
-                  ) : (
-                    <span> has no recorded per-game scores yet.</span>
-                  )}
-                </div>
-              )}
             </section>
 
             {/* Right Column: Sidebar (40%) */}
@@ -1479,18 +1475,18 @@ export default function ScoreKeeperPanel() {
                 </div>
                 <h3>
                   <span className="material-symbols-outlined">badge</span>
-                  Cabinet Snapshot
+                  Personal Performance
                 </h3>
                 <div className="sam-stats-main">
                   <div>
-                    <p className="stat-label">Cabinet Best</p>
+                    <p className="stat-label">High Score</p>
                     <p className="stat-value-large">
                       {leaderboardData.length > 0 ? formatScoreValue(leaderboardData[0]?.score ?? leaderboardData[0]?.bestScore) : '--'}
                     </p>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    <p className="stat-label">Source</p>
-                    <p className="stat-value-rank">Local</p>
+                    <p className="stat-label">Rank</p>
+                    <p className="stat-value-rank">#1</p>
                   </div>
                 </div>
                 <div className="sam-progress-bar">
@@ -1507,7 +1503,7 @@ export default function ScoreKeeperPanel() {
                   <div>
                     <p className="stat-mini-label">Status</p>
                     <p className="stat-mini-value stat-green">
-                      {pluginPaused ? 'Cached local' : 'Local'} <span className="material-symbols-outlined" style={{ fontSize: '0.75rem', verticalAlign: 'middle' }}>{pluginPaused ? 'cloud_off' : 'arrow_upward'}</span>
+                      {pluginPaused ? 'Cached' : 'Live'} <span className="material-symbols-outlined" style={{ fontSize: '0.75rem', verticalAlign: 'middle' }}>{pluginPaused ? 'cloud_off' : 'arrow_upward'}</span>
                     </p>
                   </div>
                 </div>
@@ -1543,60 +1539,6 @@ export default function ScoreKeeperPanel() {
               <div className="sam-review-queue glass-panel">
                 <div className="sam-review-header">
                   <h3>
-                    <span className="material-symbols-outlined">sports_score</span>
-                    Active Arcade Session
-                  </h3>
-                  <span className="live-label">{activeArcadeSession?.status || 'IDLE'}</span>
-                </div>
-                <div className="sam-review-body">
-                  {activeArcadeSession ? (
-                    <div className="sam-review-item">
-                      <div className="sam-review-copy">
-                        <strong>{activeArcadeSession.game_title || 'Unknown game'}</strong>
-                        <span>{activeArcadeSession.rom_name || activeArcadeSession.platform || 'No ROM evidence'}</span>
-                        <span>{activeArcadeSession.tournament_binding?.status === 'bound'
-                          ? `In play: ${activeArcadeSession.tournament_binding.player1} vs ${activeArcadeSession.tournament_binding.player2}`
-                          : 'No bound tournament match'}</span>
-                        <span>{activeArcadeSession.baseline_status ? `Baseline: ${activeArcadeSession.baseline_status}` : 'Baseline not captured'}</span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="sam-review-empty">No LoRa-launched arcade session is active.</div>
-                  )}
-                </div>
-              </div>
-
-              <div className="sam-review-queue glass-panel">
-                <div className="sam-review-header">
-                  <h3>
-                    <span className="material-symbols-outlined">rule_settings</span>
-                    Winner Candidates
-                  </h3>
-                  <span className="live-label">{winnerCandidates.length} PENDING</span>
-                </div>
-                <div className="sam-review-body">
-                  {winnerCandidates.length > 0 ? winnerCandidates.map((candidate) => (
-                    <div key={candidate.candidate_id} className="sam-review-item">
-                      <div className="sam-review-copy">
-                        <strong>{candidate.game_title || candidate.tournament_binding?.game || 'Tournament match'}</strong>
-                        <span>{candidate.winner_player ? `Candidate: ${candidate.winner_player}` : 'No single winner found'}</span>
-                        <span>{candidate.tournament_binding?.player1 || 'P1'} vs {candidate.tournament_binding?.player2 || 'P2'}</span>
-                        <span>{candidate.reason || 'Needs operator confirmation'}</span>
-                      </div>
-                      <div className="sam-review-actions">
-                        <button className="action-btn" disabled={winnerCandidateBusyId === candidate.candidate_id || !candidate.winner_player} onClick={() => handleWinnerCandidateAction(candidate, 'apply')}>Confirm</button>
-                        <button className="action-btn ghost-btn" disabled={winnerCandidateBusyId === candidate.candidate_id} onClick={() => handleWinnerCandidateAction(candidate, 'reject')}>Reject</button>
-                      </div>
-                    </div>
-                  )) : (
-                    <div className="sam-review-empty">No tournament winner candidates pending.</div>
-                  )}
-                </div>
-              </div>
-
-              <div className="sam-review-queue glass-panel">
-                <div className="sam-review-header">
-                  <h3>
                     <span className="material-symbols-outlined">fact_check</span>
                     Manual Review Queue
                   </h3>
@@ -1627,9 +1569,9 @@ export default function ScoreKeeperPanel() {
                 <div className="sam-recent-records-header">
                   <h3>
                     <span className="material-symbols-outlined">new_releases</span>
-                    Top Scores
+                    Recent Records
                   </h3>
-                  <span className="live-label">LOCAL TOP</span>
+                  <span className="live-label">LIVE FEED</span>
                 </div>
                 <div className="sam-recent-records-body">
                   {(leaderboardData || []).slice(0, 5).map((entry, idx) => (
@@ -1640,13 +1582,13 @@ export default function ScoreKeeperPanel() {
                       </div>
                       <div style={{ textAlign: 'right' }}>
                         <span className="record-score">{formatScoreValue(entry.score ?? entry.bestScore)}</span>
-                        {idx === 0 && <span className="record-new">BEST</span>}
+                        {idx === 0 && <span className="record-new">NEW!</span>}
                       </div>
                     </div>
                   ))}
                   {leaderboardData.length === 0 && (
                     <div style={{ textAlign: 'center', color: 'var(--sam-text-dim)', fontSize: '0.8rem' }}>
-                      No top scores yet
+                      No recent records
                     </div>
                   )}
                 </div>
@@ -1674,7 +1616,7 @@ export default function ScoreKeeperPanel() {
                 <div className="sam-cabinet-health">
                   <div className="health-header">
                     <span className="health-label">SYSTEM STATUS</span>
-                    <span className="health-value">{pluginPaused ? 'Cached' : 'Local ready'}</span>
+                    <span className="health-value">{pluginPaused ? '⚠ Cached' : '✓ Live'}</span>
                   </div>
                   <div className="health-bar">
                     <div className="health-bar-fill" style={{ width: pluginPaused ? '50%' : '98%' }} />
@@ -1698,7 +1640,7 @@ export default function ScoreKeeperPanel() {
                   {tournament.name}
                 </h2>
                 <span style={{ fontSize: '0.75rem', color: 'var(--sam-text-muted)' }}>
-                  {tournament.status === 'active' ? 'Active' : tournament.status === 'completed' ? 'Completed' : tournament.status === 'archived' ? 'Archived' : 'Setup'}
+                  {tournament.status === 'active' ? '● Active' : tournament.status === 'completed' ? '✓ Completed' : '○ Setup'}
                 </span>
               </div>
               {/* Match Status Bar */}
@@ -1715,7 +1657,7 @@ export default function ScoreKeeperPanel() {
                   </div>
                   <div className="match-status-progress">
                     Match {currentMatchInfo.matchNumber} of {currentMatchInfo.totalMatches}
-                    {currentMatchInfo.allComplete && ' done'}
+                    {currentMatchInfo.allComplete && ' ✓'}
                   </div>
                 </div>
               )}
@@ -1723,15 +1665,6 @@ export default function ScoreKeeperPanel() {
                 <div className="sam-match-status-bar champion">
                   <span className="material-symbols-outlined" style={{ color: '#ffd700' }}>emoji_events</span>
                   <span className="match-status-champion">Champion: {tournament.winner.name}</span>
-                </div>
-              )}
-              {tournament.status === 'archived' && (
-                <div className="sam-match-status-bar">
-                  <div className="match-status-round">
-                    <span className="material-symbols-outlined">inventory_2</span>
-                    Archived tournament
-                  </div>
-                  <div className="match-status-progress">Read-only local record</div>
                 </div>
               )}
               <div className="sam-bracket-body">
@@ -1747,7 +1680,7 @@ export default function ScoreKeeperPanel() {
                       <div className="round">
                         <div className="round-label">ROUND 1</div>
                         {tournament.bracket.round1.map((match) => (
-                          <BracketMatch key={match.id} match={match} roundType="round1" isLive={currentMatchInfo && currentMatchInfo.matchId === match.id} onPlayerClick={tournament.status === 'active' && !tournamentPersistPending ? advancePlayer : () => { }} />
+                          <BracketMatch key={match.id} match={match} roundType="round1" onPlayerClick={advancePlayer} />
                         ))}
                       </div>
                     )}
@@ -1755,7 +1688,7 @@ export default function ScoreKeeperPanel() {
                       <div className="round">
                         <div className="round-label">ROUND 2</div>
                         {tournament.bracket.round2.map((match) => (
-                          <BracketMatch key={match.id} match={match} roundType="round2" isLive={currentMatchInfo && currentMatchInfo.matchId === match.id} onPlayerClick={tournament.status === 'active' && !tournamentPersistPending ? advancePlayer : () => { }} />
+                          <BracketMatch key={match.id} match={match} roundType="round2" onPlayerClick={advancePlayer} />
                         ))}
                       </div>
                     )}
@@ -1763,7 +1696,7 @@ export default function ScoreKeeperPanel() {
                       <div className="round">
                         <div className="round-label">QUARTERFINALS</div>
                         {tournament.bracket.quarterfinals.map((match) => (
-                          <BracketMatch key={match.id} match={match} roundType="quarterfinals" isLive={currentMatchInfo && currentMatchInfo.matchId === match.id} onPlayerClick={tournament.status === 'active' && !tournamentPersistPending ? advancePlayer : () => { }} />
+                          <BracketMatch key={match.id} match={match} roundType="quarterfinals" onPlayerClick={advancePlayer} />
                         ))}
                       </div>
                     )}
@@ -1771,19 +1704,16 @@ export default function ScoreKeeperPanel() {
                       <div className="round">
                         <div className="round-label">SEMIFINALS</div>
                         {tournament.bracket.semifinals.map((match) => (
-                          <BracketMatch key={match.id} match={match} roundType="semifinals" isLive={currentMatchInfo && currentMatchInfo.matchId === match.id} onPlayerClick={tournament.status === 'active' && !tournamentPersistPending ? advancePlayer : () => { }} />
+                          <BracketMatch key={match.id} match={match} roundType="semifinals" onPlayerClick={advancePlayer} />
                         ))}
                       </div>
                     )}
                     {tournament.bracket?.finals?.length > 0 && (
                       <div className="round">
                         <div className="round-label">FINALS</div>
-                        <BracketMatch match={tournament.bracket.finals[0]} roundType="finals" isLive={currentMatchInfo && currentMatchInfo.matchId === tournament.bracket.finals[0].id} onPlayerClick={tournament.status === 'active' && !tournamentPersistPending ? advancePlayer : () => { }} />
-                        <div className={`tournament-winner-display${tournament.winner ? ' champion-crowned sparkle champion-animation' : ''}`}>
-                          <div className="trophy-icon">
-                            <img src="/champion-trophy.png" alt="Champion Trophy" className="trophy-img" />
-                            {tournament.winner && <span className="trophy-sparkle" style={{ animation: 'sparkle 1.2s ease-out 3, champion-pulse 2s infinite' }}>🏆</span>}
-                          </div>
+                        <BracketMatch match={tournament.bracket.finals[0]} roundType="finals" onPlayerClick={advancePlayer} />
+                        <div className="tournament-winner-display">
+                          <div className="trophy-icon">🏆</div>
                           <div style={{ fontSize: '1.25rem', fontWeight: 700, color: tournament.winner ? '#ffd700' : 'var(--sam-text-muted)' }}>
                             {tournament.winner ? tournament.winner.name : 'TBD'}
                           </div>
@@ -1831,30 +1761,16 @@ export default function ScoreKeeperPanel() {
                   addChatMessage('assistant', 'Players shuffled! Seeding randomized.')
                 }}>Random</button>
                 <button className="preset-btn" onClick={async () => {
-                  if (savedTournamentList.length === 0) {
+                  if (tournamentList.length === 0) {
                     addChatMessage('assistant', 'No saved tournaments found.')
                     return
                   }
                   try {
-                    const last = savedTournamentList.find(item => item.status === 'active') || savedTournamentList[0]
+                    const last = tournamentList[0]
                     const srv = await getTournament(last.id)
                     applyBackendTournament(srv, { silent: false })
                   } catch { addChatMessage('assistant', 'Failed to load saved tournament.') }
                 }}>Load Saved</button>
-                {archivedTournamentList.length > 0 && (
-                  <button className="preset-btn" onClick={async () => {
-                    try {
-                      const last = archivedTournamentList[0]
-                      const srv = await getTournament(last.id)
-                      applyBackendTournament(srv, { silent: false })
-                    } catch { addChatMessage('assistant', 'Failed to load archived tournament.') }
-                  }}>Load Archive</button>
-                )}
-                {tournament.status === 'completed' && (
-                  <button className="preset-btn" onClick={archiveCurrentTournament} disabled={tournamentPersistPending}>
-                    Archive Completed
-                  </button>
-                )}
               </div>
 
               <div className="section-title">Player Count</div>
@@ -1879,8 +1795,6 @@ export default function ScoreKeeperPanel() {
                     onChange={(e) => {
                       const on = e.target.checked
                       setUseProfileForScore(on)
-                      setScorePreview(null)
-                      setGuestScoreConfirmKey(null)
                       if (on && profileData?.displayName) {
                         setScoreForm(prev => ({ ...prev, player: profileData.displayName }))
                       }
@@ -1890,22 +1804,43 @@ export default function ScoreKeeperPanel() {
                   Use Profile {profileData?.displayName ? `(${profileData.displayName})` : '--'}
                 </label>
               </div>
-              <input type="text" className="player-input" placeholder="Game" value={scoreForm.game} onChange={(e) => updateScoreField('game', e.target.value)} />
-              <input type="text" className="player-input" placeholder="Player Name" value={useProfileForScore && profileData?.displayName ? profileData.displayName : scoreForm.player} onChange={(e) => updateScoreField('player', e.target.value)} disabled={useProfileForScore && !!profileData?.displayName} />
-              <input type="number" className="player-input" placeholder="Score" value={scoreForm.score} onChange={(e) => updateScoreField('score', e.target.value)} />
+              <input type="text" className="player-input" placeholder="Game" value={scoreForm.game} onChange={(e) => setScoreForm({ ...scoreForm, game: e.target.value })} />
+              <input type="text" className="player-input" placeholder="Player Name" value={useProfileForScore && profileData?.displayName ? profileData.displayName : scoreForm.player} onChange={(e) => setScoreForm({ ...scoreForm, player: e.target.value })} disabled={useProfileForScore && !!profileData?.displayName} />
+              <input type="number" className="player-input" placeholder="Score" value={scoreForm.score} onChange={(e) => setScoreForm({ ...scoreForm, score: e.target.value })} />
               <div style={{ display: 'flex', gap: '0.25rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
-                <button className="action-btn" onClick={() => handleManualScorePreview()} disabled={!canPreviewManualScore}>Preview</button>
-                {scorePreviewIsGuest && !guestScoreConfirmed && (
-                  <button className="action-btn" onClick={confirmGuestScore}>Confirm Guest</button>
-                )}
-                <button className="action-btn" onClick={handleManualScoreApply} disabled={!scorePreview || guestScoreNeedsConfirmation}>Apply</button>
+                <button className="action-btn" onClick={async () => {
+                  try {
+                    const eligible = Boolean(consent?.accepted && (consent?.scopes || []).includes('leaderboard_public'))
+                    const payload = { ...scoreForm, ...(useProfileForScore && profileData ? { player: profileData.displayName, player_userId: profileData.userId, player_source: 'profile', publicLeaderboardEligible: eligible } : { player_source: 'guest', publicLeaderboardEligible: false }) }
+                    const result = await previewScoreSubmit(payload)
+                    setScorePreview(result)
+                    addChatMessage('assistant', 'Score preview ready!')
+                  } catch (err) { addChatMessage('assistant', `Preview failed: ${err.message}`) }
+                }} disabled={!scoreForm.game || !scoreForm.player || !scoreForm.score}>Preview</button>
+                <button className="action-btn" onClick={async () => {
+                  try {
+                    const eligible = Boolean(consent?.accepted && (consent?.scopes || []).includes('leaderboard_public'))
+                    const payload = { ...scoreForm, ...(useProfileForScore && profileData ? { player: profileData.displayName, player_userId: profileData.userId, player_source: 'profile', publicLeaderboardEligible: eligible } : { player_source: 'guest', publicLeaderboardEligible: false }) }
+                    try {
+                      const matches = await resolveGameByTitle(scoreForm.game)
+                      const first = Array.isArray(matches) && matches.length > 0 ? matches[0] : null
+                      if (first && first.id) { await submitScoreViaPlugin({ gameId: first.id, player: payload.player, score: Number(payload.score) }); addChatMessage('assistant', `Score submitted via plugin for ${payload.player}`) }
+                    } catch { /* fallback */ }
+                    const result = await applyScoreSubmit(payload)
+                    if (result.backup_path) { setLastBackup(result.backup_path); addChatMessage('assistant', `Score submitted for ${scoreForm.player}!`) }
+                    else { addChatMessage('assistant', `Score submitted for ${scoreForm.player}!`) }
+                    setScoreForm({ game: '--', player: '--', score: '--' })
+                    setScorePreview(null)
+                    const leaderboard = await getLeaderboard({ limit: 10 })
+                    setLeaderboardData(leaderboard.scores || [])
+                    setScoresCached(!!leaderboard.cached)
+                    setPluginPaused(!!leaderboard.cached)
+                  } catch (err) { addChatMessage('assistant', `Submit failed: ${err.message}`) }
+                }} disabled={!scorePreview}>Apply</button>
                 <button className="action-btn ghost-btn" onClick={undoLast} disabled={!lastBackup}>Undo</button>
               </div>
               {scorePreview && (
                 <div style={{ marginTop: '0.5rem', padding: '0.5rem', background: 'rgba(13, 204, 242, 0.1)', borderRadius: '0.375rem' }}>
-                  {scorePreviewNotice && (
-                    <div style={{ marginBottom: '0.5rem', color: '#fbbf24', fontSize: '0.75rem' }}>{scorePreviewNotice}</div>
-                  )}
                   <pre style={{ fontSize: '0.7rem', color: 'var(--sam-primary)', margin: 0, whiteSpace: 'pre-wrap' }}>{JSON.stringify(scorePreview, null, 2)}</pre>
                 </div>
               )}
@@ -1945,7 +1880,7 @@ export default function ScoreKeeperPanel() {
             <form className="sam-score-form" onSubmit={(e) => { e.preventDefault() }}>
               <div className="sam-game-input">
                 <span className="material-symbols-outlined game-icon" style={{ fontSize: '1.25rem' }}>sports_esports</span>
-                <input type="text" placeholder="Game title..." value={scoreForm.game} onChange={(e) => updateScoreField('game', e.target.value)} />
+                <input type="text" placeholder="Game title..." value={scoreForm.game} onChange={(e) => setScoreForm({ ...scoreForm, game: e.target.value })} />
               </div>
               <div className="sam-player-select">
                 <span className="material-symbols-outlined select-icon">account_circle</span>
@@ -1954,8 +1889,6 @@ export default function ScoreKeeperPanel() {
                   onChange={(e) => {
                     const isProfile = e.target.value === 'profile'
                     setUseProfileForScore(isProfile)
-                    setScorePreview(null)
-                    setGuestScoreConfirmKey(null)
                     if (isProfile && profileData?.displayName) {
                       setScoreForm(prev => ({ ...prev, player: profileData.displayName }))
                     }
@@ -1967,7 +1900,7 @@ export default function ScoreKeeperPanel() {
               </div>
               <div className="sam-score-input">
                 <span className="input-prefix">PTS:</span>
-                <input type="text" placeholder="00,000,000" value={scoreForm.score} onChange={(e) => updateScoreField('score', e.target.value)} />
+                <input type="text" placeholder="00,000,000" value={scoreForm.score} onChange={(e) => setScoreForm({ ...scoreForm, score: e.target.value })} />
               </div>
               <button type="button" className="sam-undo-btn" onClick={undoLast} disabled={!lastBackup} title={lastBackup ? 'Undo last score' : 'No backup available'}>
                 <span className="material-symbols-outlined">undo</span>
@@ -1975,21 +1908,42 @@ export default function ScoreKeeperPanel() {
               <button
                 type="button"
                 className="sam-submit-btn"
-                disabled={!canPreviewQuickScore}
-                onClick={handleQuickScoreAction}
+                disabled={!scoreForm.game || !scoreForm.score}
+                onClick={async () => {
+                  try {
+                    const eligible = Boolean(consent?.accepted && (consent?.scopes || []).includes('leaderboard_public'))
+                    const payload = {
+                      ...scoreForm,
+                      ...(useProfileForScore && profileData ? {
+                        player: profileData.displayName, player_userId: profileData.userId, player_source: 'profile', publicLeaderboardEligible: eligible
+                      } : { player_source: 'guest', publicLeaderboardEligible: false })
+                    }
+                    try {
+                      const matches = await resolveGameByTitle(scoreForm.game)
+                      const first = Array.isArray(matches) && matches.length > 0 ? matches[0] : null
+                      if (first && first.id) {
+                        await submitScoreViaPlugin({ gameId: first.id, player: payload.player, score: Number(payload.score) })
+                        addChatMessage('assistant', `Score submitted via plugin for ${payload.player}`)
+                      }
+                    } catch { /* fallback */ }
+                    const result = await applyScoreSubmit(payload)
+                    if (result?.backup_path) setLastBackup(result.backup_path)
+                    addChatMessage('assistant', `Score submitted for ${scoreForm.player || 'Guest'}!`)
+                    setScoreForm({ game: '--', player: '--', score: '--' })
+                    setScorePreview(null)
+                    const leaderboard = await getLeaderboard({ limit: 10 })
+                    setLeaderboardData(leaderboard.scores || [])
+                    setScoresCached(!!leaderboard.cached)
+                    setPluginPaused(!!leaderboard.cached)
+                  } catch (err) {
+                    addChatMessage('assistant', `Submit failed: ${err.message}`)
+                  }
+                }}
               >
-                <span>{scorePreview ? (guestScoreNeedsConfirmation ? 'Confirm Guest' : 'Log Score') : 'Preview Score'}</span>
-                <span className="material-symbols-outlined">{scorePreview ? (guestScoreNeedsConfirmation ? 'person_alert' : 'publish') : 'visibility'}</span>
+                <span>Log Score</span>
+                <span className="material-symbols-outlined">publish</span>
               </button>
             </form>
-            {scorePreview && (
-              <div style={{ marginTop: '0.5rem', padding: '0.5rem', background: 'rgba(13, 204, 242, 0.1)', borderRadius: '0.375rem' }}>
-                {scorePreviewNotice && (
-                  <div style={{ marginBottom: '0.5rem', color: '#fbbf24', fontSize: '0.75rem' }}>{scorePreviewNotice}</div>
-                )}
-                <pre style={{ fontSize: '0.7rem', color: 'var(--sam-primary)', margin: 0, whiteSpace: 'pre-wrap' }}>{JSON.stringify(scorePreview, null, 2)}</pre>
-              </div>
-            )}
           </footer>
         )}
       </div>
@@ -2001,90 +1955,25 @@ export default function ScoreKeeperPanel() {
             <img src="/sam-avatar.jpeg" alt="Sam" className="chat-avatar" />
             <div className="chat-info">
               <h3>ScoreKeeper Sam</h3>
-              <div className="chat-status">Ready to assist</div>
-              <div className={`chat-voice-status ${samVoiceReliabilityClass}`} aria-live="polite">
-                <span className="chat-voice-status-dot" aria-hidden="true" />
-                <span>{samVoiceReliabilityText}</span>
-              </div>
+              <div className="chat-status">✓ Ready to assist</div>
             </div>
-            <button className="chat-close-btn" onClick={handleChatClose} aria-label="Close chat">x</button>
+            <button className="chat-close-btn" onClick={handleChatClose} aria-label="Close chat">×</button>
           </div>
 
           <div className="welcome-message">
-            Welcome to ScoreKeeper Sam. I track local high scores, help review manual scores, and run basic 4/8/16/32 player brackets. What needs checking?
+            Welcome to ScoreKeeper Sam! I'm your Tournament Commander, ready to manage competitions, create brackets, and track scores. What can I help you with today?
           </div>
 
           <div className="chat-messages" ref={chatMessagesRef}>
             {chatMessages.map((message) => (
               <div key={message.id} className={`message ${message.type}`}>
-                <div className="message-avatar">{message.type === 'user' ? 'YOU' : 'SAM'}</div>
-                <div className="message-content">
-                  <div>{message.content}</div>
-                  {message.actionType === 'confirmTournamentResult' && pendingTournamentAction?.id === message.actionId && (
-                    <div className="sam-confirm-actions">
-                      <button
-                        type="button"
-                        className="action-btn"
-                        onClick={() => applyConfirmedTournamentResult(pendingTournamentAction)}
-                        disabled={isProcessing}
-                      >
-                        Apply Result
-                      </button>
-                      <button
-                        type="button"
-                        className="action-btn ghost-btn"
-                        onClick={() => {
-                          setPendingTournamentAction(null)
-                          addChatMessage('assistant', 'Result cancelled. No bracket changes were made.')
-                          setAiStatus('AI Ready')
-                        }}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                  {message.actionType === 'samActionIntent' && pendingSamActionIntent?.id === message.actionId && (
-                    <div className="sam-confirm-actions">
-                      {isSamConfirmableAction(pendingSamActionIntent) && (
-                        <button
-                          type="button"
-                          className="action-btn"
-                          onClick={() => confirmPendingSamAction(pendingSamActionIntent)}
-                          disabled={isProcessing}
-                        >
-                          {getSamActionConfirmLabel(pendingSamActionIntent)}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="action-btn ghost-btn"
-                        onClick={() => {
-                          setPendingSamActionIntent(null)
-                          addChatMessage('assistant', 'Action dismissed. No ScoreKeeper changes were made.')
-                          setAiStatus('AI Ready')
-                        }}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <div className="message-avatar">{message.type === 'user' ? '🎮' : '🏆'}</div>
+                <div className="message-content">{message.content}</div>
               </div>
             ))}
-            {voiceDraftMessage && (
-              <div className={`message ${['blocked', 'error', 'no-audio'].includes(voiceDraftStatus) ? 'system' : 'user'} voice-draft ${voiceDraftStatus ? `voice-${voiceDraftStatus}` : ''}`}>
-                <div className="message-avatar">{['blocked', 'error', 'no-audio'].includes(voiceDraftStatus) ? 'SAM' : 'YOU'}</div>
-                <div className="message-content">
-                  <div>{voiceDraftMessage}</div>
-                  {voiceDraftStatus === 'final' && (
-                    <div className="voice-draft-meta">Sending to Sam...</div>
-                  )}
-                </div>
-              </div>
-            )}
             {isProcessing && (
               <div className="message assistant">
-                <div className="message-avatar">SAM</div>
+                <div className="message-avatar">🏆</div>
                 <div className="message-content">Processing command...</div>
               </div>
             )}
@@ -2093,27 +1982,19 @@ export default function ScoreKeeperPanel() {
           <div className="chat-input-area">
             <div className="input-container">
               <button
-                className={[
-                  'voice-btn',
-                  isListening ? 'listening' : '',
-                  isSamSpeaking ? 'speaking' : '',
-                  samVoiceButtonState.isBusy ? 'is-loading' : '',
-                  samVoiceButtonState.isUnavailable ? 'is-unavailable' : '',
-                ].filter(Boolean).join(' ')}
-                aria-label={samVoiceButtonState.ariaLabel}
-                onClick={handleSamMicToggle}
-                disabled={samVoiceButtonState.disabled}
-                aria-busy={samVoiceButtonState.ariaBusy}
-                title={samVoiceButtonState.title}
+                className={`voice-btn ${isRecording ? 'listening' : ''} ${isSamSpeaking ? 'speaking' : ''}`}
+                aria-label={isRecording ? 'Stop listening' : 'Voice input'}
+                onClick={isRecording ? toggleListening : isSamSpeaking ? () => { stopSpeaking(); setIsSamSpeaking(false) } : toggleListening}
+                title={isRecording ? 'Listening... click to stop' : isSamSpeaking ? 'Sam is speaking... click to stop' : 'Click to speak'}
               >
-                {samVoiceButtonState.label}
+                {isRecording ? '🔴' : isSamSpeaking ? '🔊' : '🎤'}
               </button>
               <input
                 type="text"
                 className="chat-input"
                 placeholder="Type your command..."
                 value={inputMessage}
-                onChange={handleChatInputChange}
+                onChange={(e) => setInputMessage(e.target.value)}
                 onKeyPress={(e) => e.key === 'Enter' && handleSendMessage()}
                 disabled={isProcessing}
               />
@@ -2127,3 +2008,8 @@ export default function ScoreKeeperPanel() {
     </div>
   )
 }
+
+
+
+
+
