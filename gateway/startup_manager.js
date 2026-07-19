@@ -106,8 +106,25 @@ export async function initializeApp(app) {
   }
 
   // Test FastAPI connection
+  // WHY(STARTUP-READY-2): this probe had no time bound, so a backend that
+  // accepts TCP but answers /health slowly during warmup (5.8s measured on a
+  // cold boot) stalled createServer() before server.listen(). Bound the wait;
+  // the timeout rejection lands in the existing catch, which already falls
+  // back to the non-blocking pollForBackend loop. Promise.race (instead of an
+  // abort signal) keeps the fetch call shape unchanged; a raced-out request
+  // just resolves harmlessly later.
   try {
-    const response = await fetch(`${process.env.FASTAPI_URL}/health`);
+    const healthTimeoutMs = Math.max(1000, Number(process.env.AA_GATEWAY_STARTUP_HEALTH_TIMEOUT_MS) || 5000);
+    let healthTimer;
+    const response = await Promise.race([
+      fetch(`${process.env.FASTAPI_URL}/health`),
+      new Promise((_, reject) => {
+        healthTimer = setTimeout(
+          () => reject(new Error(`FastAPI /health did not answer within ${healthTimeoutMs}ms`)),
+          healthTimeoutMs
+        );
+      })
+    ]).finally(() => clearTimeout(healthTimer));
     if (!response.ok) {
       throw new Error(`FastAPI health check failed: ${response.status}`);
     }

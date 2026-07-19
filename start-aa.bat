@@ -157,11 +157,45 @@ if !BACKEND_READY! EQU 0 (
 echo [INFO] Backend startup window elapsed. Continuing to gateway startup.
 
 echo [INFO] Starting Gateway server on 127.0.0.1:8787...
-powershell -WindowStyle Hidden -Command "Start-Process -FilePath '%ComSpec%' -ArgumentList '/c call ""%REPOROOT%scripts\run-gateway.bat""' -WindowStyle Hidden"
+rem WHY(STARTUP-READY-2): gateway stdout previously went nowhere, so a failed
+rem cold start left only a stale gateway.log. Launch via start /min (same
+rem mechanism as the backend above) with output redirected so every run leaves
+rem current evidence. The AA-Gateway window title is what stop-aa.bat already
+rem targets in its taskkill fallback.
+start "AA-Gateway" /min %ComSpec% /c call "%REPOROOT%scripts\run-gateway.bat" ^> "%LOGDIR%\gateway.log" 2^>^&1
 
-echo [INFO] Waiting 6 seconds for gateway initialization...
-timeout /t 6 >nul
-echo [INFO] Gateway startup window elapsed. Opening UI.
+rem WHY(STARTUP-READY-2): a fixed 6-second wait launched Electron long before
+rem the gateway bound port 8787 (203s measured on a cold start: LaunchBox
+rem index + Dewey catalogs build before server.listen). Electron then burned
+rem its 10 retries on ERR_CONNECTION_REFUSED and exited with the startup
+rem failure dialog. Gate the shell on the exact URL it loads: /assistants
+rem returning HTTP 200.
+echo [INFO] Waiting for gateway to serve /assistants (up to ~5 minutes on a cold start)...
+set GATEWAY_READY=0
+for /L %%i in (1,1,300) do (
+    if !GATEWAY_READY! EQU 0 (
+        powershell -NoProfile -Command "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8787/assistants' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; exit 1" >nul 2>&1
+        if !ERRORLEVEL! EQU 0 (
+            set GATEWAY_READY=1
+            echo.
+            echo [OK] Gateway is serving /assistants on port 8787
+        ) else (
+            <nul set /p "=."
+            timeout /t 1 >nul
+        )
+    )
+)
+if !GATEWAY_READY! EQU 0 (
+    echo.
+    echo [ERROR] Gateway did not serve http://127.0.0.1:8787/assistants within the readiness window!
+    echo         The Electron shell was NOT launched.
+    echo         Check log: %LOGDIR%\gateway.log
+    echo.
+    echo --- Last 20 lines of gateway.log ---
+    powershell -Command "Get-Content '%LOGDIR%\gateway.log' -Tail 20 -ErrorAction SilentlyContinue"
+    exit /b 1
+)
+echo [INFO] Gateway ready. Opening UI.
 
 echo [FLEET] Starting Fleet Command Agent...
 set "AA_DEVICE_ID_PATH=%DRIVE%\.aa\device_id.txt"

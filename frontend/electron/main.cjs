@@ -303,6 +303,7 @@ function createLoraWindow() {
     const area = getLoraDisplay().workArea;
     let didShowInitialLoad = false;
     let shellLoadFailures = 0;
+    let lastMainFrameLoadFailed = false;
 
     state.isVisible = false;
     state.isExpanded = true;
@@ -334,6 +335,15 @@ function createLoraWindow() {
     state.win.loadURL(LORA_URL);
 
     state.win.webContents.on('did-finish-load', () => {
+        // WHY(STARTUP-READY-2): Chromium fires did-finish-load for its internal
+        // error document right after a main-frame did-fail-load. Counting that
+        // as success showed a blank white shell (and reset the retry counter)
+        // while the gateway was still binding port 8787. Only a genuine app
+        // load may show the window and write the ready marker.
+        const loadedUrl = (state.win && !state.win.isDestroyed())
+            ? state.win.webContents.getURL()
+            : '';
+        if (lastMainFrameLoadFailed || loadedUrl.startsWith('chrome-error://')) return;
         if (didShowInitialLoad) return;
         didShowInitialLoad = true;
         shellLoadFailures = 0;
@@ -352,6 +362,7 @@ function createLoraWindow() {
 
     state.win.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
         if (isMainFrame === false) return;
+        lastMainFrameLoadFailed = true;
         shellLoadFailures += 1;
         const failureContext = {
             status: 'failed',
@@ -383,6 +394,7 @@ function createLoraWindow() {
         state.pendingLoadRetryTimer = setTimeout(() => {
             state.pendingLoadRetryTimer = null;
             if (state.win && !state.win.isDestroyed()) {
+                lastMainFrameLoadFailed = false;
                 state.win.loadURL(LORA_URL);
             }
         }, SHELL_LOAD_RETRY_MS);
