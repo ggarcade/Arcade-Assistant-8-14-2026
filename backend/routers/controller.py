@@ -477,6 +477,70 @@ async def natural_fit_revert(request: Request, payload: NaturalFitRevertRequest)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+from backend.services.retroarch_arcade_lane import (  # noqa: E402
+    RetroArchArcadeLane,
+    RetroArchArcadeLaneError,
+)
+
+
+class RetroArchArcadeApplyRequest(BaseModel):
+    preview_id: str = Field(..., description="Preview fingerprint from /retroarch-arcade/preview")
+    confirmed: bool = Field(False, description="Explicit operator confirmation")
+
+
+class RetroArchArcadeRevertRequest(BaseModel):
+    confirmed: bool = Field(False, description="Explicit operator confirmation")
+
+
+@router.get("/retroarch-arcade/status")
+async def retroarch_arcade_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    try:
+        return RetroArchArcadeLane(Path(request.app.state.drive_root)).status()
+    except RetroArchArcadeLaneError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/retroarch-arcade/preview")
+async def retroarch_arcade_preview(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    try:
+        return RetroArchArcadeLane(Path(request.app.state.drive_root)).preview()
+    except RetroArchArcadeLaneError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/retroarch-arcade/apply")
+async def retroarch_arcade_apply(request: Request, payload: RetroArchArcadeApplyRequest) -> Dict[str, Any]:
+    require_scope(request, "config")
+    reject_voice_write(request, "RetroArch-Arcade apply")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(status_code=409, detail="RetroArch-Arcade apply requires explicit confirmation")
+    try:
+        return RetroArchArcadeLane(Path(request.app.state.drive_root)).apply(
+            payload.preview_id,
+            updated_by=request.headers.get("x-device-id", "unknown"),
+        )
+    except RetroArchArcadeLaneError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/retroarch-arcade/revert")
+async def retroarch_arcade_revert(request: Request, payload: RetroArchArcadeRevertRequest) -> Dict[str, Any]:
+    require_scope(request, "config")
+    reject_voice_write(request, "RetroArch-Arcade revert")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(status_code=409, detail="RetroArch-Arcade revert requires explicit confirmation")
+    try:
+        return RetroArchArcadeLane(Path(request.app.state.drive_root)).revert(
+            updated_by=request.headers.get("x-device-id", "unknown"),
+        )
+    except RetroArchArcadeLaneError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 class MappingOverrideRequest(BaseModel):
     """AI-driven single-input override (Diagnosis Mode / remediate_controller_config tool).
 

@@ -475,6 +475,20 @@ def _ensure_platform_launch_override(platform_name: str, *, overlay_cfg: Optiona
                 'video_shader_enable = "false"',
             ])
 
+        if owner == "chuck":
+            # WHY(CHUCK-RA-1): chuck-owned arcade platforms (Naomi, Atomiswave,
+            # Neo Geo AES/MVS) additionally carry Chuck's applied RetroArch-Arcade
+            # lane lines (deterministic P1/P2 pad pinning derived from
+            # controls.json and applied preview->confirm). Lazy import breaks the
+            # module cycle; failures inject nothing so a launch never breaks on
+            # lane state.
+            try:
+                from backend.services.retroarch_arcade_lane import applied_override_lines
+
+                lines.extend(applied_override_lines())
+            except Exception:
+                pass
+
         content = "\n".join(lines) + "\n"
         current = ""
         if out_file.exists():
