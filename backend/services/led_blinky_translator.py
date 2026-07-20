@@ -191,6 +191,21 @@ SPECIAL_LOGICAL_LABELS = {
     "aux.1": "Aux 1",
     "aux.2": "Aux 2",
 }
+# WHY(LED-INPUTMAP-2): LEDBlinky validates the InputMap label attribute
+# against its canonical control-name vocabulary (the <control name=...>
+# universe in LEDBlinkyControls.xml). Humanized labels fail at game start
+# with: Invalid value [P1 BUTTON 7] for label attribute in <port> node.
+# Port labels must therefore be the canonical names from LOGICAL_TO_CONTROL.
+# AA-internal keys for the specials (MOUSE_LEFT, AUX_1) are not vendor names
+# either, so those map to vendor-valid identities: the trackball buttons to
+# their base input-code names, the aux/admin buttons to the CUSTOM slots
+# LEDBlinky reserves for front-end extras.
+SPECIAL_VENDOR_LABELS = {
+    "mouse.left": "MOUSECODE_1_BUTTON1",
+    "mouse.right": "MOUSECODE_1_BUTTON2",
+    "aux.1": "CUSTOM1",
+    "aux.2": "CUSTOM2",
+}
 
 DEFAULT_INPUT_CODES = {
     "P1_BUTTON1": "|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1",
@@ -398,7 +413,14 @@ class LEDBlinkyTranslator:
         if logical_id in TRACKBALL_RGB_TYPES:
             return TRACKBALL_LABEL, TRACKBALL_RGB_TYPES[logical_id]
         base_id, component = cls._split_rgb_component(logical_id)
-        return cls.get_logical_label(base_id), component[0].upper() if component else "S"
+        # WHY(LED-INPUTMAP-2): the label attribute must be a canonical vendor
+        # control name, never the humanized display label.
+        vendor_label = (
+            SPECIAL_VENDOR_LABELS.get(base_id)
+            or LOGICAL_TO_CONTROL.get(base_id)
+            or cls.get_logical_label(base_id)
+        )
+        return vendor_label, component[0].upper() if component else "S"
 
     @classmethod
     def _normalize_controller_id(cls, raw_device_id: str, fallback_id: int) -> str:
@@ -631,6 +653,12 @@ class LEDBlinkyTranslator:
                     number = int(port.get("number", "0"))
                     if number not in valid_ports:
                         raise ValueError(f"Invalid LEDBlinky {controller_type} port number: {number}")
+                    # WHY(LED-INPUTMAP-2): vendor control names never contain
+                    # spaces; a spaced label is the humanized-label regression
+                    # LEDBlinky rejects at game start.
+                    label = port.get("label") or ""
+                    if not label or " " in label:
+                        raise ValueError(f"Non-canonical LEDBlinky port label: {label or '<missing>'}")
             return {
                 "valid": True,
                 "path": str(xml_path),

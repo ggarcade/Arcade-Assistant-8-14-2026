@@ -77,7 +77,7 @@ def test_translator_generates_ledblinky_xml_from_led_channels_json(tmp_path):
         ("1", "1"),
     ]
     assert [(port.get("number"), port.get("label"), port.get("type"), port.get("inputCodes")) for port in ports] == [
-        ("7", "P2 Button 4", "S", "|KEYCODE_W|JOYCODE_2_BUTTON4"),
+        ("7", "P2_BUTTON4", "S", "|KEYCODE_W|JOYCODE_2_BUTTON4"),
     ]
     assert LEDBlinkyTranslator.validate_xml(drive_root=drive_root)["valid"] is True
 
@@ -124,10 +124,10 @@ def test_translator_exports_top_panel_rgb_controls(tmp_path):
     root = ET.parse(drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml").getroot()
     ports = root.findall(".//port")
     assert [(port.get("number"), port.get("label"), port.get("type"), port.get("inputCodes")) for port in ports] == [
-        ("1", "Mouse Left", "R", "|MOUSECODE_1_BUTTON1"),
-        ("2", "Mouse Right", "G", "|MOUSECODE_1_BUTTON2"),
-        ("3", "Aux 1", "B", "|KEYCODE_F1"),
-        ("4", "Aux 2", "R", "|KEYCODE_F2"),
+        ("1", "MOUSECODE_1_BUTTON1", "R", "|MOUSECODE_1_BUTTON1"),
+        ("2", "MOUSECODE_1_BUTTON2", "G", "|MOUSECODE_1_BUTTON2"),
+        ("3", "CUSTOM1", "B", "|KEYCODE_F1"),
+        ("4", "CUSTOM2", "R", "|KEYCODE_F2"),
     ]
 
 
@@ -171,7 +171,7 @@ def test_translator_validation_accepts_ledwiz_numeric_controller_type(tmp_path):
         """<?xml version="1.0" ?>
 <LEDBlinkyInputMap>
   <ledController type="1" id="1">
-    <port number="1" label="P1 Button 1" type="S" inputCodes="|KEYCODE_LCONTROL" colorAdjust="0"/>
+    <port number="1" label="P1_BUTTON1" type="S" inputCodes="|KEYCODE_LCONTROL" colorAdjust="0"/>
   </ledController>
 </LEDBlinkyInputMap>
 """,
@@ -202,6 +202,27 @@ def test_translator_validation_rejects_unknown_named_controller_type(tmp_path):
 
     assert validation["valid"] is False
     assert "Unsupported LEDBlinky controller type" in validation["error"]
+
+
+def test_translator_validation_rejects_humanized_port_labels(tmp_path):
+    drive_root = tmp_path / "drive"
+    xml_dir = drive_root / "LEDBlinky"
+    xml_dir.mkdir(parents=True)
+    (xml_dir / "LEDBlinkyInputMap.xml").write_text(
+        """<?xml version="1.0" ?>
+<LEDBlinkyInputMap>
+  <ledController type="1" id="1">
+    <port number="1" label="P1 Button 7" type="R" inputCodes="|KEYCODE_C|JOYCODE_1_BUTTON7" colorAdjust="0"/>
+  </ledController>
+</LEDBlinkyInputMap>
+""",
+        encoding="utf-8",
+    )
+
+    validation = LEDBlinkyTranslator.validate_xml(drive_root=drive_root)
+
+    assert validation["valid"] is False
+    assert "Non-canonical LEDBlinky port label" in validation["error"]
 
 
 def test_translator_validation_rejects_numeric_ledwiz_ports_outside_vendor_range(tmp_path):
@@ -259,8 +280,8 @@ def test_translator_prefers_calibrated_rgb_rows_over_stale_scalar_rows(tmp_path)
         for controller in controllers
     }
     assert ports_by_controller["1"] == [
-        ("23", "P1 Button 1", "R"),
-        ("24", "P1 Button 1", "G"),
-        ("25", "P1 Button 1", "B"),
+        ("23", "P1_BUTTON1", "R"),
+        ("24", "P1_BUTTON1", "G"),
+        ("25", "P1_BUTTON1", "B"),
     ]
-    assert ports_by_controller["2"] == [("11", "P2 Button 1", "S")]
+    assert ports_by_controller["2"] == [("11", "P2_BUTTON1", "S")]
