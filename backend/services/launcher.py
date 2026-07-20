@@ -36,6 +36,7 @@ from backend.constants.drive_root import (
 from backend.models.game import Game, LaunchResponse
 from backend.constants.a_drive_paths import LaunchBoxPaths
 from backend.services.launchbox_plugin_client import get_plugin_client, LaunchBoxPluginError
+from backend.services.mame_artwork import BEZEL_VIEW_NAME, command_has_mame_option, mame_rom_has_bezel_artwork
 import threading
 from backend.services.launcher_registry import REGISTERED as ADAPTERS
 from backend.constants.runtime_paths import aa_tmp_dir
@@ -2186,6 +2187,13 @@ class GameLauncher:
                         pass
         except Exception as e:
             logger.debug(f"launchers.json not applied: {e}")
+
+        if not command_has_mame_option(command, "-view"):
+            try:
+                if mame_rom_has_bezel_artwork(rom_name, mame_exe.parent):
+                    command.extend(["-view", BEZEL_VIEW_NAME])
+            except Exception as e:
+                logger.debug("MAME bezel artwork detection skipped: %s", e)
 
         return command
 
