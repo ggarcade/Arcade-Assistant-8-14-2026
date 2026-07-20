@@ -28,6 +28,23 @@ the same pattern can then be carried to Controller Chuck.
    `led.blinky_export.status`, `led.device_doctor`, `led.engine_health`) and returns
    a structured fault summary the chat can narrate, with repair suggestions mapped
    to existing repair capabilities (confirm-gated as today).
+5. **Design permanence bridge (Greg, 2026-07-20 — the headline feature).** Design
+   mode currently paints only the simulated AA engine ("Local Drafts"), while the
+   physical panel obeys commercial LEDBlinky's own per-game data — so "Remember
+   Game" records a binding the cabinet never honors. Fix: make Remember Game /
+   Per-Game Lighting apply flows write the design's per-button colors as a
+   **managed vendor controlGroup** for that ROM in `LEDBlinkyControls.xml`, reusing
+   the exact mechanism `natural_fit.py` proved (managed-block ownership, refusal on
+   operator-owned groups, transactional multi-file commit with backup/readback/
+   rollback, revert support). Arcade ROMs go under the MAME emulator section;
+   console games under OTHER (identity coercion already handles this). Local Drafts
+   remains the sketchpad; Remember Game becomes the permanence act, preview→confirm.
+6. **Console platform lighting schemes.** Per-platform color schemes for console
+   games (e.g. all SNES titles glow a chosen scheme while played with gamepads),
+   delivered through the same vendor bridge on the OTHER lane. Investigate the
+   vendor-correct mechanism first (bulk managed per-game groups vs. the vendor's
+   defaultActive/emulator-level defaults seen in its attribute vocabulary) and pick
+   the one LEDBlinky provably honors — verify with the closed-loop method below.
 
 ## Out of scope (do not touch)
 
@@ -53,6 +70,13 @@ the same pattern can then be carried to Controller Chuck.
   `test_led_blinky_translator.py`, `test_blinky_game_stop_lifecycle.py`,
   `test_retroarch_adapter.py`, `test_natural_fit.py`, `test_controller_cascade.py`,
   plus new focused tests for each feature (backend pytest + frontend `node --test`).
+- The vendor bridge is verified closed-loop against real LEDBlinky, not just unit
+  tests: write a managed group for a test ROM → kill LEDBlinky.exe → POST
+  system-start + game-selected → confirm `W:\LEDBlinky\LEDBlinky.log` stays absent/
+  clean (LEDBlinky deletes its own log on a clean start) and no modal dialog
+  appears. This method caught every schema rejection during the 2026-07-19 repair.
+- Result banners use human copy — the current bare "OK" banner in the panel is the
+  anti-pattern; say what happened.
 - `npx vite build` exits 0.
 - Known pre-existing red tests (launcher runtime placeholders, game_lifecycle
   runtime state, gateway jest pair) are out of scope — do not "fix" them in passing.
