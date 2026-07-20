@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
+from ..encoder_detector import detect_encoder_boards
+
 try:  # pragma: no cover - optional dependency
     from pynput import keyboard
 except Exception:  # pragma: no cover - gracefully degrade when unavailable
@@ -1933,53 +1935,8 @@ class InputDetectionService:
                 logger.exception("Failed to process key event %s", display_code)
 
     def detect_pacto_topology(self) -> list:
-        """
-        Scans Windows WMI for spoofed Xbox 360 XInput nodes and groups them
-        by their parent USB Hub to determine physical Pacto board types.
-        Uses WMI exclusively — never pyusb — to avoid replacing native XInput drivers.
-        """
-        import wmi
-        c = wmi.WMI()
-        target_hwid = "VID_045E&PID_028E"  # The spoofed Xbox 360 ID
-
-        devices = c.Win32_PnPEntity(ConfigManagerErrorCode=0)
-        xinput_nodes = [
-            dev for dev in devices
-            if dev.PNPDeviceID and target_hwid in dev.PNPDeviceID
-        ]
-
-        hubs = {}
-        for node in xinput_nodes:
-            parent_hub = getattr(node, 'Parent', None)
-            if not parent_hub:
-                parent_hub = node.PNPDeviceID.rsplit('\\', 1)[0]
-            if parent_hub not in hubs:
-                hubs[parent_hub] = []
-            hubs[parent_hub].append(node.PNPDeviceID)
-
-        detected_boards = []
-        for hub, nodes in hubs.items():
-            node_count = len(nodes)
-            if node_count == 2:
-                detected_boards.append({
-                    "board_type": "Pacto_2000T",
-                    "parent_hub": hub,
-                    "xinput_nodes": node_count
-                })
-            elif node_count == 4:
-                detected_boards.append({
-                    "board_type": "Pacto_4000T",
-                    "parent_hub": hub,
-                    "xinput_nodes": node_count
-                })
-            else:
-                detected_boards.append({
-                    "board_type": "Standalone_XInput",
-                    "parent_hub": hub,
-                    "xinput_nodes": node_count
-                })
-
-        return detected_boards
+        """Return the canonical, container-partitioned XInput topology."""
+        return detect_encoder_boards()
 
     def _load_mapping(self) -> Dict[str, int]:
         mapping_path = _MAPPING_DIR / f"{self.board_type}.json"
