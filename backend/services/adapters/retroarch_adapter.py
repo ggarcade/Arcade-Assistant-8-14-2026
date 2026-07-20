@@ -3,15 +3,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+import logging
 import re
 import os
+import shutil
+import uuid
+import zipfile
+import xml.etree.ElementTree as ET
 from backend.constants.a_drive_paths import EmulatorPaths
+from backend.constants.runtime_paths import aa_tmp_dir
 from backend.constants.drive_root import (
     get_emulators_root,
     get_gun_emulators_root,
     get_launchbox_root,
     resolve_runtime_path,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -21,6 +29,7 @@ class RAConfig:
     romfile: Path
     flags: List[str]
     platform: str = ""
+    extracted_root: Optional[Path] = None
 
 
 def _norm_path(p: str) -> Path:
@@ -51,6 +60,7 @@ DEFAULT_PLATFORM_OVERLAY_MAP: Dict[str, str] = {
     "Atari 2600": "overlays/Atari-2600.cfg",
     "Atari 7800": "overlays/Atari-7800.cfg",
     "Nintendo Entertainment System": "overlays/Nintendo-Entertainment-System.cfg",
+    "Nintendo DS": "overlays/Nintendo-DS.cfg",
     "Super Nintendo Entertainment System": "overlays/Super-Nintendo-Entertainment-System.cfg",
     "Sega Genesis": "overlays/Sega-Genesis.cfg",
     "Nintendo Game Boy": "overlays/Nintendo-Game-Boy.cfg",
@@ -95,10 +105,11 @@ INSTANCE_REGISTRY: Dict[str, Dict[str, str]] = {
     "Sega Naomi": {"instance": "retroarch", "core": "flycast_libretro.dll"},
     "Sammy Atomiswave": {"instance": "retroarch", "core": "flycast_libretro.dll"},
     # Gamepad instance
-    "Nintendo Entertainment System": {"instance": "retroarch_gamepad", "core": "mesen_libretro.dll"},
+    "Nintendo Entertainment System": {"instance": "retroarch", "core": "nestopia_libretro.dll"},
     "Nintendo Game Boy": {"instance": "retroarch_gamepad", "core": "gambatte_libretro.dll"},
     "Nintendo Game Boy Color": {"instance": "retroarch_gamepad", "core": "gambatte_libretro.dll"},
-    "Nintendo Game Boy Advance": {"instance": "retroarch_gamepad", "core": "mgba_libretro.dll"},
+    "Nintendo Game Boy Advance": {"instance": "retroarch", "core": "vba_next_libretro.dll"},
+    "Nintendo DS": {"instance": "retroarch_gamepad", "core": "desmume_libretro.dll"},
     # Nintendo GameCube: routed to standalone Dolphin.exe (dolphin_adapter).
     # dolphin_libretro is blacklisted — black screen with audio on this cabinet.
     # "Nintendo GameCube": {DISABLED},
@@ -108,6 +119,38 @@ INSTANCE_REGISTRY: Dict[str, Dict[str, str]] = {
     "Saturn Gun Games": {"instance": "retroarch_gun", "core": "mednafen_saturn_libretro.dll"},
     "American Laser Games": {"instance": "retroarch_gun", "core": "opera_libretro.dll"},
 }
+
+CANONICAL_RETROARCH_CONTROLLER_PLATFORMS = {
+    "Atari 2600",
+    "Atari 7800",
+    "Atari Jaguar",
+    "Nintendo DS",
+    "Nintendo Entertainment System",
+    "Nintendo Game Boy",
+    "Nintendo Game Boy Advance",
+    "Nintendo Game Boy Color",
+    "NEC TurboGrafx-16",
+    "Sega 32X",
+    "Sega Genesis",
+    "Sega Master System",
+    "Super Nintendo Entertainment System",
+}
+
+PLATFORM_OWNER_MAP: Dict[str, str] = {
+    # Chuck - arcade-mental-model platforms
+    "Sammy Atomiswave": "chuck",
+    "Sega Naomi": "chuck",
+    "SNK Neo Geo AES": "chuck",
+    "SNK Neo Geo MVS": "chuck",
+    # Gunner - light gun platforms
+    "American Laser Games": "gunner",
+    "Master System Gun Games": "gunner",
+    "NES Gun Games": "gunner",
+    "Saturn Gun Games": "gunner",
+    "PS2 Gun Games": "gunner",
+}
+
+DEFAULT_OWNER = "wiz"
 
 OVERLAY_DISABLED_PLATFORMS = {
     # GameCube is no longer routed through RetroArch — handled by dolphin_adapter.
@@ -145,10 +188,28 @@ def _safe_slug(value: str) -> str:
     return slug or "platform"
 
 
+def _owner_lookup_key(value: str) -> str:
+    key = re.sub(r"[^a-z0-9]+", "_", (value or "").strip().lower())
+    return key.strip("_")
+
+
 def _state_base_dir() -> Path:
     repo_root = Path(__file__).resolve().parents[3]
     state_root = os.getenv("AA_RUNTIME_STATE_DIR")
     return Path(state_root) if state_root else (repo_root / ".aa" / "state")
+
+
+def _owner_for_platform(platform_name: str) -> str:
+    """Return the owning Gem identifier for a given platform name."""
+    owner = PLATFORM_OWNER_MAP.get(platform_name)
+    if owner:
+        return owner
+
+    key = _owner_lookup_key(platform_name)
+    for known_name, known_owner in PLATFORM_OWNER_MAP.items():
+        if _owner_lookup_key(known_name) == key:
+            return known_owner
+    return DEFAULT_OWNER
 
 
 def _upsert_cfg_line(text: str, key: str, value: str) -> str:
@@ -200,16 +261,19 @@ def _resolve_overlay_path(overlay_ref: str, exe: Path) -> Optional[Path]:
     if not overlay_ref:
         return None
     raw = str(overlay_ref).strip()
+    raw_path = Path(raw)
     p = _norm_path(raw)
     candidates: List[Path] = []
-    if p.is_absolute():
-        candidates.append(p)
+    if raw_path.is_absolute():
+        candidates.append(p if str(p) else raw_path)
     else:
         # Relative values resolve from RetroArch install first.
         candidates.append((exe.parent / raw).resolve())
         # Also support repo-local relative references.
         repo_root = Path(__file__).resolve().parents[3]
         candidates.append((repo_root / raw).resolve())
+        if p.is_absolute():
+            candidates.append(p)
     for candidate in candidates:
         try:
             if candidate.exists():
@@ -217,6 +281,42 @@ def _resolve_overlay_path(overlay_ref: str, exe: Path) -> Optional[Path]:
         except Exception:
             continue
     return None
+
+
+def _overlay_ref_for_platform(platform_name: str, emulator_config: Dict[str, Any]) -> Optional[str]:
+    """Return the configured overlay reference for a LaunchBox platform."""
+    if platform_name in OVERLAY_DISABLED_PLATFORMS:
+        return None
+
+    overlay_map = emulator_config.get("overlay_map") or {}
+    overlay_ref = overlay_map.get(platform_name) or DEFAULT_PLATFORM_OVERLAY_MAP.get(platform_name)
+    if not overlay_ref:
+        return None
+
+    overlay_text = str(overlay_ref).strip()
+    return overlay_text or None
+
+
+def _resolve_platform_overlay(
+    platform_name: str,
+    emulator_config: Dict[str, Any],
+    exe: Path,
+) -> Optional[Path]:
+    """Resolve a platform's overlay cfg against the selected RetroArch install."""
+    overlay_ref = _overlay_ref_for_platform(platform_name, emulator_config)
+    if not overlay_ref:
+        return None
+
+    overlay_path = _resolve_overlay_path(overlay_ref, exe)
+    if not overlay_path:
+        LOGGER.warning(
+            "RetroArch overlay mapped for %s but not found: %s",
+            platform_name,
+            overlay_ref,
+        )
+        return None
+
+    return overlay_path
 
 
 def _get_instance_exe(instance_name: str) -> Path:
@@ -244,10 +344,68 @@ def _get_instance_exe(instance_name: str) -> Path:
     return fallback_exe
 
 
+def _get_retroarch_controller_exe() -> Path:
+    return get_launchbox_root() / "Emulators" / "RetroArch" / "RetroArch-Controller" / "retroarch.exe"
+
+
+def _launchbox_platform_auto_extract_enabled(platform_name: str, emulator_title: str) -> bool:
+    try:
+        emulators_xml = get_launchbox_root() / "Data" / "Emulators.xml"
+        if not emulators_xml.exists():
+            return False
+
+        tree = ET.parse(emulators_xml)
+        root = tree.getroot()
+        emulator_ids = {
+            (em.findtext("ID") or "").strip()
+            for em in root.findall("Emulator")
+            if (em.findtext("Title") or "").strip().lower() == emulator_title.lower()
+        }
+        if not emulator_ids:
+            return False
+
+        for mapping in root.findall("EmulatorPlatform"):
+            if (mapping.findtext("Platform") or "").strip() != platform_name:
+                continue
+            if (mapping.findtext("Emulator") or "").strip() not in emulator_ids:
+                continue
+            if (mapping.findtext("Default", "false") or "").strip().lower() != "true":
+                continue
+            return (mapping.findtext("AutoExtract", "false") or "").strip().lower() == "true"
+    except Exception:
+        return False
+    return False
+
+
+def _extract_single_ds_rom(archive: Path) -> tuple[Optional[Path], Optional[Path]]:
+    try:
+        if archive.suffix.lower() != ".zip" or not archive.exists():
+            return None, None
+
+        with zipfile.ZipFile(archive, "r") as zf:
+            entries = [
+                entry for entry in zf.infolist()
+                if not entry.is_dir()
+                and Path(entry.filename).suffix.lower() in {".nds", ".ids", ".bin"}
+            ]
+            if len(entries) != 1:
+                return None, None
+
+            out_root = aa_tmp_dir() / "nintendo_ds" / f"{archive.stem}-{uuid.uuid4().hex[:8]}"
+            out_root.mkdir(parents=True, exist_ok=True)
+            target = out_root / Path(entries[0].filename).name
+            with zf.open(entries[0], "r") as source, open(target, "wb") as dest:
+                shutil.copyfileobj(source, dest)
+            return target, out_root
+    except Exception:
+        return None, None
+
+
 def _ensure_platform_override(platform_name: str, overlay_cfg: Path) -> Optional[Path]:
     try:
         base_dir = _state_base_dir()
-        out_dir = base_dir / "retroarch" / "platform_overrides"
+        owner = _owner_for_platform(platform_name)
+        out_dir = base_dir / owner / "canonical_configs"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / f"{_safe_slug(platform_name)}.cfg"
         overlay_text = str(overlay_cfg).replace("\\", "/")
@@ -273,24 +431,23 @@ def _ensure_platform_override(platform_name: str, overlay_cfg: Path) -> Optional
 def _ensure_platform_launch_override(platform_name: str, *, overlay_cfg: Optional[Path] = None) -> Optional[Path]:
     try:
         base_dir = _state_base_dir()
-        out_dir = base_dir / "retroarch" / "platform_overrides"
+        owner = _owner_for_platform(platform_name)
+        out_dir = base_dir / owner / "canonical_configs"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / f"{_safe_slug(platform_name)}.cfg"
 
-        # Clear any previously active overlay first, then apply the requested
-        # platform bezel for this launch. This prevents stale carryover from
-        # prior RetroArch sessions or saved overrides.
-        lines: List[str] = [
-            'auto_overrides_enable = "false"',
-            'input_overlay = ""',
-            'input_overlay_enable = "false"',
-        ]
+        lines: List[str] = ['auto_overrides_enable = "false"']
         if overlay_cfg:
             overlay_text = str(overlay_cfg).replace("\\", "/")
             lines.extend([
                 f'input_overlay = "{overlay_text}"',
                 'input_overlay_enable = "true"',
                 'input_overlay_opacity = "1.000000"',
+            ])
+        else:
+            lines.extend([
+                'input_overlay = ""',
+                'input_overlay_enable = "false"',
             ])
 
         if platform_name == "Nintendo GameCube":
@@ -355,12 +512,16 @@ def resolve_config(game: Any, manifest: Dict[str, Any]) -> Optional[RAConfig]:
     plat = _normalize_platform_name(_platform_name_for_game(game))
     exe_override = (_get(game, "retroarch_exe_override") or "").strip()
     registry_entry = INSTANCE_REGISTRY.get(plat)
+    use_canonical_stack = (not exe_override) and plat in CANONICAL_RETROARCH_CONTROLLER_PLATFORMS
 
     core_path: Optional[Path] = None
     if exe_override:
         exe = _norm_path(exe_override)
         if registry_entry:
             core_path = exe.parent / "cores" / registry_entry["core"]
+    elif use_canonical_stack and registry_entry:
+        exe = _get_retroarch_controller_exe()
+        core_path = exe.parent / "cores" / registry_entry["core"]
     elif registry_entry:
         exe = _get_instance_exe(registry_entry["instance"])
         core_path = exe.parent / "cores" / registry_entry["core"]
@@ -412,28 +573,43 @@ def resolve_config(game: Any, manifest: Dict[str, Any]) -> Optional[RAConfig]:
     else:
         rom_abs = (get_launchbox_root() / rom_str).resolve()
         romfile = rom_abs
+    extracted_root: Optional[Path] = None
+
+    if (
+        plat == "Nintendo DS"
+        and romfile.suffix.lower() == ".zip"
+        and use_canonical_stack
+        and _launchbox_platform_auto_extract_enabled("Nintendo DS", "Retroarch-Controller")
+    ):
+        extracted_rom, extracted_root = _extract_single_ds_rom(romfile)
+        if extracted_rom:
+            romfile = extracted_rom
 
     # Flags
     flags: List[str] = []
-    runtime_cfg = _ensure_runtime_base_config(exe)
-    if runtime_cfg:
-        flags.extend(["--config", str(runtime_cfg)])
+    if not use_canonical_stack:
+        runtime_cfg = _ensure_runtime_base_config(exe)
+        if runtime_cfg:
+            flags.extend(["--config", str(runtime_cfg)])
     flags.extend([str(f) for f in (emu.get("flags") or []) if isinstance(f, str) and f])
 
     # Bezel correction layer:
     # 1) pick overlay by platform (manifest overlay_map wins over defaults)
-    # 2) append platform-specific config
-    # 3) disable legacy per-game overrides for this launch to avoid wrong-system carryover
-    overlay_map = emu.get("overlay_map") or {}
-    overlay_ref = None if plat in OVERLAY_DISABLED_PLATFORMS else (
-        overlay_map.get(plat) or DEFAULT_PLATFORM_OVERLAY_MAP.get(plat)
-    )
-    overlay_path = _resolve_overlay_path(str(overlay_ref), exe) if overlay_ref else None
-    platform_cfg = _ensure_platform_launch_override(plat, overlay_cfg=overlay_path)
+    # 2) resolve the overlay from the active RetroArch install
+    # 3) append the generated platform config only when the overlay cfg exists
+    overlay_path = _resolve_platform_overlay(plat, emu, exe)
+    platform_cfg = _ensure_platform_launch_override(plat, overlay_cfg=overlay_path) if overlay_path else None
     if platform_cfg:
         flags.extend(["--appendconfig", str(platform_cfg)])
 
-    return RAConfig(exe=exe, core=str(core_path), romfile=romfile, flags=flags, platform=plat)
+    return RAConfig(
+        exe=exe,
+        core=str(core_path),
+        romfile=romfile,
+        flags=flags,
+        platform=plat,
+        extracted_root=extracted_root,
+    )
 
 
 def build_command(cfg: RAConfig) -> List[str]:
@@ -478,6 +654,7 @@ def resolve(game: Any, manifest: Dict[str, Any]) -> Dict[str, Any]:
         "core": cfg.core,
         "romfile": str(cfg.romfile),
         "flags": list(cfg.flags),
+        "extracted_root": str(cfg.extracted_root) if cfg.extracted_root else None,
     }
 
 
@@ -546,13 +723,13 @@ def propose_mapping_from_installed(cores_listing: List[str]) -> Dict[str, str]:
     present = set(cores_listing)
     preferred = {
         "Atari 2600": ["stella2014_libretro.dll", "stella_libretro.dll"],
-        "Nintendo Entertainment System": ["mesen_libretro.dll", "fceumm_libretro.dll", "nestopia_libretro.dll"],
+        "Nintendo Entertainment System": ["nestopia_libretro.dll", "mesen_libretro.dll", "fceumm_libretro.dll"],
         "Super Nintendo Entertainment System": ["snes9x_libretro.dll", "bsnes_libretro.dll"],
         "Sega Genesis": ["genesis_plus_gx_libretro.dll", "picodrive_libretro.dll"],
         "Atari 7800": ["prosystem_libretro.dll"],
         "Nintendo GameCube": ["dolphin_libretro.dll"],
         "Nintendo Game Boy": ["gambatte_libretro.dll"],
-        "Nintendo Game Boy Advance": ["mgba_libretro.dll"],
+        "Nintendo Game Boy Advance": ["vba_next_libretro.dll", "mgba_libretro.dll"],
         "Nintendo Game Boy Color": ["gambatte_libretro.dll"],
         "Sega Game Gear": ["genesis_plus_gx_libretro.dll"],
         "Sega Master System": ["genesis_plus_gx_libretro.dll"],
