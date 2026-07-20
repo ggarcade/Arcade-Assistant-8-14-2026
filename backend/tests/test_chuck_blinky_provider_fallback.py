@@ -58,4 +58,4 @@ def test_blinky_chat_returns_local_readiness_when_ai_provider_is_exhausted(monke
     assert result["model"] == "provider-unavailable"
     assert "Status: degraded." in result["reply"]
     assert "physical LED proof still requires" in result["reply"]
-    assert "Device Doctor or roll-call" in result["reply"]
+    assert "Device Doctor or Roll Call" in result["reply"]

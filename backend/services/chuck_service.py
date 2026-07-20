@@ -24,6 +24,7 @@ from backend.services.chuck_constitution import (
 )
 from backend.services.chuck_readiness_service import build_chuck_readiness
 from backend.services.drive_a_ai_client import SecureAIClient
+from backend.services.usb_detector import detect_arcade_boards
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,76 @@ _CHUCK_EMPTY_RETRY_MAX_TOKENS = 8192
 _CHUCK_EMPTY_FALLBACK_REPLY = (
     "I'm having trouble with that one -- give me a second and ask again."
 )
+
+_LIVE_BOARD_CONTEXT_FIELDS = (
+    "name",
+    "vid",
+    "pid",
+    "vid_pid",
+    "vendor",
+    "manufacturer",
+    "board_type",
+    "board_class",
+    "players",
+    "xinput_interfaces",
+    "xinput_nodes",
+    "confidence",
+    "registry_id",
+    "authority_status",
+    "requires_operator_declaration",
+    "source",
+    "detection_source",
+)
+
+
+def _compact_live_board(board: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        field: board.get(field)
+        for field in _LIVE_BOARD_CONTEXT_FIELDS
+        if board.get(field) is not None
+    }
+
+
+def _build_live_hardware_context() -> Dict[str, Any]:
+    """Return concise canonical hardware truth for every non-routed Chuck turn."""
+    try:
+        boards = [
+            board
+            for board in detect_arcade_boards()
+            if isinstance(board, dict) and board.get("detected", True)
+        ]
+    except Exception as exc:
+        logger.warning("panel=chuck live_hardware_context_unavailable error=%s", type(exc).__name__)
+        return {
+            "status": "unavailable",
+            "connected_board": None,
+            "source": "canonical_board_lane",
+        }
+
+    primary = next(
+        (
+            board
+            for board in boards
+            if board.get("authority_status") == "cabinet_authoritative"
+        ),
+        None,
+    )
+    if primary is None:
+        primary = next(
+            (board for board in boards if board.get("board_class") == "cabinet_encoder"),
+            boards[0] if boards else None,
+        )
+
+    return {
+        "status": "connected" if primary else "not_detected",
+        "connected_board": _compact_live_board(primary) if primary else None,
+        "detected_boards": [_compact_live_board(board) for board in boards],
+        "source": "canonical_board_lane",
+        "truth_note": (
+            "Live canonical detection is authoritative for what is physically connected; "
+            "saved controls.json board identity is configuration history, not live proof."
+        ),
+    }
 
 
 def _prompt_candidates() -> List[Path]:
@@ -265,8 +336,13 @@ def chat_with_chuck(
             messages.append({"role": role, "content": tagged_content})
     messages.append({"role": "user", "content": f"[mode={mode}; audience={audience}] {message.strip()}"})
 
+    cabinet_context = dict(extra_context or {})
+    # Backend-owned hardware evidence deliberately overrides any browser-supplied
+    # value carrying the same key; the AI must not trust stale UI state here.
+    cabinet_context["live_hardware"] = _build_live_hardware_context()
+
     system_prompt = _build_system_prompt(
-        extra_context=extra_context,
+        extra_context=cabinet_context,
         is_diagnosis_mode=is_diagnosis_mode,
         turn_mode=mode,
         session_audience=audience,

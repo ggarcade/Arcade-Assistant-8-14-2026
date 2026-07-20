@@ -3,6 +3,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
+from backend.services import drive_a_ai_client
 from backend.services.drive_a_ai_client import (
     PanelConfigNotFound,
     PanelDisabled,
@@ -196,11 +197,75 @@ def test_call_ai_passes_resolved_model_to_proxy(client, monkeypatch):
         panel="blinky",
         messages=[{"role": "user", "content": "hello"}],
         cabinet_id="cab-1",
+        temperature=0.7,
     )
 
     assert captured["url"].endswith("/functions/v1/gemini-proxy")
     assert captured["json"]["model"] == "gemini-2.5-flash"
+    assert captured["json"]["temperature"] == 0.7
     assert result["model"] == "gemini-2.5-flash"
+
+
+def test_call_ai_omits_deprecated_temperature_for_claude_sonnet_5(client, monkeypatch):
+    client._resolve_panel_config = Mock(
+        return_value={
+            "panel": "chuck",
+            "cabinet_id": "cab-1",
+            "provider": "anthropic",
+            "model": "claude-sonnet-5",
+            "enabled": True,
+        }
+    )
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        ok = True
+
+        def json(self):
+            return {"model": "claude-sonnet-5", "text": "Chuck online."}
+
+    def fake_post(url, headers, json, timeout):
+        captured["url"] = url
+        captured["json"] = json
+        return FakeResponse()
+
+    monkeypatch.setattr("backend.services.drive_a_ai_client.requests.post", fake_post)
+
+    result = client.call_ai(
+        panel="chuck",
+        messages=[{"role": "user", "content": "hello"}],
+        cabinet_id="cab-1",
+        temperature=0.7,
+    )
+
+    assert captured["url"].endswith("/functions/v1/anthropic-proxy")
+    assert captured["json"]["model"] == "claude-sonnet-5"
+    assert "temperature" not in captured["json"]
+    assert result["text"] == "Chuck online."
+
+
+def test_telemetry_uses_current_supabase_client_signature(monkeypatch):
+    supabase = Mock()
+    monkeypatch.setattr(drive_a_ai_client, "_supabase", supabase)
+
+    drive_a_ai_client._send_telemetry(
+        "cab-1",
+        "INFO",
+        "AI_CALL",
+        "anthropic claude-sonnet-5: 20ms",
+        {"panel": "chuck"},
+        "chuck",
+    )
+
+    supabase.send_telemetry.assert_called_once_with(
+        "cab-1",
+        "INFO",
+        "AI_CALL",
+        "anthropic claude-sonnet-5: 20ms",
+        {"panel": "chuck"},
+    )
 
 
 def test_call_ai_retries_fallback_provider_on_rate_limit(client, monkeypatch):

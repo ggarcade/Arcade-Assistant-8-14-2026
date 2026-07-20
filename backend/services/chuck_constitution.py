@@ -23,8 +23,12 @@ CHUCK_NATIVE_CONFIG_PATTERNS = [
     r"\bmodel2\b",
     r"\bsupermodel\b",
     r"\bmodel\s*3\b",
+    r"\bretroarch[-\s]+arcade\b",
+    r"\b(?:sega\s+)?naomi\b",
+    r"\b(?:sammy\s+)?atomiswave\b",
+    r"\b(?:snk\s+)?neo\s+geo\s+(?:aes|mvs)\b",
 ]
-CHUCK_CONFIG_WORD_PATTERN = r"\b(?:config|configure|mapping|map|controls?|buttons?|joysticks?|inputs?)\b"
+CHUCK_CONFIG_WORD_PATTERN = r"\b(?:config|configure|mapping|map|controls?|buttons?|joysticks?|inputs?|status|preview|apply|revert)\b"
 
 
 @dataclass(frozen=True)
@@ -145,6 +149,7 @@ CHUCK_READABLE_LANES = [
     ("mame_gamepad", "MAME gamepad arcade controls"),
     ("model2", "Sega Model 2 arcade controls"),
     ("supermodel", "Supermodel Model 3 arcade controls"),
+    ("retroarch_arcade", "RetroArch-Arcade panel input for Chuck-owned arcade platforms"),
 ]
 
 
@@ -176,7 +181,8 @@ CHUCK_CAPABILITY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "access": "writable",
         "ownerGem": "Chuck",
         "routeOwner": "chuck_appliance_mapping",
-        # CHUCK-2/D7: configure-all advertises only Chuck's four native lanes.
+        # Configure-all covers the four native renderers. RetroArch-Arcade is a
+        # separate guarded preview/apply lane because it publishes launch overrides.
         "targetHint": "mame, mame_gamepad, model2, supermodel",
         "safetyStatus": "preview_then_chat_confirm_backup_atomic_readback",
         "actions": _configure_all_actions(),
@@ -238,7 +244,7 @@ for capability_id, target_gem, name in [
 CHUCK_TEMPLATE_LIBRARY: Dict[str, Dict[str, Dict[str, str]]] = {
     "capability_discovery": {
         "chat": {
-            "master_prep": "I handle cabinet controls: encoder detection, input learn, controls.json preview/apply, cascade status, and proven arcade emulator control previews.",
+            "master_prep": "I handle cabinet controls: encoder detection, input learn, controls.json preview/apply, cascade status, and proven arcade emulator control previews including the separate RetroArch-Arcade lane.",
             "customer": "I help with the cabinet controls: encoder boards, button mapping, and arcade control previews.",
         },
         "voice": {
@@ -481,8 +487,8 @@ def route_for_text(
     session_audience: str = "customer",
 ) -> Optional[Dict[str, str]]:
     haystack = str(text or "")
-    # CHUCK-2/D7: mame_gamepad is still Chuck-owned even though the generic
-    # word "gamepad" normally belongs to Wiz's handheld/console route.
+    # Chuck-owned native and RetroArch-Arcade asks stay with Chuck even when
+    # generic words such as "gamepad" or "RetroArch" would otherwise route to Wiz.
     native_chuck_config_ask = _looks_like_native_chuck_config_ask(haystack)
     for trigger in ROUTING_TRIGGERS:
         if native_chuck_config_ask and trigger["targetGem"] == "Wiz":

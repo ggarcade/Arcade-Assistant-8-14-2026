@@ -30,16 +30,7 @@ try:
 
     def _send_telemetry(cabinet_id, level, code, message, payload=None, panel="system"):
         try:
-            from backend.services.supabase_client import TelemetryEntry
-
-            entry = TelemetryEntry(
-                cabinet_id=cabinet_id,
-                level=level,
-                code=code,
-                message=message,
-                payload=payload,
-            )
-            _supabase.send_telemetry(entry)
+            _supabase.send_telemetry(cabinet_id, level, code, message, payload)
         except Exception:
             pass  # Fire-and-forget
 except ImportError:
@@ -269,11 +260,14 @@ class SecureAIClient:
 
         def _post_to_proxy(target_provider: str, target_payload: Dict[str, Any]) -> Tuple[requests.Response, int]:
             url = f"{self.supabase_url}/functions/v1/{target_provider}-proxy"
+            request_payload = dict(target_payload)
+            if target_provider == "anthropic" and request_payload.get("model") == "claude-sonnet-5":
+                request_payload.pop("temperature", None)
             start_time = time.time()
             response = requests.post(
                 url,
                 headers=self._proxy_headers(),
-                json=target_payload,
+                json=request_payload,
                 timeout=60,
             )
             latency_ms = int((time.time() - start_time) * 1000)
