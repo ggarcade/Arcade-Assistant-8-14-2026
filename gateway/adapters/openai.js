@@ -2,6 +2,7 @@ import { env } from '../config/env.js';
 import { fetchWithRetry } from '../lib/http.js';
 import { errors } from '../lib/errors.js';
 import { requireDriveRoot } from '../utils/driveDetection.js';
+import { buildSupabaseProxyHeaders, hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
 
 import fs from 'fs';
 import path from 'path';
@@ -24,8 +25,8 @@ export default async function openaiChat({ messages, temperature, max_tokens, ti
   const API = `${process.env.SUPABASE_URL}/functions/v1/openai-proxy`;
 
   // Check for Supabase configuration
-  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY required)');
+  if (!hasSupabaseProxyAuthConfig()) {
+    throw errors.notConfigured('Supabase Edge Functions (SUPABASE_URL and scoped cabinet proxy auth required)');
   }
 
   const body = {
@@ -55,10 +56,9 @@ export default async function openaiChat({ messages, temperature, max_tokens, ti
   try {
     res = await fetchWithRetry(API, {
       method: 'POST',
-      headers: {
+      headers: buildSupabaseProxyHeaders({
         'content-type': 'application/json',
-        'authorization': `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
-      },
+      }),
       body: JSON.stringify(body),
     }, { timeoutMs: clampTimeout(timeout_ms) });
   } catch (err) {
@@ -149,7 +149,7 @@ export async function chat({ prompt, messages, stream = false, onToken, temperat
   // Streaming path: Supabase Edge Function with stream=true
   if (stream && typeof onToken === 'function') {
     try {
-      if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      if (!hasSupabaseProxyAuthConfig()) {
         throw errors.notConfigured('Supabase Edge Functions');
       }
       // Supabase Edge Function URL
@@ -165,10 +165,9 @@ export async function chat({ prompt, messages, stream = false, onToken, temperat
 
       const r = await fetch(API, {
         method: 'POST',
-        headers: {
+        headers: buildSupabaseProxyHeaders({
           'content-type': 'application/json',
-          'authorization': `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`,
-        },
+        }),
         body: JSON.stringify(body),
       });
 

@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { hasSupabaseProxyAuthConfig } from './lib/supabaseProxyAuth.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getDriveRoot, getManifestPath, getRuntimePaths, warnIfManifestMissing } from './utils/driveDetection.js';
@@ -55,9 +56,11 @@ export async function validateEnvironment() {
   // Optional AI provider keys - log warning if missing but don't block boot
   const optional = ['CLAUDE_API_KEY', 'ANTHROPIC_API_KEY', 'ELEVENLABS_API_KEY', 'OPENAI_API_KEY'];
   const missingOptional = optional.filter(env => !process.env[env]);
-  if (missingOptional.length > 0) {
+  if (missingOptional.length > 0 && !hasSupabaseProxyAuthConfig()) {
     console.log(`âš ï¸  Optional AI provider keys not configured: ${missingOptional.join(', ')}`);
     console.log('   AI chat and TTS features will be unavailable until keys are added to .env');
+  } else if (missingOptional.length > 0) {
+    console.log('Scoped cabinet proxy auth is active; direct provider keys are optional.');
   }
 
   // Validate AA_DRIVE_ROOT exists (warn only, don't block startup)

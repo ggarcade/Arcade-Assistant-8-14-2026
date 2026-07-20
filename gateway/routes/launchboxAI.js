@@ -1514,7 +1514,7 @@ function isBrowsePolishConfigured() {
   const enabled = !['0', 'false', 'no', 'off'].includes(
     String(process.env.LORA_BROWSE_POLISH_ENABLED || 'true').trim().toLowerCase()
   );
-  return enabled && Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+  return enabled && hasSupabaseProxyAuthConfig();
 }
 
 function isSafePolishedBrowseReply(text = '') {
@@ -4446,7 +4446,7 @@ async function callClaudeAPI(systemPrompt, messages, options = {}) {
     console.log('[LaunchBox AI] Legacy fallback: routing through Gemini proxy');
     return await callGeminiAPI(systemPrompt, messages, options);
   }
-  throw new Error('LaunchBox AI not configured: set ANTHROPIC_API_KEY or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY');
+  throw new Error('LaunchBox AI not configured: set ANTHROPIC_API_KEY or scoped Supabase cabinet proxy credentials');
 }
 
 /**

@@ -1,3 +1,5 @@
+import { hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
+
 // Use getters to dynamically access process.env at runtime
 // This ensures we get the values AFTER dotenv has loaded them
 export const env = {
@@ -31,22 +33,15 @@ export const env = {
 };
 
 export function ensureConfigured(provider) {
-  // DEBUG LOGGING
-  console.log(`[DEBUG] ensureConfigured check for provider: ${provider}`);
-  console.log(`[DEBUG] SUPABASE_URL present: ${!!process.env.SUPABASE_URL}`);
-  console.log(`[DEBUG] SUPABASE_SERVICE_ROLE_KEY present: ${!!process.env.SUPABASE_SERVICE_ROLE_KEY}`);
-
-  // Check for Supabase Edge Functions (Golden Drive approach)
-  // If Supabase is configured, all providers (claude, gemini, tts) work via proxies
-  if (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    console.log('[DEBUG] Supabase keys found. Provider available via proxy.');
+  // The cabinet gateway authenticates to Edge Functions with a publishable
+  // key plus its scoped device identity/token. Privileged service-role keys
+  // are intentionally absent from cabinet drives.
+  if (hasSupabaseProxyAuthConfig()) {
     return true;
   }
 
-  console.log('[DEBUG] Supabase keys missing. Checking legacy local keys...');
   // Fallback to direct API keys (legacy approach)
   if (provider === 'claude' && !env.ANTHROPIC_API_KEY) {
-    console.log('[DEBUG] Legacy ANTHROPIC_API_KEY missing.');
     return false;
   }
   if (provider === 'gpt' && !env.OPENAI_API_KEY) return false;

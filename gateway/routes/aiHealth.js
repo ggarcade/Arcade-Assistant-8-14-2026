@@ -1,5 +1,6 @@
 import express from 'express';
 import { env } from '../config/env.js';
+import { hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
 
 const router = express.Router();
 
@@ -12,7 +13,7 @@ function normalizeProvider(provider) {
 }
 
 function resolveConfiguredProviders() {
-  const supabaseProxy = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const supabaseProxy = hasSupabaseProxyAuthConfig();
   return {
     proxy: supabaseProxy,
     claude: supabaseProxy || Boolean(env.ANTHROPIC_API_KEY),

@@ -1,11 +1,15 @@
 import express from 'express';
 import { getDriveStatus } from '../utils/driveDetection.js';
+import { hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
+import { getVoiceProfiles } from '../lib/ttsVoices.js';
 
 const router = express.Router();
 
 router.get('/', async (req, res) => {
   try {
     const driveStatus = getDriveStatus();
+    const hasDirectTts = Boolean(process.env.ELEVENLABS_API_KEY);
+    const hasScopedTtsProxy = hasSupabaseProxyAuthConfig();
 
     const healthInfo = {
       status: 'ok',
@@ -18,11 +22,13 @@ router.get('/', async (req, res) => {
       drive: driveStatus,
       services: {
         tts: {
-          available: !!process.env.ELEVENLABS_API_KEY,
-          provider: process.env.ELEVENLABS_API_KEY ? 'elevenlabs' : 'unconfigured',
-          voices: {
-            lora: process.env.LORA_VOICE_ID || 'pFZP5JQG7iQjIQuC4Bku'
-          }
+          available: hasDirectTts || hasScopedTtsProxy,
+          provider: hasDirectTts
+            ? 'elevenlabs'
+            : hasScopedTtsProxy
+              ? 'supabase-elevenlabs-proxy'
+              : 'unconfigured',
+          voices: getVoiceProfiles()
         }
       },
       fastapi: {

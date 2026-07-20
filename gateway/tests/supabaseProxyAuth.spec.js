@@ -39,4 +39,18 @@ describe('Supabase proxy auth headers', () => {
     expect(headers['x-device-id']).toBe('cabinet-under-test');
     expect(headers['x-device-token']).toBe('scoped-device-token');
   });
+
+  it('marks shared AI providers configured without a service-role key', async () => {
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
+    process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
+    process.env.AA_DEVICE_ID = 'cabinet-under-test';
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+    const { ensureConfigured } = await import(`../config/env.js?test=${Date.now()}-${Math.random()}`);
+
+    expect(ensureConfigured('gemini')).toBe(true);
+    expect(ensureConfigured('claude')).toBe(true);
+    expect(ensureConfigured('gpt')).toBe(true);
+  });
 });

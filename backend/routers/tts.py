@@ -42,14 +42,14 @@ def _supabase_proxy_headers(_device_id: Optional[str] = None) -> dict:
 def _get_voice_profiles() -> dict:
     return {
         "dewey":   os.getenv("DEWEY_VOICE_ID",  "t0A4EWIngExKpUqW6AWI"),
-        "lora":    os.getenv("LORA_VOICE_ID",    "pFZP5JQG7iQjIQuC4Bku"),  # Lily — velvety actress
+        "lora":    os.getenv("LORA_VOICE_ID",    "EXAVITQu4vr4xnSDxMaL"),
         "blinky":  os.getenv("BLINKY_VOICE_ID",  "DTKMou8ccj1ZaWGBiotd"),
-        "chuck":   os.getenv("CHUCK_VOICE_ID",   "5Q0t7uMcjvnagumLfvZi"),
-        "wiz":     os.getenv("WIZ_VOICE_ID",     "CwhRBWXzGAHq8TQ4Fs17"),
+        "chuck":   os.getenv("CHUCK_VOICE_ID",   "OBLxU3DhFiBOh33EeRvi"),
+        "wiz":     os.getenv("WIZ_VOICE_ID",     "JBFqnCBsd6RMkjVDRZzb"),
         "vicky":   os.getenv("VICKY_VOICE_ID",   "21m00Tcm4TlvDq8ikWAM"),
-        "gunner":  os.getenv("GUNNER_VOICE_ID",  "5Q0t7uMcjvnagumLfvZi"),
-        "doc":     os.getenv("DOC_VOICE_ID",     "pNInz6obpgDQGcFmaJgB"),  # Adam — calm engineer
-        "sam":     os.getenv("SAM_VOICE_ID",     "bIHbv24MWmeRgasZH58o"),  # Scorekeeper announcer
+        "gunner":  os.getenv("GUNNER_VOICE_ID",  "BaM0BNY0ovEPFiJpeus8"),
+        "doc":     os.getenv("DOC_VOICE_ID",     "onwK4e9ZLuTAKqWW03F9"),
+        "sam":     os.getenv("SAM_VOICE_ID",     "nPczCjzI2devNBz1zQrb"),
     }
 
 
