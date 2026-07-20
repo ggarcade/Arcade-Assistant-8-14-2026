@@ -613,8 +613,18 @@ def resolve_config(game: Any, manifest: Dict[str, Any]) -> Optional[RAConfig]:
     # 1) pick overlay by platform (manifest overlay_map wins over defaults)
     # 2) resolve the overlay from the active RetroArch install
     # 3) append the generated platform config only when the overlay cfg exists
+    # 4) explicitly disabled platforms append a CLEARING config instead: the
+    #    canonical stack passes no --config strip, so overlays saved in the
+    #    instance's own retroarch.cfg or per-core overrides (stale drive-letter
+    #    relics included) would otherwise still render (Greg, 2026-07-19:
+    #    handheld shells occluded the game).
     overlay_path = _resolve_platform_overlay(plat, emu, exe)
-    platform_cfg = _ensure_platform_launch_override(plat, overlay_cfg=overlay_path) if overlay_path else None
+    if overlay_path:
+        platform_cfg = _ensure_platform_launch_override(plat, overlay_cfg=overlay_path)
+    elif plat in OVERLAY_DISABLED_PLATFORMS:
+        platform_cfg = _ensure_platform_launch_override(plat, overlay_cfg=None)
+    else:
+        platform_cfg = None
     if platform_cfg:
         flags.extend(["--appendconfig", str(platform_cfg)])
 

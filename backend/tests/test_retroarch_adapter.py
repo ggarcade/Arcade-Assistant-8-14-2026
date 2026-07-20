@@ -87,7 +87,15 @@ def test_game_boy_uses_canonical_retroarch_controller_stack(tmp_path, monkeypatc
     assert resolved["romfile"] == str(rom.resolve())
     assert "-f" in resolved["args"]
     assert "--config" not in resolved["args"]
-    assert "--appendconfig" not in resolved["args"]
+    # Handhelds are overlay-disabled (Greg, 2026-07-19): launches append a
+    # clearing override so instance/core-saved bezels cannot occlude the game.
+    append_index = resolved["args"].index("--appendconfig")
+    platform_cfg = Path(resolved["args"][append_index + 1])
+    assert platform_cfg == tmp_path / "state" / "wiz" / "canonical_configs" / "nintendo_game_boy.cfg"
+    content = platform_cfg.read_text(encoding="utf-8")
+    assert 'input_overlay = ""' in content
+    assert 'input_overlay_enable = "false"' in content
+    assert 'input_overlay_enable = "true"' not in content
 
 
 def test_game_boy_advance_uses_canonical_retroarch_controller_stack(tmp_path, monkeypatch):
@@ -136,9 +144,13 @@ def test_game_boy_advance_uses_canonical_retroarch_controller_stack(tmp_path, mo
     assert resolved["args"][-1] == str(rom.resolve())
     assert "-f" in resolved["args"]
     assert "--config" not in resolved["args"]
-    assert "--appendconfig" not in resolved["args"]
     assert resolved["extracted_root"] is None
-    assert not (tmp_path / "state").exists()
+    append_index = resolved["args"].index("--appendconfig")
+    platform_cfg = Path(resolved["args"][append_index + 1])
+    assert platform_cfg == tmp_path / "state" / "wiz" / "canonical_configs" / "nintendo_game_boy_advance.cfg"
+    content = platform_cfg.read_text(encoding="utf-8")
+    assert 'input_overlay = ""' in content
+    assert 'input_overlay_enable = "false"' in content
 
 
 def test_game_boy_color_uses_canonical_retroarch_controller_stack(tmp_path, monkeypatch):
@@ -177,8 +189,12 @@ def test_game_boy_color_uses_canonical_retroarch_controller_stack(tmp_path, monk
     assert resolved["romfile"] == str(rom.resolve())
     assert "-f" in resolved["args"]
     assert "--config" not in resolved["args"]
-    assert "--appendconfig" not in resolved["args"]
-    assert not (tmp_path / "state").exists()
+    append_index = resolved["args"].index("--appendconfig")
+    platform_cfg = Path(resolved["args"][append_index + 1])
+    assert platform_cfg == tmp_path / "state" / "wiz" / "canonical_configs" / "nintendo_game_boy_color.cfg"
+    content = platform_cfg.read_text(encoding="utf-8")
+    assert 'input_overlay = ""' in content
+    assert 'input_overlay_enable = "false"' in content
 
 
 def test_atari_2600_uses_canonical_retroarch_controller_stack(tmp_path, monkeypatch):
@@ -337,8 +353,12 @@ def test_nintendo_ds_uses_canonical_retroarch_controller_stack(tmp_path, monkeyp
     assert resolved["romfile"] == str(rom.resolve())
     assert "-f" in resolved["args"]
     assert "--config" not in resolved["args"]
-    assert "--appendconfig" not in resolved["args"]
-    assert not (tmp_path / "state").exists()
+    append_index = resolved["args"].index("--appendconfig")
+    platform_cfg = Path(resolved["args"][append_index + 1])
+    assert platform_cfg == tmp_path / "state" / "wiz" / "canonical_configs" / "nintendo_ds.cfg"
+    content = platform_cfg.read_text(encoding="utf-8")
+    assert 'input_overlay = ""' in content
+    assert 'input_overlay_enable = "false"' in content
 
 
 def test_nintendo_ds_autoextract_uses_extracted_nds_from_launchbox_mapping(tmp_path, monkeypatch):
@@ -407,7 +427,12 @@ def test_nintendo_ds_autoextract_uses_extracted_nds_from_launchbox_mapping(tmp_p
     assert resolved["args"][-1] == resolved["romfile"]
     assert "-f" in resolved["args"]
     assert "--config" not in resolved["args"]
-    assert "--appendconfig" not in resolved["args"]
+    append_index = resolved["args"].index("--appendconfig")
+    platform_cfg = Path(resolved["args"][append_index + 1])
+    assert platform_cfg == tmp_path / "state" / "wiz" / "canonical_configs" / "nintendo_ds.cfg"
+    content = platform_cfg.read_text(encoding="utf-8")
+    assert 'input_overlay = ""' in content
+    assert 'input_overlay_enable = "false"' in content
 
 
 def test_nec_turbografx_16_uses_canonical_retroarch_controller_stack(tmp_path, monkeypatch):
