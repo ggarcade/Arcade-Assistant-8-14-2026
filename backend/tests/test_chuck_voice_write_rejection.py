@@ -63,6 +63,21 @@ def _voice_config_headers() -> dict:
             {},
             "MAME hot-swap apply",
         ),
+        (
+            "/api/local/controller/cabinet-bindings/apply",
+            {"preview_id": "a" * 64, "confirmed": True},
+            "cabinet binding reconciliation",
+        ),
+        (
+            "/api/local/controller/natural-fit/apply",
+            {"preview_id": "a" * 64, "confirmed": True},
+            "Natural Fit apply",
+        ),
+        (
+            "/api/local/controller/natural-fit/revert",
+            {"scope": "all", "confirmed": True},
+            "Natural Fit revert",
+        ),
     ],
 )
 def test_voice_mode_rejects_write_routes_with_json_payload(path, payload, expected_action):

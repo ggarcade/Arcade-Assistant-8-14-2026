@@ -17,6 +17,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from ..constants.paths import Paths
 from ..services.blinky_service import BlinkyProcessManager, BlinkyService
+from ..services.cabinet_bindings import CabinetBindingError, CabinetBindingStore, MARRY_SEQUENCE
 from ..services.blinky_constitution import (
     BlinkyCapabilityFault,
     reject_voice_write as reject_blinky_voice_write,
@@ -44,6 +45,9 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 WS_REGISTRY_ATTR = "_led_ws_registry"
+_marry_state: Dict[str, Any] = {}
+_marry_latest_event: Optional[Dict[str, Any]] = None
+_marry_event_handler = None
 
 
 def _ws_registry(app_state) -> Dict[str, Any]:
@@ -337,6 +341,14 @@ class LEDDiagnosticProofResultPayload(BaseModel):
         return normalized
 
 
+class LEDMarryStartPayload(BaseModel):
+    cabinet_id: Optional[str] = Field(default=None, max_length=160)
+
+
+class LEDMarryFinishPayload(BaseModel):
+    confirm: bool
+
+
 def _service_from_request(request: Request) -> LEDMappingService:
     return LEDMappingService(request.app.state.drive_root, request.app.state.manifest)
 
@@ -361,12 +373,236 @@ def _calibration_proof_service_from_request(request: Request) -> LEDCalibrationP
     return LEDCalibrationProofService(request.app.state.drive_root, _cabinet_device_id(request))
 
 
+def _cabinet_binding_store(request: Request) -> CabinetBindingStore:
+    return CabinetBindingStore(Path(request.app.state.drive_root))
+
+
 def _reject_blinky_voice_write(request: Request, action: str) -> None:
     try:
         confirmed = str(request.headers.get("x-aa-voice-confirmed") or "").strip().lower() == "true"
         reject_blinky_voice_write(request.headers.get("x-turn-mode"), action, confirmed=confirmed)
     except BlinkyCapabilityFault as fault:
         raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
+
+
+def _marry_event_payload(event: Any) -> Dict[str, Any]:
+    return {
+        "keycode": event.keycode,
+        "input_mode": event.input_mode,
+        "device_id": event.device_id,
+        "raw_input": event.raw_input or {},
+        "device_identity": event.device_identity or {},
+        "source_matches_cabinet": event.source_matches_cabinet,
+        "source_warning": event.source_warning,
+        "captured_at": datetime.utcnow().isoformat(),
+    }
+
+
+async def _flash_marry_control(request: Request, logical_control: str) -> List[Dict[str, Any]]:
+    is_direction = logical_control.rsplit(".", 1)[-1] in {"up", "down", "left", "right"}
+    try:
+        outputs = _cabinet_binding_store(request).resolve_led_outputs(logical_control)
+    except CabinetBindingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not outputs:
+        if is_direction:
+            return []
+        raise HTTPException(status_code=422, detail=f"{logical_control} has no calibrated RGB LED channels")
+    if set(outputs) != {"red", "green", "blue"}:
+        raise HTTPException(status_code=422, detail=f"{logical_control} does not have a complete RGB calibration")
+    manager = BlinkyProcessManager.get_instance()
+    results = await asyncio.gather(*[
+        manager.flash_port(
+            int(entry["channel"]),
+            intensity=48,
+            duration_ms=900,
+            controller_id=manager._normalize_controller_id(entry["device_id"]),
+        )
+        for entry in outputs.values()
+    ])
+    flashed = [
+        {"component": component, **entry, "success": bool(result.get("success"))}
+        for (component, entry), result in zip(outputs.items(), results)
+    ]
+    failed = [entry["component"] for entry in flashed if not entry["success"]]
+    if failed:
+        raise HTTPException(
+            status_code=502,
+            detail=f"LEDBlinky could not flash {logical_control} RGB components: {', '.join(failed)}",
+        )
+    return flashed
+
+
+def _stop_marry_listener(request: Request) -> None:
+    global _marry_event_handler
+    if _marry_event_handler is None:
+        return
+    try:
+        service = _get_led_input_detection_service(request)
+        service.unregister_handler(_marry_event_handler)
+        service.set_learn_mode(False)
+    except Exception:
+        logger.warning("[MarryPass] Failed to release input listener", exc_info=True)
+    _marry_event_handler = None
+
+
+def _marry_response(request: Request) -> Dict[str, Any]:
+    if not _marry_state:
+        return {"status": "not_started", "saved": _cabinet_binding_store(request).status(cabinet_id=_cabinet_device_id(request))}
+    index = int(_marry_state.get("current_index", 0))
+    complete = index >= len(MARRY_SEQUENCE)
+    control = None if complete else MARRY_SEQUENCE[index]
+    return {
+        "status": "complete" if complete else "waiting",
+        "current_control": control,
+        "current_index": index,
+        "total_controls": len(MARRY_SEQUENCE),
+        "captured_input": _marry_latest_event,
+        "captured_count": len(_marry_state.get("captures") or {}),
+        "skipped_controls": list(_marry_state.get("skipped") or []),
+        "requires_led": bool(control and not any(control.endswith(f".{direction}") for direction in ("up", "down", "left", "right"))),
+        "prompt": None if complete else f"Press the physical {control} control now.",
+    }
+
+
+@router.get("/marry/status")
+async def marry_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return _marry_response(request)
+
+
+@router.post("/marry/start")
+async def marry_start(request: Request, payload: LEDMarryStartPayload) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.marry.start")
+    global _marry_state, _marry_latest_event, _marry_event_handler
+    _stop_marry_listener(request)
+    flashed = await _flash_marry_control(request, MARRY_SEQUENCE[0])
+    _marry_state = {
+        "cabinet_id": payload.cabinet_id or _cabinet_device_id(request) or None,
+        "current_index": 0,
+        "captures": {},
+        "skipped": [],
+        "started_at": datetime.utcnow().isoformat(),
+    }
+    _marry_latest_event = None
+    service = _get_led_input_detection_service(request)
+    service.set_learn_mode(True)
+
+    def capture(event: Any) -> None:
+        global _marry_latest_event
+        _marry_latest_event = _marry_event_payload(event)
+
+    _marry_event_handler = capture
+    service.register_handler(capture)
+    service.start_listening()
+    return {**_marry_response(request), "flashed_outputs": flashed}
+
+
+@router.post("/marry/confirm")
+async def marry_confirm(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.marry.confirm")
+    global _marry_latest_event
+    if not _marry_state:
+        raise HTTPException(status_code=409, detail="Marry pass has not been started")
+    if not _marry_latest_event:
+        raise HTTPException(status_code=409, detail="No physical input has been captured for the current control")
+    if _marry_latest_event.get("source_matches_cabinet") is False:
+        raise HTTPException(status_code=409, detail=_marry_latest_event.get("source_warning") or "Input came from a non-authoritative device")
+    index = int(_marry_state.get("current_index", 0))
+    if index >= len(MARRY_SEQUENCE):
+        return _marry_response(request)
+    logical = MARRY_SEQUENCE[index]
+    duplicate = next(
+        (
+            existing
+            for existing, capture in (_marry_state.get("captures") or {}).items()
+            if capture.get("keycode") == _marry_latest_event.get("keycode") and existing != logical
+        ),
+        None,
+    )
+    if duplicate:
+        raise HTTPException(status_code=409, detail=f"Captured input is already married to {duplicate}")
+    _marry_state["captures"][logical] = dict(_marry_latest_event)
+    _marry_state["current_index"] = index + 1
+    _marry_latest_event = None
+    response = _marry_response(request)
+    response["confirmed_control"] = logical
+    if response.get("current_control"):
+        response["flashed_outputs"] = await _flash_marry_control(request, response["current_control"])
+    return response
+
+
+@router.post("/marry/skip")
+async def marry_skip(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.marry.skip")
+    global _marry_latest_event
+    if not _marry_state:
+        raise HTTPException(status_code=409, detail="Marry pass has not been started")
+    index = int(_marry_state.get("current_index", 0))
+    if index < len(MARRY_SEQUENCE):
+        _marry_state["skipped"].append(MARRY_SEQUENCE[index])
+        _marry_state["current_index"] = index + 1
+    _marry_latest_event = None
+    response = _marry_response(request)
+    if response.get("current_control"):
+        response["flashed_outputs"] = await _flash_marry_control(request, response["current_control"])
+    return response
+
+
+@router.post("/marry/preview")
+async def marry_preview(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.marry.preview")
+    if not _marry_state:
+        raise HTTPException(status_code=409, detail="Marry pass has not been started")
+    try:
+        document = _cabinet_binding_store(request).build_document(
+            _marry_state.get("captures") or {},
+            cabinet_id=_marry_state.get("cabinet_id"),
+        )
+    except CabinetBindingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "status": "preview",
+        "binding_count": len(document["bindings"]),
+        "missing_controls": document["missing_controls"],
+        "ready_to_finish": not document["missing_controls"],
+        "document": document,
+    }
+
+
+@router.post("/marry/finish")
+async def marry_finish(request: Request, payload: LEDMarryFinishPayload) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.marry.finish")
+    global _marry_state, _marry_latest_event
+    if not payload.confirm:
+        raise HTTPException(status_code=409, detail="Marry-pass finish requires explicit confirmation")
+    preview = await marry_preview(request)
+    if preview["missing_controls"]:
+        raise HTTPException(status_code=422, detail={"message": "Marry pass is incomplete", "missing_controls": preview["missing_controls"]})
+    result = _cabinet_binding_store(request).save(
+        preview["document"],
+        updated_by=request.headers.get("x-device-id", "unknown"),
+    )
+    _stop_marry_listener(request)
+    _marry_state = {}
+    _marry_latest_event = None
+    return {**result, "next_action": "Preview Chuck cabinet-binding reconciliation."}
+
+
+@router.post("/marry/cancel")
+async def marry_cancel(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    global _marry_state, _marry_latest_event
+    discarded = len(_marry_state.get("captures") or {}) if _marry_state else 0
+    _stop_marry_listener(request)
+    _marry_state = {}
+    _marry_latest_event = None
+    return {"status": "cancelled", "discarded_captures": discarded}
 
 
 async def _led_appliance_readiness_payload(request: Request) -> Dict[str, Any]:

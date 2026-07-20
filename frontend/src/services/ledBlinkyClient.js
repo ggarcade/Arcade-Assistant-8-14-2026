@@ -623,3 +623,103 @@ export async function getDeweyHandoff(target = 'led-blinky', { signal } = {}) {
   }
   return await res.json()
 }
+
+async function requestCabinetWorkflow(path, {
+  method = 'GET',
+  body,
+  scope = 'state',
+  turnMode,
+  voiceConfirmed,
+} = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: commonHeaders({
+      scope,
+      json: body !== undefined,
+      turnMode,
+      voiceConfirmed,
+    }),
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const detail = payload?.detail
+    const message = typeof detail === 'string'
+      ? detail
+      : detail?.message || payload?.error || payload?.message || `Request failed (${res.status})`
+    throw Object.assign(new Error(message), { status: res.status, payload })
+  }
+  return payload
+}
+
+export const getLEDCabinetMarryStatus = () => requestCabinetWorkflow(`${BASE}/marry/status`)
+
+export const startLEDCabinetMarry = ({ cabinetId } = {}) => requestCabinetWorkflow(`${BASE}/marry/start`, {
+  method: 'POST',
+  scope: 'config',
+  body: { cabinet_id: cabinetId || null },
+})
+
+export const confirmLEDCabinetMarryInput = () => requestCabinetWorkflow(`${BASE}/marry/confirm`, {
+  method: 'POST',
+  scope: 'config',
+  body: {},
+})
+
+export const skipLEDCabinetMarryInput = () => requestCabinetWorkflow(`${BASE}/marry/skip`, {
+  method: 'POST',
+  scope: 'config',
+  body: {},
+})
+
+export const previewLEDCabinetMarry = () => requestCabinetWorkflow(`${BASE}/marry/preview`, {
+  method: 'POST',
+  scope: 'config',
+  body: {},
+})
+
+export const finishLEDCabinetMarry = () => requestCabinetWorkflow(`${BASE}/marry/finish`, {
+  method: 'POST',
+  scope: 'config',
+  body: { confirm: true },
+})
+
+export const cancelLEDCabinetMarry = () => requestCabinetWorkflow(`${BASE}/marry/cancel`, {
+  method: 'POST',
+  scope: 'config',
+  body: {},
+})
+
+const CONTROLLER_BASE = '/api/local/controller'
+
+export const previewCabinetBindingReconciliation = () => requestCabinetWorkflow(`${CONTROLLER_BASE}/cabinet-bindings/preview`, {
+  method: 'POST',
+  scope: 'config',
+  body: {},
+})
+
+export const applyCabinetBindingReconciliation = (previewId) => requestCabinetWorkflow(`${CONTROLLER_BASE}/cabinet-bindings/apply`, {
+  method: 'POST',
+  scope: 'config',
+  body: { preview_id: previewId, confirmed: true },
+})
+
+export const getNaturalFitStatus = () => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/status`)
+
+export const previewNaturalFit = ({ roms = [], overrides = {} } = {}) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/preview`, {
+  method: 'POST',
+  scope: 'config',
+  body: { roms, overrides },
+})
+
+export const applyNaturalFit = (previewId) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/apply`, {
+  method: 'POST',
+  scope: 'config',
+  body: { preview_id: previewId, confirmed: true },
+})
+
+export const revertNaturalFit = ({ scope = 'all', rom = null } = {}) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/revert`, {
+  method: 'POST',
+  scope: 'config',
+  body: { scope, rom, confirmed: true },
+})

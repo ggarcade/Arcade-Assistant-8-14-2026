@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+import xml.etree.ElementTree as ET
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -73,6 +74,9 @@ from ..services.mame_hot_swap import (
     get_ephemeral_status,
 )
 from ..services.controller_shared import log_controller_change, reject_voice_write
+from ..services.cabinet_bindings import CabinetBindingError, CabinetBindingStore
+from ..services.blinky_service import BlinkyProcessManager
+from ..services.natural_fit import NaturalFitError, NaturalFitService
 from ..services.controller_bridge import (
     ControllerBridge,
     ControllerBridgeError,
@@ -353,6 +357,124 @@ class GoldenResetRequest(BaseModel):
         default=False,
         description="Also clear MAME high scores (optional)"
     )
+
+
+class CabinetBindingReconcileRequest(BaseModel):
+    preview_id: str = Field(..., min_length=64, max_length=64)
+    confirmed: bool = False
+
+
+class NaturalFitPreviewRequest(BaseModel):
+    roms: List[str] = Field(default_factory=list)
+    overrides: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+
+
+class NaturalFitApplyRequest(BaseModel):
+    preview_id: str = Field(..., min_length=64, max_length=64)
+    confirmed: bool = False
+
+
+class NaturalFitRevertRequest(BaseModel):
+    scope: str = "all"
+    rom: Optional[str] = None
+    confirmed: bool = False
+
+
+@router.post("/cabinet-bindings/preview")
+async def preview_cabinet_binding_reconciliation(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    try:
+        return CabinetBindingStore(Path(request.app.state.drive_root)).reconciliation_preview()
+    except CabinetBindingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/cabinet-bindings/apply")
+async def apply_cabinet_binding_reconciliation(
+    request: Request,
+    payload: CabinetBindingReconcileRequest,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    reject_voice_write(request, "cabinet binding reconciliation")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(status_code=409, detail="Cabinet binding reconciliation requires explicit confirmation")
+    try:
+        return CabinetBindingStore(Path(request.app.state.drive_root)).apply_reconciliation(
+            payload.preview_id,
+            updated_by=request.headers.get("x-device-id", "unknown"),
+        )
+    except CabinetBindingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/natural-fit/status")
+async def natural_fit_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    try:
+        return NaturalFitService(Path(request.app.state.drive_root)).status(
+            cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
+        )
+    except (NaturalFitError, CabinetBindingError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/natural-fit/preview")
+async def natural_fit_preview(request: Request, payload: NaturalFitPreviewRequest) -> Dict[str, Any]:
+    require_scope(request, "config")
+    try:
+        return NaturalFitService(Path(request.app.state.drive_root)).create_preview(
+            roms=payload.roms,
+            overrides=payload.overrides,
+            cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
+        )
+    except (NaturalFitError, CabinetBindingError, OSError, ET.ParseError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/natural-fit/apply")
+async def natural_fit_apply(request: Request, payload: NaturalFitApplyRequest) -> Dict[str, Any]:
+    require_scope(request, "config")
+    reject_voice_write(request, "Natural Fit apply")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(status_code=409, detail="Natural Fit apply requires explicit confirmation")
+    try:
+        result = NaturalFitService(Path(request.app.state.drive_root)).apply(
+            payload.preview_id,
+            updated_by=request.headers.get("x-device-id", "unknown"),
+            cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
+        )
+        manager = BlinkyProcessManager.get_existing_instance()
+        if manager is not None:
+            await manager.system_quit()
+            result["ledblinky_restart"] = await manager.system_start()
+        return result
+    except NaturalFitError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/natural-fit/revert")
+async def natural_fit_revert(request: Request, payload: NaturalFitRevertRequest) -> Dict[str, Any]:
+    require_scope(request, "config")
+    reject_voice_write(request, "Natural Fit revert")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(status_code=409, detail="Natural Fit revert requires explicit confirmation")
+    try:
+        result = NaturalFitService(Path(request.app.state.drive_root)).revert(
+            scope=payload.scope,
+            rom=payload.rom,
+            updated_by=request.headers.get("x-device-id", "unknown"),
+            cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
+        )
+        manager = BlinkyProcessManager.get_existing_instance()
+        if manager is not None:
+            await manager.system_quit()
+            result["ledblinky_restart"] = await manager.system_start()
+        return result
+    except NaturalFitError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 class MappingOverrideRequest(BaseModel):
@@ -1002,17 +1124,13 @@ async def apply_controller_mapping(
             if isinstance(value, dict) and value.get("learned") is True
         )
 
-        # === MAME AUTO-REGENERATION ===
-        # Keep MAME default.cfg in sync with controls.json
-        mame_regen_result = _regenerate_mame_default_config(drive_root, new_data)
-
         # Log change
         await log_controller_change(
             request, drive_root, "mapping_apply",
             {
                 "keys_updated": list(update.mappings.keys()),
                 "validation": {"errors": validation.errors, "warnings": validation.warnings},
-                "mame_regenerated": mame_regen_result.get("success", False),
+                "emulator_reconciliation": "required",
             },
             backup_path
         )
@@ -1035,11 +1153,13 @@ async def apply_controller_mapping(
                 detail=f"Baseline update failed: {exc}"
             )
 
-        cascade_job = None
-        cascade_preference = get_cascade_preference(drive_root)
-        affected_emulators = sorted((baseline_after.get("emulators") or {}).keys())
+        # Source mapping writes and emulator rendering are intentionally
+        # separate. A physical-map save must not fan out into other panels.
+        cascade_preference = "explicit"
+        affected_emulators = ["mame", "mame_gamepad", "model2", "supermodel"]
         cascade_preview = {
-            "needs_cascade": bool(changed_controls),
+            "needs_cascade": False,
+            "needs_reconciliation": bool(changed_controls),
             "changed_controls": changed_controls,
             "affected_emulators": affected_emulators,
             "baseline": {
@@ -1047,28 +1167,13 @@ async def apply_controller_mapping(
                 "emulators": baseline_after.get("emulators"),
             },
             "preference": cascade_preference,
+            "auto_triggered": False,
         }
-        cascade_callout = None
-
-        if changed_controls:
-            metadata = {
-                "source": "mapping_apply",
-                "changed_controls": changed_controls,
-            }
-            if cascade_preference == "auto":
-                cascade_job = _maybe_trigger_auto_cascade(
-                    request,
-                    background_tasks,
-                    metadata=metadata,
-                )
-                if cascade_job:
-                    cascade_preview["auto_triggered"] = True
-                    cascade_preview["job_id"] = cascade_job["job_id"]
-            elif cascade_preference == "ask":
-                cascade_preview["prompt"] = True
-                cascade_callout = "Cascade not applied — click Apply Cascade to push changes to emulators."
-        elif cascade_preference == "ask":
-            cascade_callout = "Cascade not applied — click Apply Cascade to push changes to emulators."
+        cascade_callout = (
+            "Mapping source saved. Run Configure All preview/apply to reconcile Chuck-owned emulator lanes."
+            if changed_controls
+            else None
+        )
 
         response: Dict[str, Any] = {
             "status": "applied",
@@ -1085,7 +1190,11 @@ async def apply_controller_mapping(
                 "encoder": baseline_after.get("encoder"),
                 "updated_at": baseline_after.get("updated_at"),
             },
-            "mame_config": mame_regen_result,
+            "mame_config": {
+                "success": None,
+                "status": "not_applied",
+                "message": "MAME config is unchanged until explicit Configure All preview/apply.",
+            },
             "file_check": {
                 "verified": True,
                 "learned_count": len(learned_controls),
@@ -1094,13 +1203,6 @@ async def apply_controller_mapping(
             },
         }
         response["cascade_preview"] = cascade_preview
-        if cascade_preview.get("prompt"):
-            response["cascade_prompt"] = True
-        if cascade_job:
-            response["cascade_job"] = {
-                "job_id": cascade_job["job_id"],
-                "status": cascade_job.get("status"),
-            }
         response["cascade_preference"] = cascade_preference
         if cascade_callout:
             response["cascade_callout"] = cascade_callout

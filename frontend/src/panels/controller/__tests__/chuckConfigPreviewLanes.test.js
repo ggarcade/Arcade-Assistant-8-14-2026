@@ -329,8 +329,9 @@ test('Chuck MAME-first save cannot preview emulator lanes from unsaved teach edi
     assert.match(panelSource, /Pending controls previewed\. Use Save All Controls to write controls\.json/);
     assert.match(panelSource, /configure-all previews read saved controls\.json/);
     assert.match(panelSource, /const hadPending = hasPending/);
-    assert.match(panelSource, /Mappings saved to controls\.json, but MAME default\.cfg did not regenerate/);
-    assert.match(panelSource, /Mappings applied to controls\.json and MAME default\.cfg/);
+    assert.match(panelSource, /Emulator configs were not changed/);
+    assert.match(panelSource, /handleConfigureAllPreview\(\{ targets: MAME_FIRST_TARGETS \}\)/);
+    assert.doesNotMatch(panelSource, /Mappings applied to controls\.json and MAME default\.cfg/);
 });
 
 test('Chuck chat mapping preview action opens a visible current mapping and MAME render preview', () => {

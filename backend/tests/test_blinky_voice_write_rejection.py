@@ -86,3 +86,16 @@ def test_voice_export_write_fails_closed_until_confirmed(monkeypatch, tmp_path):
     )
     assert accepted.status_code == 200
     assert accepted.json()["success"] is True
+
+
+def test_voice_cabinet_marry_write_fails_closed(tmp_path):
+    client = TestClient(_app(tmp_path))
+
+    rejected = client.post(
+        "/api/local/led/marry/start",
+        json={"cabinet_id": "cabinet-test"},
+        headers=_headers(),
+    )
+
+    assert rejected.status_code == 403
+    assert "confirmed" in rejected.json()["detail"].lower()

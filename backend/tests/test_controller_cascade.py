@@ -1,5 +1,5 @@
-import configparser
 import io
+import json
 import os
 import subprocess
 import sys
@@ -59,16 +59,16 @@ def _prepare_drive_root(tmp_path: Path) -> Path:
     drive_root = tmp_path / "drive"
     drive_root.mkdir(parents=True, exist_ok=True)
     (drive_root / "state" / "controller").mkdir(parents=True, exist_ok=True)
-    (drive_root / "emulators" / "mame").mkdir(parents=True, exist_ok=True)
+    (drive_root / "Emulators" / "MAME").mkdir(parents=True, exist_ok=True)
     return drive_root
 
 
 def _write_dummy_files(drive_root: Path) -> Tuple[Path, Path]:
-    mame_ini = drive_root / "emulators" / "mame" / "mame.ini"
+    mame_ini = drive_root / "Emulators" / "MAME" / "mame.ini"
     mame_ini.parent.mkdir(parents=True, exist_ok=True)
     mame_ini.write_text("[DEFAULT]\n", encoding="utf-8")
 
-    mame_exe = drive_root / "emulators" / "mame" / "mame.exe"
+    mame_exe = drive_root / "Emulators" / "MAME" / "mame.exe"
     mame_exe.write_text("dummy", encoding="utf-8")
     os.chmod(mame_exe, 0o755)
     return mame_ini, mame_exe
@@ -127,6 +127,15 @@ def test_run_cascade_job_mame_success(monkeypatch, tmp_path):
 
     drive_root = _prepare_drive_root(tmp_path)
     mame_ini, mame_exe = _write_dummy_files(drive_root)
+    controls_path = drive_root / "config" / "mappings" / "controls.json"
+    controls_path.parent.mkdir(parents=True, exist_ok=True)
+    controls_path.write_text(
+        json.dumps({
+            "encoder_mode": "keyboard",
+            "mappings": {"p1.button1": {"pin": 1, "type": "button", "keycode": "A"}},
+        }),
+        encoding="utf-8",
+    )
 
     mapping = {
         "DEFAULT": {"coin_lockout": "0"},
@@ -135,11 +144,11 @@ def test_run_cascade_job_mame_success(monkeypatch, tmp_path):
     _baseline_with_mame(drive_root, mapping, roms=["sf2"])
 
     manifest = {
-        "sanctioned_paths": ["state", "emulators", "LED"],
+        "sanctioned_paths": ["state", "Emulators/MAME", "LED"],
         "emulators": {
             "mame": {
-                "ini": "emulators/mame/mame.ini",
-                "executable": "emulators/mame/mame.exe",
+                "ini": "Emulators/MAME/mame.ini",
+                "executable": "Emulators/MAME/mame.exe",
             }
         },
     }
@@ -168,11 +177,10 @@ def test_run_cascade_job_mame_success(monkeypatch, tmp_path):
     baseline_after = load_controller_baseline(drive_root)
     mame_state = baseline_after["emulators"]["mame"]
 
-    assert mame_state["status"] == "completed"
+    assert mame_state["status"] == "completed", mame_state
     assert "CLI OK" in mame_state["message"]
-    assert "coin_lockout" in Path(mame_state["config_path"]).name or mame_state["config_path"].endswith("mame.ini")
-
-    parser = configparser.ConfigParser()
-    parser.read(mame_ini, encoding="utf-8")
-    assert parser["DEFAULT"]["coin_lockout"] == "0"
-    assert parser["input_general"]["joystick_deadzone"] == "0.25"
+    assert mame_state["config_path"].replace("\\", "/").endswith("Emulators/MAME/cfg/default.cfg")
+    generated = (drive_root / mame_state["config_path"]).read_text(encoding="utf-8")
+    assert 'type="P1_BUTTON1"' in generated
+    assert "KEYCODE_A" in generated
+    assert mame_ini.read_text(encoding="utf-8") == "[DEFAULT]\n"

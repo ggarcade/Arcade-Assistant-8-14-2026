@@ -257,6 +257,22 @@ test('Blinky connects calibration, cabinet proof, and native per-game editing', 
   assert.match(router, /native-integration\/configure/)
 })
 
+test('Blinky exposes cabinet marry, Chuck reconciliation, and Natural Fit as explicit confirmed stages', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const naturalFit = read('../NaturalFitTab.jsx')
+  const client = read('../../../services/ledBlinkyClient.js')
+
+  assert.match(panel, /id: 'natural-fit'/)
+  assert.match(panel, /<NaturalFitTab showToast=\{showToast\}/)
+  assert.match(client, /\/marry\/start/)
+  assert.match(client, /cabinet-bindings\/preview/)
+  assert.match(client, /natural-fit\/apply/)
+  assert.match(naturalFit, /Run the existing LED calibration first/)
+  assert.match(naturalFit, /Preview Reconciliation/)
+  assert.match(naturalFit, /Confirm Transactional Apply/)
+  assert.match(naturalFit, /window\.confirm/)
+})
+
 test('Blinky game launch payload does not use LaunchBox id as rom fallback', () => {
   const hook = read('../../../hooks/useBlinkyGameSelection.js')
   const fallbackBlock = hook.match(/const fallbackIdentity =([\s\S]*?)const rom =/)?.[1] || ''

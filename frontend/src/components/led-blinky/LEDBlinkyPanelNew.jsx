@@ -16,6 +16,7 @@ import RealtimeControlTab from './RealtimeControlTab'
 import HardwareTab from './HardwareTab'
 import LEDLayoutTab from './LEDLayoutTab'
 import CalibrationTab from './CalibrationTab'
+import NaturalFitTab from './NaturalFitTab'
 // Chat sidebar
 import { EngineeringBaySidebar, ENGINEERING_BAY_EMPTY_CHAT_PLACEHOLDER, deriveMicHandlersPhase } from '../../panels/_kit/EngineeringBaySidebar'
 import '../../panels/_kit/EngineeringBaySidebar.css'
@@ -355,6 +356,7 @@ const BLINKY_ADVANCED_TABS_ENABLED = import.meta.env.VITE_BLINKY_ADVANCED_TABS !
 const BLINKY_HARDWARE_VALIDATION_ENABLED = true
 
 const TABS = [
+  { id: 'natural-fit', label: 'Natural Fit' },
   { id: 'profiles',    label: '🎮 Game Profiles' },
   { id: 'realtime',    label: '⚡ Real-time' },
   { id: 'hardware',    label: '🔧 Hardware' },
@@ -2296,6 +2298,10 @@ export default function LEDBlinkyPanel() {
             )}
 
             {/* Design Tab (inline) */}
+            {BLINKY_ADVANCED_TABS_ENABLED && activeTab === 'natural-fit' && (
+              <NaturalFitTab showToast={showToast} />
+            )}
+
             {BLINKY_ADVANCED_TABS_ENABLED && activeTab === 'design' && (
               <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
                 {/* Design mode instructions */}

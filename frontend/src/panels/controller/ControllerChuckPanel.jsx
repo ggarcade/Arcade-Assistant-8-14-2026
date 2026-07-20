@@ -2451,9 +2451,9 @@ export default function ControllerChuckPanel() {
           seedSource: data?.seed_source || null,
         });
         await refreshControllerState();
-        if (!mameConfig || mameConfig.success === false) {
-          const detail = mameConfig?.error || 'the backend did not report a successful MAME default.cfg write';
-          throw new Error(`Mappings saved to controls.json, but MAME default.cfg did not regenerate: ${detail}`);
+        if (mameConfig?.success === false && mameConfig?.status !== 'not_applied') {
+          const detail = mameConfig?.error || 'the backend reported an unexpected emulator write failure';
+          throw new Error(`Mappings saved to controls.json, but the explicit emulator stage failed: ${detail}`);
         }
         const fileCheck = data?.file_check;
         // Write proof for the operator console: what changed, what landed on
@@ -2464,16 +2464,14 @@ export default function ControllerChuckPanel() {
           learned_controls: fileCheck?.learned_controls ?? null,
           changed_controls: data?.cascade_preview?.changed_controls ?? null,
           controls_backup: data?.backup_path ?? null,
-          mame_cfg: mameConfig?.path ?? null,
-          mame_ports: mameConfig?.ports_count ?? null,
-          mame_backup: mameConfig?.backup_path ?? null,
+          emulator_configs: mameConfig?.status || 'not_applied',
         });
         const cascadeCallout = data?.cascade_callout ? ` ${data.cascade_callout}` : '';
         // A backend that predates file_check cannot vouch for disk content, so
         // only claim a learned count when the disk re-read actually reported one.
         const savedSummary = fileCheck
-          ? `controls.json updated: ${fileCheck.learned_count} learned input${fileCheck.learned_count === 1 ? '' : 's'}. MAME default.cfg regenerated (${mameConfig?.ports_count ?? '?'} ports).`
-          : 'Mappings applied to controls.json and MAME default.cfg.';
+          ? `controls.json updated: ${fileCheck.learned_count} learned input${fileCheck.learned_count === 1 ? '' : 's'}. Emulator configs were not changed.`
+          : 'Mappings applied to controls.json. Emulator configs were not changed.';
         flash(
           `${savedSummary}${cascadeCallout}`,
           data?.cascade_prompt ? 'info' : 'success'

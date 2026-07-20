@@ -116,12 +116,9 @@ def _component_names(
     skip_emulators = set(skip_emulators or [])
     components: Dict[str, Dict[str, Any]] = {}
 
-    if skip_led:
-        components[CASCADE_COMPONENT_LED] = _initial_component_state(
-            "skipped", "LED cascade skipped by request"
-        )
-    else:
-        components[CASCADE_COMPONENT_LED] = _initial_component_state("queued")
+    components[CASCADE_COMPONENT_LED] = _initial_component_state(
+        "skipped", "LEDBlinky is reconciled explicitly from its own panel"
+    )
 
     for emulator in emulator_names:
         if emulator in skip_emulators:
@@ -940,10 +937,11 @@ def _run_mame_step(
     mame_manifest = manifest.get("emulators", {}).get("mame", {}) or {}
     baseline = load_controller_baseline(drive_root)
     emulator_state = baseline.get("emulators", {}).get("mame", {}) or {}
-    config_override = emulator_state.get("config_path")
+    # MAME's generated controller XML belongs only in cfg/default.cfg. A
+    # discovery-era baseline may point at mame.ini; never reuse that path for
+    # XML output.
     config_hint = (
-        config_override
-        or mame_manifest.get("cfg")
+        mame_manifest.get("cfg")
         or mame_manifest.get("config")
         or DEFAULT_CONFIG_PATHS["mame"]
     )
@@ -1261,7 +1259,6 @@ def _teknoparrot_runner(
 
 
 RUNNER_REGISTRY: Dict[str, RunnerSpec] = {
-    CASCADE_COMPONENT_LED: RunnerSpec(priority=0, runner=_led_runner),
     "mame": RunnerSpec(priority=10, runner=_mame_runner),
     "retroarch": RunnerSpec(priority=20, runner=_generic_emulator_runner),
     "dolphin": RunnerSpec(priority=30, runner=_generic_emulator_runner),
@@ -1317,7 +1314,9 @@ def run_cascade_job(
                 components[emulator_name] = _initial_component_state("queued")
                 component_updated = True
         if CASCADE_COMPONENT_LED not in components:
-            components[CASCADE_COMPONENT_LED] = _initial_component_state("queued")
+            components[CASCADE_COMPONENT_LED] = _initial_component_state(
+                "skipped", "LEDBlinky is reconciled explicitly from its own panel"
+            )
             component_updated = True
 
         if component_updated:

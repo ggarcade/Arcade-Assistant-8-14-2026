@@ -21,7 +21,9 @@ class ControllerBaselineError(Exception):
 
 BASELINE_VERSION = "1.0.0"
 BASELINE_RELATIVE_PATH = Path("state") / "controller" / "baseline.json"
-DEFAULT_EMULATORS = ("mame", "retroarch", "dolphin", "pcsx2", "teknoparrot")
+# Controller Chuck owns exactly these arcade lanes. Discoverable console and
+# Gun Build installs must never become Chuck cascade targets.
+DEFAULT_EMULATORS = ("mame", "mame_gamepad", "model2", "supermodel")
 MAX_HISTORY_ENTRIES = 10
 PRUNE_THRESHOLD_DAYS = 30
 DEFAULT_CASCADE_PREFERENCE = "ask"
@@ -251,6 +253,38 @@ def discover_and_expand_emulators(
     discovery = EmulatorDiscoveryService(drive_root, manifest or {})
     discovered_infos = discovery.discover_emulators()
 
+    owned_hints = {
+        "mame": (Path("Emulators") / "MAME", Path("LaunchBox") / "Emulators" / "MAME"),
+        "mame_gamepad": (
+            Path("Emulators") / "MAME Gamepad",
+            Path("LaunchBox") / "Emulators" / "MAME Gamepad",
+        ),
+        "model2": (Path("Emulators") / "Sega Model 2", Path("Emulators") / "Model2"),
+        "supermodel": (Path("Emulators") / "Super Model", Path("Emulators") / "Supermodel"),
+    }
+
+    def ownership_rank(info: Any) -> Tuple[int, str]:
+        try:
+            relative = info.path.resolve().relative_to(drive_root.resolve())
+        except (OSError, ValueError):
+            return (999, str(info.path).lower())
+        lowered = relative.as_posix().lower()
+        if lowered.startswith("gun build/"):
+            return (999, lowered)
+        for index, hint in enumerate(owned_hints.get(info.type, ())):
+            if lowered == hint.as_posix().lower():
+                return (index, lowered)
+        return (100, lowered)
+
+    selected_infos: Dict[str, Any] = {}
+    for info in discovered_infos:
+        if info.type not in DEFAULT_EMULATORS or ownership_rank(info)[0] >= 100:
+            continue
+        previous = selected_infos.get(info.type)
+        if previous is None or ownership_rank(info) < ownership_rank(previous):
+            selected_infos[info.type] = info
+    discovered_infos = [selected_infos[name] for name in DEFAULT_EMULATORS if name in selected_infos]
+
     discovered_entries: List[Tuple[str, Optional[Path], str]] = [
         (
             info.type,
@@ -265,6 +299,10 @@ def discover_and_expand_emulators(
 
     emulators = working_baseline.setdefault("emulators", {})
     updated = False
+    for emulator_type in list(emulators):
+        if emulator_type not in DEFAULT_EMULATORS:
+            del emulators[emulator_type]
+            updated = True
     seen_timestamp = _now_iso()
     discovered_types: List[str] = []
 
