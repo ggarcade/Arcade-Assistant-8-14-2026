@@ -70,6 +70,48 @@ Blinky derive from.
 - **Rollout phases:** A = MAME 1–2 button games. B = Neo Geo 4-button (after target-row
   confirm). C = other non-fighting multi-button cases as appetite allows. Fighting: never.
 
+## Sync model — Greg's amendment (2026-07-20, supersedes blind-cascade thinking)
+
+1. **Recommended mapping order: LED Blinky first, then Controller Chuck.** The LED
+   wizard captures the *physical* panel truth (which buttons exist, where, on which
+   channels). Chuck's wizard then captures *input* truth and reconciles against the
+   physical map.
+2. **Reconciliation, not blind cascade.** Greg, verbatim intent: "I don't think there
+   should be a cascade thing necessarily, because sometimes things are wired
+   differently and we need to compensate for that." Propagation must be explicit,
+   per-emulator, verifiable, and overridable per cabinet — never a silent fan-out.
+3. The May 2026 cascade history (below) is empirical proof for this doctrine: the
+   auto-cascade ran repeatedly, silently degraded every time, and nobody knew.
+
+## Foundation prerequisite — the Chuck wizard → emulator transfer is severed (evidence, 2026-07-20)
+
+Greg's symptom: the Chuck setup wizard captures mappings perfectly, but nothing reaches
+MAME/Flycast. Root causes found in `W:\state\controller\baseline.json` and the routers:
+
+- **The cascade engine exists and is substantial** (`backend/services/controller_cascade.py`,
+  `controller_baseline.py`, 21 emulator legs, job queue, status surfaces in
+  `chuck_hardware.py`) — the NORTHSTAR cascade doc was implemented.
+- **Chuck's apply path never enqueues a cascade job.** Only
+  `routers/console.py` calls `enqueue_cascade_job` (preference-gated, currently
+  `auto`). Newest job in history: **2026-05-27** — none since, despite wizard sessions.
+- **When it did run (May 2026): every job degraded** — `led` leg failed on a stale
+  manifest path (`W:\Arcade Assistant Master Build\LED\Blinky.exe` — pre-migration
+  fossil; real vendor path is `W:\LEDBlinky\LEDBlinky.exe`), `mame` leg failed on a
+  policy-manifest mismatch (`MAME config path not permitted: emulators/MAME/mame.ini`),
+  and ~19 legs skipped with "No mapping provided".
+- **Flycast is out of Chuck's lane BY DESIGN**: `chuck_config_writer.py` ("Demul/Flycast
+  routes no longer belong to Chuck") and `console_wizard_domains.py` (CHUCK-2/D7:
+  non-gun Naomi/Atomiswave input stays in Wiz's RetroArch canonical configs; light-gun
+  Flycast belongs to Gunner). Repair = make that lane work and surface it, not add a
+  Flycast writer to Chuck.
+
+Repair order proposed for the Architect: (1) fix the two rotted path guards
+(manifest LED exe path, MAME config sanction), (2) wire Chuck's apply to an
+**explicit** sync action with per-leg verified status (per the amendment above — do
+not just flip more auto-triggers on), (3) make the RetroArch-canonical lane's coverage
+of Naomi/Flycast input visible in the UI so the operator can see where each system's
+input truth lives. Natural Fit Phase A depends on this pipeline being trustworthy.
+
 ## Open questions for the Architect
 
 1. Plan-file shape and where mode state lives (backend setting vs. `.aa` runtime config).
