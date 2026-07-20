@@ -67,6 +67,19 @@ read-only and links to the Blinky panel's Natural Fit tab; do not duplicate it.
 
 ### A. RetroArch-Arcade lane (the new capability — audit F-03's P0 answer)
 
+> **IMPLEMENTATION STATUS (2026-07-20, commit `e72b6458`):** v1 of this work item was
+> implemented by the Claude execution agent with Greg's explicit authorization while
+> Round 2 was in flight (backend only; zero Round 2 files touched). Delivered:
+> `backend/services/retroarch_arcade_lane.py` (deterministic P1/P2 pad pinning derived
+> from controls.json capture topology — the encoder presents as XInput pads, so
+> RetroArch autoconfigures the RetroPad and player ORDER is the thing to pin; loud
+> validation names the Cabinet Marry Pass as the cure for capture defects), adapter
+> injection into chuck-owned launch overrides only, four guarded routes
+> (`/api/local/controller/retroarch-arcade/*`), 10 tests + full regression sweep
+> (87 green), live-smoked on the cabinet. Codex: steps 1–3 below are satisfied for
+> pad pinning; remaining for this item = per-core arcade button arrangements once
+> marry-proven capture data exists, and the closed-loop Naomi physical test (step 4).
+
 1. **Investigate before writing:** trace how Naomi/Atomiswave/NeoGeo-MVS launches
    actually flow (`backend/services/adapters/` arcade adapter, LoRa direct lane) and
    which RetroArch config surface the PLAIN install honors for panel input at launch
