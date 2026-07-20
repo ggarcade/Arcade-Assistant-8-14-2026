@@ -154,7 +154,23 @@ DEFAULT_OWNER = "wiz"
 
 OVERLAY_DISABLED_PLATFORMS = {
     # GameCube is no longer routed through RetroArch — handled by dolphin_adapter.
-    # Entry kept as empty set for future use.
+    # Handhelds (Greg, 2026-07-19): device-shell bezel art has a small screen
+    # window and occludes the default viewport, hiding the game. The cabinet
+    # plays handhelds full-size with no overlay. Remove a platform's line here
+    # to re-enable its bezel (pair with a custom_viewport in the platform
+    # launch override if the shell look is ever wanted).
+    "Nintendo DS",
+    "Nintendo Game Boy",
+    "Nintendo Game Boy Advance",
+    "Nintendo Game Boy Color",
+    "Sega Game Gear",
+    "Atari Lynx",
+    "Sony PSP",
+    "Sony PSP Minis",
+    "Neo Geo Pocket",
+    "Neo Geo Pocket Color",
+    "WonderSwan",
+    "WonderSwan Color",
 }
 
 
