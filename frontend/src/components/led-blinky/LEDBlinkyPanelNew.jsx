@@ -445,7 +445,12 @@ export default function LEDBlinkyPanel() {
   }, [location.search])
 
   // ─── Core State (kept from stability pass) ──────────────────────────
-  const [playerCount, setPlayerCount] = useState(4)
+  // WHY(LED-2P-1): this cabinet line is 2-player by default (see the shipped
+  // configs/ledblinky/led_channels.json template). Waking up on the 4-player
+  // grid put phantom P3/P4 buttons in front of the operator (Greg,
+  // 2026-07-20). The wired channel map upgrades this to 4 when it loads, and
+  // the Layout dropdown remains a manual override.
+  const [playerCount, setPlayerCount] = useState(2)
   const [brightness, setBrightness] = useState(75)
   const [testEffect, setTestEffect] = useState('rainbow')
   const [activeProfileId, setActiveProfileId] = useState('bobby')
@@ -551,6 +556,18 @@ export default function LEDBlinkyPanel() {
 
   // ─── Bridge State: LEDLayoutTab ─────────────────────────────────────
   const [channelState, setChannelState] = useState({ channels: {}, target_file: '', total_channels: 0, unmapped: 0, unknown: 0 })
+
+  // WHY(LED-2P-1): the wired channel map is cabinet truth for player count —
+  // follow it whenever it loads (layout/calibration tabs populate it).
+  const cabinetPlayerCount = useMemo(() => {
+    const keys = Object.keys(channelState.channels || {})
+    if (!keys.length) return null
+    return keys.some((key) => /^p[34]\./i.test(key)) ? 4 : 2
+  }, [channelState.channels])
+
+  useEffect(() => {
+    if (cabinetPlayerCount) setPlayerCount(cabinetPlayerCount)
+  }, [cabinetPlayerCount])
   const [isLoadingChannels, setIsLoadingChannels] = useState(false)
   const [channelSelection, setChannelSelection] = useState({ logicalButton: '', deviceId: '', channel: '' })
   const [channelPreview, setChannelPreview] = useState(null)
