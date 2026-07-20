@@ -74,7 +74,7 @@ def test_translator_generates_ledblinky_xml_from_led_channels_json(tmp_path):
     controllers = root.findall("ledController")
     ports = root.findall(".//port")
     assert [(controller.get("type"), controller.get("id")) for controller in controllers] == [
-        ("0", "1"),
+        ("1", "1"),
     ]
     assert [(port.get("number"), port.get("label"), port.get("type"), port.get("inputCodes")) for port in ports] == [
         ("7", "P2 Button 4", "S", "|KEYCODE_W|JOYCODE_2_BUTTON4"),
@@ -160,7 +160,7 @@ def test_translator_preserves_three_ledwiz_controller_boundaries(tmp_path):
         for node in root.findall("ledController")
     }
     assert controllers == {"1": ["32"], "2": ["1"], "3": ["16"]}
-    assert {node.get("type") for node in root.findall("ledController")} == {"0"}
+    assert {node.get("type") for node in root.findall("ledController")} == {"1"}
 
 
 def test_translator_validation_accepts_ledwiz_numeric_controller_type(tmp_path):
@@ -170,7 +170,7 @@ def test_translator_validation_accepts_ledwiz_numeric_controller_type(tmp_path):
     (xml_dir / "LEDBlinkyInputMap.xml").write_text(
         """<?xml version="1.0" ?>
 <LEDBlinkyInputMap>
-  <ledController type="0" id="1">
+  <ledController type="1" id="1">
     <port number="1" label="P1 Button 1" type="S" inputCodes="|KEYCODE_LCONTROL" colorAdjust="0"/>
   </ledController>
 </LEDBlinkyInputMap>
@@ -211,7 +211,7 @@ def test_translator_validation_rejects_numeric_ledwiz_ports_outside_vendor_range
     (xml_dir / "LEDBlinkyInputMap.xml").write_text(
         """<?xml version="1.0" ?>
 <LEDBlinkyInputMap>
-  <ledController type="0" id="1">
+  <ledController type="1" id="1">
     <port number="33" label="P1 Button 1" type="S" inputCodes="|KEYCODE_LCONTROL" colorAdjust="0"/>
   </ledController>
 </LEDBlinkyInputMap>
@@ -222,7 +222,7 @@ def test_translator_validation_rejects_numeric_ledwiz_ports_outside_vendor_range
     validation = LEDBlinkyTranslator.validate_xml(drive_root=drive_root)
 
     assert validation["valid"] is False
-    assert "Invalid LEDBlinky 0 port number: 33" in validation["error"]
+    assert "Invalid LEDBlinky 1 port number: 33" in validation["error"]
 
 
 def test_translator_prefers_calibrated_rgb_rows_over_stale_scalar_rows(tmp_path):

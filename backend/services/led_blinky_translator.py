@@ -173,11 +173,17 @@ TRACKBALL_RGB_TYPES = {
     "trackball.blue": "B",
 }
 TRACKBALL_LABEL = "TRACKBALL"
-DEFAULT_CONTROLLER_TYPE = "0"
+# WHY(LED-INPUTMAP-1): LEDBlinky's controller-type enum is ONE-based:
+# 1=LED-Wiz (32 ports), 2=PacDrive (16), 3=PacLED64 (64). The previous table
+# zero-indexed the same port counts, so every export declared nonexistent
+# controller type "0" and LEDBlinky rejected the file at game start with
+# "Invalid value [1] for number attribute in <port> node" (no game lighting,
+# modal warning dialog). This cabinet runs LED-Wiz boards -> default type 1.
+DEFAULT_CONTROLLER_TYPE = "1"
 SUPPORTED_CONTROLLER_PORT_RANGES = {
-    "0": range(1, 33),
-    "1": range(1, 17),
-    "2": range(1, 65),
+    "1": range(1, 33),
+    "2": range(1, 17),
+    "3": range(1, 65),
 }
 SPECIAL_LOGICAL_LABELS = {
     "mouse.left": "Mouse Left",
