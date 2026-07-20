@@ -10,6 +10,14 @@ def _fresh_manager(monkeypatch):
     monkeypatch.setattr(BlinkyProcessManager, "_migrate_settings_ini", lambda self: None)
     manager = BlinkyProcessManager.get_instance()
     manager._is_running = False
+
+    async def _noop_ensure():
+        return None
+
+    # Session bootstrapping has its own tests below; the lifecycle tests here
+    # pin stop/idempotency semantics in isolation (and must never touch the
+    # real LEDBlinky install through the auto-ensure path).
+    monkeypatch.setattr(manager, "_ensure_frontend_session", _noop_ensure)
     return manager
 
 
@@ -316,3 +324,146 @@ async def test_track_game_launches_blinky_when_process_running_but_manager_flag_
     await asyncio.gather(*tasks)
 
     assert launched == [("sf2", "MAME")]
+
+
+# =============================================================================
+# Emulator vocabulary coercion + FE session self-ensure (LED-IDENTITY-1)
+#
+# WHY: the wizard configures LEDBlinky with a fixed emulator vocabulary (this
+# cabinet: MAME and OTHER). Sending LaunchBox core names like 'Nestopia' or
+# 'Stella' landed every non-MAME game in UnknownGames.dat with no lighting,
+# and game-launch lighting was silently skipped because nothing ever
+# established the FE session (2026-07-19).
+# =============================================================================
+
+CONTROLS_XML = """<ledControls>
+  <emulator emuname="MAME" emuDesc="MAME Defaults and Control Overrides"></emulator>
+  <emulator emuname="OTHER" emuDesc=""></emulator>
+</ledControls>
+"""
+
+
+def _vocab_manager(monkeypatch, tmp_path, controls_xml=CONTROLS_XML):
+    from backend.services.blinky_service import BlinkyProcessManager
+
+    BlinkyProcessManager._instance = None
+    monkeypatch.setattr(BlinkyProcessManager, "_migrate_settings_ini", lambda self: None)
+
+    ledblinky_dir = tmp_path / "LEDBlinky"
+    ledblinky_dir.mkdir(parents=True, exist_ok=True)
+    exe = ledblinky_dir / "LEDBlinky.exe"
+    exe.write_text("stub", encoding="utf-8")
+    if controls_xml is not None:
+        (ledblinky_dir / "LEDBlinkyControls.xml").write_text(controls_xml, encoding="utf-8")
+
+    monkeypatch.setattr(
+        BlinkyProcessManager, "executable_path", property(lambda self: exe)
+    )
+
+    manager = BlinkyProcessManager.get_instance()
+    manager._is_running = False
+    return manager
+
+
+def _record_run_cli(monkeypatch, manager):
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0):
+        calls.append(tuple(args))
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    return calls
+
+
+def _skip_session_ensure(monkeypatch, manager):
+    async def _noop():
+        return None
+
+    monkeypatch.setattr(manager, "_ensure_frontend_session", _noop)
+
+
+async def test_game_launch_coerces_unconfigured_emulator_to_other(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    calls = _record_run_cli(monkeypatch, manager)
+    _skip_session_ensure(monkeypatch, manager)
+
+    result = await manager.game_launch("10-Yard Fight (USA, Europe)", "Nestopia")
+
+    assert result["success"] is True
+    assert result["emulator"] == "OTHER"
+    assert calls == [("10-Yard Fight (USA, Europe)", "OTHER")]
+
+
+async def test_game_launch_keeps_configured_emulator_and_casing(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    calls = _record_run_cli(monkeypatch, manager)
+    _skip_session_ensure(monkeypatch, manager)
+
+    result = await manager.game_launch("sf2", "mame")
+
+    assert result["emulator"] == "MAME"
+    assert calls == [("sf2", "MAME")]
+
+
+async def test_missing_vocabulary_passes_emulator_through(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path, controls_xml=None)
+    calls = _record_run_cli(monkeypatch, manager)
+    _skip_session_ensure(monkeypatch, manager)
+
+    await manager.game_launch("some rom", "Nestopia")
+
+    assert calls == [("some rom", "Nestopia")]
+
+
+async def test_game_selected_reports_coerced_emulator(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    _record_run_cli(monkeypatch, manager)
+
+    result = await manager.game_selected("Adventure (USA)", "Stella")
+
+    assert result["emulator"] == "OTHER"
+    assert manager._pending_game == ("Adventure (USA)", "OTHER")
+
+
+async def test_game_launch_establishes_frontend_session_first(monkeypatch, tmp_path):
+    from backend.services import blinky_service
+
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    order = []
+
+    async def fake_run_cli(*args, timeout=5.0):
+        order.append(("cli", tuple(args)))
+        return True, "OK"
+
+    async def fake_system_start():
+        order.append(("system_start",))
+        manager._is_running = True
+        return {"success": True, "event": "system_start", "message": "OK"}
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    monkeypatch.setattr(manager, "system_start", fake_system_start)
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", lambda: [])
+
+    await manager.game_launch("sf2", "MAME")
+
+    assert order[0] == ("system_start",)
+    assert order[1] == ("cli", ("sf2", "MAME"))
+
+
+async def test_game_launch_skips_session_start_when_already_running(monkeypatch, tmp_path):
+    from backend.services import blinky_service
+
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    manager._is_running = True
+    calls = _record_run_cli(monkeypatch, manager)
+
+    async def fail_system_start():
+        raise AssertionError("system_start must not run when the FE session is active")
+
+    monkeypatch.setattr(manager, "system_start", fail_system_start)
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", lambda: [])
+
+    await manager.game_launch("sf2", "MAME")
+
+    assert calls == [("sf2", "MAME")]

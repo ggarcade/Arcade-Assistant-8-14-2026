@@ -192,14 +192,11 @@ class GameLifecycleService:
 
         try:
             blinky = BlinkyProcessManager.get_instance()
-            blinky_status = blinky.get_status() if hasattr(blinky, "get_status") else {}
-            commercial_ready = bool(
-                getattr(blinky, "_is_running", False)
-                or blinky_status.get("process_running")
-                or blinky_status.get("is_running")
-                or getattr(blinky, "is_available", False)
-            )
-            if commercial_ready and rom_name:
+            # WHY(LED-IDENTITY-1): the old 'commercial_ready' gate required an
+            # FE session nothing ever started, so launch lighting was silently
+            # skipped. The manager now ensures its own FE session; the only
+            # precondition left is that LEDBlinky.exe exists.
+            if rom_name and getattr(blinky, "is_available", False):
                 asyncio.create_task(blinky.game_launch(rom_name, emulator or "MAME"))
         except Exception as e:
             logger.warning(f"[LED] LEDBlinky game_launch failed: {e}")

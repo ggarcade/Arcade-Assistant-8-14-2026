@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import threading
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, Callable
@@ -111,7 +112,9 @@ class BlinkyProcessManager:
         self._is_running = False
         self._config_migrated = False
         self._config_errors: list[str] = []
-        
+        self._emulator_vocab: Optional[tuple[float, set[str]]] = None
+        self._coerce_logged: set[str] = set()
+
         logger.info("[BlinkyProcessManager] Initialized (singleton)")
     
     def _migrate_settings_ini(self) -> None:
@@ -212,9 +215,94 @@ class BlinkyProcessManager:
         """Check if LEDBlinky.exe exists."""
         return self.executable_path.exists()
     
+    def _ledblinky_emulator_vocabulary(self) -> set[str]:
+        """Emulator names the installed LEDBlinky actually has configured.
+
+        The wizard-generated LEDBlinkyControls.xml is the runtime source of
+        truth; on this cabinet it declares only {MAME, OTHER}. Cached by mtime
+        so a wizard re-run is picked up without a backend restart.
+        """
+        controls = self.working_directory / "LEDBlinkyControls.xml"
+        try:
+            stat = controls.stat()
+        except OSError:
+            return set()
+        cached = self._emulator_vocab
+        if cached and cached[0] == stat.st_mtime:
+            return cached[1]
+        names: set[str] = set()
+        try:
+            root = ET.parse(controls).getroot()
+            for node in root.iter("emulator"):
+                name = str(node.get("emuname") or "").strip()
+                if name:
+                    names.add(name)
+        except Exception as exc:
+            logger.warning(
+                "[BlinkyProcessManager] Could not read emulator vocabulary from %s: %s",
+                controls,
+                exc,
+            )
+            names = set()
+        self._emulator_vocab = (stat.st_mtime, names)
+        return names
+
+    def _coerce_emulator(self, emulator: str) -> str:
+        """Map a resolved emulator name onto LEDBlinky's configured vocabulary.
+
+        WHY(LED-IDENTITY-1): LaunchBox metadata resolves cores like 'Nestopia'
+        or 'Stella', but LEDBlinky only matches emulator names it has
+        configured. Sending unconfigured names landed every non-MAME game in
+        UnknownGames.dat with zero lighting (2026-07-19). Unknown names fall
+        back to LEDBlinky's 'OTHER' entry, whose wizard-built default layout
+        is the deterministic fallback.
+        """
+        requested = str(emulator or "").strip() or "MAME"
+        vocab = self._ledblinky_emulator_vocabulary()
+        if not vocab:
+            return requested
+        for name in vocab:
+            if name.lower() == requested.lower():
+                return name
+        fallback = next((name for name in vocab if name.lower() == "other"), None)
+        if fallback:
+            if requested.lower() not in self._coerce_logged:
+                self._coerce_logged.add(requested.lower())
+                logger.info(
+                    "[BlinkyProcessManager] Emulator '%s' is not configured in LEDBlinky; using '%s'",
+                    requested,
+                    fallback,
+                )
+            return fallback
+        return requested
+
+    async def _ensure_frontend_session(self) -> None:
+        """Establish the LEDBlinky FE session before game commands.
+
+        WHY(LED-IDENTITY-1): nothing calls system_start automatically at boot,
+        so game launch lighting was silently skipped behind a
+        'commercial_ready' gate that could never become true. Game events now
+        self-heal the session instead of assuming someone else started it.
+        """
+        if self._is_running:
+            return
+        try:
+            existing = await asyncio.to_thread(find_ledblinky_processes)
+        except Exception:
+            existing = []
+        if existing:
+            self._is_running = True
+            return
+        result = await self.system_start()
+        if not result.get("success"):
+            logger.warning(
+                "[BlinkyProcessManager] Could not establish FE session: %s",
+                result.get("message"),
+            )
+
     async def _run_cli(
-        self, 
-        *args: str, 
+        self,
+        *args: str,
         timeout: float = 5.0
     ) -> tuple[bool, str]:
         """
@@ -527,8 +615,9 @@ class BlinkyProcessManager:
         2. User scrolls to Game B (100ms later) -> Cancel timer, restart
         3. User pauses on Game B -> Timer expires -> Fire CLI command
         """
+        emulator = self._coerce_emulator(emulator)
         logger.debug(f"[BlinkyProcessManager] Game selected: {rom} ({emulator}) - debouncing")
-        
+
         # Store the pending game
         self._pending_game = (rom, emulator)
         
@@ -562,7 +651,8 @@ class BlinkyProcessManager:
             if self._pending_game:
                 rom, emulator = self._pending_game
                 logger.info(f"[BlinkyProcessManager] Debounce fired: {rom} ({emulator})")
-                
+
+                await self._ensure_frontend_session()
                 # Command 15: Set Game (light controls only, no speech/animation)
                 success, message = await self._run_cli("15", rom, emulator)
                 
@@ -587,13 +677,15 @@ class BlinkyProcessManager:
         Called when a game is actually being launched.
         Triggers full LEDBlinky game start (lighting + optional speech/animation).
         """
+        emulator = self._coerce_emulator(emulator)
         logger.info(f"[BlinkyProcessManager] Game Launch: {rom} ({emulator})")
-        
+
         # Cancel any pending debounce
         if self._debounce_task and not self._debounce_task.done():
             self._debounce_task.cancel()
             self._pending_game = None
-        
+
+        await self._ensure_frontend_session()
         # Fire immediately with rom and emulator
         success, message = await self._run_cli(rom, emulator)
         
