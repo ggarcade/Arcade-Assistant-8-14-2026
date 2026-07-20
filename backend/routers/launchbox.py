@@ -3250,19 +3250,16 @@ async def launch_game(
     if panel == "pegasus":
         policy_mode = "direct_only"
         logger.info(f"[PEGASUS] Direct-to-emulator launch for '{game.title}' (platform={game.platform})")
-    # LaunchBox LoRa should behave like native LaunchBox for standard titles,
-    # but direct-adapter arcade platforms should bypass plugin-first because
-    # the plugin can stop at the LaunchBox shell instead of the selected game.
+    # LoRa owns the direct per-platform launch route. LaunchBox supplies her
+    # catalog metadata/artwork only; putting its plugin in the runtime chain
+    # adds startup latency and can stop at the LaunchBox shell.
     elif panel == "launchbox":
-        if _launchbox_prefers_direct(game):
-            policy_mode = "direct_only"
-            logger.info(
-                "[LaunchBox] Preferring direct launch for '%s' (platform=%s)",
-                game.title,
-                game.platform,
-            )
-        else:
-            policy_mode = "plugin_first"
+        policy_mode = "direct_only"
+        logger.info(
+            "[LaunchBox] Direct-to-emulator launch for '%s' (platform=%s)",
+            game.title,
+            game.platform,
+        )
 
     # Policy-based forced launch method (per-game/platform/title overrides)
     try:
