@@ -1,0 +1,91 @@
+# Natural Fit Mode — Ergonomic Button Remap + Lighting (PROPOSAL)
+
+**Status:** Proposal for Lead Architect review — no code written.
+**Source:** Greg's product direction, 2026-07-20 session (voice). Drafted by the Claude execution agent.
+**Name:** "Natural Fit" mode (Greg's coinage).
+
+---
+
+## The idea in one sentence
+
+For games that use fewer buttons than the panel has, remap the game's inputs to the
+physically most comfortable buttons **and light those same buttons** — as an opt-in
+mode with genre-aware exemptions.
+
+## Product rules (Greg's law — not negotiable in implementation)
+
+1. **It is a MODE.** Opt-in, per-cabinet toggle with per-game overrides and one-click
+   revert. Default behavior of the cabinet does not change until the operator turns it on.
+2. **Fighting games are untouchable.** Street Fighter / Mortal Kombat–class 6-button
+   layouts are canon and stay exactly where they are. Genre = fighting → locked, always,
+   even inside the mode. (Genre detection already exists: `normalize_genre()` /
+   `GENRE_ANIMATION_CODES` in `backend/services/led_blinky_translator.py` maps
+   fighting/beat-em-up variants.)
+3. **Historical rationale (the WHY, for the pitch and the code comments):** the
+   LEDBlinky-era default mappings assume the classic ~6-button panel. This cabinet is
+   8 buttons per player — top row `1 2 3 7`, bottom row `4 5 6 8` (numbering per the
+   LED Blinky panel visualizer / wired channel map). The bottom row and the extra
+   buttons are ergonomic surplus the defaults know nothing about.
+4. **Sparse games go low.** 1–2 button games (Galaga, Donkey Kong…): the action
+   button(s) belong on the lower row where the hand naturally rests — not top-row
+   button 1.
+5. **Neo Geo 4-button games go four-across on the lower row.** Instead of the awkward
+   6-button-era spread the defaults produce, A/B/C/D should sit in one straight line
+   across the bottom.
+   > **CONFIRM WITH GREG (transcription ambiguity):** the drafted target is the full
+   > lower row **4 · 5 · 6 · 8** (left→right), per his phrase "the lower level is four
+   > buttons across" and the visualizer numbering. His spoken example also mentioned
+   > "3-4-5 and 7" — one of these is a voice-to-text artifact. Pin the exact four
+   > buttons with him before Phase B; it is a one-glance table review.
+
+## The load-bearing invariant
+
+**Input remap and lighting must move together, from one shared truth.** Lighting the
+comfortable button without remapping input to it illuminates a dead button; remapping
+without relighting guides the player to the wrong button. Neither subsystem may
+freelance. Concretely: one per-ROM plan document that BOTH Controller Chuck and LED
+Blinky derive from.
+
+## Technical sketch (for Architect judgment, not prescription)
+
+- **Plan store:** `configs/natural_fit/plans.json` — per-ROM:
+  `{ rom, emulator, moves: { "P1_BUTTON1": "physical:p1.button5", ... }, locked: bool, source: "ai|operator", approved_at }`.
+  Written transactionally with backups like every other config on this drive.
+- **Genre policy:** fighting (and any operator-added genres) → never planned, surfaced
+  as "locked: canon layout" in UI.
+- **Button-count source:** `W:\LEDBlinky\LEDBlinkyMinimizedMame.xml` (vendor per-ROM
+  controls DB, already on disk) + LaunchBox platform/genre metadata. Sparse-game and
+  Neo-Geo cohorts are enumerable offline.
+- **Panel geometry source:** the wizard channel map (`configs/ledblinky/led_channels.json`)
+  — already the cabinet's source of truth for what physically exists.
+- **Writers:**
+  - Controller Chuck → per-ROM MAME `cfg` (machinery proven in
+    `backend/services/mame_config_generator.py`). Phase A is MAME-only; RetroArch
+    console cores are a later phase with the same plan file.
+  - LED Blinky → per-game profile via existing `led.game_profile.apply` +
+    `led.design.remember_game` capabilities, lighting exactly the plan's physical targets.
+- **AI's role (Gemini via the Supabase proxy, per architecture):** bulk-propose plans
+  for the sparse/Neo-Geo cohorts; operator approves per-game or in bulk. Natural-language
+  one-offs through the Blinky chat drawer ("put Galaga's fire on the lower row").
+- **Rollout phases:** A = MAME 1–2 button games. B = Neo Geo 4-button (after target-row
+  confirm). C = other non-fighting multi-button cases as appetite allows. Fighting: never.
+
+## Open questions for the Architect
+
+1. Plan-file shape and where mode state lives (backend setting vs. `.aa` runtime config).
+2. Interaction with already-saved per-game arrangements (e.g., the saved Flycast layout)
+   — proposal: explicit operator arrangements always outrank Natural Fit plans.
+3. Whether Chuck's console-side (RetroArch override cfgs) joins in Phase A or waits.
+4. Per-profile ergonomics later (e.g., a left-handed player profile) — out of scope now,
+   but the plan-file shape shouldn't preclude it.
+
+## Related agreed direction (same session, separate builds)
+
+Greg approved the AI/lighting feature slate: natural-language per-game/per-profile
+lighting edits via the chat drawer (needs game+profile context injection and
+profile-scoped game-profile storage), Blinky-as-technician diagnostics, auto-signature
+lighting for `UnknownGames.dat` titles, art-matched browsing glow, chat suggestion
+chips, and an idle "AI Show" attract tour (TTS repair is a prerequisite for narration
+— tracked separately). Stability prerequisite for all hardware-heavy work: the
+backend event-loop wedge / native LED-driver crash investigation (two incidents
+2026-07-19/20, evidence in session memory).
