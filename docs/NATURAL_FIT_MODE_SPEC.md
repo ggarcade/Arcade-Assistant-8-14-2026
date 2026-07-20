@@ -82,6 +82,29 @@ Blinky derive from.
    per-emulator, verifiable, and overridable per cabinet — never a silent fan-out.
 3. The May 2026 cascade history (below) is empirical proof for this doctrine: the
    auto-cascade ran repeatedly, silently degraded every time, and nobody knew.
+4. **The "marry" pass (Greg's mechanism, 2026-07-20) — the reconciliation made
+   tangible.** After the LED Blinky map is defined, a second wizard pass binds input
+   truth to physical truth by touch: the system lights one button at a time, the
+   operator physically presses the lit button, and the encoder input captured at that
+   moment is married to that LED channel / logical control. Output: a per-cabinet
+   physical↔input↔LED binding record that tolerates ANY wiring variant, because the
+   operator's finger — not inference — is the authority. This record is what Chuck's
+   emulator writes derive from, and it doubles as Natural Fit's ground truth for
+   "which physical button is where." (The LED calibration wizard already proves the
+   light-one-port-at-a-time half; the marry pass adds input capture to the same loop.)
+
+## Physical confirmation (2026-07-20, ~01:00)
+
+Greg launched a real game on the cabinet after the InputMap label fix:
+
+- **Per-game lighting was correct on the physical panel — the LED selection-to-light
+  chain is CONFIRMED end to end** (LoRa → identity → LEDBlinky → hardware).
+- **In the same launch, several buttons registered in-game but the joystick did not.**
+  This is the predicted symptom of the severed Chuck pipeline: those buttons happen to
+  sit on encoder defaults MAME already understands; the wizard-captured joystick
+  mapping never reached MAME because Chuck's apply never triggers propagation. Treat
+  this as field evidence elevating the foundation repair's priority — the cabinet
+  currently plays only by coincidence of defaults.
 
 ## Foundation prerequisite — the Chuck wizard → emulator transfer is severed (evidence, 2026-07-20)
 
