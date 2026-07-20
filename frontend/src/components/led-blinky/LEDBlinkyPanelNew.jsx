@@ -7,7 +7,7 @@ import { useLEDGameBindings } from '../../hooks/useLEDGameBindings'
 import useGemSpeech from '../../hooks/useGemSpeech'
 // Visual components
 import ButtonVisualizer from './ButtonVisualizer'
-import UserProfileSelector from './UserProfileSelector'
+import UserProfileSelector, { getLEDUserProfile } from './UserProfileSelector'
 import ColorPalette from './ColorPalette'
 import ArcadePanelPreview from './ArcadePanelPreview'
 // Tab components (restored)
@@ -60,7 +60,11 @@ import {
   launchLEDBlinkyInputMap,
   launchLEDBlinkyControlsEditor,
   confirmLEDCalibrationProof,
-  getDeweyHandoff
+  getDeweyHandoff,
+  getLEDTechnicianPlaybook,
+  getLEDPlatformSchemes,
+  previewLEDPlatformScheme,
+  applyLEDPlatformScheme,
 } from '../../services/ledBlinkyClient'
 import { extractButtonsFromPayload } from '../../utils/buttonMapping'
 import './LEDBlinkyPanel.css'
@@ -80,10 +84,12 @@ const BLINKY_PERSONA = {
   exitMessage: 'Blinky diagnosis mode is closed.',
   emptyHint: ENGINEERING_BAY_EMPTY_CHAT_PLACEHOLDER,
   chips: [
-    { id: 'status', label: 'LED status', prompt: 'Show me the current LED hardware status.' },
-    { id: 'rainbow', label: 'Rainbow test', prompt: 'Run a rainbow test across all LEDs.' },
-    { id: 'calibrate', label: 'Start calibration', prompt: 'Start the LED wiring calibration wizard.' },
-    { id: 'profile', label: 'Load profile', prompt: 'Show me the available LED profiles I can apply.' },
+    { id: 'galaga', label: 'Light Galaga my way', prompt: 'Light Galaga my way.' },
+    { id: 'sunset', label: 'Sunset mode', prompt: 'Use Sunset mode for this game.' },
+    { id: 'dark-button', label: 'Why is button 5 dark?', prompt: 'Why is button 5 dark?' },
+    { id: 'playbook', label: 'Run technician playbook', prompt: 'Run the technician playbook.' },
+    { id: 'remember', label: 'Remember this game', prompt: 'Remember this lighting for the current game.' },
+    { id: 'natural-fit', label: 'Natural Fit status', prompt: 'Show me Natural Fit status.' },
   ],
 }
 
@@ -135,7 +141,7 @@ const sanitizeProfileSegment = (value, fallback = 'game') => {
   return cleaned || fallback
 }
 
-const buildGameDesignProfileName = (game, requestedName) => {
+const buildGameDesignProfileName = (game, requestedName, userProfileId) => {
   const title = sanitizeProfileSegment(game?.title || game?.game_title || 'game')
   const platform = sanitizeProfileSegment(game?.platform || game?.system_id || '', '')
   const id = sanitizeProfileSegment(game?.id || game?.game_id || '', '').slice(0, 8)
@@ -148,7 +154,8 @@ const buildGameDesignProfileName = (game, requestedName) => {
   ) {
     return explicit
   }
-  return ['led', platform, title, id, 'design'].filter(Boolean).join('_')
+  const owner = sanitizeProfileSegment(userProfileId || 'default')
+  return ['led', owner, platform, title, id, 'design'].filter(Boolean).join('_')
 }
 
 const runtimeStateToGame = (runtimeState = {}) => {
@@ -470,6 +477,7 @@ export default function LEDBlinkyPanel() {
   const [isApplyingSolidColor, setIsApplyingSolidColor] = useState(false)
   const [isStoppingEffects, setIsStoppingEffects] = useState(false)
   const [isRememberingGameDesign, setIsRememberingGameDesign] = useState(false)
+  const [rememberGamePreview, setRememberGamePreview] = useState(null)
   const [isTesting, setIsTesting] = useState(false)
   const lastSpokenPort = useRef(0)
 
@@ -674,12 +682,18 @@ export default function LEDBlinkyPanel() {
 
   const panel = useLEDPanelState({ showToast })
   const connection = useLEDConnection({ showToast })
+  const activeUserProfile = useMemo(() => getLEDUserProfile(activeProfileId), [activeProfileId])
   const advancedActiveTab = BLINKY_ADVANCED_TABS_ENABLED ? activeTab : null
   const gameBindings = useLEDGameBindings({
     showToast,
+    activeProfile: activeUserProfile,
     activeMode: advancedActiveTab === 'profiles' ? 'profiles' : null,
     enabled: BLINKY_ADVANCED_TABS_ENABLED
   })
+
+  useEffect(() => {
+    setRememberGamePreview(null)
+  }, [activeProfileId, gameBindings.selectedGame?.id])
 
   // ─── Derived Colors & Buttons ───────────────────────────────────────
   const editorColors = useMemo(() => {
@@ -759,6 +773,7 @@ export default function LEDBlinkyPanel() {
     selectedStoredProfile,
     selectedGame: gameBindings.selectedGame,
     selectedGameProfileName: gameBindings.selectedGameProfileName,
+    activeUserProfile,
     currentProfileSummary,
     panelMessage,
   }), [
@@ -786,6 +801,7 @@ export default function LEDBlinkyPanel() {
     selectedStoredProfile,
     gameBindings.selectedGame,
     gameBindings.selectedGameProfileName,
+    activeUserProfile,
     currentProfileSummary,
     panelMessage,
   ])
@@ -1033,7 +1049,7 @@ export default function LEDBlinkyPanel() {
     if (Object.keys(currentButtons).length === 0) {
       throw new Error('No LED colors are available to remember for a game.')
     }
-    const resolvedProfileName = buildGameDesignProfileName(targetGame, profileName)
+    const resolvedProfileName = buildGameDesignProfileName(targetGame, profileName, activeUserProfile.id)
     return {
       gameId: targetGame.id,
       profile: {
@@ -1051,20 +1067,30 @@ export default function LEDBlinkyPanel() {
         },
         buttons: currentButtons,
       },
+      userProfileId: activeUserProfile.id,
+      userProfileName: activeUserProfile.name,
     }
-  }, [currentButtons, playerCount, profileName])
+  }, [activeUserProfile, currentButtons, playerCount, profileName])
 
-  const rememberCurrentDesignForGame = useCallback(async ({ dryRun = false, options = {}, quiet = false, throwOnError = false } = {}) => {
+  const rememberCurrentDesignForGame = useCallback(async ({ dryRun = !rememberGamePreview, options = {}, quiet = false, throwOnError = false } = {}) => {
     setIsRememberingGameDesign(true)
     try {
       const targetGame = await resolveDesignTargetGame()
       const request = buildRememberGameDesignRequest(targetGame, { dryRun })
-      const result = await rememberLEDDesignForGame(request, options)
+      const confirming = !dryRun && rememberGamePreview?.preview_id
+      const result = await rememberLEDDesignForGame(request, {
+        ...options,
+        userProfileId: activeUserProfile.id,
+        userProfileName: activeUserProfile.name,
+        previewId: confirming ? rememberGamePreview.preview_id : undefined,
+        confirmed: Boolean(confirming),
+      })
       setProfileName(result?.profile_name || request.profile.profile_name)
       setSelectedStoredProfile(result?.profile_name || request.profile.profile_name)
       setProfilePreview(result?.preview || null)
       setPreviewSignature(null)
-      setBackupPath(result?.profile_backup_path || result?.binding_backup_path || null)
+      setBackupPath(result?.backups || null)
+      setRememberGamePreview(dryRun ? result : null)
       if (!dryRun) {
         await Promise.all([
           loadProfiles(),
@@ -1095,9 +1121,11 @@ export default function LEDBlinkyPanel() {
       setIsRememberingGameDesign(false)
     }
   }, [
+    activeUserProfile,
     buildRememberGameDesignRequest,
     gameBindings,
     loadProfiles,
+    rememberGamePreview,
     resolveDesignTargetGame,
     showToast,
   ])
@@ -1269,6 +1297,15 @@ export default function LEDBlinkyPanel() {
       const count = Array.isArray(data?.records) ? data.records.length : 0
       return { role: 'system', message: `${count} LED proof result(s) loaded.` }
     }
+    if (capabilityId === 'led.technician_playbook') {
+      const data = await getLEDTechnicianPlaybook()
+      const count = Array.isArray(data?.faults) ? data.faults.length : 0
+      return { role: 'system', message: data?.summary || `Technician playbook found ${count} fault(s).` }
+    }
+    if (capabilityId === 'led.platform_scheme.read') {
+      const data = await getLEDPlatformSchemes(activeUserProfile.id)
+      return { role: 'system', message: `${data?.count || 0} console platform lighting scheme(s) are saved for ${activeUserProfile.name}.` }
+    }
 
     // ── Ephemeral lane (voice allowed; nothing writes to config) ─────
     if (capabilityId === 'led.test_pattern') {
@@ -1386,22 +1423,38 @@ export default function LEDBlinkyPanel() {
       }
     }
     if (capabilityId === 'led.game_profile.apply') {
+      const targetGame = gameBindings.selectedGame
+      const gameId = payload?.gameId || payload?.game_id || targetGame?.id
+      const selectedProfileName = payload?.profileName || payload?.profile_name || selectedStoredProfile
       if (actionName === 'preview') {
         const data = await previewGameProfileBinding({
-          gameId: payload?.gameId,
-          profileName: payload?.profileName,
+          gameId,
+          profileName: selectedProfileName,
+          userProfileId: activeUserProfile.id,
+          userProfileName: activeUserProfile.name,
         })
-        return { role: 'system', message: data?.summary || 'Game-profile preview ready. Review before applying.' }
+        return {
+          role: 'system',
+          message: data?.message || 'Game lighting preview ready. Review before publishing.',
+          pendingAction: {
+            ...action,
+            action: 'apply',
+            payload: { ...payload, gameId, profileName: selectedProfileName, previewId: data?.preview_id },
+          },
+        }
       }
       if (actionName === 'apply') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before saving a game-profile binding.' }
         }
         const data = await applyGameProfileBinding({
-          gameId: payload?.gameId,
-          profileName: payload?.profileName,
+          gameId,
+          profileName: selectedProfileName,
+          userProfileId: activeUserProfile.id,
+          userProfileName: activeUserProfile.name,
+          previewId: payload?.previewId || payload?.preview_id,
         }, confirmedWriteOptions)
-        return { role: 'system', message: data?.message || 'Game-profile binding applied.' }
+        return { role: 'system', message: data?.message || 'Game lighting was published to commercial LEDBlinky.' }
       }
     }
     if (capabilityId === 'led.design.remember_game') {
@@ -1415,6 +1468,11 @@ export default function LEDBlinkyPanel() {
         return {
           role: 'system',
           message: result?.message || `LED design preview ready for ${targetGame.title}. Review before applying.`,
+          pendingAction: {
+            ...action,
+            action: 'apply',
+            payload: { ...payload, previewId: result?.preview_id },
+          },
         }
       }
       if (actionName === 'apply') {
@@ -1431,6 +1489,37 @@ export default function LEDBlinkyPanel() {
           role: 'system',
           message: result?.message || `Remembered LED design for ${targetGame.title}.`,
         }
+      }
+    }
+    if (capabilityId === 'led.platform_scheme.apply') {
+      const platformPayload = {
+        platform: payload?.platform || gameBindings.selectedGame?.platform,
+        profile_name: payload?.profileName || payload?.profile_name || selectedStoredProfile,
+        user_profile_id: activeUserProfile.id,
+        user_profile_name: activeUserProfile.name,
+        operation: payload?.operation || 'apply',
+      }
+      if (actionName === 'preview') {
+        const data = await previewLEDPlatformScheme(platformPayload)
+        return {
+          role: 'system',
+          message: data?.message || 'Platform lighting preview ready. Review every ROM before publishing.',
+          pendingAction: {
+            ...action,
+            action: 'apply',
+            payload: { ...platformPayload, preview_id: data?.preview_id },
+          },
+        }
+      }
+      if (actionName === 'apply') {
+        if (mode === 'voice' && !voiceConfirmed) {
+          return { role: 'system', message: 'Voice mode needs a second confirmation before publishing platform lighting.' }
+        }
+        const data = await applyLEDPlatformScheme({
+          ...platformPayload,
+          preview_id: payload?.previewId || payload?.preview_id,
+        }, confirmedWriteOptions)
+        return { role: 'system', message: data?.message || 'Platform lighting was published to commercial LEDBlinky.' }
       }
     }
     if (capabilityId === 'led.blinky_export.sync') {
@@ -1468,7 +1557,7 @@ export default function LEDBlinkyPanel() {
     }
 
     throw new Error(`Unsupported Blinky capability action: ${capabilityId || 'missing capability'}`)
-  }, [buildPayload, rememberCurrentDesignForGame])
+  }, [activeUserProfile, buildPayload, gameBindings.selectedGame, rememberCurrentDesignForGame, selectedStoredProfile])
 
   const shouldAutoExecuteBlinkyCapability = useCallback((action) => {
     if (action?.type !== 'blinky_capability_action') return false
@@ -1486,6 +1575,8 @@ export default function LEDBlinkyPanel() {
       'led.game_profile.read',
       'led.blinky_export.status',
       'led.diagnostic_proof.history',
+      'led.technician_playbook',
+      'led.platform_scheme.read',
       'led.test_pattern',
       'led.pattern_run',
       'led.brightness',
@@ -2070,6 +2161,7 @@ export default function LEDBlinkyPanel() {
               onLoadProfile={panel.design.loadProfile}
               onDeleteProfile={panel.design.deleteProfile}
               onRememberGameDesign={() => rememberCurrentDesignForGame()}
+              rememberGameDesignLabel={rememberGamePreview ? 'Confirm Remember Game' : 'Remember Game'}
               profileNames={panel.design.profileNames}
               activeProfileName={panel.design.activeProfileName}
               hasChanges={panel.design.hasChanges}

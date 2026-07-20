@@ -12,7 +12,7 @@ import {
     deleteGameProfileBinding
 } from '../services/ledBlinkyClient'
 
-export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
+export function useLEDGameBindings({ showToast, activeMode, activeProfile, enabled = false }) {
     const [gameSearchTerm, setGameSearchTerm] = useState('')
     const [gameResults, setGameResults] = useState([])
     const [isLoadingGames, setIsLoadingGames] = useState(false)
@@ -23,6 +23,8 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
     const [bindingPreview, setBindingPreview] = useState(null)
     const [bindingBackupPath, setBindingBackupPath] = useState(null)
     const [lastBindingPreviewKey, setLastBindingPreviewKey] = useState(null)
+    const [bindingPreviewId, setBindingPreviewId] = useState(null)
+    const [clearPreviewId, setClearPreviewId] = useState(null)
     const [isPreviewingBinding, setIsPreviewingBinding] = useState(false)
     const [isApplyingBinding, setIsApplyingBinding] = useState(false)
     const [isClearingBinding, setIsClearingBinding] = useState(false)
@@ -34,7 +36,7 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
     const loadGameBindings = useCallback(async () => {
         if (!canLoadAdvancedBindings) return
         try {
-            const response = await fetchAllGameProfiles()
+            const response = await fetchAllGameProfiles(activeProfile?.id)
             const bindings = Array.isArray(response?.bindings) ? response.bindings : []
             const index = {}
             bindings.forEach(binding => {
@@ -47,7 +49,7 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
             const message = err?.error || err?.message || 'Failed to load LED game profiles'
             showToast(message, 'error')
         }
-    }, [canLoadAdvancedBindings, showToast])
+    }, [activeProfile?.id, canLoadAdvancedBindings, showToast])
 
     useEffect(() => {
         if (canLoadAdvancedBindings) {
@@ -59,7 +61,9 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
         setBindingPreview(null)
         setBindingBackupPath(null)
         setLastBindingPreviewKey(null)
-    }, [selectedGame?.id, selectedGameProfileName])
+        setBindingPreviewId(null)
+        setClearPreviewId(null)
+    }, [activeProfile?.id, selectedGame?.id, selectedGameProfileName])
 
     // Update game results when bindings index changes
     useEffect(() => {
@@ -129,7 +133,7 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
             setLastBindingPreviewKey(null)
             setIsLoadingBinding(true)
             try {
-                const response = await fetchGameProfile(game.id)
+                const response = await fetchGameProfile(game.id, activeProfile?.id)
                 if (response?.game) {
                     setSelectedGame(response.game)
                 }
@@ -143,7 +147,7 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
                 setIsLoadingBinding(false)
             }
         },
-        [gameBindingsIndex, showToast]
+        [activeProfile?.id, gameBindingsIndex, showToast]
     )
 
     const handlePreviewGameProfile = useCallback(async () => {
@@ -159,19 +163,22 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
         try {
             const response = await previewGameProfileBinding({
                 gameId: selectedGame.id,
-                profileName: selectedGameProfileName
+                profileName: selectedGameProfileName,
+                userProfileId: activeProfile?.id,
+                userProfileName: activeProfile?.name,
             })
             setBindingPreview(response?.preview || null)
+            setBindingPreviewId(response?.preview_id || null)
             setBindingBackupPath(null)
             setLastBindingPreviewKey(`${selectedGame.id}:${selectedGameProfileName}`)
-            showToast('Binding preview ready', 'success')
+            showToast(response?.message || 'Game lighting preview ready. Review it before publishing.', 'success')
         } catch (err) {
             const message = err?.error || err?.message || 'Failed to preview binding'
             showToast(message, 'error')
         } finally {
             setIsPreviewingBinding(false)
         }
-    }, [selectedGame, selectedGameProfileName, showToast])
+    }, [activeProfile?.id, activeProfile?.name, selectedGame, selectedGameProfileName, showToast])
 
     const handleApplyGameProfile = useCallback(async () => {
         if (!selectedGame) {
@@ -187,26 +194,40 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
             showToast('Preview the binding before applying', 'error')
             return
         }
+        if (!bindingPreviewId) {
+            showToast('Preview the binding before applying', 'error')
+            return
+        }
         setIsApplyingBinding(true)
         try {
             const response = await applyGameProfileBinding({
                 gameId: selectedGame.id,
-                profileName: selectedGameProfileName
+                profileName: selectedGameProfileName,
+                userProfileId: activeProfile?.id,
+                userProfileName: activeProfile?.name,
+                previewId: bindingPreviewId,
             })
-            const binding = response?.binding || null
-            setBindingPreview(response?.preview || null)
-            setBindingBackupPath(response?.backup_path || null)
+            const binding = {
+                game_id: selectedGame.id,
+                title: selectedGame.title,
+                platform: selectedGame.platform,
+                profile_name: selectedGameProfileName,
+                user_profile_id: activeProfile?.id,
+                user_profile_name: activeProfile?.name,
+            }
+            setBindingBackupPath(response?.backups || null)
             setSelectedGameBinding(binding)
             setGameBindingsIndex(prev => ({ ...prev, [selectedGame.id]: binding }))
             setLastBindingPreviewKey(previewKey)
-            showToast(`Assigned ${selectedGameProfileName} to ${selectedGame.title}`, 'success')
+            setBindingPreviewId(null)
+            showToast(response?.message || `Published ${selectedGameProfileName} for ${selectedGame.title}`, 'success')
         } catch (err) {
             const message = err?.error || err?.message || 'Failed to assign LED profile'
             showToast(message, 'error')
         } finally {
             setIsApplyingBinding(false)
         }
-    }, [lastBindingPreviewKey, selectedGame, selectedGameProfileName, showToast])
+    }, [activeProfile?.id, activeProfile?.name, bindingPreviewId, lastBindingPreviewKey, selectedGame, selectedGameProfileName, showToast])
 
     const handleClearGameProfile = useCallback(async () => {
         if (!selectedGame) {
@@ -219,7 +240,17 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
         }
         setIsClearingBinding(true)
         try {
-            const response = await deleteGameProfileBinding(selectedGame.id)
+            const response = await deleteGameProfileBinding(selectedGame.id, {
+                userProfileId: activeProfile?.id,
+                userProfileName: activeProfile?.name,
+                previewId: clearPreviewId,
+            })
+            if (!clearPreviewId) {
+                setClearPreviewId(response?.preview_id || null)
+                setBindingPreview(response)
+                showToast(response?.message || 'Removal preview ready. Click remove again to confirm.', 'success')
+                return
+            }
             setGameBindingsIndex(prev => {
                 const next = { ...prev }
                 delete next[selectedGame.id]
@@ -228,16 +259,17 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
             setSelectedGameBinding(null)
             setSelectedGameProfileName('')
             setBindingPreview(null)
-            setBindingBackupPath(response?.backup_path || null)
+            setBindingBackupPath(response?.backups || null)
             setLastBindingPreviewKey(null)
-            showToast(`Cleared LED profile for ${selectedGame.title}`, 'success')
+            setClearPreviewId(null)
+            showToast(response?.message || `Removed saved LED lighting for ${selectedGame.title}`, 'success')
         } catch (err) {
             const message = err?.error || err?.message || 'Failed to remove assignment'
             showToast(message, 'error')
         } finally {
             setIsClearingBinding(false)
         }
-    }, [selectedGame, selectedGameBinding, showToast])
+    }, [activeProfile?.id, activeProfile?.name, clearPreviewId, selectedGame, selectedGameBinding, showToast])
 
     // Derived
     const bindingRequestKey = selectedGame && selectedGameProfileName ? `${selectedGame.id}:${selectedGameProfileName}` : null
@@ -258,6 +290,8 @@ export function useLEDGameBindings({ showToast, activeMode, enabled = false }) {
         gameBindingsIndex,
         bindingPreview,
         bindingBackupPath,
+        bindingPreviewId,
+        clearPreviewId,
         lastBindingPreviewKey,
         isPreviewingBinding,
         isApplyingBinding,

@@ -99,3 +99,29 @@ def test_voice_cabinet_marry_write_fails_closed(tmp_path):
 
     assert rejected.status_code == 403
     assert "confirmed" in rejected.json()["detail"].lower()
+
+
+def test_voice_platform_scheme_write_fails_closed_before_preview_lookup(tmp_path):
+    client = TestClient(_app(tmp_path))
+    payload = {
+        "platform": "Super Nintendo",
+        "profile_name": "sunset",
+        "user_profile_id": "bobby",
+        "operation": "apply",
+        "preview_id": "not-a-real-preview",
+        "confirmed": True,
+    }
+    rejected = client.post(
+        "/api/local/led/platform-scheme/apply",
+        json=payload,
+        headers=_headers(),
+    )
+    assert rejected.status_code == 403
+
+    confirmed = client.post(
+        "/api/local/led/platform-scheme/apply",
+        json=payload,
+        headers=_headers(confirmed=True),
+    )
+    assert confirmed.status_code == 409
+    assert "expired" in confirmed.json()["detail"].lower()

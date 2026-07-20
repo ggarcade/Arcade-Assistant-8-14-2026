@@ -72,7 +72,7 @@ function deriveHardwareStatus({ commercialPhysicalReady, connectedDeviceCount, l
 }
 
 export async function assembleBlinkyContext(snapshot = {}) {
-  const [status, devices, engineHealth, channelState, blinkyStatus, managerStatus, ownershipStatus, deviceDoctorStatus, applianceReadiness, proofHistory] = await Promise.all([
+  const [status, devices, engineHealth, channelState, blinkyStatus, managerStatus, ownershipStatus, deviceDoctorStatus, applianceReadiness, proofHistory, naturalFit] = await Promise.all([
     safeFetch('/api/local/led/status'),
     safeFetch('/api/local/led/devices'),
     safeFetch('/api/local/led/engine-health'),
@@ -83,6 +83,7 @@ export async function assembleBlinkyContext(snapshot = {}) {
     safeFetch('/api/local/led/device-doctor/status'),
     safeFetch('/api/local/led/appliance-readiness'),
     safeFetch('/api/local/led/diagnostics/proof/history?limit=8'),
+    safeFetch('/api/local/controller/natural-fit/status'),
   ]);
 
   const runtimeStatus = status?.runtime || status || {};
@@ -146,12 +147,32 @@ export async function assembleBlinkyContext(snapshot = {}) {
   const controlSummary = logicalDeviceCount > 0 && gatewayConnectionStatus !== 'connected'
     ? `Gateway/WebSocket status is ${gatewayConnectionStatus}; LED runtime reports ${logicalSummary}. Physical board count is ${physicalBoardCount ?? 'unknown'}.`
     : `Gateway/WebSocket status is ${gatewayConnectionStatus}; hardware status is ${hardwareStatus}.`;
+  const managerGame = managerStatus?.current_selection
+    || managerStatus?.pending_selection_record
+    || managerStatus?.last_selection
+    || null;
+  const selectedGame = snapshot.selectedGame || managerGame;
+  const activeUserProfile = snapshot.activeUserProfile || {
+    id: snapshot.activeProfileId || 'default',
+    name: snapshot.activeProfileName || snapshot.activeProfileId || 'Default',
+  };
 
   return {
     tier1: {
       diagMode: true,
       timestamp: new Date().toISOString(),
       panel: 'led-blinky',
+      game: selectedGame ? {
+        gameId: selectedGame.id || selectedGame.game_id || null,
+        rom: selectedGame.rom || selectedGame.rom_name || null,
+        title: selectedGame.title || selectedGame.game_title || null,
+        platform: selectedGame.platform || selectedGame.system_id || null,
+        emulatorLane: selectedGame.emulator_lane || selectedGame.emulator || null,
+        source: snapshot.selectedGame ? 'panel_selection' : selectedGame.source || 'blinky_manager',
+        timestamp: selectedGame.timestamp || null,
+      } : null,
+      activeUserProfile,
+      cabinet: { playerCount: snapshot.playerCount ?? null },
       scope: 'LED lighting hardware, LED engine, LED profiles, game bindings, channel mapping, and lighting tests',
       connection: {
         gatewayConnectionStatus,
@@ -222,6 +243,7 @@ export async function assembleBlinkyContext(snapshot = {}) {
         selectedGame: snapshot.selectedGame || null,
         selectedGameProfileName: snapshot.selectedGameProfileName || null,
       },
+      naturalFit: snapshot.naturalFit || naturalFit || null,
       channels: compactChannels(effectiveChannelState),
       profilePreview: snapshot.currentProfileSummary || null,
       recentEngineEvents: Array.isArray(snapshot.engineEvents)

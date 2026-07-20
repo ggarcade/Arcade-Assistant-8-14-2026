@@ -35,6 +35,11 @@ from ..services.led_engine.led_channel_mapping_service import LEDChannelMappingS
 from ..services.led_engine.state import LEDChannelAssignment
 from ..services.led_engine.ws_protocol import InvalidLEDMessage, parse_ws_message
 from ..services.led_game_profiles import LEDGameProfileStore
+from ..services.led_lighting_assignments import (
+    LEDLightingAssignmentError,
+    LEDLightingAssignmentService,
+)
+from ..services.led_vendor_control_groups import LEDVendorControlGroupError
 from ..services.led_mapping_service import LEDMappingService
 from ..services.led_native_integration import LEDNativeIntegrationService
 from ..services.launchbox_emulator_resolver import LaunchBoxEmulatorResolver
@@ -247,6 +252,10 @@ class LEDCalibrationEscapePayload(BaseModel):
 class LEDGameProfileBindingPayload(BaseModel):
     game_id: str = Field(..., min_length=1)
     profile_name: str = Field(..., min_length=1)
+    user_profile_id: Optional[str] = None
+    user_profile_name: Optional[str] = None
+    preview_id: Optional[str] = None
+    confirmed: bool = False
 
 
 class LEDDesignRememberGamePayload(BaseModel):
@@ -258,6 +267,20 @@ class LEDDesignRememberGamePayload(BaseModel):
         validation_alias=AliasChoices("game_id", "gameId"),
     )
     profile: LEDProfileApplyRequest
+    user_profile_id: Optional[str] = None
+    user_profile_name: Optional[str] = None
+    preview_id: Optional[str] = None
+    confirmed: bool = False
+
+
+class LEDPlatformSchemePayload(BaseModel):
+    platform: str = Field(..., min_length=1, max_length=160)
+    profile_name: Optional[str] = Field(default=None, max_length=120)
+    user_profile_id: Optional[str] = None
+    user_profile_name: Optional[str] = None
+    operation: str = Field(default="apply", pattern="^(apply|remove)$")
+    preview_id: Optional[str] = None
+    confirmed: bool = False
 
 
 class LEDTestPayload(BaseModel):
@@ -355,6 +378,10 @@ def _service_from_request(request: Request) -> LEDMappingService:
 
 def _binding_store_from_request(request: Request) -> LEDGameProfileStore:
     return LEDGameProfileStore(request.app.state.drive_root, request.app.state.manifest)
+
+
+def _assignment_service_from_request(request: Request) -> LEDLightingAssignmentService:
+    return LEDLightingAssignmentService(request.app.state.drive_root, request.app.state.manifest)
 
 
 def _channel_mapping_service_from_request(request: Request) -> LEDChannelMappingService:
@@ -785,6 +812,9 @@ async def _resolve_game_metadata(game_id: str) -> Dict[str, Any]:
         "id": _read("id"),
         "title": _read("title", "Unknown"),
         "platform": _read("platform", "Unknown"),
+        "rom": _rom_alias_from_value(_read("rom_path") or _read("application_path")),
+        "application_path": _read("application_path") or _read("rom_path"),
+        "emulator_id": _read("emulator_id"),
     }
 
 
@@ -1174,19 +1204,26 @@ async def apply_led_profile(request: Request, payload: LEDProfileApplyRequest) -
 
 
 @router.get("/game-profile")
-async def get_led_game_profile(request: Request, game_id: str) -> Dict[str, Any]:
+async def get_led_game_profile(
+    request: Request,
+    game_id: str,
+    user_profile_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Return the LaunchBox metadata and current LED profile binding for a game."""
     store = _binding_store_from_request(request)
     game = await _resolve_game_metadata(game_id)
-    binding = store.get_binding(game_id)
+    binding = store.get_binding(game_id, user_profile_id)
     return {"game": game, "binding": binding}
 
 
 @router.get("/game-profiles")
-async def list_led_game_profiles(request: Request) -> Dict[str, Any]:
+async def list_led_game_profiles(
+    request: Request,
+    user_profile_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """List all stored LaunchBox ↔ LED profile bindings."""
     store = _binding_store_from_request(request)
-    bindings = store.list_bindings()
+    bindings = store.list_bindings(user_profile_id)
     return {"bindings": bindings, "count": len(bindings)}
 
 
@@ -1444,6 +1481,84 @@ async def get_led_appliance_readiness(request: Request) -> Dict[str, Any]:
     return await _led_appliance_readiness_payload(request)
 
 
+@router.get("/diagnostics/playbook")
+async def get_led_technician_playbook(request: Request) -> Dict[str, Any]:
+    """Aggregate existing read-only checks without flashing or mutating hardware."""
+    require_scope(request, "state")
+    readiness = await _led_appliance_readiness_payload(request)
+    channels = _channel_mapping_service_from_request(request).load_channels()
+    doctor = readiness.get("device_doctor") or {}
+    export = readiness.get("ledblinky_export") or {}
+    engine = readiness.get("engine") or {}
+    faults: List[Dict[str, Any]] = []
+    actions: List[Dict[str, Any]] = []
+
+    def add_fault(code: str, message: str, capability_id: Optional[str] = None) -> None:
+        faults.append({"code": code, "message": message})
+        if capability_id and not any(item["capability_id"] == capability_id for item in actions):
+            actions.append(
+                {
+                    "capability_id": capability_id,
+                    "reason": message,
+                    "confirmation_required": True,
+                }
+            )
+
+    if not (doctor.get("commercial_ledblinky") or {}).get("exists"):
+        add_fault("commercial_engine_missing", "Commercial LEDBlinky is not installed at the configured path.")
+    if doctor.get("repair_available"):
+        add_fault(
+            "device_configuration_repair_available",
+            "Device Doctor found a repairable commercial LEDBlinky configuration issue.",
+            "led.device_doctor.repair",
+        )
+    if not channels:
+        add_fault(
+            "channel_map_empty",
+            "No calibrated LED channels are stored.",
+            "led.channel.apply",
+        )
+    if not (export.get("validation") or {}).get("valid"):
+        add_fault(
+            "vendor_export_invalid",
+            "LEDBlinkyInputMap.xml is missing or invalid.",
+            "led.blinky_export.sync",
+        )
+    if engine.get("last_error"):
+        add_fault("engine_error", f"The simulated AA engine reports: {engine['last_error']}")
+
+    actions.append(
+        {
+            "capability_id": "led.roll_call",
+            "reason": "Run only when an operator is present to identify physical channels visually.",
+            "confirmation_required": True,
+            "guidance_only": True,
+        }
+    )
+    return {
+        "status": "faults_found" if faults else "healthy",
+        "summary": (
+            f"Technician playbook found {len(faults)} software fault(s)."
+            if faults
+            else "Technician playbook found no software faults; physical illumination still needs operator proof."
+        ),
+        "checks": {
+            "channels": {"count": len(channels), "ready": bool(channels)},
+            "blinky_export": export,
+            "device_doctor": doctor,
+            "engine_health": engine,
+            "appliance_readiness": {
+                "status": readiness.get("status"),
+                "game_lighting_ready": readiness.get("game_lighting_ready"),
+            },
+            "roll_call": {"executed": False, "mode": "operator_guidance_only"},
+        },
+        "faults": faults,
+        "recommended_actions": actions,
+        "physical_validation_status": "operator_confirmation_required",
+    }
+
+
 @router.post("/diagnostics/channel-test")
 async def run_led_channel_test(request: Request, payload: LEDChannelTestPayload) -> Dict[str, Any]:
     require_scope(request, "state")
@@ -1608,8 +1723,25 @@ async def remember_led_design_for_game(
     request: Request,
     payload: LEDDesignRememberGamePayload,
 ) -> Dict[str, Any]:
+    # The confirmed transaction is the remember_game_design_binding audit event.
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.design.remember_game")
+    assignment_service = _assignment_service_from_request(request)
+    if payload.preview_id:
+        try:
+            return assignment_service.apply_preview(
+                preview_id=payload.preview_id,
+                confirmed=payload.confirmed,
+                updated_by=request.headers.get("x-device-id", "unknown"),
+                expected_kind="game",
+                expected_identity={
+                    "game_id": payload.game_id,
+                    "user_profile_id": payload.user_profile_id or "default",
+                },
+            )
+        except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     game = await _resolve_game_metadata(payload.game_id)
     profile_payload = payload.profile.model_dump(exclude={"dry_run"})
     profile_payload["scope"] = "game"
@@ -1627,40 +1759,20 @@ async def remember_led_design_for_game(
     preview = preview_result.response
     if preview["missing_buttons"]:
         raise HTTPException(status_code=422, detail={"missing_buttons": preview["missing_buttons"]})
-
-    dry_default = getattr(request.app.state, "dry_run_default", True)
-    dry_run = payload.profile.dry_run if payload.profile.dry_run is not None else dry_default
-    write_result = mapping_service.apply(
-        profile_payload,
-        dry_run=dry_run,
-        backup_on_write=getattr(request.app.state, "backup_on_write", True),
-        preview=preview_result,
-    )
-
-    binding = None
-    binding_backup_path = None
-    if not dry_run:
-        binding = _binding_store_from_request(request).set_binding(
-            game_id=game["id"],
-            platform=game.get("platform") or "Unknown",
-            title=game.get("title") or "Unknown",
+    try:
+        result = assignment_service.create_game_preview(
+            game=game,
             profile_name=preview["profile_name"],
-            updated_by=request.headers.get("x-device-id", "unknown"),
-            audit_action="remember_game_design_binding",
+            user_profile_id=payload.user_profile_id,
+            user_profile_name=payload.user_profile_name,
+            operation="apply",
+            profile_preview=preview_result,
         )
-        binding_backup_path = binding.pop("backup_path", None)
-
-    return {
-        "status": "preview" if dry_run else "remembered",
-        "dry_run": dry_run,
-        "game": game,
-        "binding": binding,
-        "profile_name": preview["profile_name"],
-        "target_file": write_result["target_file"],
-        "profile_backup_path": write_result.get("backup_path"),
-        "binding_backup_path": binding_backup_path,
-        "preview": preview,
-    }
+    except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    result["preview"] = preview
+    result["target_file"] = preview_result.target_file
+    return result
 
 
 @router.post("/game-profile/preview")
@@ -1669,12 +1781,24 @@ async def preview_led_game_profile(
     payload: LEDGameProfileBindingPayload,
 ) -> Dict[str, Any]:
     """Preview the LED profile that would be bound to a LaunchBox game."""
+    require_scope(request, "config")
     game = await _resolve_game_metadata(payload.game_id)
     mapping_service = _service_from_request(request)
     profile_doc = mapping_service.load_profile_document(payload.profile_name)
     preview_result = mapping_service.preview(profile_doc["document"])
     preview = preview_result.response
-    return _binding_preview_response(game, payload.profile_name, preview, profile_doc["path"])
+    try:
+        result = _assignment_service_from_request(request).create_game_preview(
+            game=game,
+            profile_name=payload.profile_name,
+            user_profile_id=payload.user_profile_id,
+            user_profile_name=payload.user_profile_name,
+            operation="apply",
+        )
+    except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    result.update(_binding_preview_response(game, payload.profile_name, preview, profile_doc["path"]))
+    return result
 
 
 @router.post("/game-profile/apply")
@@ -1685,56 +1809,109 @@ async def apply_led_game_profile(
     """Bind an LED profile to a LaunchBox game."""
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.game_profile.apply")
-    preview_payload = await preview_led_game_profile(request, payload)
-    game = preview_payload["game"]
-    preview = preview_payload["preview"]
-
-    store = _binding_store_from_request(request)
-    record = store.set_binding(
-        game_id=game["id"],
-        platform=game.get("platform") or "Unknown",
-        title=game.get("title") or "Unknown",
-        profile_name=payload.profile_name,
-        updated_by=request.headers.get("x-device-id", "unknown"),
-    )
-    backup_path = record.pop("backup_path", None)
-
-    await _log_binding_event(
-        request,
-        action="bind_game_profile",
-        game_id=game["id"],
-        payload=record,
-        backup_path=backup_path,
-    )
-
+    if not payload.preview_id:
+        raise HTTPException(status_code=409, detail="Preview this game lighting before confirming it")
     try:
-        await _apply_preview_to_engine(request, preview)
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Failed to apply game profile to LED engine: %s", exc)
-    return {
-        "status": "bound",
-        "game": game,
-        "binding": record,
-        "preview": preview,
-        "backup_path": backup_path,
-    }
+        return _assignment_service_from_request(request).apply_preview(
+            preview_id=payload.preview_id,
+            confirmed=payload.confirmed,
+            updated_by=request.headers.get("x-device-id", "unknown"),
+            expected_kind="game",
+            expected_identity={
+                "game_id": payload.game_id,
+                "user_profile_id": payload.user_profile_id or "default",
+            },
+        )
+    except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.delete("/game-profile")
-async def delete_led_game_profile(request: Request, game_id: str) -> Dict[str, Any]:
+async def delete_led_game_profile(
+    request: Request,
+    game_id: str,
+    user_profile_id: Optional[str] = None,
+    user_profile_name: Optional[str] = None,
+    preview_id: Optional[str] = None,
+    confirmed: bool = False,
+) -> Dict[str, Any]:
     """Remove a stored LED profile binding for a LaunchBox game."""
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.game_profile.delete")
-    store = _binding_store_from_request(request)
-    backup_path = store.delete_binding(game_id)
-    await _log_binding_event(
-        request,
-        action="unbind_game_profile",
-        game_id=game_id,
-        payload={"game_id": game_id},
-        backup_path=backup_path,
-    )
-    return {"status": "removed", "game_id": game_id, "backup_path": backup_path}
+    service = _assignment_service_from_request(request)
+    try:
+        if preview_id:
+            return service.apply_preview(
+                preview_id=preview_id,
+                confirmed=confirmed,
+                updated_by=request.headers.get("x-device-id", "unknown"),
+                expected_kind="game",
+                expected_identity={
+                    "game_id": game_id,
+                    "user_profile_id": user_profile_id or "default",
+                },
+            )
+        game = await _resolve_game_metadata(game_id)
+        return service.create_game_preview(
+            game=game,
+            profile_name=None,
+            user_profile_id=user_profile_id,
+            user_profile_name=user_profile_name,
+            operation="remove",
+        )
+    except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/platform-schemes")
+async def list_led_platform_schemes(
+    request: Request,
+    user_profile_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return _assignment_service_from_request(request).list_platform_schemes(user_profile_id)
+
+
+@router.post("/platform-scheme/preview")
+async def preview_led_platform_scheme(
+    request: Request,
+    payload: LEDPlatformSchemePayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    try:
+        return _assignment_service_from_request(request).create_platform_preview(
+            platform=payload.platform,
+            profile_name=payload.profile_name,
+            user_profile_id=payload.user_profile_id,
+            user_profile_name=payload.user_profile_name,
+            operation=payload.operation,
+        )
+    except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/platform-scheme/apply")
+async def apply_led_platform_scheme(
+    request: Request,
+    payload: LEDPlatformSchemePayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.platform_scheme.apply")
+    if not payload.preview_id:
+        raise HTTPException(status_code=409, detail="Preview this platform lighting before confirming it")
+    try:
+        return _assignment_service_from_request(request).apply_preview(
+            preview_id=payload.preview_id,
+            confirmed=payload.confirmed,
+            updated_by=request.headers.get("x-device-id", "unknown"),
+            expected_kind="platform",
+            expected_identity={
+                "platform": payload.platform,
+                "user_profile_id": payload.user_profile_id or "default",
+            },
+        )
+    except (LEDLightingAssignmentError, LEDVendorControlGroupError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.websocket("/ws")
@@ -2674,6 +2851,8 @@ async def _resolve_blinky_game_payload(payload: GameSelectionPayload, drive_root
             "source": "payload_rom",
             "game_id": game_id or None,
             "title": payload.title,
+            "platform": payload.platform,
+            "emulator_id": payload.emulatorId,
         }
 
     raise HTTPException(
@@ -2722,6 +2901,8 @@ async def blinky_game_selected(request: Request, payload: GameSelectionPayload) 
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
     resolved = await _resolve_blinky_game_payload(payload, Path(request.app.state.drive_root))
+    if hasattr(manager, "note_selection"):
+        manager.note_selection(resolved)
     result = await manager.game_selected(resolved["rom"], resolved["emulator"])
     logger.debug("[Blinky] Game selected: %s source=%s -> debouncing", resolved["rom"], resolved["source"])
     return {**result, "resolution": resolved}
@@ -2738,6 +2919,8 @@ async def blinky_game_launch(request: Request, payload: GameSelectionPayload) ->
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
     resolved = await _resolve_blinky_game_payload(payload, Path(request.app.state.drive_root))
+    if hasattr(manager, "note_selection"):
+        manager.note_selection(resolved)
     result = await manager.game_launch(resolved["rom"], resolved["emulator"])
     logger.info(
         "[Blinky] Game launch: %s (%s) source=%s -> %s",

@@ -4,7 +4,11 @@ import pytest
 
 from backend.services import audit_log
 from backend.services.led_game_profiles import LEDGameProfileStore
-from backend.services.led_transaction import LEDTransactionError, transactional_write_text
+from backend.services.led_transaction import (
+    LEDTransactionError,
+    transactional_write_set,
+    transactional_write_text,
+)
 
 
 def test_transaction_rolls_back_when_strict_audit_fails(monkeypatch, tmp_path):
@@ -57,3 +61,65 @@ def test_game_profile_store_writes_readback_and_strict_audit(tmp_path):
     assert audit_entry["action"] == "remember_game_design_binding"
     assert audit_entry["readback_verified"] is True
     assert audit_entry["transactional"] is True
+
+
+def test_write_set_rolls_back_every_target_when_strict_audit_fails(monkeypatch, tmp_path):
+    drive_root = tmp_path / "drive"
+    first = drive_root / "configs" / "ledblinky" / "first.json"
+    second = drive_root / "LEDBlinky" / "LEDBlinkyControls.xml"
+    first.parent.mkdir(parents=True)
+    second.parent.mkdir(parents=True)
+    first.write_bytes(b"first-before")
+    second.write_bytes(b"second-before")
+
+    monkeypatch.setattr(
+        audit_log,
+        "append_strict",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("audit unavailable")),
+    )
+
+    with pytest.raises(LEDTransactionError, match="rolled back"):
+        transactional_write_set(
+            drive_root=drive_root,
+            writes=[
+                {
+                    "target_path": first,
+                    "expected_before": b"first-before",
+                    "payload": b"first-after",
+                },
+                {
+                    "target_path": second,
+                    "expected_before": b"second-before",
+                    "payload": b"second-after",
+                },
+            ],
+            audit_entry={"scope": "led_test", "action": "multi_write"},
+        )
+
+    assert first.read_bytes() == b"first-before"
+    assert second.read_bytes() == b"second-before"
+    backups = list((drive_root / ".aa" / "backups" / "led").iterdir())
+    assert len(backups) == 2
+
+
+def test_write_set_rejects_stale_preview_before_any_mutation(tmp_path):
+    drive_root = tmp_path / "drive"
+    first = drive_root / "configs" / "first.json"
+    second = drive_root / "configs" / "second.json"
+    first.parent.mkdir(parents=True)
+    first.write_bytes(b"current")
+    second.write_bytes(b"current")
+
+    with pytest.raises(LEDTransactionError, match="stale"):
+        transactional_write_set(
+            drive_root=drive_root,
+            writes=[
+                {"target_path": first, "expected_before": b"current", "payload": b"changed"},
+                {"target_path": second, "expected_before": b"old", "payload": b"changed"},
+            ],
+            audit_entry={"scope": "led_test", "action": "stale"},
+        )
+
+    assert first.read_bytes() == b"current"
+    assert second.read_bytes() == b"current"
+    assert not (drive_root / ".aa").exists()

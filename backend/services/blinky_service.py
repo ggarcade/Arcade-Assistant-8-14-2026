@@ -106,6 +106,10 @@ class BlinkyProcessManager:
         self._debounce_task: Optional[asyncio.Task] = None
         self._pending_game: Optional[tuple[str, str]] = None  # (rom, emulator)
         self._current_game: Optional[str] = None
+        self._pending_selection: Optional[Dict[str, Any]] = None
+        self._current_selection: Optional[Dict[str, Any]] = None
+        self._last_selection: Optional[Dict[str, Any]] = None
+        self._next_selection: Optional[Dict[str, Any]] = None
         self._game_lighting_active = False
         self._last_command: Optional[str] = None
         self._last_command_at: Optional[str] = None
@@ -489,6 +493,8 @@ class BlinkyProcessManager:
         if not self.has_game_lighting_state():
             self._current_game = None
             self._pending_game = None
+            self._current_selection = None
+            self._pending_selection = None
             self._game_lighting_active = False
             return {
                 "success": True,
@@ -502,6 +508,8 @@ class BlinkyProcessManager:
         if success:
             self._current_game = None
             self._pending_game = None
+            self._current_selection = None
+            self._pending_selection = None
             self._game_lighting_active = False
         return {"success": success, "event": "game_stop", "message": message}
     
@@ -602,7 +610,8 @@ class BlinkyProcessManager:
     async def game_selected(
         self, 
         rom: str, 
-        emulator: str = "MAME"
+        emulator: str = "MAME",
+        selection: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Game Selected event - DEBOUNCED.
@@ -620,6 +629,12 @@ class BlinkyProcessManager:
 
         # Store the pending game
         self._pending_game = (rom, emulator)
+        self._pending_selection = self._selection_record(
+            rom=rom,
+            emulator=emulator,
+            selection=selection or self._next_selection,
+        )
+        self._next_selection = None
         
         # Cancel any existing debounce timer
         if self._debounce_task and not self._debounce_task.done():
@@ -658,6 +673,11 @@ class BlinkyProcessManager:
                 
                 if success:
                     self._current_game = rom
+                    self._current_selection = dict(
+                        self._pending_selection
+                        or self._selection_record(rom=rom, emulator=emulator)
+                    )
+                    self._last_selection = dict(self._current_selection)
                     
         except asyncio.CancelledError:
             logger.debug("[BlinkyProcessManager] Debounce cancelled (user still scrolling)")
@@ -669,7 +689,8 @@ class BlinkyProcessManager:
     async def game_launch(
         self, 
         rom: str, 
-        emulator: str = "MAME"
+        emulator: str = "MAME",
+        selection: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Game Launch event - IMMEDIATE (no debounce).
@@ -679,11 +700,14 @@ class BlinkyProcessManager:
         """
         emulator = self._coerce_emulator(emulator)
         logger.info(f"[BlinkyProcessManager] Game Launch: {rom} ({emulator})")
+        selection_context = selection or self._next_selection
+        self._next_selection = None
 
         # Cancel any pending debounce
         if self._debounce_task and not self._debounce_task.done():
             self._debounce_task.cancel()
             self._pending_game = None
+            self._pending_selection = None
 
         await self._ensure_frontend_session()
         # Fire immediately with rom and emulator
@@ -692,6 +716,13 @@ class BlinkyProcessManager:
         if success:
             self._current_game = rom
             self._pending_game = None
+            self._current_selection = self._selection_record(
+                rom=rom,
+                emulator=emulator,
+                selection=selection_context,
+            )
+            self._last_selection = dict(self._current_selection)
+            self._pending_selection = None
             self._game_lighting_active = True
         
         return {
@@ -817,6 +848,32 @@ class BlinkyProcessManager:
     # =========================================================================
     # STATUS
     # =========================================================================
+
+    @staticmethod
+    def _selection_record(
+        *,
+        rom: str,
+        emulator: str,
+        selection: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        record = dict(selection or {})
+        record.update(
+            {
+                "rom": rom,
+                "emulator": emulator,
+                "emulator_lane": emulator,
+                "source": record.get("source") or "direct",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        record.setdefault("title", None)
+        record.setdefault("platform", None)
+        record.setdefault("game_id", None)
+        return record
+
+    def note_selection(self, selection: Dict[str, Any]) -> None:
+        """Attach resolved metadata to the next unchanged lifecycle call."""
+        self._next_selection = dict(selection or {})
     
     def get_status(self) -> Dict[str, Any]:
         """Get current manager status including config migration info."""
@@ -830,9 +887,12 @@ class BlinkyProcessManager:
             "process_running": bool(processes),
             "processes": processes,
             "current_game": self._current_game,
+            "current_selection": self._current_selection,
+            "last_selection": self._last_selection,
             "game_lighting_active": self._game_lighting_active,
             "has_pending_selection": self._pending_game is not None,
             "pending_selection": self._pending_game[0] if self._pending_game else None,
+            "pending_selection_record": self._pending_selection,
             "last_command": self._last_command,
             "last_command_at": self._last_command_at,
             "debounce_ms": self.DEBOUNCE_MS,

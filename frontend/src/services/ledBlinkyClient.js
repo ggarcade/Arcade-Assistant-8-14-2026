@@ -226,8 +226,9 @@ export async function searchLaunchBoxGames({ query = '', platform = 'All', limit
   return await res.json()
 }
 
-export async function fetchGameProfile(gameId) {
+export async function fetchGameProfile(gameId, userProfileId) {
   const params = new URLSearchParams({ game_id: gameId })
+  if (userProfileId) params.set('user_profile_id', userProfileId)
   const res = await fetch(`${BASE}/game-profile?${params.toString()}`, {
     method: 'GET',
     headers: commonHeaders({ scope: 'state', json: false })
@@ -237,8 +238,11 @@ export async function fetchGameProfile(gameId) {
   return await res.json()
 }
 
-export async function fetchAllGameProfiles() {
-  const res = await fetch(`${BASE}/game-profiles`, {
+export async function fetchAllGameProfiles(userProfileId) {
+  const params = new URLSearchParams()
+  if (userProfileId) params.set('user_profile_id', userProfileId)
+  const query = params.toString()
+  const res = await fetch(`${BASE}/game-profiles${query ? `?${query}` : ''}`, {
     method: 'GET',
     headers: commonHeaders({ scope: 'state', json: false })
   })
@@ -247,22 +251,34 @@ export async function fetchAllGameProfiles() {
   return await res.json()
 }
 
-export async function previewGameProfileBinding({ gameId, profileName }) {
+export async function previewGameProfileBinding({ gameId, profileName, userProfileId, userProfileName }) {
   const res = await fetch(`${BASE}/game-profile/preview`, {
     method: 'POST',
     headers: commonHeaders({ scope: 'config' }),
-    body: JSON.stringify({ game_id: gameId, profile_name: profileName })
+    body: JSON.stringify({
+      game_id: gameId,
+      profile_name: profileName,
+      user_profile_id: userProfileId,
+      user_profile_name: userProfileName,
+    })
   })
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to preview game binding' }))
   return await res.json()
 }
 
-export async function applyGameProfileBinding({ gameId, profileName }, options = {}) {
+export async function applyGameProfileBinding({ gameId, profileName, userProfileId, userProfileName, previewId }, options = {}) {
   const res = await fetch(`${BASE}/game-profile/apply`, {
     method: 'POST',
     headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
-    body: JSON.stringify({ game_id: gameId, profile_name: profileName })
+    body: JSON.stringify({
+      game_id: gameId,
+      profile_name: profileName,
+      user_profile_id: userProfileId,
+      user_profile_name: userProfileName,
+      preview_id: previewId,
+      confirmed: true,
+    })
   })
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to bind LED profile' }))
@@ -273,18 +289,29 @@ export async function rememberLEDDesignForGame({ gameId, profile }, options = {}
   const res = await fetch(`${BASE}/design/remember-game`, {
     method: 'POST',
     headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
-    body: JSON.stringify({ game_id: gameId, profile })
+    body: JSON.stringify({
+      game_id: gameId,
+      profile,
+      user_profile_id: options.userProfileId,
+      user_profile_name: options.userProfileName,
+      preview_id: options.previewId,
+      confirmed: Boolean(options.previewId && options.confirmed !== false),
+    })
   })
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to remember LED design for game' }))
   return await res.json()
 }
 
-export async function deleteGameProfileBinding(gameId) {
+export async function deleteGameProfileBinding(gameId, options = {}) {
   const params = new URLSearchParams({ game_id: gameId })
+  if (options.userProfileId) params.set('user_profile_id', options.userProfileId)
+  if (options.userProfileName) params.set('user_profile_name', options.userProfileName)
+  if (options.previewId) params.set('preview_id', options.previewId)
+  if (options.previewId) params.set('confirmed', 'true')
   const res = await fetch(`${BASE}/game-profile?${params.toString()}`, {
     method: 'DELETE',
-    headers: commonHeaders({ scope: 'config', json: false })
+    headers: commonHeaders({ scope: 'config', json: false, turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed })
   })
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to remove LED binding' }))
@@ -574,6 +601,47 @@ export async function getLEDDiagnosticProofHistory({ logicalButton, limit = 10 }
   })
 
   if (!res.ok) throw await res.json().catch(() => ({ error: 'LED proof history failed' }))
+  return await res.json()
+}
+
+export async function getLEDTechnicianPlaybook() {
+  const res = await fetch(`${BASE}/diagnostics/playbook`, {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false })
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Technician playbook failed' }))
+  return await res.json()
+}
+
+export async function getLEDPlatformSchemes(userProfileId) {
+  const params = new URLSearchParams()
+  if (userProfileId) params.set('user_profile_id', userProfileId)
+  const query = params.toString()
+  const res = await fetch(`${BASE}/platform-schemes${query ? `?${query}` : ''}`, {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false })
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to load platform lighting schemes' }))
+  return await res.json()
+}
+
+export async function previewLEDPlatformScheme(payload) {
+  const res = await fetch(`${BASE}/platform-scheme/preview`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config' }),
+    body: JSON.stringify(payload)
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Platform lighting preview failed' }))
+  return await res.json()
+}
+
+export async function applyLEDPlatformScheme(payload, options = {}) {
+  const res = await fetch(`${BASE}/platform-scheme/apply`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
+    body: JSON.stringify({ ...payload, confirmed: true })
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Platform lighting apply failed' }))
   return await res.json()
 }
 

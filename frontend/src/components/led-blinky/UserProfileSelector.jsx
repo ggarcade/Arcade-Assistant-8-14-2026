@@ -6,7 +6,7 @@
  */
 import React, { useState } from 'react'
 
-const PLACEHOLDER_PROFILES = [
+export const LED_USER_PROFILES = [
     { id: 'bobby', name: 'Bobby', initial: 'B', color: '#0ea5e9' },
     { id: 'guest', name: 'Guest', initial: 'G', color: '#6b7280' },
     { id: 'mom', name: 'Mom', initial: 'M', color: '#ec4899' },
@@ -14,15 +14,19 @@ const PLACEHOLDER_PROFILES = [
     { id: 'sarah', name: 'Sarah', initial: 'S', color: '#10b981' },
 ]
 
+export const getLEDUserProfile = (profileId) => (
+    LED_USER_PROFILES.find(profile => profile.id === profileId) || LED_USER_PROFILES[0]
+)
+
 export default function UserProfileSelector({ activeProfileId, onProfileChange }) {
     const [isOpen, setIsOpen] = useState(false)
-    const activeProfile = PLACEHOLDER_PROFILES.find(p => p.id === activeProfileId) || PLACEHOLDER_PROFILES[0]
+    const activeProfile = getLEDUserProfile(activeProfileId)
 
     return (
         <div style={{ position: 'relative' }}>
             {/* Profile avatars row */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                {PLACEHOLDER_PROFILES.slice(0, 2).map(profile => {
+                {LED_USER_PROFILES.slice(0, 2).map(profile => {
                     const isActive = profile.id === activeProfile.id
                     return (
                         <button
@@ -62,7 +66,7 @@ export default function UserProfileSelector({ activeProfileId, onProfileChange }
                 })}
 
                 {/* More profiles dropdown trigger */}
-                {PLACEHOLDER_PROFILES.length > 2 && (
+                {LED_USER_PROFILES.length > 2 && (
                     <button
                         onClick={() => setIsOpen(!isOpen)}
                         style={{
@@ -80,7 +84,7 @@ export default function UserProfileSelector({ activeProfileId, onProfileChange }
                         }}
                         title="More profiles"
                     >
-                        +{PLACEHOLDER_PROFILES.length - 2}
+                        +{LED_USER_PROFILES.length - 2}
                     </button>
                 )}
             </div>
@@ -109,7 +113,7 @@ export default function UserProfileSelector({ activeProfileId, onProfileChange }
                         boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
                     }}
                 >
-                    {PLACEHOLDER_PROFILES.map(profile => (
+                    {LED_USER_PROFILES.map(profile => (
                         <button
                             key={profile.id}
                             onClick={() => {
