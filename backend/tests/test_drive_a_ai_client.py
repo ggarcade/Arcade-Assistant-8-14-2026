@@ -246,6 +246,79 @@ def test_call_ai_omits_deprecated_temperature_for_claude_sonnet_5(client, monkey
     assert result["text"] == "Chuck online."
 
 
+def test_call_ai_omits_temperature_for_dated_claude_sonnet_5_variant(client, monkeypatch):
+    client._resolve_panel_config = Mock(
+        return_value={
+            "panel": "chuck",
+            "cabinet_id": "cab-1",
+            "provider": "anthropic",
+            "model": "claude-sonnet-5-20260115",
+            "enabled": True,
+        }
+    )
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        ok = True
+
+        def json(self):
+            return {"model": "claude-sonnet-5-20260115", "text": "Chuck online."}
+
+    def fake_post(url, headers, json, timeout):
+        captured["json"] = json
+        return FakeResponse()
+
+    monkeypatch.setattr("backend.services.drive_a_ai_client.requests.post", fake_post)
+
+    client.call_ai(
+        panel="chuck",
+        messages=[{"role": "user", "content": "hello"}],
+        cabinet_id="cab-1",
+        temperature=0.7,
+    )
+
+    assert captured["json"]["model"] == "claude-sonnet-5-20260115"
+    assert "temperature" not in captured["json"]
+
+
+def test_call_ai_keeps_temperature_for_other_anthropic_models(client, monkeypatch):
+    client._resolve_panel_config = Mock(
+        return_value={
+            "panel": "chuck",
+            "cabinet_id": "cab-1",
+            "provider": "anthropic",
+            "model": "claude-3-5-haiku-20241022",
+            "enabled": True,
+        }
+    )
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        ok = True
+
+        def json(self):
+            return {"model": "claude-3-5-haiku-20241022", "text": "ok"}
+
+    def fake_post(url, headers, json, timeout):
+        captured["json"] = json
+        return FakeResponse()
+
+    monkeypatch.setattr("backend.services.drive_a_ai_client.requests.post", fake_post)
+
+    client.call_ai(
+        panel="chuck",
+        messages=[{"role": "user", "content": "hello"}],
+        cabinet_id="cab-1",
+        temperature=0.7,
+    )
+
+    assert captured["json"]["temperature"] == 0.7
+
+
 def test_telemetry_uses_current_supabase_client_signature(monkeypatch):
     supabase = Mock()
     monkeypatch.setattr(drive_a_ai_client, "_supabase", supabase)

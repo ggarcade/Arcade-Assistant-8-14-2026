@@ -64,6 +64,12 @@ class PanelDisabled(Exception):
         super().__init__(f"Panel '{panel}' is disabled in panel_config")
 
 
+# Anthropic model families that reject a temperature parameter at the Edge
+# proxy. Prefix match so dated releases (e.g. claude-sonnet-5-20260115) are
+# covered without touching this list for every snapshot id.
+ANTHROPIC_NO_TEMPERATURE_MODEL_PREFIXES = ("claude-sonnet-5",)
+
+
 class SecureAIClient:
     """
     Unified client for calling AI services through Supabase Edge Functions.
@@ -261,7 +267,10 @@ class SecureAIClient:
         def _post_to_proxy(target_provider: str, target_payload: Dict[str, Any]) -> Tuple[requests.Response, int]:
             url = f"{self.supabase_url}/functions/v1/{target_provider}-proxy"
             request_payload = dict(target_payload)
-            if target_provider == "anthropic" and request_payload.get("model") == "claude-sonnet-5":
+            model_id = str(request_payload.get("model") or "")
+            if target_provider == "anthropic" and model_id.startswith(
+                ANTHROPIC_NO_TEMPERATURE_MODEL_PREFIXES
+            ):
                 request_payload.pop("temperature", None)
             start_time = time.time()
             response = requests.post(
