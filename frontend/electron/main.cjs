@@ -409,6 +409,14 @@ function createLoraWindow() {
         state.win = null;
         state.isVisible = false;
         state.isExpanded = false;
+        // WHY(LORA-ELECTRON-RELAUNCH R2): window-all-closed never fires while
+        // the hidden Dewey overlay window still exists, so closing the main
+        // window used to strand a headless process (2026-07-19 incident).
+        // Keep running only when the operator is actively using the overlay.
+        if (!windows.dewey.isVisible) {
+            try { console.log('[AA] Main window closed with overlay hidden - quitting app'); } catch { }
+            app.quit();
+        }
     });
 
     try { console.log('[AA] Persistent Arcade Assistant window created (all 9 panels)'); } catch { }
@@ -500,6 +508,13 @@ function toggleHud(source) {
             resetToCompactDeweyShell();
         }
         try { console.log('[Dewey] HUD hidden (source=' + source + ', wasExpanded=' + state.isExpanded + ')'); } catch { }
+        // WHY(LORA-ELECTRON-RELAUNCH R2): with the main window gone, hiding
+        // the overlay leaves nothing user-facing - quit instead of lingering
+        // as a headless process a relaunch would have to rescue.
+        if (!windows.lora.win || windows.lora.win.isDestroyed()) {
+            try { console.log('[AA] Overlay hidden with no main window - quitting app'); } catch { }
+            app.quit();
+        }
     } else {
         const revealStartedAt = Date.now();
         state.win.setIgnoreMouseEvents(false);
@@ -684,6 +699,12 @@ function logShortcutRegistrationVerdict(accelerator, registerReturned, purpose, 
 app.on('second-instance', () => {
     const loraState = windows.lora;
     if (loraState.win && !loraState.win.isDestroyed()) {
+        if (!loraState.isVisible) {
+            // WHY(LORA-ELECTRON-1): the window reveals itself only after its
+            // first successful load; showing it early paints a blank shell.
+            try { console.log('[AA] Duplicate launch while main window is still loading - it will show when ready'); } catch { }
+            return;
+        }
         // WHY(LORA-ELECTRON-RELAUNCH): users relaunch the cabinet app to bring
         // the main Arcade Assistant window back. The old duplicate handler
         // returned early when the Dewey overlay was hidden, making relaunch look
@@ -697,25 +718,16 @@ app.on('second-instance', () => {
         return;
     }
 
-    const state = windows.dewey;
-    if (!state.win || state.win.isDestroyed()) return;
-
-    // WHY(OVERLAY-1): a duplicate boot (e.g. start-aa.bat race) must not
-    // reveal a deliberately hidden overlay. The operator summons with
-    // backslash — not by accident of a second process launch.
-    if (!state.isVisible) {
-        try { console.log('[Dewey] Duplicate instance ignored — overlay is hidden (awaiting summon)'); } catch { }
-        return;
-    }
-
-    // If already visible, reset to compact shell (existing behavior).
-    resetToCompactDeweyShell();
-    state.win.setOpacity(WINDOW_OPACITY);
-    state.win.setIgnoreMouseEvents(false);
-    if (typeof state.win.moveTop === 'function') state.win.moveTop();
-    state.win.focus();
-    state.isVisible = true;
-    try { console.log('[Dewey] Existing overlay instance activated and reset to Dewey'); } catch { }
+    // WHY(LORA-ELECTRON-RELAUNCH R2): closing the main window used to leave
+    // this process alive but headless (the hidden Dewey overlay window never
+    // closes, so window-all-closed never fires), and every relaunch landed
+    // here and was ignored with "Duplicate instance ignored - overlay is
+    // hidden" (2026-07-19 incident). Recreate the main window instead; it
+    // reveals itself after its first successful load. The overlay is
+    // deliberately left untouched - WHY(OVERLAY-1) still holds: the operator
+    // summons Dewey with backslash, not by relaunching the app.
+    try { console.log('[AA] Main window missing on duplicate launch - recreating'); } catch { }
+    createLoraWindow();
 });
 
 app.whenReady().then(() => {
