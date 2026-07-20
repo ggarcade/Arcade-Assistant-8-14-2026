@@ -8,11 +8,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
-from .backup import create_backup
 from .diffs import compute_diff, has_changes
 from .led_engine.led_channel_mapping_service import LEDChannelMappingService
 from .mapping_dictionary import MappingDictionaryService
 from .policies import is_allowed_file
+from .led_transaction import transactional_write_text
 
 
 @dataclass
@@ -157,14 +157,22 @@ class LEDMappingService:
     ) -> Dict[str, Any]:
         """Apply a logical profile, optionally reusing a prior preview."""
         preview_result = preview or self.preview(profile)
-        backup_path: Optional[Path] = None
+        transaction: Dict[str, Any] = {}
 
         if preview_result.has_changes and not dry_run:
             target_path = preview_result.target_path
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            if target_path.exists() and backup_on_write:
-                backup_path = create_backup(target_path, self.drive_root)
-            target_path.write_text(preview_result.document_text + "\n", encoding="utf-8")
+            transaction = transactional_write_text(
+                drive_root=self.drive_root,
+                target_path=target_path,
+                text=preview_result.document_text + "\n",
+                audit_entry={
+                    "scope": "led_profile",
+                    "action": "led_profile_apply_transaction",
+                    "profile_name": preview_result.response["profile_name"],
+                    "profile_scope": preview_result.response["scope"],
+                    "backup_requested": bool(backup_on_write),
+                },
+            )
 
         status = "no_changes"
         if preview_result.has_changes:
@@ -174,7 +182,9 @@ class LEDMappingService:
             "status": status,
             "dry_run": dry_run,
             "target_file": preview_result.target_file,
-            "backup_path": self._as_relative_str(backup_path),
+            "backup_path": transaction.get("backup_path"),
+            "readback_verified": transaction.get("readback_verified", False),
+            "audit_log_written": transaction.get("audit_log_written", False),
             "preview": preview_result.response,
         }
 

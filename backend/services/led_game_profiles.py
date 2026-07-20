@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 
-from .backup import create_backup
+from .led_transaction import transactional_write_text
 from .policies import is_allowed_file
 
 
@@ -45,18 +45,28 @@ class LEDGameProfileStore:
                 detail=f"LED game profile store is invalid JSON: {exc}",
             ) from exc
 
-    def _write_document(self, payload: Dict[str, Any]) -> Optional[str]:
+    def _write_document(
+        self,
+        payload: Dict[str, Any],
+        *,
+        action: str,
+        game_id: str,
+        updated_by: Optional[str],
+    ) -> Optional[str]:
         path = self._store_path()
         self._ensure_allowed(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        backup_path: Optional[str] = None
-        if path.exists():
-            backup = create_backup(path, self.drive_root)
-            backup_path = str(backup.relative_to(self.drive_root)).replace("\\", "/")
-
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        return backup_path
+        transaction = transactional_write_text(
+            drive_root=self.drive_root,
+            target_path=path,
+            text=json.dumps(payload, indent=2, sort_keys=True),
+            audit_entry={
+                "scope": "led_game_profile",
+                "action": action,
+                "game_id": game_id,
+                "updated_by": updated_by or "unknown",
+            },
+        )
+        return transaction.get("backup_path")
 
     def list_bindings(self) -> List[Dict[str, Any]]:
         document = self._read_document()
@@ -94,6 +104,7 @@ class LEDGameProfileStore:
         title: str,
         profile_name: str,
         updated_by: Optional[str] = None,
+        audit_action: str = "bind_game_profile",
     ) -> Dict[str, Any]:
         if not game_id or not profile_name:
             raise HTTPException(
@@ -129,7 +140,12 @@ class LEDGameProfileStore:
         document["version"] = document.get("version", 1)
         document["updated_at"] = datetime.utcnow().isoformat()
 
-        backup_path = self._write_document(document)
+        backup_path = self._write_document(
+            document,
+            action=audit_action,
+            game_id=game_id,
+            updated_by=updated_by,
+        )
         result = dict(payload)
         if backup_path:
             result["backup_path"] = backup_path
@@ -154,4 +170,9 @@ class LEDGameProfileStore:
         document["bindings"] = updated
         document["version"] = document.get("version", 1)
         document["updated_at"] = datetime.utcnow().isoformat()
-        return self._write_document(document)
+        return self._write_document(
+            document,
+            action="unbind_game_profile",
+            game_id=game_id,
+            updated_by="unknown",
+        )

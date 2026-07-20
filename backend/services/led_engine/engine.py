@@ -113,7 +113,12 @@ class LEDEngine:
         }
         registry_summary = {
             "simulation_mode": simulation_mode,
-            "message": "Simulation mode - no LED hardware detected" if simulation_mode else "Hardware devices detected",
+            "message": (
+                "Custom LED engine is simulated; commercial LEDBlinky owns physical output"
+                if simulation_mode
+                else "Custom LED hardware driver is active"
+            ),
+            "physical_output_authority": "commercial_ledblinky" if simulation_mode else "custom_led_engine",
             "physical_count": len(hardware_devices),
             "all_devices": all_devices,
             "discovery": discovery,

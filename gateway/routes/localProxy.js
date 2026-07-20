@@ -1,4 +1,5 @@
 import express from 'express';
+import { Readable } from 'node:stream';
 
 const router = express.Router();
 
@@ -56,6 +57,10 @@ router.use('/', enforceScopeHeader, async (req, res) => {
       'x-device-id': req.headers['x-device-id'],
       'x-panel': req.headers['x-panel'],
       'x-corr-id': req.headers['x-corr-id'],
+      'x-turn-mode': req.headers['x-turn-mode'],
+      'x-user-profile': req.headers['x-user-profile'],
+      'x-user-name': req.headers['x-user-name'],
+      'x-session-owner': req.headers['x-session-owner'],
       'Authorization': req.headers['authorization']
     };
 
@@ -96,7 +101,12 @@ router.use('/', enforceScopeHeader, async (req, res) => {
     res.status(response.status);
 
     const contentType = response.headers.get('content-type');
-    if (contentType && contentType.includes('application/json')) {
+    if (contentType && contentType.includes('text/event-stream')) {
+      if (!response.body) {
+        return res.end();
+      }
+      return Readable.fromWeb(response.body).pipe(res);
+    } else if (contentType && contentType.includes('application/json')) {
       const jsonData = await response.json();
       res.json(jsonData);
     } else {

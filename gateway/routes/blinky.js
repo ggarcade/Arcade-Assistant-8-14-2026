@@ -57,6 +57,8 @@ const buildForwardHeaders = (req) => {
     'x-device-id': req.headers['x-device-id'],
     'x-panel': req.headers['x-panel'] || BLINKY_PANEL_ID,
     'x-corr-id': req.headers['x-corr-id'] || randomUUID(),
+    'x-turn-mode': req.headers['x-turn-mode'],
+    'x-aa-voice-confirmed': req.headers['x-aa-voice-confirmed'],
     Authorization: req.headers['authorization']
   }
 

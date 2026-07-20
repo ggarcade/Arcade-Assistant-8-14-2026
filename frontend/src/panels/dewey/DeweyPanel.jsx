@@ -4,7 +4,7 @@ import { useNavigate, useLocation } from 'react-router-dom'
 import { getMicButtonCopy } from '../_kit/EngineeringBaySidebar'
 import { ensureQuietBeforeListen } from '../_kit/voiceGuards'
 import './DeweyPanel.css'
-import { createSpeechStream, stopSpeaking, isSpeaking, speak } from '../../services/ttsClient'
+import { createSpeechStream, stopSpeaking, isSpeaking, speak, getTtsDiagnostics } from '../../services/ttsClient'
 import { useProfileContext } from '../../context/ProfileContext'
 import useGemSpeech from '../../hooks/useGemSpeech'
 import TriviaExperience from './trivia/TriviaExperience'
@@ -2581,7 +2581,17 @@ export default function DeweyPanel() {
             speechStream.enqueue(chunk)
             spokenTextParts.push(chunk)
           })
-          speechStream.finish()
+          void speechStream.finish().then(() => {
+            if (!isMounted.current) return
+            const diagnostics = getTtsDiagnostics()?.speechStream
+            if (
+              diagnostics?.turnId === turnId &&
+              diagnostics.chunksEnqueued >= 1 &&
+              diagnostics.firstPlaybackAtMs === null
+            ) {
+              addSystemMessage(buildDeweyVoiceFailureNotice({ code: 'TTS_STREAM_NO_PLAYBACK' }))
+            }
+          })
           speechStreamFinished = true
         }
         logDeweyMediaTiming(turnId, 'llm_request_end', chatStartedAt, {
@@ -3395,28 +3405,29 @@ export default function DeweyPanel() {
   }
 
   async function sendHandoffToServer(targetPanelId, handoffText, handoffPayload = null) {
-    try {
-      console.log('[Dewey] Sending handoff to server:', { target: targetPanelId, summary: handoffText, handoff: handoffPayload })
-      const response = await fetch('/api/local/dewey/handoff', {
-        method: 'POST',
-        headers: buildStandardHeaders({
-          panel: 'dewey',
-          scope: 'state',
-          extraHeaders: { 'Content-Type': 'application/json' }
-        }),
-        body: JSON.stringify({
-          target: targetPanelId,
-          summary: handoffText,
-          timestamp: new Date().toISOString(),
-          topic: handoffPayload?.topic || handoffText,
-          active_subject: handoffPayload?.active_subject || null,
-          handoff: handoffPayload || null
-        })
+    console.log('[Dewey] Sending handoff to server:', { target: targetPanelId, summary: handoffText, handoff: handoffPayload })
+    const response = await fetch('/api/local/dewey/handoff', {
+      method: 'POST',
+      headers: buildStandardHeaders({
+        panel: 'dewey',
+        scope: 'state',
+        extraHeaders: { 'Content-Type': 'application/json' }
+      }),
+      body: JSON.stringify({
+        target: targetPanelId,
+        summary: handoffText,
+        timestamp: new Date().toISOString(),
+        topic: handoffPayload?.topic || handoffText,
+        active_subject: handoffPayload?.active_subject || null,
+        handoff: handoffPayload || null
       })
-      console.log('[Dewey] Handoff response:', response.status, response.ok)
-    } catch (error) {
-      console.error('[Dewey] Handoff send failed:', error)
+    })
+    console.log('[Dewey] Handoff response:', response.status, response.ok)
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}))
+      throw new Error(payload?.detail || `Dewey handoff failed (${response.status}).`)
     }
+    return response
   }
 
   const handleOpenPanel = useCallback(async (panel) => {
@@ -3424,7 +3435,13 @@ export default function DeweyPanel() {
     interruptSpeech()
     console.log('[Dewey] Opening panel:', panel.label, 'ID:', panel.id, 'with context:', handoffText)
     const handoffPayload = buildPanelHandoff(panel.id, handoffText)
-    await sendHandoffToServer(panel.id, handoffPayload.summary || handoffText, handoffPayload)
+    try {
+      await sendHandoffToServer(panel.id, handoffPayload.summary || handoffText, handoffPayload)
+    } catch (error) {
+      console.error('[Dewey] Handoff send failed:', error)
+      addMessage(`I couldn't open ${panel.label || 'that panel'} because the handoff was not saved: ${error?.message || 'unknown error'}`, 'dewey')
+      return
+    }
 
     const params = new URLSearchParams({ agent: panel.id })
     if (handoffPayload.topic) params.set('context', handoffPayload.topic)
@@ -3450,7 +3467,7 @@ export default function DeweyPanel() {
     console.log('[Dewey] Navigating to URL:', targetUrl)
     console.log('[Dewey] Agent parameter will be:', panel.id)
     navigate(targetUrl)
-  }, [navigate, handoffText, interruptSpeech, isOverlayMode, showGallery, galleryItems])
+  }, [addMessage, navigate, handoffText, interruptSpeech, isOverlayMode, showGallery, galleryItems])
 
   // Format timestamp
   const formatTime = (date) => {

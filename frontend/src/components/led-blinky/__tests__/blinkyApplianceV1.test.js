@@ -241,11 +241,42 @@ test('Blinky voice confirmation is phrase-based and does not add keyboard shortc
   assert.doesNotMatch(combined, /\b(?:shortcut|hotkey|accelerator)\b/i)
 })
 
+test('Blinky connects calibration, cabinet proof, and native per-game editing', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const client = read('../../../services/ledBlinkyClient.js')
+  const wizard = read('../../../hooks/useLEDCalibrationWizard.js')
+  const router = read('../../../../../backend/routers/led.py')
+
+  assert.match(panel, /Per-Game Lighting/)
+  assert.match(panel, /launchLEDBlinkyControlsEditor/)
+  assert.match(panel, /confirmLEDCalibrationProof/)
+  assert.match(panel, /window\.confirm\('Did the intended cabinet LEDs visibly pulse/)
+  assert.match(client, /BLINKY_BASE\}\/tools\/controls-editor/)
+  assert.match(client, /calibration-proof\/confirm/)
+  assert.match(wizard, /LaunchBox LEDBlinky integration failed/)
+  assert.match(router, /native-integration\/configure/)
+})
+
 test('Blinky game launch payload does not use LaunchBox id as rom fallback', () => {
   const hook = read('../../../hooks/useBlinkyGameSelection.js')
   const fallbackBlock = hook.match(/const fallbackIdentity =([\s\S]*?)const rom =/)?.[1] || ''
 
   assert.match(hook, /gameId: cleanText\(game\.gameId \|\| game\.id\)/)
+  assert.match(hook, /blinkyBaseUrl\}\/system-start/)
+  assert.match(hook, /await ensureFrontendSession\(\)/)
   assert.doesNotMatch(fallbackBlock, /game\.gameId/)
   assert.doesNotMatch(fallbackBlock, /game\.id/)
+})
+
+test('Blinky consumes Dewey handoff before conversation restore can mount', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const client = read('../../../services/ledBlinkyClient.js')
+
+  assert.match(client, /\/api\/local\/dewey\/handoff\/\$\{safeTarget\}/)
+  assert.match(panel, /getDeweyHandoff\('led-blinky'/)
+  assert.match(panel, /Dewey handoff\\nSummary: \$\{summary\}\\nStructured context:/)
+  assert.match(panel, /JSON\.stringify\(structuredContext, null, 2\)/)
+  assert.match(panel, /handoffResolved \? \(/)
+  assert.match(panel, /initialMessages=\{handoffMessages\}/)
+  assert.match(panel, /setChatOpen\(true\)/)
 })

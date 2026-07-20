@@ -5087,7 +5087,9 @@ async def _stream_sse(
     for start in range(0, len(reply), chunk_size):
         chunk = reply[start:start + chunk_size]
         yield f"data: {json.dumps({'delta': chunk})}\n\n"
-        await asyncio.sleep(0)
+        # Yield long enough for Uvicorn and downstream fetch readers to flush
+        # each delta before the terminal event on loopback connections.
+        await asyncio.sleep(0.01)
     done: Dict[str, Any] = {"done": True}
     if gallery_images:
         done["gallery_images"] = gallery_images

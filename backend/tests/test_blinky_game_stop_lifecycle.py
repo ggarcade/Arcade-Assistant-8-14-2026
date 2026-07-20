@@ -13,6 +13,75 @@ def _fresh_manager(monkeypatch):
     return manager
 
 
+def test_manager_initialization_does_not_mutate_settings(monkeypatch):
+    from backend.services.blinky_service import BlinkyProcessManager
+
+    BlinkyProcessManager._instance = None
+
+    def fail_if_called(_self):
+        raise AssertionError("Settings.ini migration must not run during manager construction")
+
+    monkeypatch.setattr(BlinkyProcessManager, "_migrate_settings_ini", fail_if_called)
+    manager = BlinkyProcessManager.get_instance()
+
+    assert manager.get_status()["config_migrated"] is False
+
+
+async def test_system_start_launches_long_lived_primary_without_waiting_for_exit(monkeypatch):
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    launches = []
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", lambda: [])
+
+    async def fake_launch_primary():
+        launches.append("primary")
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_launch_primary", fake_launch_primary)
+
+    result = await manager.system_start()
+
+    assert result["success"] is True
+    assert result["recovery"] is None
+    assert launches == ["primary"]
+    assert manager._is_running is True
+
+
+async def test_system_start_replaces_primary_that_cannot_accept_handoffs(monkeypatch):
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        blinky_service,
+        "find_ledblinky_processes",
+        lambda: [{"pid": 123, "path": str(manager.executable_path)}],
+    )
+
+    async def fake_run_cli(*args, timeout=5.0):
+        calls.append(("probe", args))
+        return False, "Timeout"
+
+    async def fake_terminate():
+        calls.append(("terminate", 123))
+        return {"success": True, "terminated": [123], "failures": []}
+
+    async def fake_launch_primary():
+        calls.append(("launch", "1"))
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    monkeypatch.setattr(manager, "_terminate_stale_vendor_processes", fake_terminate)
+    monkeypatch.setattr(manager, "_launch_primary", fake_launch_primary)
+
+    result = await manager.system_start()
+
+    assert result["success"] is True
+    assert result["recovery"]["terminated"] == [123]
+    assert calls == [("probe", ("1",)), ("terminate", 123), ("launch", "1")]
+
+
 async def test_game_stop_invokes_command_4_after_game_launch_without_frontend_running(monkeypatch):
     manager = _fresh_manager(monkeypatch)
     calls = []

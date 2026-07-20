@@ -287,6 +287,36 @@ def test_handoff_valid_target_writes_compatible_payload(tmp_path):
     }
 
 
+def test_controller_chuck_handoff_round_trip_preserves_summary_and_context(tmp_path):
+    client = _dewey_client(drive_root=tmp_path)
+    summary = "Map player one for Robotron without changing console controls."
+    context = {
+        "target": "controller_chuck",
+        "lanes": ["mame", "mame_gamepad"],
+        "cabinet": {"players": 2},
+    }
+
+    written = client.post(
+        "/api/local/dewey/handoff",
+        headers={"x-scope": "state"},
+        json={
+            "target": "controller_chuck",
+            "summary": summary,
+            "timestamp": "2026-07-19T12:00:00Z",
+            "topic": "Robotron controls",
+            "active_subject": {"title": "Robotron: 2084", "platform": "Arcade"},
+            "handoff": context,
+        },
+    )
+    fetched = client.get("/api/local/dewey/handoff/controller_chuck")
+
+    assert written.status_code == 200
+    assert fetched.status_code == 200
+    payload = fetched.json()["handoff"]
+    assert payload["summary"] == summary
+    assert payload["handoff"] == context
+
+
 def test_handoff_requires_state_scope(tmp_path):
     client = _dewey_client(drive_root=tmp_path)
 

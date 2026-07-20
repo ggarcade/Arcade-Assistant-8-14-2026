@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { speakAsBlinky, stopSpeaking as stopBlinkySpeaking } from '../../services/ttsClient'
 import useLEDPanelState from '../../hooks/useLEDPanelState'
 import { useLEDConnection } from '../../hooks/useLEDConnection'
@@ -55,7 +56,10 @@ import {
   pulseLEDDiagnosticProof,
   recordLEDDiagnosticProofResult,
   getLEDDiagnosticProofHistory,
-  launchLEDBlinkyInputMap
+  launchLEDBlinkyInputMap,
+  launchLEDBlinkyControlsEditor,
+  confirmLEDCalibrationProof,
+  getDeweyHandoff
 } from '../../services/ledBlinkyClient'
 import { extractButtonsFromPayload } from '../../utils/buttonMapping'
 import './LEDBlinkyPanel.css'
@@ -434,6 +438,12 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
 // ═══════════════════════════════════════════════════════════════════════
 
 export default function LEDBlinkyPanel() {
+  const location = useLocation()
+  const expectsDeweyHandoff = useMemo(() => {
+    const params = new URLSearchParams(location.search)
+    return params.has('handoff') || params.has('context')
+  }, [location.search])
+
   // ─── Core State (kept from stability pass) ──────────────────────────
   const [playerCount, setPlayerCount] = useState(4)
   const [brightness, setBrightness] = useState(75)
@@ -464,7 +474,56 @@ export default function LEDBlinkyPanel() {
   // ─── Chat Drawer State ──────────────────────────────────────────────
   const [chatOpen, setChatOpen] = useState(false)
   const [blinkyVoiceWarningMessage, setBlinkyVoiceWarningMessage] = useState('')
+  const [handoffMessages, setHandoffMessages] = useState([])
+  const [handoffResolved, setHandoffResolved] = useState(!expectsDeweyHandoff)
   const blinkySendRef = useRef(null)
+
+  useEffect(() => {
+    if (!expectsDeweyHandoff) {
+      setHandoffMessages([])
+      setHandoffResolved(true)
+      return undefined
+    }
+
+    const controller = new AbortController()
+    setHandoffResolved(false)
+    getDeweyHandoff('led-blinky', { signal: controller.signal })
+      .then((payload) => {
+        const record = payload?.handoff
+        const summary = typeof record?.summary === 'string' ? record.summary : ''
+        if (!record || !summary.trim()) {
+          throw new Error('Dewey handoff did not contain a non-empty summary.')
+        }
+        const structuredContext = record.handoff ?? {
+          target: record.target ?? 'led-blinky',
+          topic: record.topic ?? null,
+          active_subject: record.active_subject ?? null,
+          timestamp: record.timestamp ?? null
+        }
+        setHandoffMessages([{
+          id: `blinky-dewey-handoff-${record.timestamp || 'latest'}`,
+          role: 'system',
+          content: `Dewey handoff\nSummary: ${summary}\nStructured context:\n${JSON.stringify(structuredContext, null, 2)}`,
+          timestamp: record.timestamp || new Date().toISOString()
+        }])
+        setChatOpen(true)
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return
+        setHandoffMessages([{
+          id: 'blinky-dewey-handoff-error',
+          role: 'system',
+          content: `Dewey handoff could not be loaded: ${error?.message || 'unknown error'}`,
+          timestamp: new Date().toISOString()
+        }])
+        setChatOpen(true)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setHandoffResolved(true)
+      })
+
+    return () => controller.abort()
+  }, [expectsDeweyHandoff])
 
   // ─── Bridge State: HardwareTab ──────────────────────────────────────
   const [channelTestDevice, setChannelTestDevice] = useState('')
@@ -499,6 +558,7 @@ export default function LEDBlinkyPanel() {
   const [isChannelApplying, setIsChannelApplying] = useState(false)
   const [isDeletingChannel, setIsDeletingChannel] = useState(false)
   const [isLaunchingInputMap, setIsLaunchingInputMap] = useState(false)
+  const [isLaunchingControlsEditor, setIsLaunchingControlsEditor] = useState(false)
 
   // ─── Bridge State: GameProfilesTab profile library ──────────────────
   const [profileSearchTerm, setProfileSearchTerm] = useState('')
@@ -822,6 +882,19 @@ export default function LEDBlinkyPanel() {
       )
     } finally {
       setIsLaunchingInputMap(false)
+    }
+  }, [showToast])
+
+  const launchNativeControlsEditor = useCallback(async () => {
+    setIsLaunchingControlsEditor(true)
+    showToast('Opening native per-game LEDBlinky Controls Editor...', 'info')
+    try {
+      const result = await launchLEDBlinkyControlsEditor()
+      showToast(result?.message || 'Native per-game Controls Editor launched.', 'success')
+    } catch (err) {
+      showToast(err?.detail || err?.error || err?.message || 'Failed to launch LEDBlinky Controls Editor', 'error')
+    } finally {
+      setIsLaunchingControlsEditor(false)
     }
   }, [showToast])
 
@@ -1448,6 +1521,17 @@ export default function LEDBlinkyPanel() {
       const result = await runLEDRollCall({ maxChannels: 32, dwellMs: 250, intensity: 48 })
       setRollCallResult(result)
       showToast(`Roll Call complete: ${result?.channels_tested || 0} outputs pulsed.`, 'success')
+      const observed = window.confirm('Did the intended cabinet LEDs visibly pulse during the roll call?')
+      if (!observed) {
+        showToast('Visible output was not confirmed. This cabinet remains calibration-required.', 'warning')
+        return
+      }
+      await confirmLEDCalibrationProof({
+        observedVisibleOutput: true,
+        operatorNote: `Confirmed after ${result?.channels_tested || 0}-output commercial LEDBlinky roll call.`
+      })
+      showToast('Cabinet LED calibration proof recorded.', 'success')
+      setApplianceReadiness(await getLEDApplianceReadiness())
     } catch (err) {
       showToast(err?.error || err?.detail || err?.message || 'Roll Call failed', 'error')
     } finally {
@@ -1816,6 +1900,16 @@ export default function LEDBlinkyPanel() {
                 disabled={panel.wizard.isLoading || isLaunchingInputMap}
               >
                 {panel.wizard.isLoading || isLaunchingInputMap ? 'Working...' : panel.mode === 'calibration' ? 'Stop Calibration' : 'Calibrate'}
+              </button>
+            </div>
+            <div className="led-panel__control-group">
+              <button
+                className="led-panel__preset-btn"
+                onClick={launchNativeControlsEditor}
+                disabled={isLaunchingControlsEditor}
+                title="Define per-game button colors in LEDBlinkyControls.xml"
+              >
+                {isLaunchingControlsEditor ? 'Opening Editor...' : 'Per-Game Lighting'}
               </button>
             </div>
             <div className="led-panel__control-group">
@@ -2301,14 +2395,19 @@ export default function LEDBlinkyPanel() {
             >
               ✕
             </button>
-            <EngineeringBaySidebar
-              persona={BLINKY_PERSONA}
-              contextAssembler={blinkyContextAssembler}
-              micHandlers={blinkyMicHandlers}
-              onSendRef={blinkySendRef}
-              onCapabilityAction={handleCapabilityAction}
-              autoExecuteCapabilityAction={shouldAutoExecuteBlinkyCapability}
-            />
+            {handoffResolved ? (
+              <EngineeringBaySidebar
+                persona={BLINKY_PERSONA}
+                contextAssembler={blinkyContextAssembler}
+                micHandlers={blinkyMicHandlers}
+                onSendRef={blinkySendRef}
+                onCapabilityAction={handleCapabilityAction}
+                autoExecuteCapabilityAction={shouldAutoExecuteBlinkyCapability}
+                initialMessages={handoffMessages}
+              />
+            ) : (
+              <div className="eb-empty" role="status">Loading Dewey handoff...</div>
+            )}
           </div>
 
     </div>

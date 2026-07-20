@@ -7,6 +7,7 @@ and all other endpoints that directly touch physical hardware.
 Mounted at: /api/local/controller  (same prefix — no frontend URL changes)
 """
 
+import asyncio
 import json
 import logging
 import shutil
@@ -26,9 +27,14 @@ from ..services.controller_baseline import (
     ControllerBaselineError,
     load_controller_baseline,
 )
-from ..services.device_scanner import scan_devices
+from ..services.device_scanner import get_scanner_capabilities, scan_devices
 from ..services.encoder_hints import enrich_with_hints
+from ..services.encoder_board_registry import (
+    build_board_candidates,
+    select_primary_authority,
+)
 from ..services import device_registry
+from ..services import chuck_encoder_declarations as chuck_declarations
 from ..services.firmware_manager import FirmwareManager
 from ..services.mapping_recovery import MappingRecoveryService
 from ..services.chuck.ai import get_controller_ai_service
@@ -37,8 +43,24 @@ from ..services.chuck.detection import (
     BoardNotFoundError,
     get_detection_service,
 )
-from ..services.chuck.input_detector import InputDetectionService, InputEvent
+from ..services.chuck.input_detector import (
+    InputDetectionService,
+    InputEvent,
+    get_pygame_diagnostics_snapshot,
+    get_winmm_diagnostics_snapshot,
+    get_xinput_diagnostics_snapshot,
+)
+from ..services.chuck.input_proof import (
+    accepted_proof_matches_expected,
+    get_input_proof_service,
+    load_accepted_input_proof,
+)
+from ..services.chuck.raw_input_monitor import get_raw_input_monitor_service
 from ..services.chuck.pactotech import PactoTechBoard
+from ..services.chuck.ipac_service import get_ipac_service
+from backend.constants.drive_root import get_drive_root
+from ..services.backup import create_backup
+from ..schemas.encoder_schemas import IPACSwitchRequest, IPACSwitchResponse
 from ..services.pacto_identity import (
     is_pacto_xinput_board_type,
     is_spoofed_xinput_pacto,
@@ -53,6 +75,7 @@ from ..services.usb_detector import (
     USBPermissionError,
     detect_arcade_boards,
     get_board_by_vid_pid,
+    invalidate_cache as invalidate_usb_detection_cache,
 )
 from ..services.controller_shared import (
     ensure_writes_allowed,
@@ -62,6 +85,7 @@ from ..services.controller_shared import (
     record_teach_event,
     serialize_input_event,
 )
+from ..services.chuck_safety import reject_chuck_voice_write
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +99,24 @@ router = APIRouter()
 _input_detection_service: Optional[InputDetectionService] = None
 _input_detection_lock = Lock()
 _latest_input_event: Optional[InputEvent] = None
+_input_listener_owner: Optional[str] = None
+_CHUCK_STABLE_INPUT_OWNER = "controller-chuck-input-listener"
+_LEGACY_CHUCK_OWNER_PREFIX = "input-detection-"
 
 # Wave 1 #3: dedup demotion log entries so /input/start polling does not spam
 # the operator log. Keys are stable strings derived from the demotion reason.
 _demotion_logged_keys: set = set()
+
+_APPLY_CONFIG_ALLOWED_EXTENSIONS = {
+    ".cfg",
+    ".ini",
+    ".json",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".txt",
+}
 
 
 def _log_board_type_demotion(reason: str, key: str, detail: str) -> None:
@@ -115,18 +153,47 @@ def _looks_like_pacto_board(board: Dict[str, Any]) -> bool:
 def _canonical_controller_entry(board: Dict[str, Any], index: int) -> Dict[str, Any]:
     """Expose one logical encoder-board entry without hiding raw child endpoints."""
     board_key = board.get("board_type") or board.get("vid_pid") or f"board_{index}"
-    return {
+    detected = bool(board.get("detected", True))
+    requires_declaration = bool(board.get("requires_operator_declaration"))
+    entry = {
         "device_id": f"CANONICAL_BOARD\\{board_key}",
         "vid": board.get("vid"),
         "pid": board.get("pid"),
         "name": board.get("name") or board.get("board_name") or "Arcade Encoder",
         "manufacturer": board.get("vendor") or board.get("manufacturer"),
         "type": "arcade_board",
-        "detected": bool(board.get("detected", True)),
+        "detected": detected,
         "interface": board.get("source") or "canonical",
-        "status": "connected" if board.get("detected", True) else "configured (not connected)",
+        "status": "connected" if detected else "configured (not connected)",
         "is_classified": False,
+        "board_type": board.get("board_type"),
+        "players": board.get("players"),
+        "parent_hub": board.get("parent_hub"),
+        "xinput_nodes": board.get("xinput_nodes"),
+        "xinput_interfaces": board.get("xinput_interfaces"),
+        "raw_device_ids": board.get("raw_device_ids"),
+        "confidence": board.get("confidence"),
+        "registry_id": board.get("registry_id"),
+        "board_class": board.get("board_class"),
+        "authority_status": board.get("authority_status"),
+        "cabinet_authoritative": board.get("cabinet_authoritative"),
+        "arcade_stick_authoritative": board.get("arcade_stick_authoritative"),
+        "requires_operator_declaration": requires_declaration,
+        "board_candidates": board.get("board_candidates") or [],
+        "selected_authority": board.get("selected_authority"),
+        "detection_source": board.get("detection_source") or board.get("source") or "canonical_board_lane",
+        # WHY(CHUCK-BOARD-DECL): a registry candidate can be physically present
+        # without being trusted as the cabinet encoder until the operator declares it.
+        "ready_for_input_learn": detected and not requires_declaration,
     }
+    descriptor = board.get("usb_descriptor") or _build_usb_descriptor(
+        board,
+        entry["name"],
+    )
+    if descriptor is not None:
+        entry["usb_descriptor"] = descriptor
+        entry["raw_descriptor"] = descriptor
+    return entry
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +270,34 @@ class MappingApplyResponse(BaseModel):
     backup_path: Optional[str] = None
 
 
+class InputProofStartRequest(BaseModel):
+    persona: str = "controller-chuck"
+    expected_source: Optional[Dict[str, Any]] = None
+    timeout_ms: int = 10000
+
+
+class InputProofAcceptRequest(BaseModel):
+    session_id: Optional[str] = None
+
+
+class RawInputMonitorStartRequest(BaseModel):
+    persona: str = "controller-chuck"
+    expected_source: Optional[Dict[str, Any]] = None
+    timeout_ms: int = 10000
+
+
+class InputDetectionStartRequest(BaseModel):
+    board_type: Optional[str] = None
+    learn_mode: bool = False
+    expected_source: Optional[Dict[str, Any]] = None
+    owner: Optional[str] = None
+    takeover_stale: bool = False
+
+
+class InputDetectionStopRequest(BaseModel):
+    owner: Optional[str] = None
+
+
 class InputDetectionEvent(BaseModel):
     timestamp: float
     keycode: str
@@ -213,9 +308,62 @@ class InputDetectionEvent(BaseModel):
     source_id: str = ""
 
 
+class EncoderDeclarationRequest(BaseModel):
+    """Chuck-only operator declaration for a detected device/group."""
+    action: str = "not_encoder"
+    device: Dict[str, Any] = Field(default_factory=dict)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _resolve_apply_config_target(request: Request, target_path: str) -> Path:
+    """Resolve an apply-config target and reject paths outside the drive root."""
+    drive_root = get_drive_root(context="chuck_apply_config_resolve").resolve()
+    requested = Path(target_path)
+    candidate = requested if requested.is_absolute() else drive_root / requested
+    target = candidate.resolve()
+
+    try:
+        target.relative_to(drive_root)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="target_path must resolve under the configured drive root.",
+        ) from exc
+
+    suffix = target.suffix.lower()
+    if suffix not in _APPLY_CONFIG_ALLOWED_EXTENSIONS:
+        allowed = ", ".join(sorted(_APPLY_CONFIG_ALLOWED_EXTENSIONS))
+        raise HTTPException(
+            status_code=403,
+            detail=f"File extension '{suffix or '<none>'}' is not allowed. Allowed: {allowed}",
+        )
+
+    return target
+
+
+def _scanner_warning_entries(capabilities: Dict[str, Any]) -> List[Dict[str, str]]:
+    entries: List[Dict[str, str]] = []
+    for warning in capabilities.get("warnings") or []:
+        if not isinstance(warning, dict):
+            continue
+        entries.append({
+            "severity": "warning",
+            "code": str(warning.get("code") or "scanner_warning"),
+            "title": str(warning.get("summary") or "Scanner warning"),
+            "detail": str(warning.get("detail") or warning.get("summary") or "Scanner capability is degraded."),
+        })
+    return entries
+
+
+def _scanner_hint_strings(capabilities: Dict[str, Any]) -> List[str]:
+    return [
+        f"Scanner warning: {entry['title']}"
+        for entry in _scanner_warning_entries(capabilities)
+    ]
+
 
 def _build_sanity_summary(report: SanityReport) -> str:
     sentences: List[str] = []
@@ -282,6 +430,34 @@ def _normalize_vid_pid_pair(
 ) -> Optional[str]:
     """Compatibility wrapper — delegates to shared ``normalize_vid_pid``."""
     return normalize_vid_pid(vid, pid)
+
+
+def _annotate_chuck_declaration(
+    device: Dict[str, Any],
+    declarations: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    entry = chuck_declarations.declaration_for_device(device, declarations)
+    if not entry:
+        return device
+    return {
+        **device,
+        "chuck_declaration": entry,
+        "chuck_declaration_label": entry.get("label"),
+        "controller_domain": "controller_chuck",
+        "suggested_role": "arcade_encoder",
+        "type": "arcade_board",
+    }
+
+
+def _annotate_chuck_declarations(
+    devices: List[Dict[str, Any]],
+    declarations: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    return [
+        _annotate_chuck_declaration(device, declarations)
+        for device in devices
+        if isinstance(device, dict)
+    ]
 
 
 def _board_type_from_mapping(drive_root: Path) -> Optional[str]:
@@ -362,9 +538,16 @@ def _register_input_event_handler(service: InputDetectionService) -> None:
         global _latest_input_event
         _latest_input_event = event
         try:
-            record_teach_event(service.drive_root, event)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                # Input handlers usually run outside FastAPI's event loop; run
+                # the async file write here so the wizard leaves an audit trail.
+                asyncio.run(record_teach_event(service.drive_root, event))
+            else:
+                loop.create_task(record_teach_event(service.drive_root, event))
         except Exception:  # pragma: no cover - logging failures must not break detection
-            logger.debug("Teach event logging failed during capture.", exc_info=True)
+            logger.warning("Teach event logging failed during capture.", exc_info=True)
 
     service.register_handler(_capture)
     setattr(service, "_controller_handler_registered", True)
@@ -404,6 +587,7 @@ async def controller_board_repair(
 ) -> BoardRepairResponse:
     """Process a board repair request using the repair service."""
     require_scope(request, "config")
+    reject_chuck_voice_write(request, "controller_chuck.board_repair")
     ensure_writes_allowed(request)
     device_id = require_device_id(request)
     ensure_controller_panel(request.headers.get("x-panel"))
@@ -449,6 +633,44 @@ async def controller_board_repair(
     )
 
 
+@router.post("/ipac/mode-switch", response_model=IPACSwitchResponse)
+async def controller_ipac_mode_switch(
+    request: Request, payload: IPACSwitchRequest
+) -> IPACSwitchResponse:
+    """Switch a connected I-PAC encoder board into a different hardware mode.
+
+    Delegates to the WinIPAC CLI (via the IPAC service singleton), which forces
+    a physical USB disconnect/reconnect. Treated as a config-scope, chat-only
+    write because it mutates the board's firmware mode. The service returns a
+    structured IPACSwitchResponse (success=False) rather than raising when the
+    WinIPAC tool or the .ipc profile is missing, so the caller always receives a
+    response object. Resolves V2 audit finding F-11 (orphaned ipac_service).
+
+    Note: under this router's /api/local/controller prefix the live URL is
+    /api/local/controller/ipac/mode-switch. A relative path is used (matching the
+    other endpoints here) rather than the audit's literal /api/local/hardware/...
+    form, which would double the prefix.
+    """
+    require_scope(request, "config")
+    reject_chuck_voice_write(request, "I-PAC hardware mode switch")
+    ensure_writes_allowed(request)
+
+    service = get_ipac_service()
+    response = await service.apply_hardware_mode(payload)
+
+    await log_controller_change(
+        request,
+        request.app.state.drive_root,
+        "ipac_mode_switch",
+        {
+            "target_mode": payload.target_mode.value,
+            "config_file_path": payload.config_file_path,
+            "success": response.success,
+        },
+    )
+    return response
+
+
 @router.post("/board/firmware/preview", response_model=FirmwarePreviewResponse)
 async def controller_firmware_preview(
     request: Request, payload: FirmwarePreviewRequest
@@ -488,6 +710,7 @@ async def controller_firmware_apply(
 ) -> FirmwareApplyResponse:
     """Apply firmware using the firmware manager (stub)."""
     require_scope(request, "config")
+    reject_chuck_voice_write(request, "controller_chuck.firmware.apply")
     ensure_writes_allowed(request)
     device_id = require_device_id(request)
     ensure_controller_panel(request.headers.get("x-panel"))
@@ -666,6 +889,7 @@ async def controller_mapping_apply(
 ) -> MappingApplyResponse:
     """Apply a new mapping dictionary with backup/preview semantics."""
     require_scope(request, "config")
+    reject_chuck_voice_write(request, "controller_chuck.mapping.apply")
     device_id = require_device_id(request)
     ensure_controller_panel(request.headers.get("x-panel"))
 
@@ -732,11 +956,19 @@ async def get_controller_devices(request: Request) -> Dict[str, Any]:
     hints: List[str] = []
     errors: List[Dict[str, str]] = []
     controllers: List[Dict[str, Any]] = []
+    scanner_capabilities: Dict[str, Any] = {}
+    scanner_warnings: List[Dict[str, str]] = []
 
     try:
+        scanner_capabilities = get_scanner_capabilities()
+        scanner_warnings = _scanner_warning_entries(scanner_capabilities)
+        hints.extend(_scanner_hint_strings(scanner_capabilities))
+
         # Get user classifications from device registry
         drive_root: Path = request.app.state.drive_root
         sanctioned_paths = request.app.state.manifest.get("sanctioned_paths", [])
+        declaration_result = chuck_declarations.read_chuck_encoder_declarations(drive_root)
+        declaration_entries = declaration_result.get("declarations") or []
 
         try:
             classifications = {
@@ -761,9 +993,36 @@ async def get_controller_devices(request: Request) -> Dict[str, Any]:
 
         # Scan USB/HID devices
         raw_devices = scan_devices()
+        board_candidates = build_board_candidates(canonical_pacto_boards, raw_devices)
+        selected_authority = select_primary_authority(board_candidates)
         logger.info("Device scan returned %d devices", len(raw_devices))
 
         if not raw_devices:
+            if canonical_pacto_boards:
+                controllers = [
+                    _canonical_controller_entry(board, idx)
+                    for idx, board in enumerate(canonical_pacto_boards, start=1)
+                ]
+                controllers = _annotate_chuck_declarations(controllers, declaration_entries)
+                return {
+                    "status": "ok",
+                    "controllers": controllers,
+                    "chuck_encoder_declarations": declaration_entries,
+                    "board_candidates": board_candidates,
+                    "selected_authority": selected_authority,
+                    "scanner_capabilities": scanner_capabilities,
+                    "scanner_warnings": scanner_warnings,
+                    "hints": [
+                        *hints,
+                        (
+                            "Detected logical PactoTech board from Windows PnP "
+                            "XInput topology; no raw child controller devices "
+                            "were reported by the gamepad scanner."
+                        )
+                    ],
+                    "errors": [],
+                }
+
             # Check if we have any classified encoders even without USB scan
             encoder_classifications = [c for c in classifications.values() if c.get("role") == "arcade_encoder"]
             if encoder_classifications:
@@ -779,17 +1038,36 @@ async def get_controller_devices(request: Request) -> Dict[str, Any]:
                         "interface": "configured",
                         "status": "configured (not connected)",
                     })
+                controllers = _annotate_chuck_declarations(controllers, declaration_entries)
                 return {
                     "status": "partial",
                     "controllers": controllers,
-                    "hints": ["No USB devices detected, but found configured encoder(s)."],
+                    "chuck_encoder_declarations": declaration_entries,
+                    "board_candidates": board_candidates,
+                    "selected_authority": selected_authority,
+                    "scanner_capabilities": scanner_capabilities,
+                    "scanner_warnings": scanner_warnings,
+                    "hints": [
+                        *hints,
+                        "No USB devices detected, but found configured encoder(s).",
+                    ],
                     "errors": [],
                 }
 
-            hints.append("No USB/HID devices detected. Check connections and try again.")
+            if scanner_warnings:
+                hints.append(
+                    "No Chuck encoder candidates were detected. Scanner capability warnings are listed above."
+                )
+            else:
+                hints.append("No USB/HID devices detected. Check connections and try again.")
             return {
                 "status": "empty",
                 "controllers": [],
+                "chuck_encoder_declarations": declaration_entries,
+                "board_candidates": board_candidates,
+                "selected_authority": selected_authority,
+                "scanner_capabilities": scanner_capabilities,
+                "scanner_warnings": scanner_warnings,
                 "hints": hints,
                 "errors": [],
             }
@@ -822,14 +1100,25 @@ async def get_controller_devices(request: Request) -> Dict[str, Any]:
                 "interface": device.get("interface", "unknown"),
                 "status": "connected",
                 "is_classified": classification is not None,
+                "suggested_role": device.get("suggested_role"),
+                "controller_domain": device.get("controller_domain"),
+                "requires_operator_declaration": device.get("requires_operator_declaration"),
+                "ready_for_input_learn": device.get("ready_for_input_learn"),
+                "hidden_from_controller_chuck": device.get("hidden_from_controller_chuck"),
+                "chuck_hidden_reason": device.get("chuck_hidden_reason"),
+                "candidate_reason": device.get("candidate_reason"),
             }
-            controllers.append(controller_entry)
+            controllers.append(_annotate_chuck_declaration(controller_entry, declaration_entries))
 
         if canonical_pacto_boards and not classified_arcade_present:
             canonical_entries = [
                 _canonical_controller_entry(board, idx)
                 for idx, board in enumerate(canonical_pacto_boards, start=1)
             ]
+            canonical_entries = _annotate_chuck_declarations(
+                canonical_entries,
+                declaration_entries,
+            )
             controllers = canonical_entries + controllers
 
         # Determine overall status
@@ -845,6 +1134,11 @@ async def get_controller_devices(request: Request) -> Dict[str, Any]:
         return {
             "status": status,
             "controllers": controllers,
+            "chuck_encoder_declarations": declaration_entries,
+            "board_candidates": board_candidates,
+            "selected_authority": selected_authority,
+            "scanner_capabilities": scanner_capabilities,
+            "scanner_warnings": scanner_warnings,
             "hints": hints,
             "errors": errors,
         }
@@ -854,39 +1148,234 @@ async def get_controller_devices(request: Request) -> Dict[str, Any]:
         return {
             "status": "error",
             "controllers": [],
+            "chuck_encoder_declarations": [],
+            "scanner_capabilities": scanner_capabilities,
+            "scanner_warnings": scanner_warnings,
             "hints": ["Device scanning failed. Check USB connections."],
             "errors": [{"message": str(exc)}],
         }
+
+
+@router.get("/encoder-declarations")
+async def get_chuck_encoder_declarations(request: Request) -> Dict[str, Any]:
+    """Read Chuck-only operator declarations for detected device entries."""
+    require_scope(request, "state")
+    drive_root: Path = request.app.state.drive_root
+    return chuck_declarations.read_chuck_encoder_declarations(drive_root)
+
+
+@router.post("/encoder-declarations")
+async def save_chuck_encoder_declaration(
+    request: Request,
+    payload: EncoderDeclarationRequest,
+) -> Dict[str, Any]:
+    """Save or clear one Chuck device declaration.
+
+    This only affects Controller Chuck routing/status state. It does not write
+    emulator config files, Wizard tendencies, or controls.json.
+    """
+    require_scope(request, "state")
+    reject_chuck_voice_write(request, "controller_chuck.encoder_declaration")
+    ensure_writes_allowed(request)
+
+    try:
+        drive_root: Path = request.app.state.drive_root
+        result = chuck_declarations.set_chuck_encoder_declaration(
+            drive_root,
+            action=payload.action,
+            device=payload.device,
+        )
+        await log_controller_change(
+            request,
+            drive_root,
+            "chuck_encoder_declaration",
+            {
+                "action": result.get("action"),
+                "fingerprint": result.get("fingerprint"),
+                "source": result.get("source"),
+            },
+        )
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to save Chuck encoder declaration")
+        raise HTTPException(
+            status_code=500,
+            detail=f"encoder_declaration_save_failed: {exc}",
+        ) from exc
 
 
 @router.get("/input/start")
 async def start_input_detection(
     request: Request,
     board_type: Optional[str] = None,
-    learn_mode: bool = False
+    learn_mode: bool = False,
+    expected_source: Optional[str] = None,
 ):
     """Begin listening for encoder inputs."""
     require_scope(request, "state")
+    expected_payload = None
+    if expected_source:
+        try:
+            expected_payload = json.loads(expected_source)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="expected_source must be valid JSON.")
+    return _start_input_detection_session(
+        request,
+        board_type=board_type,
+        learn_mode=learn_mode,
+        expected_payload=expected_payload,
+        owner=None,
+    )
+
+
+@router.post("/input/start")
+async def start_input_detection_post(
+    request: Request,
+    payload: InputDetectionStartRequest,
+):
+    """Begin listening for encoder inputs with an explicit GUI owner."""
+    require_scope(request, "state")
+    return _start_input_detection_session(
+        request,
+        board_type=payload.board_type,
+        learn_mode=payload.learn_mode,
+        expected_payload=payload.expected_source,
+        owner=payload.owner,
+        takeover_stale=payload.takeover_stale,
+    )
+
+
+def _start_input_detection_session(
+    request: Request,
+    *,
+    board_type: Optional[str],
+    learn_mode: bool,
+    expected_payload: Optional[Dict[str, Any]],
+    owner: Optional[str],
+    takeover_stale: bool = False,
+) -> Dict[str, Any]:
+    global _input_listener_owner, _latest_input_event
+    owner_key = str(owner or "legacy").strip() or "legacy"
     service = get_input_detection_service(request, board_type_override=board_type)
+    diagnostics = service.diagnostics_snapshot()
+    reclaimed_owner = None
+    if (
+        diagnostics.get("listener_active")
+        and _input_listener_owner
+        and _input_listener_owner != owner_key
+    ):
+        if _can_reclaim_stale_chuck_listener(owner_key, _input_listener_owner, takeover_stale):
+            reclaimed_owner = _input_listener_owner
+            logger.info(
+                "[Chuck] reclaiming stale input listener owner=%s requested_owner=%s",
+                reclaimed_owner,
+                owner_key,
+            )
+            service.set_learn_mode(False)
+            service.set_expected_learn_source(None)
+            service.set_proven_input_backend(None)
+            service.stop_listening()
+            _input_listener_owner = None
+        else:
+            # WHY(CHUCK-GUI-04): proof, diagnostics, and teach mode all share one
+            # physical listener. A second owner silently stealing it makes the GUI
+            # look dead while another flow consumes events.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "input_listener_owned",
+                    "owner": _input_listener_owner,
+                    "requested_owner": owner_key,
+                    "message": "Input listener is already owned by another Chuck flow.",
+                },
+            )
+
+    _latest_input_event = None
+    accepted_proof = load_accepted_input_proof(request.app.state.drive_root)
+    proven_backend = (
+        accepted_proof
+        if accepted_proof_matches_expected(accepted_proof, expected_payload)
+        else None
+    )
+    service.set_expected_learn_source(expected_payload)
+    service.set_proven_input_backend(proven_backend)
     if learn_mode:
         service.set_learn_mode(True)
     service.start_listening()
+    _input_listener_owner = owner_key
     return {
         "status": "listening",
         "board_type": service.board_type,
         "learn_mode": service._learn_mode,
+        "expected_source": expected_payload,
+        "proven_input_backend": proven_backend,
+        "owner": _input_listener_owner,
+        "reclaimed_owner": reclaimed_owner,
         "message": f"Input detection started{' in learn mode' if learn_mode else ''}.",
     }
+
+
+def _can_reclaim_stale_chuck_listener(
+    requested_owner: str,
+    current_owner: str,
+    takeover_stale: bool,
+) -> bool:
+    """Allow Chuck to recover only its own stale browser listener token."""
+    return (
+        takeover_stale
+        and requested_owner == _CHUCK_STABLE_INPUT_OWNER
+        and (
+            current_owner.startswith(_LEGACY_CHUCK_OWNER_PREFIX)
+            or current_owner == _CHUCK_STABLE_INPUT_OWNER
+        )
+    )
 
 
 @router.get("/input/stop")
 async def stop_input_detection(request: Request):
     """Stop listening for encoder inputs."""
     require_scope(request, "state")
+    return _stop_input_detection_session(owner=None)
+
+
+@router.post("/input/stop")
+async def stop_input_detection_post(
+    request: Request,
+    payload: InputDetectionStopRequest,
+):
+    """Stop listening for encoder inputs for the owning GUI flow."""
+    require_scope(request, "state")
+    return _stop_input_detection_session(owner=payload.owner)
+
+
+def _stop_input_detection_session(*, owner: Optional[str]) -> Dict[str, Any]:
+    global _input_listener_owner
+    owner_key = str(owner or "").strip()
     service = _input_detection_service
+    if owner_key and _input_listener_owner and _input_listener_owner != owner_key:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "input_listener_owned",
+                "owner": _input_listener_owner,
+                "requested_owner": owner_key,
+                "message": "Input listener is owned by another Chuck flow.",
+            },
+        )
     if service is not None:
+        service.set_learn_mode(False)
+        service.set_expected_learn_source(None)
+        service.set_proven_input_backend(None)
         service.stop_listening()
-    return {"status": "stopped", "message": "Input detection stopped."}
+    previous_owner = _input_listener_owner
+    _input_listener_owner = None
+    return {
+        "status": "stopped",
+        "previous_owner": previous_owner,
+        "message": "Input detection stopped.",
+    }
 
 
 @router.get("/input/latest")
@@ -905,9 +1394,146 @@ async def get_latest_input_event(request: Request):
     }
 
 
+@router.get("/input/diagnostics")
+async def get_input_diagnostics(request: Request):
+    """Return read-only Chuck input listener diagnostics."""
+    require_scope(request, "state")
+    service = _input_detection_service
+    latest_snapshot = (
+        serialize_input_event(_latest_input_event)
+        if _latest_input_event is not None
+        else None
+    )
+
+    if service is None:
+        pygame_snapshot = get_pygame_diagnostics_snapshot()
+        xinput_snapshot = get_xinput_diagnostics_snapshot()
+        winmm_snapshot = get_winmm_diagnostics_snapshot()
+        return {
+            "status": "ok",
+            "listener_active": False,
+            "learn_mode": False,
+            "expected_source": None,
+            **pygame_snapshot,
+            **xinput_snapshot,
+            **winmm_snapshot,
+            "last_poll_time": None,
+            "last_raw_code": None,
+            "last_event_time": None,
+            "latest_input_snapshot": latest_snapshot,
+            "source_matches_cabinet": None,
+            "last_exception": pygame_snapshot.get("capture_loop_error"),
+            "keyboard_listener_active": False,
+            "gamepad_polling_active": False,
+            "poll_iterations": 0,
+            "last_polled_joystick_index": None,
+            "last_state_change_seen": None,
+            "last_button_states_sample": {},
+            "last_axis_states_sample": {},
+            "last_hat_states_sample": {},
+            "last_pygame_event_types": [],
+            "xinput_poll_iterations": 0,
+            "xinput_last_state_change_seen": None,
+            "winmm_poll_iterations": 0,
+            "winmm_last_state_change_seen": None,
+            "winmm_last_devices": [],
+            "proven_input_backend": None,
+        }
+
+    diagnostics = service.diagnostics_snapshot()
+    return {
+        "status": "ok",
+        **diagnostics,
+        "latest_input_snapshot": latest_snapshot,
+        "source_matches_cabinet": (
+            latest_snapshot.get("source_matches_cabinet")
+            if latest_snapshot
+            else None
+        ),
+    }
+
+
+@router.post("/input/proof/start")
+async def start_input_proof(request: Request, payload: InputProofStartRequest):
+    """Start a short read-only physical input proof session."""
+    require_scope(request, "state")
+    service = get_input_detection_service(request)
+    try:
+        return get_input_proof_service().start(
+            drive_root=request.app.state.drive_root,
+            input_service=service,
+            raw_monitor_service=get_raw_input_monitor_service(),
+            persona=payload.persona,
+            expected_source=payload.expected_source,
+            timeout_ms=payload.timeout_ms,
+        )
+    except Exception as exc:
+        logger.exception("Failed to start controller input proof")
+        raise HTTPException(status_code=500, detail=f"input_proof_start_failed: {exc}") from exc
+
+
+@router.get("/input/proof/status")
+async def get_input_proof_status(request: Request):
+    """Return the active or accepted controller input proof state."""
+    require_scope(request, "state")
+    return get_input_proof_service().status(request.app.state.drive_root)
+
+
+@router.post("/input/proof/stop")
+async def stop_input_proof(request: Request):
+    """Stop an active input proof session without accepting it."""
+    require_scope(request, "state")
+    return get_input_proof_service().stop(request.app.state.drive_root)
+
+
+@router.post("/input/proof/accept")
+async def accept_input_proof(request: Request, payload: InputProofAcceptRequest):
+    """Persist the currently detected proof as the cabinet input backend."""
+    require_scope(request, "config")
+    try:
+        return get_input_proof_service().accept(
+            request.app.state.drive_root,
+            session_id=payload.session_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to accept controller input proof")
+        raise HTTPException(status_code=500, detail=f"input_proof_accept_failed: {exc}") from exc
+
+
 # ---------------------------------------------------------------------------
 # Cabinet Control Status — unified Chuck truth surface
 # ---------------------------------------------------------------------------
+
+@router.post("/input/raw-monitor/start")
+async def start_raw_input_monitor(request: Request, payload: RawInputMonitorStartRequest):
+    """Start Chuck's read-only raw input truth table."""
+    require_scope(request, "state")
+    try:
+        return get_raw_input_monitor_service().start(
+            persona=payload.persona,
+            expected_source=payload.expected_source,
+            timeout_ms=payload.timeout_ms,
+        )
+    except Exception as exc:
+        logger.exception("Failed to start controller raw input monitor")
+        raise HTTPException(status_code=500, detail=f"raw_input_monitor_start_failed: {exc}") from exc
+
+
+@router.get("/input/raw-monitor/status")
+async def get_raw_input_monitor_status(request: Request):
+    """Return per-backend raw input evidence without changing mappings."""
+    require_scope(request, "state")
+    return get_raw_input_monitor_service().status()
+
+
+@router.post("/input/raw-monitor/stop")
+async def stop_raw_input_monitor(request: Request):
+    """Stop Chuck's read-only raw input truth table."""
+    require_scope(request, "state")
+    return get_raw_input_monitor_service().stop()
+
 
 def _build_usb_descriptor(details: Dict[str, Any], name: Optional[str]) -> Optional[Dict[str, Any]]:
     """Wave 1 #11: when a Pacto-class board has been promoted from a spoofed
@@ -919,17 +1545,38 @@ def _build_usb_descriptor(details: Dict[str, Any], name: Optional[str]) -> Optio
     if not is_spoofed_xinput_pacto(name, details.get("vid"), details.get("pid")):
         return None
     vid_pid = normalize_vid_pid(details.get("vid"), details.get("pid"))
+    product_string = details.get("product_string") or details.get("windows_descriptor")
+    if not product_string or _is_generic_windows_descriptor(product_string):
+        product_string = _default_windows_descriptor(vid_pid)
     return {
         "vid": details.get("vid"),
         "pid": details.get("pid"),
         "vid_pid": vid_pid,
-        "product_string": details.get("product_string"),
+        "product_string": product_string,
+        "windows_descriptor": product_string,
         "manufacturer_string": details.get("manufacturer_string"),
+        "raw_device_ids": details.get("raw_device_ids"),
         "label": "XInput-spoofed USB descriptor",
         "explanation": (
             "Windows sees this board with a Microsoft Xbox VID/PID, but the canonical "
             "hardware lane has promoted it to its real Pacto identity."
         ),
+    }
+
+
+def _default_windows_descriptor(vid_pid: Optional[str]) -> str:
+    if vid_pid == "045e:028e":
+        return "Xbox 360 Controller for Windows"
+    if vid_pid == "045e:02ea":
+        return "Xbox One Controller"
+    return "XInput Controller"
+
+
+def _is_generic_windows_descriptor(value: str) -> bool:
+    return value.strip().lower() in {
+        "usb input device",
+        "hid-compliant game controller",
+        "hid-compliant vendor-defined device",
     }
 
 
@@ -977,6 +1624,16 @@ def _probe_live_detection_failure() -> Optional[Dict[str, str]]:
         }
 
     if not boards:
+        capabilities = get_scanner_capabilities()
+        if not capabilities.get("inventory_available"):
+            return {
+                "code": "scanner_unavailable",
+                "title": "Scanner unavailable",
+                "detail": (
+                    "Chuck cannot prove whether an encoder board is connected because "
+                    "HID, USB, Windows PnP, and pygame inventory paths are unavailable."
+                ),
+            }
         return {
             "code": "no_board_present",
             "title": "No encoder board present",
@@ -1000,8 +1657,8 @@ def _build_connected_board(
     override_name = _resolve_user_override_name(configured_board, saved_mapping)
 
     if source == "canonical_board_lane" and detected:
-        name = override_name or details.get("name") or "Encoder board"
-        board_source = "user_override" if override_name else "canonical_board_lane"
+        name = details.get("name") or "Encoder board"
+        requires_declaration = bool(details.get("requires_operator_declaration"))
         payload = {
             "status": "connected",
             "name": name,
@@ -1009,16 +1666,33 @@ def _build_connected_board(
             "pid": details.get("pid"),
             "manufacturer": details.get("manufacturer"),
             "board_type": details.get("board_type"),
-            "source": board_source,
-            "summary": (
-                f"User-defined hardware profile override: {name}."
-                if override_name
-                else "Cabinet is reporting a live encoder board on the canonical hardware lane."
-            ),
+            "players": details.get("players"),
+            "xinput_interfaces": details.get("xinput_interfaces"),
+            "xinput_nodes": details.get("xinput_nodes"),
+            "parent_hub": details.get("parent_hub"),
+            "raw_device_ids": details.get("raw_device_ids"),
+            "confidence": details.get("confidence"),
+            "registry_id": details.get("registry_id"),
+            "board_class": details.get("board_class"),
+            "authority_status": details.get("authority_status"),
+            "cabinet_authoritative": details.get("cabinet_authoritative"),
+            "arcade_stick_authoritative": details.get("arcade_stick_authoritative"),
+            "requires_operator_declaration": requires_declaration,
+            "board_candidates": details.get("board_candidates") or [],
+            "selected_authority": details.get("selected_authority"),
+            "detection_source": details.get("detection_source") or details.get("source") or "canonical_board_lane",
+            # WHY(CHUCK-BOARD-DECL): visible hardware evidence is not enough to
+            # let the wizard write mappings until this candidate is declared.
+            "ready_for_input_learn": not requires_declaration,
+            "source": "canonical_board_lane",
+            "summary": "Cabinet is reporting a live encoder board on the canonical hardware lane.",
         }
+        if override_name:
+            payload["saved_name"] = override_name
         descriptor = _build_usb_descriptor(details, name)
         if descriptor is not None:
             payload["usb_descriptor"] = descriptor
+            payload["raw_descriptor"] = descriptor
         return payload
     if source == "configured_mapping" and detected:
         name = override_name or details.get("name") or "Encoder board"
@@ -1043,12 +1717,15 @@ def _build_connected_board(
 
     if override_name:
         return {
-            "status": "connected",
+            "status": "not_detected",
             "name": override_name,
             "vid": configured_board.get("vid"),
             "pid": configured_board.get("pid"),
             "source": "user_override",
-            "summary": f"User-defined hardware profile override: {override_name}. No live USB confirmation.",
+            "summary": (
+                f"User-defined hardware profile override: {override_name}. "
+                "No live USB confirmation."
+            ),
         }
 
     failure = _probe_live_detection_failure()
@@ -1118,15 +1795,25 @@ def _build_saved_mapping(
 def _build_runtime_endpoints(
     board_status: Dict[str, Any],
     connected_board: Dict[str, Any],
+    declarations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     raw_endpoints = board_status.get("runtime_endpoints") or []
     endpoints = [
-        {
+        _annotate_chuck_declaration({
+            "device_id": ep.get("device_id") or ep.get("id"),
             "name": ep.get("name") or ep.get("product") or "Unknown endpoint",
+            "product": ep.get("product"),
+            "manufacturer": ep.get("manufacturer"),
             "vid": ep.get("vid"),
             "pid": ep.get("pid"),
+            "vid_pid": ep.get("vid_pid"),
             "profile_id": ep.get("profile_id"),
-        }
+            "interface": ep.get("interface"),
+            "source": ep.get("source") or "runtime_endpoint",
+            "suggested_role": ep.get("suggested_role"),
+            "type": ep.get("type"),
+            "xinput": ep.get("xinput"),
+        }, declarations or [])
         for ep in raw_endpoints
         if isinstance(ep, dict)
     ]
@@ -1148,6 +1835,37 @@ def _build_runtime_endpoints(
         explanation = "No runtime child controllers are visible right now."
 
     return {"endpoints": endpoints, "explanation": explanation}
+
+
+def _declared_encoder_board_from_devices(
+    devices: List[Dict[str, Any]],
+    declarations: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    for device in devices or []:
+        if not isinstance(device, dict):
+            continue
+        entry = chuck_declarations.declaration_for_device(device, declarations)
+        if not entry:
+            continue
+        action = str(entry.get("action") or "")
+        name = chuck_declarations.board_name_for_action(action)
+        return {
+            "status": "connected",
+            "name": name,
+            "vid": device.get("vid"),
+            "pid": device.get("pid"),
+            "manufacturer": device.get("manufacturer") or device.get("vendor"),
+            "source": "chuck_operator_declaration",
+            "ready_for_input_learn": True,
+            "chuck_declaration": entry,
+            "chuck_declaration_label": entry.get("label"),
+            "summary": (
+                "Operator declared this device as cabinet encoder hardware in "
+                "Controller Chuck. This declaration only routes Chuck status and "
+                "input learn; it does not write configs."
+            ),
+        }
+    return None
 
 
 def _build_cascade_payload(drive_root: Path) -> Dict[str, Any]:
@@ -1303,24 +2021,88 @@ async def cabinet_control_status(request: Request) -> Dict[str, Any]:
 
     board_status = ctx.board_status or {}
     mapping_summary = ctx.mapping_summary or {}
+    declaration_result = chuck_declarations.read_chuck_encoder_declarations(drive_root)
+    declaration_entries = declaration_result.get("declarations") or []
 
     saved_mapping = _build_saved_mapping(board_status, mapping_summary)
-    connected_board = _build_connected_board(board_status, saved_mapping)
-    runtime = _build_runtime_endpoints(board_status, connected_board)
+    connected_board = _annotate_chuck_declaration(
+        _build_connected_board(board_status, saved_mapping),
+        declaration_entries,
+    )
+    # WHY(CHUCK-BOARD-DECL): once the operator has declared this VID/PID as
+    # the cabinet encoder, the declaration-required authority gate is
+    # satisfied; the status surface must reflect that or the readiness strip
+    # and sidebar keep telling the operator to declare a board they already
+    # declared.
+    connected_board = chuck_declarations.apply_operator_declared_authority(
+        connected_board,
+        declaration_entries,
+    )
+    runtime = _build_runtime_endpoints(
+        board_status,
+        connected_board,
+        declaration_entries,
+    )
+    try:
+        detected_devices = _annotate_chuck_declarations(
+            scan_devices(),
+            declaration_entries,
+        )
+    except Exception:
+        detected_devices = []
+    declared_board = _declared_encoder_board_from_devices(
+        [connected_board, *runtime.get("endpoints", []), *detected_devices],
+        declaration_entries,
+    )
+    if connected_board.get("status") != "connected" and declared_board:
+        connected_board = declared_board
+        runtime = _build_runtime_endpoints(
+            board_status,
+            connected_board,
+            declaration_entries,
+        )
     cascade_payload = _build_cascade_payload(drive_root)
+    input_proof_status = get_input_proof_service().status(drive_root)
     warnings = _build_status_warnings(
         connected_board=connected_board,
         saved_mapping=saved_mapping,
         cascade_payload=cascade_payload,
         hints=ctx.hints or [],
     )
+    if (
+        connected_board.get("status") == "connected"
+        and input_proof_status.get("status") not in {"accepted", "proof_detected"}
+    ):
+        warnings.append({
+            "severity": "warning",
+            "code": "input_not_proven",
+            "title": "Input not proven",
+            "detail": (
+                "Chuck sees the encoder board, but no accepted physical button "
+                "or direction press has been proven yet."
+            ),
+        })
+    scanner_capabilities = get_scanner_capabilities()
+    warnings.extend(_scanner_warning_entries(scanner_capabilities))
+    if declaration_result.get("warning"):
+        warnings.append({
+            "severity": "warning",
+            "code": "chuck_declaration_unreadable",
+            "title": "Chuck declaration state unreadable",
+            "detail": declaration_result.get("warning"),
+        })
 
     return {
         "timestamp": ctx.timestamp,
         "connected_board": connected_board,
         "saved_mapping": saved_mapping,
         "runtime": runtime,
+        "input_proof": input_proof_status,
         "cascade": cascade_payload,
+        "detected_devices": detected_devices,
+        "chuck_encoder_declarations": declaration_entries,
+        "chuck_encoder_declaration_source": declaration_result.get("source"),
+        "scanner_capabilities": scanner_capabilities,
         "warnings": warnings,
     }
 
@@ -1341,14 +2123,42 @@ async def refresh_controller_detection(request: Request):
         # Invalidate detection service cache
         detection_service = get_detection_service()
         detection_service.invalidate_cache()
+        invalidate_usb_detection_cache()
 
-        # Re-scan devices
+        # Re-scan devices and the canonical arcade-board lane. The latter is
+        # where XInput-spoofed Pacto boards are promoted from Windows PnP
+        # topology, so refresh must not report "zero" just because pygame/HID
+        # child-device scanning is empty.
         snapshot = scan_devices()
+        scanner_capabilities = get_scanner_capabilities()
+        scanner_warnings = _scanner_warning_entries(scanner_capabilities)
+        arcade_boards = detect_arcade_boards()
+        board_candidates = build_board_candidates(arcade_boards, snapshot)
+        selected_authority = select_primary_authority(board_candidates)
+        canonical_pacto_boards = [
+            board for board in arcade_boards
+            if board.get("detected", True) and _looks_like_pacto_board(board)
+        ]
+        canonical_controllers = [
+            _canonical_controller_entry(board, idx)
+            for idx, board in enumerate(canonical_pacto_boards, start=1)
+        ]
+        effective_device_count = len(snapshot) or len(canonical_controllers) or len(arcade_boards)
+        logical_board = canonical_controllers[0] if canonical_controllers else None
 
         return {
-            "status": "refreshed",
+            "status": "degraded" if scanner_warnings else "refreshed",
             "devices": snapshot,
-            "device_count": len(snapshot),
+            "device_count": effective_device_count,
+            "arcade_boards": arcade_boards,
+            "arcade_board_count": len(arcade_boards),
+            "board_candidates": board_candidates,
+            "selected_authority": selected_authority,
+            "scanner_capabilities": scanner_capabilities,
+            "scanner_warnings": scanner_warnings,
+            "canonical_controllers": canonical_controllers,
+            "logical_board": logical_board,
+            "primary_board": logical_board,
             "cache_cleared": True,
             "timestamp": datetime.now().isoformat(),
         }
@@ -1376,6 +2186,25 @@ async def get_controller_health(request: Request):
             "last_check": datetime.now().isoformat(),
             "hints": [],
         }
+        scanner_capabilities = get_scanner_capabilities(include_counts=True)
+        scanner_warnings = _scanner_warning_entries(scanner_capabilities)
+        health_data.update({
+            "scanner_capabilities": scanner_capabilities,
+            "scanner_warnings": scanner_warnings,
+            "hid_import_ok": scanner_capabilities.get("hid_import_ok"),
+            "hid_enumeration_ok": scanner_capabilities.get("hid_enumeration_ok"),
+            "pyusb_backend_ok": scanner_capabilities.get("pyusb_backend_ok"),
+            "pygame_ok": scanner_capabilities.get("pygame_ok"),
+        })
+        health_data["hints"].extend(
+            warning["detail"] for warning in scanner_warnings if warning.get("detail")
+        )
+        if not scanner_capabilities.get("pyusb_backend_ok"):
+            health_data["usb_backend"] = "backend_unavailable"
+        if scanner_capabilities.get("inventory_available"):
+            health_data["handheld_detection"] = "ok"
+        else:
+            health_data["handheld_detection"] = "degraded"
 
         # Test USB backend availability
         try:
@@ -1384,8 +2213,10 @@ async def get_controller_health(request: Request):
             # Try a quick USB detection
             try:
                 devices = detect_usb_devices(include_unknown=False, use_cache=False)
-                health_data["usb_backend"] = "ok"
-                health_data["handheld_detection"] = "ok"
+                if scanner_capabilities.get("pyusb_backend_ok"):
+                    health_data["usb_backend"] = "ok"
+                if scanner_capabilities.get("inventory_available"):
+                    health_data["handheld_detection"] = "ok"
                 health_data["usb_device_count"] = len(devices)
             except USBBackendError as e:
                 health_data["usb_backend"] = "backend_unavailable"
@@ -1439,7 +2270,9 @@ async def get_controller_health(request: Request):
                 logger.warning(f"Failed to read mapping file: {e}")
 
         # Overall health determination
-        if health_data["usb_backend"] == "backend_unavailable":
+        if scanner_warnings:
+            health_data["overall_status"] = "degraded"
+        elif health_data["usb_backend"] == "backend_unavailable":
             health_data["overall_status"] = "degraded"
         elif health_data["permissions"] == "permission_denied":
             health_data["overall_status"] = "degraded"
@@ -1455,25 +2288,42 @@ async def get_controller_health(request: Request):
 
 @router.post("/api/local/hardware/apply-config")
 async def apply_config(request: Request):
-    """
-    Safety Pipeline: Backup -> Write -> Log.
-    Never overwrites a config file silently.
-    Accepts a JSON body with:
-      - target_path: absolute path to the config file to write
-      - content: the new file content as a string
+    """Guarded config write pipeline for Chuck-generated configuration files.
+
+    Requires config scope, rejects voice-originated writes, honors the drive
+    write kill switch, confines writes to the configured drive root, and only
+    accepts known config file extensions. Requests default to dry-run mode so
+    callers must explicitly opt into writing.
     """
     try:
+        require_scope(request, "config")
+    except HTTPException as exc:
+        raise HTTPException(status_code=403, detail=exc.detail) from exc
+    reject_chuck_voice_write(request, "chuck.apply_config")
+    ensure_writes_allowed(request)
+
+    try:
         body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
         target_path = body.get("target_path")
         content = body.get("content")
+        dry_run = body.get("dry_run", True)
 
         if not target_path or content is None:
             raise HTTPException(
                 status_code=400,
                 detail="target_path and content are required."
             )
+        if not isinstance(target_path, str):
+            raise HTTPException(status_code=400, detail="target_path must be a string.")
+        if not isinstance(content, str):
+            raise HTTPException(status_code=400, detail="content must be a string.")
+        if not isinstance(dry_run, bool):
+            raise HTTPException(status_code=400, detail="dry_run must be a boolean.")
 
-        target = Path(target_path)
+        target = _resolve_apply_config_target(request, target_path)
 
         if not await run_in_threadpool(target.parent.exists):
             raise HTTPException(
@@ -1481,15 +2331,22 @@ async def apply_config(request: Request):
                 detail=f"Target directory does not exist: {target.parent}"
             )
 
+        drive_root = get_drive_root(context="chuck_apply_config_backup")
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_dir = target.parent / "backups" / timestamp
-        await run_in_threadpool(backup_dir.mkdir, parents=True, exist_ok=True)
+        if dry_run:
+            return {
+                "success": True,
+                "dry_run": True,
+                "target": str(target),
+                "backup": None,
+                "timestamp": timestamp,
+                "would_write_chars": len(content),
+            }
 
         target_exists = await run_in_threadpool(target.exists)
-        backup_path = backup_dir / target.name
-
+        backup_path = None
         if target_exists:
-            await run_in_threadpool(shutil.copy2, str(target), str(backup_path))
+            backup_path = create_backup(target, drive_root)
 
         await run_in_threadpool(target.write_text, content, encoding="utf-8")
 
@@ -1497,7 +2354,7 @@ async def apply_config(request: Request):
         log_entry = (
             f"[{timestamp}] APPLY-CONFIG | "
             f"file={target.name} | "
-            f"backup={backup_path if target_exists else 'none'} | "
+            f"backup={str(backup_path) if backup_path else 'none'} | "
             f"chars={len(content)}\n"
         )
 
@@ -1509,8 +2366,9 @@ async def apply_config(request: Request):
 
         return {
             "success": True,
+            "dry_run": False,
             "target": str(target),
-            "backup": str(backup_path) if target_exists else None,
+            "backup": str(backup_path) if backup_path else None,
             "timestamp": timestamp,
         }
 

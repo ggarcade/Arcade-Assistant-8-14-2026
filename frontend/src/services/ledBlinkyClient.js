@@ -576,3 +576,50 @@ export async function getLEDDiagnosticProofHistory({ logicalButton, limit = 10 }
   if (!res.ok) throw await res.json().catch(() => ({ error: 'LED proof history failed' }))
   return await res.json()
 }
+
+export async function launchLEDBlinkyControlsEditor(options = {}) {
+  const res = await fetch(`${BLINKY_BASE}/tools/controls-editor`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
+    body: JSON.stringify({})
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to launch LEDBlinky Controls Editor' }))
+  return await res.json()
+}
+
+export async function getLEDCalibrationProof() {
+  const res = await fetch(`${BASE}/calibration-proof`, {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false })
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to load LED calibration proof' }))
+  return await res.json()
+}
+
+export async function confirmLEDCalibrationProof({ observedVisibleOutput, operatorNote = '' } = {}) {
+  const res = await fetch(`${BASE}/calibration-proof/confirm`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config' }),
+    body: JSON.stringify({
+      observed_visible_output: Boolean(observedVisibleOutput),
+      operator_note: operatorNote
+    })
+  })
+  if (!res.ok) throw await res.json().catch(() => ({ error: 'Failed to confirm LED calibration proof' }))
+  return await res.json()
+}
+
+export async function getDeweyHandoff(target = 'led-blinky', { signal } = {}) {
+  const safeTarget = encodeURIComponent(String(target || 'led-blinky'))
+  const res = await fetch(`/api/local/dewey/handoff/${safeTarget}`, {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false }),
+    signal
+  })
+
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}))
+    throw new Error(detail?.detail || detail?.error || `Dewey handoff failed (${res.status})`)
+  }
+  return await res.json()
+}

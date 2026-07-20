@@ -7,6 +7,8 @@ import profileRoutes from '../routes/profile.js';
 import ttsRoutes from '../routes/tts.js';
 import gunnerRoutes from '../routes/gunner.js';
 import launchboxProxyRoutes from '../routes/launchboxProxy.js';
+import ledRoutes from '../routes/led.js';
+import blinkyRoutes from '../routes/blinky.js';
 
 function jsonResponse(body = {}) {
   return new Response(JSON.stringify(body), {
@@ -41,6 +43,29 @@ describe('x-turn-mode gateway forwarding', () => {
     expect(options.headers['x-turn-mode']).toBe('voice');
     expect(options.headers['x-user-profile']).toBe('dad');
     expect(options.headers['x-user-name']).toBe('Dad');
+  });
+
+  it('forwards voice origin to Chuck configure-all writes', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(jsonResponse({ ok: true }));
+    const app = express();
+    app.locals.fastapiUrl = 'http://fastapi.test';
+    app.use(express.json());
+    app.use('/api/local', localProxyRoutes);
+
+    const response = await request(app)
+      .post('/api/local/chuck/configure-all/apply')
+      .set('x-scope', 'config')
+      .set('x-turn-mode', 'voice')
+      .set('x-device-id', 'cabinet-1')
+      .set('x-panel', 'controller-chuck')
+      .send({ preview_id: 'preview-1' });
+
+    expect(response.status).toBe(200);
+    const [url, options] = fetchSpy.mock.calls[0];
+    expect(url).toBe('http://fastapi.test/api/local/chuck/configure-all/apply');
+    expect(options.headers['x-turn-mode']).toBe('voice');
+    expect(options.headers['x-device-id']).toBe('cabinet-1');
+    expect(options.headers['x-panel']).toBe('controller-chuck');
   });
 
   it('streams text/event-stream through the generic local proxy without buffering', async () => {
@@ -139,6 +164,49 @@ describe('x-turn-mode gateway forwarding', () => {
     expect(options.headers['x-turn-mode']).toBe('voice');
     expect(options.headers['x-device-id']).toBe('cabinet-1');
     expect(options.headers['x-panel']).toBe('gunner');
+  });
+
+  it('forwards voice origin and confirmation through the LED proxy', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(jsonResponse({ ok: true }));
+    const app = express();
+    app.locals.fastapiUrl = 'http://fastapi.test';
+    app.use(express.json());
+    app.use('/api/local/led', ledRoutes);
+
+    const response = await request(app)
+      .post('/api/local/led/profile/apply')
+      .set('x-scope', 'config')
+      .set('x-device-id', 'cabinet-1')
+      .set('x-turn-mode', 'voice')
+      .set('x-aa-voice-confirmed', 'true')
+      .send({ profile_name: 'test', buttons: { p1_b1: { color: '#00E5FF' } } });
+
+    expect(response.status).toBe(200);
+    const [, options] = fetchSpy.mock.calls[0];
+    expect(options.headers['x-turn-mode']).toBe('voice');
+    expect(options.headers['x-aa-voice-confirmed']).toBe('true');
+  });
+
+  it('forwards voice origin and confirmation through the commercial Blinky proxy', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(jsonResponse({ ok: true }));
+    const app = express();
+    app.locals.fastapiUrl = 'http://fastapi.test';
+    app.use(express.json());
+    app.use('/api/local/blinky', blinkyRoutes);
+
+    const response = await request(app)
+      .post('/api/local/blinky/translate')
+      .set('x-scope', 'config')
+      .set('x-device-id', 'cabinet-1')
+      .set('x-turn-mode', 'voice')
+      .set('x-aa-voice-confirmed', 'true')
+      .send({});
+
+    expect(response.status).toBe(200);
+    const [url, options] = fetchSpy.mock.calls[0];
+    expect(url).toBe('http://fastapi.test/api/local/led/blinky/translate');
+    expect(options.headers['x-turn-mode']).toBe('voice');
+    expect(options.headers['x-aa-voice-confirmed']).toBe('true');
   });
 
   it('forwards x-turn-mode and player identity through the LaunchBox proxy', async () => {

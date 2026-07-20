@@ -15,6 +15,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/voice", tags=["tts"])
@@ -24,9 +26,22 @@ router = APIRouter(prefix="/voice", tags=["tts"])
 # IDs can be verified at: https://elevenlabs.io/voice-lab
 DEFAULT_VOICE = "pFZP5JQG7iQjIQuC4Bku"  # ElevenLabs "Lily" — LoRa default
 
+
+def _has_value(value: Optional[str]) -> bool:
+    normalized = str(value or "").strip()
+    return bool(normalized) and normalized.lower() != "placeholder-boot-only"
+
+
+def _supabase_proxy_headers(_device_id: Optional[str] = None) -> dict:
+    try:
+        return build_supabase_proxy_headers({"Content-Type": "application/json"})
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail="TTS scoped proxy is not configured") from exc
+
+
 def _get_voice_profiles() -> dict:
     return {
-        "dewey":   os.getenv("DEWEY_VOICE_ID",  "pNInz6obpgDQGcFmaJgB"),
+        "dewey":   os.getenv("DEWEY_VOICE_ID",  "t0A4EWIngExKpUqW6AWI"),
         "lora":    os.getenv("LORA_VOICE_ID",    "pFZP5JQG7iQjIQuC4Bku"),  # Lily — velvety actress
         "blinky":  os.getenv("BLINKY_VOICE_ID",  "DTKMou8ccj1ZaWGBiotd"),
         "chuck":   os.getenv("CHUCK_VOICE_ID",   "5Q0t7uMcjvnagumLfvZi"),
@@ -56,10 +71,8 @@ async def text_to_speech(request: Request, payload: TTSRequest):
     3. Default voice
     """
     supabase_url = os.getenv("SUPABASE_URL")
-    service_key = os.getenv("SUPABASE_SERVICE_KEY")
-
-    if not supabase_url or not service_key:
-        logger.warning("SUPABASE_URL or SUPABASE_SERVICE_KEY not set — TTS unavailable")
+    if not _has_value(supabase_url):
+        logger.warning("SUPABASE_URL not set — TTS unavailable")
         raise HTTPException(
             status_code=501,
             detail="TTS not configured (missing Supabase credentials)"
@@ -100,10 +113,7 @@ async def text_to_speech(request: Request, payload: TTSRequest):
                 "POST",
                 proxy_url,
                 json=proxy_payload,
-                headers={
-                    "Authorization": f"Bearer {service_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=_supabase_proxy_headers(request.headers.get("x-device-id")),
             )
             response = await client.send(req, stream=True)
 

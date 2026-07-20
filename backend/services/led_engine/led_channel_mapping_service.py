@@ -9,8 +9,8 @@ from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, Request
 
-from ..backup import create_backup
 from ..diffs import compute_diff, has_changes
+from ..led_transaction import transactional_write_text
 from ..policies import is_allowed_file
 
 
@@ -182,32 +182,43 @@ class LEDChannelMappingService:
         """Apply a sanitized mapping document to disk with backup/logging."""
         preview_result = preview or self.preview(document)
 
-        backup_path: Optional[Path] = None
+        transaction: Dict[str, Any] = {}
         if preview_result.has_changes and not dry_run:
             self._ensure_allowed_path()
             target_path = preview_result.target_path
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            if target_path.exists():
-                backup_path = create_backup(target_path, self.drive_root)
-            target_path.write_text(preview_result.document_text + "\n", encoding="utf-8")
+            transaction = transactional_write_text(
+                drive_root=self.drive_root,
+                target_path=target_path,
+                text=preview_result.document_text + "\n",
+                audit_entry={
+                    "scope": "led_channel_mapping",
+                    "action": "led_channel_mapping_apply_transaction",
+                    "total_channels": len(preview_result.response["channels"]),
+                    "device": request.headers.get("x-device-id", "unknown") if request else "unknown",
+                    "panel": request.headers.get("x-panel", "unknown") if request else "unknown",
+                },
+            )
             self._document_cache = json.loads(preview_result.document_text)
 
         status = "no_changes"
         if preview_result.has_changes:
             status = "dry_run" if dry_run else "applied"
 
-        self._log_event(
-            request,
-            status=status,
-            backup_path=backup_path,
-            total_channels=len(preview_result.response["channels"]),
-        )
+        if not transaction:
+            self._log_event(
+                request,
+                status=status,
+                backup_path=None,
+                total_channels=len(preview_result.response["channels"]),
+            )
 
         return {
             "status": status,
             "dry_run": dry_run,
             "target_file": preview_result.target_file,
-            "backup_path": self._as_relative_str(backup_path),
+            "backup_path": transaction.get("backup_path"),
+            "readback_verified": transaction.get("readback_verified", False),
+            "audit_log_written": transaction.get("audit_log_written", False),
             "preview": preview_result.response,
         }
 

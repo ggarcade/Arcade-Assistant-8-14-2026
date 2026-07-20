@@ -542,7 +542,9 @@ class ControllerAIService:
         try:
             response = module.call_claude_with_system(payload, system_prompt=system_prompt)
         except Exception as exc:
-            raise ControllerAIError(str(exc)) from exc
+            logger.warning("Controller AI provider unavailable; using offline fallback: %s", exc)
+            fallback = _create_mock_claude_client()
+            response = fallback.call_claude_with_system(payload, system_prompt=system_prompt)
 
         if not response:
             raise ControllerAIError("Claude response was empty")
@@ -807,7 +809,13 @@ class ControllerAIService:
         self._diagnostics_service = service
         try:
             events = service.get_event_history(limit=10)
-            health = [hc.to_dict() for hc in service.health_checks.values()]
+            legacy_health = getattr(service, "health_checks", None)
+            checks = (
+                legacy_health.values()
+                if isinstance(legacy_health, dict)
+                else service.run_health_checks()
+            )
+            health = [hc.to_dict() for hc in checks]
             return {
                 "recent_events": [self._event_to_dict(e) for e in events],
                 "health_checks": health,
@@ -946,4 +954,3 @@ def get_controller_ai_service() -> ControllerAIService:
     if _controller_ai_service is None:
         _controller_ai_service = ControllerAIService()
     return _controller_ai_service
-

@@ -45,7 +45,8 @@ class DeviceRegistry:
     def __init__(self):
         self._devices: Dict[str, LEDDevice] = {}
         self._lock = asyncio.Lock()
-        self._simulation = False
+        # Until a writable driver is registered, custom output is simulation.
+        self._simulation = True
         self._last_refresh: float | None = None
         self._discovery: List[DeviceInfo] = []
 
@@ -61,7 +62,10 @@ class DeviceRegistry:
                 self._discovery = []
 
             if not devices:
-                logger.info("No LED hardware detected; entering simulation mode")
+                logger.info(
+                    "No writable custom LED driver is enabled; entering simulation mode "
+                    "while commercial LEDBlinky owns physical output"
+                )
                 mock = MockLEDDevice()
                 devices = {mock.device_id: mock}
                 self._simulation = True
@@ -71,15 +75,15 @@ class DeviceRegistry:
             self._last_refresh = time.time()
 
     async def get(self, device_id: str) -> Optional[LEDDevice]:
+        if not self._devices:
+            await self.refresh()
         async with self._lock:
-            if not self._devices:
-                await self.refresh()
             return self._devices.get(device_id)
 
     async def get_default(self) -> LEDDevice:
+        if not self._devices:
+            await self.refresh()
         async with self._lock:
-            if not self._devices:
-                await self.refresh()
             # Return first device
             return next(iter(self._devices.values()))
 

@@ -5,24 +5,38 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..constants.paths import Paths
 from ..services.blinky_service import BlinkyProcessManager, BlinkyService
+from ..services.blinky_constitution import (
+    BlinkyCapabilityFault,
+    reject_voice_write as reject_blinky_voice_write,
+)
 from ..services.launchbox_parser import parser
 from ..services.led_calibration_service import LEDCalibrationService
+from ..services.led_calibration_proof import LEDCalibrationProofService
+from ..services.led_device_doctor_service import LEDDeviceDoctorError, LEDDeviceDoctorService
+from ..services.led_diagnostic_proof_service import (
+    LEDDiagnosticProofService,
+    VALID_OBSERVED_RESULTS,
+)
 from ..services.led_engine import get_led_engine
 from ..services.led_engine.led_channel_mapping_service import LEDChannelMappingService
 from ..services.led_engine.state import LEDChannelAssignment
 from ..services.led_engine.ws_protocol import InvalidLEDMessage, parse_ws_message
 from ..services.led_game_profiles import LEDGameProfileStore
 from ..services.led_mapping_service import LEDMappingService
+from ..services.led_native_integration import LEDNativeIntegrationService
+from ..services.launchbox_emulator_resolver import LaunchBoxEmulatorResolver
 from ..services.policies import require_scope
 from ..services.supabase_client import send_telemetry as sb_send_telemetry
 
@@ -231,6 +245,17 @@ class LEDGameProfileBindingPayload(BaseModel):
     profile_name: str = Field(..., min_length=1)
 
 
+class LEDDesignRememberGamePayload(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    game_id: str = Field(
+        ...,
+        min_length=1,
+        validation_alias=AliasChoices("game_id", "gameId"),
+    )
+    profile: LEDProfileApplyRequest
+
+
 class LEDTestPayload(BaseModel):
     effect: str
     durationMs: Optional[int] = 1000
@@ -273,6 +298,45 @@ class BlinkyTestAllPayload(BaseModel):
     delay_ms: int = Field(default=100, ge=50, le=1000, description="Delay between each port")
 
 
+class LEDRollCallPayload(BaseModel):
+    max_channels: int = Field(default=32, ge=1, le=256)
+    dwell_ms: int = Field(default=250, ge=50, le=3000)
+    intensity: int = Field(default=48, ge=0, le=48)
+
+
+class LEDCalibrationProofConfirmPayload(BaseModel):
+    observed_visible_output: bool
+    operator_note: str = Field(default="", max_length=500)
+
+
+class LEDDiagnosticProofPulsePayload(BaseModel):
+    logical_button: str = Field(..., min_length=2, max_length=64)
+    duration_ms: int = Field(default=700, ge=50, le=5000)
+    intensity: int = Field(default=48, ge=0, le=48)
+
+
+class LEDDiagnosticProofResultPayload(BaseModel):
+    proof_id: str = Field(..., min_length=4, max_length=80)
+    logical_button: str = Field(..., min_length=2, max_length=64)
+    observed_result: str = Field(..., min_length=2, max_length=32)
+    expected_label: Optional[str] = Field(default=None, max_length=120)
+    device_id: Optional[str] = Field(default=None, max_length=120)
+    channel: Optional[int] = Field(default=None, ge=1, le=2048)
+    command_success: Optional[bool] = None
+    observed_label: Optional[str] = Field(default=None, max_length=120)
+    spoken_phrase: Optional[str] = Field(default=None, max_length=240)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("observed_result")
+    @classmethod
+    def validate_observed_result(cls, value: str) -> str:
+        normalized = str(value or "").strip().lower()
+        if normalized not in VALID_OBSERVED_RESULTS:
+            allowed = ", ".join(sorted(VALID_OBSERVED_RESULTS))
+            raise ValueError(f"observed_result must be one of: {allowed}")
+        return normalized
+
+
 def _service_from_request(request: Request) -> LEDMappingService:
     return LEDMappingService(request.app.state.drive_root, request.app.state.manifest)
 
@@ -283,6 +347,94 @@ def _binding_store_from_request(request: Request) -> LEDGameProfileStore:
 
 def _channel_mapping_service_from_request(request: Request) -> LEDChannelMappingService:
     return LEDChannelMappingService(request.app.state.drive_root, request.app.state.manifest)
+
+
+def _diagnostic_proof_service_from_request(request: Request) -> LEDDiagnosticProofService:
+    return LEDDiagnosticProofService(request.app.state.drive_root, request.app.state.manifest)
+
+
+def _cabinet_device_id(request: Request) -> str:
+    return str(os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id") or "").strip()
+
+
+def _calibration_proof_service_from_request(request: Request) -> LEDCalibrationProofService:
+    return LEDCalibrationProofService(request.app.state.drive_root, _cabinet_device_id(request))
+
+
+def _reject_blinky_voice_write(request: Request, action: str) -> None:
+    try:
+        confirmed = str(request.headers.get("x-aa-voice-confirmed") or "").strip().lower() == "true"
+        reject_blinky_voice_write(request.headers.get("x-turn-mode"), action, confirmed=confirmed)
+    except BlinkyCapabilityFault as fault:
+        raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
+
+
+async def _led_appliance_readiness_payload(request: Request) -> Dict[str, Any]:
+    """Return software readiness without converting discovery into physical proof."""
+    doctor = await LEDDeviceDoctorService(Path(request.app.state.drive_root)).status()
+    engine = await get_led_engine(request.app.state).health_snapshot()
+
+    from ..services.led_blinky_translator import LEDBlinkyTranslator
+
+    drive_root = Path(request.app.state.drive_root)
+    export_status = LEDBlinkyTranslator.get_status(drive_root)
+    validation = LEDBlinkyTranslator.validate_xml(drive_root)
+    commercial = doctor.get("commercial_ledblinky") or {}
+    settings = doctor.get("settings") or {}
+    boards = doctor.get("detected_boards") or []
+    calibration_proof = _calibration_proof_service_from_request(request).status(boards)
+    native_integration = LEDNativeIntegrationService(drive_root).status()
+    blockers: List[str] = []
+    warnings: List[str] = []
+
+    if not commercial.get("exists"):
+        blockers.append(f"LEDBlinky.exe was not found at {commercial.get('executable_path')}.")
+    if not settings.get("exists"):
+        blockers.append(f"LEDBlinky Settings.ini was not found at {settings.get('path')}.")
+    if not boards:
+        warnings.append("Windows does not currently report a LED-Wiz board.")
+    if doctor.get("repair_available"):
+        warnings.append("Device Doctor repair is available.")
+    if not export_status.get("json_exists"):
+        warnings.append("The calibrated LED channel source is missing.")
+    if not validation.get("valid"):
+        warnings.append("LEDBlinkyInputMap.xml is missing or invalid.")
+    if not native_integration["launchbox"]["ready"]:
+        warnings.append("LaunchBox native LEDBlinky events are not configured.")
+    if not calibration_proof["ready"]:
+        warnings.append(calibration_proof["next_action"])
+
+    software_ready = not blockers and bool(commercial.get("exists")) and bool(settings.get("exists"))
+    game_lighting_ready = bool(
+        software_ready
+        and validation.get("valid")
+        and native_integration["launchbox"]["ready"]
+        and calibration_proof["ready"]
+    )
+    status = "blocked" if blockers else "ready" if game_lighting_ready else "calibration_required"
+    return {
+        "status": status,
+        "software_ready": software_ready,
+        "game_lighting_ready": game_lighting_ready,
+        "production_authority": "commercial_ledblinky",
+        "custom_engine_mode": "simulation" if engine.get("simulation_mode", True) else "hardware",
+        "physical_validation_status": calibration_proof["physical_validation_status"],
+        "blockers": blockers,
+        "warnings": warnings,
+        "next_action": (
+            blockers[0]
+            if blockers
+            else warnings[0]
+            if warnings
+            else "Run a commercial LEDBlinky proof pulse and record the operator result."
+        ),
+        "device_doctor": doctor,
+        "engine": engine,
+        "ledblinky_export": {"status": export_status, "validation": validation},
+        "calibration_proof": calibration_proof,
+        "native_integration": native_integration,
+        "timestamp": datetime.utcnow().isoformat(),
+    }
 
 
 def _channel_mapping_metadata(
@@ -481,6 +633,7 @@ async def apply_led_channel_mapping(
 ) -> Dict[str, Any]:
     """Apply LED channel wiring changes with backup/logging."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.channel.apply")
     channel_service = _channel_mapping_service_from_request(request)
     mapping_service = _service_from_request(request)
     document = _build_channel_document(channel_service, payload)
@@ -506,6 +659,7 @@ async def delete_led_channel_mapping(
 ) -> Dict[str, Any]:
     """Delete a logical LED wiring entry."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.channel.delete")
     channel_service = _channel_mapping_service_from_request(request)
     mapping_service = _service_from_request(request)
     document = channel_service.remove_mapping(logical_button)
@@ -544,6 +698,7 @@ async def calibrate_assign_channel(
 ) -> Dict[str, Any]:
     """Assign a single logical button to a hardware channel while in calibration mode."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration.assign")
     _active_calibration_session(request.app.state, payload.token)
     channel_service = _channel_mapping_service_from_request(request)
     mapping_service = _service_from_request(request)
@@ -671,6 +826,7 @@ async def calibrate_escape_hatch(
         logger.info("[Calibration] Escape hatch: skipped port")
         return {"status": "skipped", **result}
     elif payload.action == "assign_custom":
+        _reject_blinky_voice_write(request, "led.calibration.assign_custom")
         if not payload.custom_name:
             raise HTTPException(
                 status_code=422,
@@ -713,6 +869,7 @@ async def preview_led_profile(request: Request, payload: LEDProfilePayload) -> D
 async def apply_led_profile(request: Request, payload: LEDProfileApplyRequest) -> Dict[str, Any]:
     """Apply an LED profile, respecting dry-run + backup policies."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.profile.apply")
 
     service = _service_from_request(request)
     preview_payload = payload.dict(exclude={"dry_run"})
@@ -824,18 +981,38 @@ async def _apply_preview_to_engine(request: Request, preview: Dict[str, Any]) ->
 
 @router.post("/test")
 async def trigger_led_test(request: Request, payload: LEDTestPayload) -> Dict[str, Any]:
-    """Queue a temporary LED pattern for hardware diagnostics."""
+    """Run a temporary effect through commercial LEDBlinky."""
     require_scope(request, "state")
     effect = payload.effect.lower()
-    valid_effects = {"solid", "pulse", "chase", "rainbow"}
-    if effect not in valid_effects:
+    manager = BlinkyProcessManager.get_instance()
+    if effect == "solid":
+        channels = _channel_mapping_service_from_request(request).load_channels()
+        await manager.stop_effects()
+        result = await manager.set_mapped_solid_color(payload.color or "#00E5FF", channels)
+        if not result.get("success"):
+            raise HTTPException(status_code=502, detail=result.get("message"))
+        return {
+            "status": "applied",
+            "authority": "commercial_ledblinky",
+            "physical_validation_status": "operator_confirmation_required",
+            **result,
+        }
+
+    animation = {
+        "pulse": "slowfadeupdown.lwax",
+        "chase": "3forsweep.lwax",
+        "rainbow": "random.lwax",
+    }.get(effect)
+    if animation is None:
         raise HTTPException(status_code=400, detail=f"Invalid effect '{payload.effect}'")
-    engine = get_led_engine(request.app.state)
-    params = {"color": payload.color or "#00E5FF"}
-    await engine.run_pattern(effect, params=params, duration_ms=payload.durationMs)
+    result = await manager.play_animation(animation)
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("message"))
     return {
-        "status": "queued",
+        "status": "playing",
         "effect": effect,
+        "animation": animation,
+        "authority": "commercial_ledblinky",
         "duration_ms": payload.durationMs,
         "timestamp": datetime.now().isoformat(),
     }
@@ -854,43 +1031,46 @@ async def trigger_led_test_all(
     Requires x-scope: state
     """
     require_scope(request, "state")
-    engine = get_led_engine(request.app.state)
-    status = await engine.status()
-    
-    # Get device count for response
-    devices = status.get("devices") or []
-    simulation_mode = status.get("registry", {}).get("simulation_mode", True)
-    
     duration_ms = payload.duration_ms if payload and payload.duration_ms else 2000
-
-    # Run rainbow pattern to cycle all channels for the requested duration.
-    await engine.run_pattern("rainbow", params={"speed": 2}, duration_ms=duration_ms)
-    
+    result = await BlinkyProcessManager.get_instance().play_animation("random.lwax")
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("message"))
     return {
-        "status": "queued",
+        "status": "playing",
         "effect": "rainbow",
         "duration_ms": duration_ms,
-        "devices_detected": len(devices),
-        "simulation_mode": simulation_mode,
+        "authority": "commercial_ledblinky",
+        "physical_validation_status": "operator_confirmation_required",
         "timestamp": datetime.now().isoformat(),
-        "message": "All channels cycling - watch for LED activity" if not simulation_mode else "Simulation mode - no physical LEDs will activate"
+        "message": "LEDBlinky all-channel animation started; visible output still requires operator confirmation.",
     }
 
 
 @router.post("/pattern/run")
 async def run_led_pattern(request: Request, payload: LEDPatternRequest) -> Dict[str, Any]:
     require_scope(request, "state")
-    engine = get_led_engine(request.app.state)
-    await engine.run_pattern(payload.pattern, payload.params)
-    return {"status": "queued", "pattern": payload.pattern, "params": payload.params}
+    animation = {
+        "idle_pulse": "slowfadeupdown.lwax",
+        "breathe": "slowfadeupdown.lwax",
+        "rainbow": "random.lwax",
+        "chase": "3forsweep.lwax",
+        "knight_rider": "3backsweep.lwax",
+    }.get(payload.pattern)
+    if animation is None:
+        raise HTTPException(status_code=400, detail=f"Unsupported commercial LEDBlinky pattern '{payload.pattern}'")
+    result = await BlinkyProcessManager.get_instance().play_animation(animation)
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("message"))
+    return {"status": "playing", "pattern": payload.pattern, "animation": animation, "authority": "commercial_ledblinky"}
 
 
 @router.post("/pattern/clear")
 async def clear_led_pattern(request: Request) -> Dict[str, Any]:
     require_scope(request, "state")
-    engine = get_led_engine(request.app.state)
-    await engine.clear_pattern()
-    return {"status": "cleared"}
+    result = await BlinkyProcessManager.get_instance().stop_effects()
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("message"))
+    return {"status": "cleared", "authority": "commercial_ledblinky", **result}
 
 
 @router.post("/brightness")
@@ -937,10 +1117,20 @@ async def refresh_led_hardware(request: Request) -> Dict[str, Any]:
 
 @router.get("/devices")
 async def list_led_devices(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
     engine = get_led_engine(request.app.state)
     status = await engine.status()
     devices = status.get("devices") or []
-    return {"devices": devices, "count": len(devices)}
+    registry = status.get("registry") or {}
+    discovery = registry.get("discovery") or []
+    return {
+        "devices": devices,
+        "count": len(devices),
+        "physical_boards": discovery,
+        "physical_board_count": len(discovery),
+        "simulation_mode": registry.get("simulation_mode", True),
+        "physical_output_authority": "commercial_ledblinky",
+    }
 
 
 @router.get("/status")
@@ -984,8 +1174,38 @@ async def get_led_status(request: Request) -> Dict[str, Any]:
     except ImportError:
         status["hidapi_available"] = False
     if status.get("registry", {}).get("simulation_mode"):
-        status.setdefault("message", "Simulation mode - no LED hardware detected")
+        status.setdefault(
+            "message",
+            "Custom LED engine is simulated; commercial LEDBlinky owns physical output",
+        )
+    status["physical_output_authority"] = "commercial_ledblinky"
     return status
+
+
+@router.get("/device-doctor/status")
+async def get_led_device_doctor_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return await LEDDeviceDoctorService(Path(request.app.state.drive_root)).status()
+
+
+@router.post("/device-doctor/repair")
+async def repair_led_device_doctor(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.device_doctor.repair")
+    service = LEDDeviceDoctorService(Path(request.app.state.drive_root))
+    try:
+        return await service.repair()
+    except LEDDeviceDoctorError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.get("/appliance-readiness")
+async def get_led_appliance_readiness(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return await _led_appliance_readiness_payload(request)
 
 
 @router.post("/diagnostics/channel-test")
@@ -1004,6 +1224,110 @@ async def run_led_channel_test(request: Request, payload: LEDChannelTestPayload)
         )
 
 
+@router.post("/diagnostics/roll-call")
+async def run_led_roll_call(request: Request, payload: LEDRollCallPayload) -> Dict[str, Any]:
+    require_scope(request, "state")
+    manager = BlinkyProcessManager.get_instance()
+    if not manager.is_available:
+        raise HTTPException(status_code=503, detail=f"LEDBlinky.exe not found at {manager.executable_path}")
+
+    events: List[Dict[str, Any]] = []
+    for channel in range(1, payload.max_channels + 1):
+        result = await BlinkyService.flash_port(
+            port=channel,
+            intensity=payload.intensity,
+            duration_ms=payload.dwell_ms,
+        )
+        events.append(
+            {
+                "channel": channel,
+                "command_success": bool(result.get("success")),
+                "message": result.get("message"),
+            }
+        )
+    await BlinkyService.all_off()
+    return {
+        "status": "complete",
+        "channels_tested": payload.max_channels,
+        "events": events,
+        "physical_validation_status": "operator_confirmation_required",
+        "authority": "commercial_ledblinky",
+    }
+
+
+@router.get("/calibration-proof")
+async def get_led_calibration_proof(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    boards = await LEDDeviceDoctorService(Path(request.app.state.drive_root)).detect_boards()
+    return _calibration_proof_service_from_request(request).status(
+        [board.as_dict() for board in boards]
+    )
+
+
+@router.post("/calibration-proof/confirm")
+async def confirm_led_calibration_proof(
+    request: Request,
+    payload: LEDCalibrationProofConfirmPayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration_proof.confirm")
+    boards = await LEDDeviceDoctorService(Path(request.app.state.drive_root)).detect_boards()
+    try:
+        return _calibration_proof_service_from_request(request).confirm(
+            [board.as_dict() for board in boards],
+            observed=payload.observed_visible_output,
+            operator_note=payload.operator_note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/diagnostics/proof/pulse")
+async def pulse_led_diagnostic_proof(
+    request: Request,
+    payload: LEDDiagnosticProofPulsePayload,
+) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return await _diagnostic_proof_service_from_request(request).pulse(
+        payload.logical_button,
+        duration_ms=payload.duration_ms,
+        intensity=payload.intensity,
+    )
+
+
+@router.post("/diagnostics/proof/result")
+async def record_led_diagnostic_proof_result(
+    request: Request,
+    payload: LEDDiagnosticProofResultPayload,
+) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return _diagnostic_proof_service_from_request(request).record_result(
+        proof_id=payload.proof_id,
+        logical_button=payload.logical_button,
+        observed_result=payload.observed_result,
+        expected_label=payload.expected_label,
+        device_id=payload.device_id,
+        channel=payload.channel,
+        command_success=payload.command_success,
+        observed_label=payload.observed_label,
+        spoken_phrase=payload.spoken_phrase,
+        note=payload.note,
+    )
+
+
+@router.get("/diagnostics/proof/history")
+async def get_led_diagnostic_proof_history(
+    request: Request,
+    logical_button: Optional[str] = None,
+    limit: int = Query(default=10, ge=1, le=100),
+) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return _diagnostic_proof_service_from_request(request).history(
+        logical_button=logical_button,
+        limit=limit,
+    )
+
+
 @router.get("/engine-health")
 async def get_led_engine_health(request: Request) -> Dict[str, Any]:
     require_scope(request, "state")
@@ -1013,7 +1337,94 @@ async def get_led_engine_health(request: Request) -> Dict[str, Any]:
     clients = registry.get("clients", {})
     snapshot["ws_clients"] = list(clients.values())
     snapshot["ws_client_count"] = len(clients)
+    snapshot["physical_output_authority"] = "commercial_ledblinky"
     return snapshot
+
+
+@router.get("/ownership-status")
+async def get_led_ownership_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    engine = await get_led_engine(request.app.state).health_snapshot()
+    commercial = BlinkyProcessManager.get_instance().get_status()
+    return {
+        "physical_output_authority": "commercial_ledblinky",
+        "custom_engine": {
+            "mode": "simulation" if engine.get("simulation_mode", True) else "hardware",
+            "simulation_mode": engine.get("simulation_mode", True),
+            "running": engine.get("running"),
+            "queue_depth": engine.get("queue_depth"),
+            "writable_physical_driver": not engine.get("simulation_mode", True),
+        },
+        "commercial_blinky": commercial,
+        "conflict_risk": {
+            "level": "low" if engine.get("simulation_mode", True) else "high",
+            "reasons": (
+                []
+                if engine.get("simulation_mode", True)
+                else ["Custom and commercial physical output paths are both active."]
+            ),
+        },
+    }
+
+
+@router.post("/design/remember-game")
+async def remember_led_design_for_game(
+    request: Request,
+    payload: LEDDesignRememberGamePayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.design.remember_game")
+    game = await _resolve_game_metadata(payload.game_id)
+    profile_payload = payload.profile.model_dump(exclude={"dry_run"})
+    profile_payload["scope"] = "game"
+    profile_payload["game"] = profile_payload.get("game") or game.get("title") or "Unknown"
+    profile_payload["metadata"] = {
+        **(profile_payload.get("metadata") or {}),
+        "source": "led-blinky-designer",
+        "target_game_id": game["id"],
+        "target_game_title": game.get("title") or "Unknown",
+        "target_platform": game.get("platform") or "Unknown",
+    }
+
+    mapping_service = _service_from_request(request)
+    preview_result = mapping_service.preview(profile_payload)
+    preview = preview_result.response
+    if preview["missing_buttons"]:
+        raise HTTPException(status_code=422, detail={"missing_buttons": preview["missing_buttons"]})
+
+    dry_default = getattr(request.app.state, "dry_run_default", True)
+    dry_run = payload.profile.dry_run if payload.profile.dry_run is not None else dry_default
+    write_result = mapping_service.apply(
+        profile_payload,
+        dry_run=dry_run,
+        backup_on_write=getattr(request.app.state, "backup_on_write", True),
+        preview=preview_result,
+    )
+
+    binding = None
+    binding_backup_path = None
+    if not dry_run:
+        binding = _binding_store_from_request(request).set_binding(
+            game_id=game["id"],
+            platform=game.get("platform") or "Unknown",
+            title=game.get("title") or "Unknown",
+            profile_name=preview["profile_name"],
+            updated_by=request.headers.get("x-device-id", "unknown"),
+            audit_action="remember_game_design_binding",
+        )
+        binding_backup_path = binding.pop("backup_path", None)
+
+    return {
+        "status": "preview" if dry_run else "remembered",
+        "dry_run": dry_run,
+        "game": game,
+        "binding": binding,
+        "profile_name": preview["profile_name"],
+        "target_file": write_result["target_file"],
+        "profile_backup_path": write_result.get("backup_path"),
+        "binding_backup_path": binding_backup_path,
+        "preview": preview,
+    }
 
 
 @router.post("/game-profile/preview")
@@ -1037,6 +1448,7 @@ async def apply_led_game_profile(
 ) -> Dict[str, Any]:
     """Bind an LED profile to a LaunchBox game."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.game_profile.apply")
     preview_payload = await preview_led_game_profile(request, payload)
     game = preview_payload["game"]
     preview = preview_payload["preview"]
@@ -1076,6 +1488,7 @@ async def apply_led_game_profile(
 async def delete_led_game_profile(request: Request, game_id: str) -> Dict[str, Any]:
     """Remove a stored LED profile binding for a LaunchBox game."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.game_profile.delete")
     store = _binding_store_from_request(request)
     backup_path = store.delete_binding(game_id)
     await _log_binding_event(
@@ -1381,6 +1794,7 @@ async def skip_click_to_map_channel(request: Request) -> Dict[str, Any]:
 async def save_click_to_map(request: Request) -> Dict[str, Any]:
     """Persist click-to-map calibration to led_channels.json with Backup + Log."""
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.click_to_map.save")
     global _click_to_map_state
     
     if not _click_to_map_state or not _click_to_map_state.get("mappings"):
@@ -1726,6 +2140,7 @@ async def save_led_learn_wizard(request: Request) -> Dict[str, Any]:
     - LED color profiles
     """
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.learn_wizard.save")
     global _led_wizard_state, _led_wizard_latest_input
     
     if not _led_wizard_state or not _led_wizard_state.get("captures"):
@@ -1808,103 +2223,6 @@ async def stop_led_learn_wizard(request: Request) -> Dict[str, Any]:
         "discarded_captures": captures_count,
         "chuck_prompt": "LED calibration cancelled. No changes saved.",
     }
-
-
-# =============================================================================
-# WebSocket Endpoint - LED Pattern Streaming
-# =============================================================================
-# PERFORMANCE CONSTRAINT: Do NOT use Pydantic models for frame serialization.
-# LED data is high-frequency; raw dict streaming avoids encoder overhead.
-
-@router.websocket("/ws")
-async def led_websocket(websocket: WebSocket, rom: Optional[str] = None):
-    """WebSocket endpoint for real-time LED pattern streaming.
-    
-    Streams LED updates as raw dictionaries directly from BlinkyService
-    to minimize serialization overhead for high-frequency updates.
-    
-    Query params:
-        rom: ROM name to apply lighting for (optional)
-        
-    Message types (from client):
-        {"type": "apply_pattern", "rom": "sf2"}
-        {"type": "test_pattern"}
-        {"type": "all_dark"}
-        {"type": "ping"}
-    """
-    await websocket.accept()
-    connection_id = str(uuid4())
-    
-    # Register connection
-    registry = _ws_registry(websocket.app.state)
-    registry["clients"][connection_id] = {
-        "connected_at": datetime.now().isoformat(),
-        "rom": rom
-    }
-    
-    logger.info(f"[LED WS] Client connected: {connection_id}")
-    
-    # Import service here to avoid circular imports
-    from ..services.blinky.service import get_service as get_blinky_service
-    
-    try:
-        # Send initial connection confirmation (raw dict)
-        await websocket.send_json({
-            "type": "connected",
-            "connection_id": connection_id,
-            "message": "LED WebSocket ready"
-        })
-        
-        # If ROM provided, immediately stream pattern
-        if rom:
-            service = get_blinky_service()
-            async for frame in service.process_game_lights(rom):
-                # PERFORMANCE: Send raw dict directly, no Pydantic encoding
-                await websocket.send_json(frame)
-        
-        # Listen for client messages
-        while True:
-            try:
-                data = await websocket.receive_json()
-                msg_type = data.get("type", "")
-                
-                if msg_type == "ping":
-                    await websocket.send_json({"type": "pong", "timestamp": datetime.now().isoformat()})
-                
-                elif msg_type == "apply_pattern":
-                    target_rom = data.get("rom")
-                    if not target_rom:
-                        await websocket.send_json({"type": "error", "message": "ROM required"})
-                        continue
-                    
-                    service = get_blinky_service()
-                    async for frame in service.process_game_lights(target_rom):
-                        # PERFORMANCE: Raw dict streaming
-                        await websocket.send_json(frame)
-                
-                elif msg_type == "test_pattern":
-                    service = get_blinky_service()
-                    async for frame in service.apply_test_pattern():
-                        await websocket.send_json(frame)
-                
-                elif msg_type == "all_dark":
-                    service = get_blinky_service()
-                    await service.apply_all_dark()
-                    await websocket.send_json({"type": "all_dark_complete"})
-                
-                else:
-                    await websocket.send_json({"type": "error", "message": f"Unknown type: {msg_type}"})
-                    
-            except WebSocketDisconnect:
-                break
-            except Exception as e:
-                logger.error(f"[LED WS] Message error: {e}")
-                await websocket.send_json({"type": "error", "message": str(e)})
-                
-    finally:
-        # Cleanup connection
-        registry["clients"].pop(connection_id, None)
-        logger.info(f"[LED WS] Client disconnected: {connection_id}")
 
 
 # =============================================================================
@@ -1996,15 +2314,28 @@ class GameSelectionPayload(BaseModel):
     
     Extra fields are allowed to prevent 400 errors from unexpected data.
     """
-    # Allow extra fields to prevent validation failures
-    model_config = {"extra": "allow"}
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
     
     # Primary fields (from plugin)
-    rom: Optional[str] = Field(default=None, max_length=256)
-    emulator: str = Field(default="MAME", max_length=64)
+    rom: Optional[str] = Field(
+        default=None,
+        max_length=512,
+        validation_alias=AliasChoices("rom", "rom_name", "romName", "game_rom"),
+    )
+    emulator: Optional[str] = Field(default=None, max_length=64)
+    emulatorId: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        validation_alias=AliasChoices("emulatorId", "emulator_id"),
+    )
+    platform: Optional[str] = Field(default=None, max_length=128)
     
     # Alternative fields (from custom frontend)
-    gameId: Optional[str] = Field(default=None, max_length=256)
+    gameId: Optional[str] = Field(
+        default=None,
+        max_length=256,
+        validation_alias=AliasChoices("gameId", "game_id", "id", "launchbox_game_id"),
+    )
     title: Optional[str] = Field(default=None, max_length=256)
 
     @model_validator(mode='after')
@@ -2015,8 +2346,104 @@ class GameSelectionPayload(BaseModel):
         return self
 
     def get_rom(self) -> str:
-        """Return rom, falling back to gameId if rom not set."""
+        """Return the raw identifier; route resolution converts it to a ROM alias."""
         return self.rom or self.gameId or ""
+
+
+_LAUNCHBOX_GUID_RE = re.compile(
+    r"^\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?$"
+)
+
+
+def _clean_blinky_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip().strip('"').strip("'").strip()
+
+
+def _looks_like_launchbox_guid(value: Any) -> bool:
+    return bool(_LAUNCHBOX_GUID_RE.fullmatch(_clean_blinky_text(value)))
+
+
+def _rom_alias_from_value(value: Any) -> str:
+    text = _clean_blinky_text(value)
+    if not text:
+        return ""
+    try:
+        path = PureWindowsPath(text.replace("/", "\\"))
+        return (path.stem if path.suffix else path.name).strip() or text
+    except Exception:
+        return text
+
+
+def _rom_alias_from_game(game: Any) -> str:
+    for attr in ("rom_path", "application_path"):
+        rom = _rom_alias_from_value(getattr(game, attr, None))
+        if rom:
+            return rom
+    return ""
+
+
+async def _resolve_blinky_game_payload(payload: GameSelectionPayload, drive_root: Path) -> Dict[str, Any]:
+    """Resolve LaunchBox identifiers and paths to the ROM alias LEDBlinky expects."""
+    raw_rom = _rom_alias_from_value(payload.rom)
+    game_id = _clean_blinky_text(payload.gameId)
+    if not game_id and _looks_like_launchbox_guid(raw_rom):
+        game_id = raw_rom
+
+    if game_id:
+        try:
+            game = await run_in_threadpool(parser.get_game_by_id, game_id)
+        except Exception as exc:
+            logger.warning("[Blinky] LaunchBox game lookup failed for %s: %s", game_id, exc)
+            game = None
+        if game is not None:
+            resolved_rom = _rom_alias_from_game(game)
+            if resolved_rom:
+                platform = getattr(game, "platform", None)
+                emulator = LaunchBoxEmulatorResolver(drive_root).resolve(
+                    emulator_id=getattr(game, "emulator_id", None) or payload.emulatorId,
+                    platform=platform,
+                    explicit_emulator=payload.emulator,
+                )
+                if not emulator:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="LaunchBox game metadata did not resolve to a trustworthy emulator or RetroArch core.",
+                    )
+                return {
+                    "rom": resolved_rom,
+                    "emulator": emulator,
+                    "source": "launchbox_game_id",
+                    "game_id": game_id,
+                    "title": getattr(game, "title", None),
+                    "platform": platform,
+                    "emulator_id": getattr(game, "emulator_id", None) or payload.emulatorId,
+                }
+
+    if raw_rom and not _looks_like_launchbox_guid(raw_rom):
+        emulator = LaunchBoxEmulatorResolver(drive_root).resolve(
+            emulator_id=payload.emulatorId,
+            platform=payload.platform,
+            explicit_emulator=payload.emulator,
+        )
+        if not emulator:
+            raise HTTPException(
+                status_code=422,
+                detail="Blinky received a ROM alias without a trustworthy emulator identity.",
+            )
+        return {
+            "rom": raw_rom,
+            "emulator": emulator,
+            "source": "payload_rom",
+            "game_id": game_id or None,
+            "title": payload.title,
+        }
+
+    raise HTTPException(
+        status_code=422,
+        detail="Blinky game payload did not include a resolvable ROM alias or LaunchBox game id.",
+    )
 
 
 class AnimationPayload(BaseModel):
@@ -2058,10 +2485,10 @@ async def blinky_game_selected(request: Request, payload: GameSelectionPayload) 
     """
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
-    rom = payload.get_rom()
-    result = await manager.game_selected(rom, payload.emulator)
-    logger.debug(f"[Blinky] Game selected: {rom} -> debouncing")
-    return result
+    resolved = await _resolve_blinky_game_payload(payload, Path(request.app.state.drive_root))
+    result = await manager.game_selected(resolved["rom"], resolved["emulator"])
+    logger.debug("[Blinky] Game selected: %s source=%s -> debouncing", resolved["rom"], resolved["source"])
+    return {**result, "resolution": resolved}
 
 
 @router.post("/blinky/game-launch")
@@ -2074,10 +2501,16 @@ async def blinky_game_launch(request: Request, payload: GameSelectionPayload) ->
     """
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
-    rom = payload.get_rom()
-    result = await manager.game_launch(rom, payload.emulator)
-    logger.info(f"[Blinky] Game launch: {rom} ({payload.emulator}) -> {result.get('success')}")
-    return result
+    resolved = await _resolve_blinky_game_payload(payload, Path(request.app.state.drive_root))
+    result = await manager.game_launch(resolved["rom"], resolved["emulator"])
+    logger.info(
+        "[Blinky] Game launch: %s (%s) source=%s -> %s",
+        resolved["rom"],
+        resolved["emulator"],
+        resolved["source"],
+        result.get("success"),
+    )
+    return {**result, "resolution": resolved}
 
 
 @router.post("/blinky/game-stop")
@@ -2109,6 +2542,12 @@ async def blinky_animation_stop(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
     return await manager.stop_animation()
+
+
+@router.post("/blinky/effects/stop")
+async def blinky_effects_stop(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    return await BlinkyProcessManager.get_instance().stop_effects()
 
 
 @router.get("/blinky/manager-status")
@@ -2143,8 +2582,9 @@ async def blinky_translate_mapping(request: Request) -> Dict[str, Any]:
     - LEDBlinky's engine handles game-aware lighting
     """
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.blinky_export.sync")
     
-    result = LEDBlinkyTranslator.translate()
+    result = LEDBlinkyTranslator.translate(Path(request.app.state.drive_root))
     
     if result.get("success"):
         logger.info(f"[Translator] Successfully translated {result.get('mappings_count')} mappings")
@@ -2160,7 +2600,7 @@ async def blinky_translator_status(request: Request) -> Dict[str, Any]:
     Get the translator status including JSON and XML file states.
     """
     require_scope(request, "state")
-    return LEDBlinkyTranslator.get_status()
+    return LEDBlinkyTranslator.get_status(Path(request.app.state.drive_root))
 
 
 @router.get("/blinky/validate-xml")
@@ -2169,7 +2609,7 @@ async def blinky_validate_xml(request: Request) -> Dict[str, Any]:
     Validate the generated LEDBlinkyInputMap.xml file.
     """
     require_scope(request, "state")
-    return LEDBlinkyTranslator.validate_xml()
+    return LEDBlinkyTranslator.validate_xml(Path(request.app.state.drive_root))
 
 
 # =============================================================================
@@ -2180,6 +2620,36 @@ async def blinky_validate_xml(request: Request) -> Dict[str, Any]:
 # corrupting the lighting configuration ("Ghost Map" prevention).
 
 import subprocess
+
+
+@router.get("/blinky/native-integration")
+async def blinky_native_integration_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return LEDNativeIntegrationService(Path(request.app.state.drive_root)).status()
+
+
+@router.post("/blinky/native-integration/configure")
+async def blinky_configure_native_integration(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.native_integration.configure")
+    try:
+        return LEDNativeIntegrationService(
+            Path(request.app.state.drive_root)
+        ).ensure_launchbox_integration()
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/blinky/tools/controls-editor")
+async def blinky_launch_controls_editor(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.controls_editor.launch")
+    try:
+        return await LEDNativeIntegrationService(
+            Path(request.app.state.drive_root)
+        ).launch_controls_editor()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 @router.post("/blinky/tools/input-map")
 async def blinky_launch_input_map(request: Request) -> Dict[str, Any]:
@@ -2311,12 +2781,20 @@ class WizardStartPayload(BaseModel):
     """Payload for starting calibration wizard."""
     total_ports: int = Field(default=96, ge=1, le=256)
     player_count: int = Field(default=4, ge=2, le=4)
+    device_id: str = Field(default="ledwiz_0", min_length=1, max_length=120)
+    auto_detect: bool = False
 
 
 class WizardConfirmPayload(BaseModel):
     """Payload for confirming a button mapping."""
-    logical_id: str = Field(..., min_length=2, max_length=32, description="e.g., p1.b1, p2.start")
-    description: str = Field(default="", max_length=100)
+    logical_id: str = Field(..., min_length=2, max_length=64, description="e.g., p1.button1, p2.start")
+    description: str = Field(default="", max_length=120)
+
+
+def _rgb_output_count_for_players(player_count: int) -> int:
+    players = max(2, min(int(player_count), 4))
+    logical_controls = sum(10 if player <= 2 else 6 for player in range(1, players + 1))
+    return ((logical_controls + 4) * 3) + 3
 
 
 @router.get("/calibrate/wizard/status")
@@ -2335,19 +2813,49 @@ async def calibrate_wizard_start(request: Request, payload: WizardStartPayload) 
     """
     require_scope(request, "config")
     
+    device_ids: Optional[List[str]] = None
+    cabinet_output_count = _rgb_output_count_for_players(payload.player_count)
+    total_ports = min(payload.total_ports, cabinet_output_count)
+    detected_boards: List[Dict[str, Any]] = []
+    if payload.auto_detect:
+        doctor = LEDDeviceDoctorService(Path(request.app.state.drive_root))
+        boards = await doctor.detect_boards()
+        detected_boards = [board.as_dict() for board in boards]
+        if not boards:
+            raise HTTPException(
+                status_code=409,
+                detail="No physical LED-Wiz boards were detected. Calibration was not started.",
+            )
+        device_ids = [f"ledwiz_{max(0, board.unit - 1)}" for board in boards]
+        total_ports = min(len(device_ids) * 32, cabinet_output_count)
+
     session = await LEDCalibrationService.start_wizard(
-        total_ports=payload.total_ports,
-        player_count=payload.player_count
+        total_ports=total_ports,
+        player_count=payload.player_count,
+        device_id=payload.device_id,
+        device_ids=device_ids,
+        ports_per_device=32,
     )
-    
-    logger.info(f"[Calibration] Wizard started: {payload.total_ports} ports, {payload.player_count} players")
-    
+    status = LEDCalibrationService.get_status()
+    logger.info(
+        "[Calibration] Wizard started: %s ports, %s players, %s boards",
+        total_ports,
+        payload.player_count,
+        len(device_ids or [payload.device_id]),
+    )
     return {
         "status": "started",
         "token": session.token,
         "current_port": session.current_port,
         "total_ports": session.total_ports,
-        "player_count": session.player_count
+        "player_count": session.player_count,
+        "device_id": session.device_id,
+        "device_ids": session.device_ids or [session.device_id],
+        "detected_boards": detected_boards,
+        "current_device_id": status.current_device_id,
+        "current_local_port": status.current_local_port,
+        "current_board_index": status.current_board_index,
+        "board_count": status.board_count,
     }
 
 
@@ -2359,20 +2867,29 @@ async def calibrate_wizard_confirm(request: Request, payload: WizardConfirmPaylo
     The user clicked a button in the GUI - record the mapping and advance.
     """
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration.confirm")
     
     try:
+        confirmed_port = LEDCalibrationService.get_status().current_port
         session = await LEDCalibrationService.confirm_mapping(
             logical_id=payload.logical_id,
             description=payload.description,
             request=request,
         )
-        
+        status = LEDCalibrationService.get_status()
+        confirmed_entry = session.mappings.get(str(confirmed_port))
         return {
             "status": "confirmed" if session.is_active else "complete",
             "mapped": payload.logical_id,
+            "color_component": confirmed_entry.color_component if confirmed_entry else None,
             "current_port": session.current_port,
             "mapped_count": len(session.mappings),
-            "is_active": session.is_active
+            "is_active": session.is_active,
+            "current_device_id": status.current_device_id,
+            "current_local_port": status.current_local_port,
+            "current_board_index": status.current_board_index,
+            "board_count": status.board_count,
+            "duplicate_reassignments": list(session.duplicate_reassignments),
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -2384,18 +2901,31 @@ async def calibrate_wizard_skip(request: Request) -> Dict[str, Any]:
     Skip the current port (no LED visible or broken).
     """
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration.skip")
     
     try:
         session = await LEDCalibrationService.skip_port(request=request)
-        
+        status = LEDCalibrationService.get_status()
         return {
             "status": "skipped" if session.is_active else "complete",
             "current_port": session.current_port,
             "skipped_count": len(session.skipped_ports),
-            "is_active": session.is_active
+            "is_active": session.is_active,
+            "current_device_id": status.current_device_id,
+            "current_local_port": status.current_local_port,
+            "current_board_index": status.current_board_index,
+            "board_count": status.board_count,
         }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/calibrate/wizard/preview")
+async def calibrate_wizard_preview(request: Request) -> Dict[str, Any]:
+    """Preview the exact canonical mapping diff before applying it."""
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration.preview")
+    return await LEDCalibrationService.preview(request=request)
 
 
 @router.post("/calibrate/wizard/finish")
@@ -2404,6 +2934,7 @@ async def calibrate_wizard_finish(request: Request) -> Dict[str, Any]:
     Finish the calibration wizard and save mappings to JSON.
     """
     require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration.finish")
     
     result = await LEDCalibrationService.finish(request=request)
     logger.info(f"[Calibration] Wizard finished: {result}")
@@ -2420,4 +2951,3 @@ async def calibrate_wizard_cancel(request: Request) -> Dict[str, Any]:
     result = await LEDCalibrationService.cancel()
     logger.info("[Calibration] Wizard cancelled")
     return result
-

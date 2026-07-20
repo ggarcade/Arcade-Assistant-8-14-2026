@@ -18,7 +18,6 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from backend.constants.drive_root import get_ledblinky_root
 from backend.services.led_engine.ledwiz_discovery import discover_devices
-from backend.services.led_engine.ledwiz_shim_client import get_shim_client
 
 LEDWIZ_VENDOR_ID = 0xFAFA
 LEDWIZ_PID_MIN = 0x00F0
@@ -166,10 +165,13 @@ class LEDDeviceDoctorService:
         files_touched.append(str(settings_path))
         steps.append({"step": "repair_settings", **write_result})
 
-        build_result = await self._ensure_shim_daemon()
-        steps.append({"step": "ensure_shim_daemon", **build_result})
-        if build_result.get("path"):
-            files_touched.append(str(build_result["path"]))
+        steps.append(
+            {
+                "step": "custom_shim",
+                "status": "disabled",
+                "message": "Commercial LEDBlinky is the physical-output authority; Device Doctor does not build or start the custom shim.",
+            }
+        )
 
         restart_result = await self._restart_ledblinky()
         steps.append({"step": "restart_ledblinky", **restart_result})
@@ -306,14 +308,13 @@ class LEDDeviceDoctorService:
 
     def _shim_snapshot(self) -> Dict[str, Any]:
         daemon_path = self.led_engine_dir / "ledwiz_daemon.exe"
-        try:
-            status = dict(get_shim_client().status())
-        except Exception as exc:
-            status = {"shim_status": "unknown", "shim_error": str(exc)}
-        status["daemon_path"] = str(daemon_path)
-        status["daemon_exists"] = daemon_path.exists()
-        status["build_script"] = str(self.led_engine_dir / "build_daemon.bat")
-        return status
+        return {
+            "shim_status": "disabled",
+            "daemon_path": str(daemon_path),
+            "daemon_exists": daemon_path.exists(),
+            "build_script": str(self.led_engine_dir / "build_daemon.bat"),
+            "physical_output_authority": "commercial_ledblinky",
+        }
 
     def _commercial_snapshot(self) -> Dict[str, Any]:
         log_lines = self._tail_lines(self._log_path(), limit=12)
@@ -571,12 +572,8 @@ class LEDDeviceDoctorService:
             {
                 "id": "shim_runtime",
                 "label": "Arcade Assistant LED-Wiz shim",
-                "status": "ok" if shim.get("daemon_exists") and shim.get("shim_status") == "connected" else "warning",
-                "message": (
-                    "LED-Wiz shim pipe is connected."
-                    if shim.get("shim_status") == "connected"
-                    else "LED-Wiz shim daemon is missing or not connected; Device Doctor can try to build it."
-                ),
+                "status": "info",
+                "message": "Custom shim output is disabled; commercial LEDBlinky owns physical output.",
             },
             {
                 "id": "commercial_ledblinky",

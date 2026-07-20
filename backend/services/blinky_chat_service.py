@@ -8,16 +8,31 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import requests
+
 from backend.constants.drive_root import get_drive_root
+from backend.services.blinky_constitution import (
+    capability_registry_for_prompt,
+    detect_direct_template,
+    normalize_mode,
+    normalize_session_audience,
+    route_for_text,
+)
 from backend.services.drive_a_ai_client import SecureAIClient
 
 logger = logging.getLogger(__name__)
 
 _CANONICAL_DRIVE_ROOT = get_drive_root(context="blinky_chat_service")
 _PROMPT_CACHE: Dict[str, str] = {}
+_BLINKY_CHAT_MAX_TOKENS = 4096
+_BLINKY_EMPTY_RETRY_MAX_TOKENS = 8192
+_BLINKY_EMPTY_FALLBACK_REPLY = (
+    "Lights flickered on my end. Ask me again and I'll get the cabinet colors back in line."
+)
 
 
 def _prompt_candidates() -> List[Path]:
@@ -26,6 +41,31 @@ def _prompt_candidates() -> List[Path]:
         project_root / "prompts" / "blinky.prompt",
         _CANONICAL_DRIVE_ROOT / "prompts" / "blinky.prompt",
     ]
+
+
+def _knowledge_candidates() -> List[Path]:
+    project_root = Path(__file__).resolve().parents[2]
+    return [
+        project_root / "prompts" / "blinky_knowledge.md",
+        _CANONICAL_DRIVE_ROOT / "prompts" / "blinky_knowledge.md",
+    ]
+
+
+def _load_optional_knowledge_pack() -> str:
+    for candidate in _knowledge_candidates():
+        if candidate.exists():
+            return candidate.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _append_knowledge_pack(prompt: str, knowledge_text: str) -> str:
+    if not knowledge_text:
+        return prompt
+    return (
+        f"{prompt}\n\n"
+        "--- BLINKY DIAGNOSTIC KNOWLEDGE PACK ---\n"
+        f"{knowledge_text}"
+    )
 
 
 def _load_prompt_variants() -> Dict[str, str]:
@@ -43,14 +83,18 @@ def _load_prompt_variants() -> Dict[str, str]:
             f"panel=blinky prompt file not found; tried: {_prompt_candidates()}"
         )
 
+    knowledge_text = _load_optional_knowledge_pack()
+
     if "---DIAGNOSIS---" in prompt_text:
         chat_prompt, diagnosis_prompt = prompt_text.split("---DIAGNOSIS---", 1)
-        _PROMPT_CACHE["chat"] = chat_prompt.strip()
-        _PROMPT_CACHE["diagnosis"] = diagnosis_prompt.strip()
+        _PROMPT_CACHE["chat"] = _append_knowledge_pack(chat_prompt.strip(), knowledge_text)
+        _PROMPT_CACHE["diagnosis"] = _append_knowledge_pack(
+            diagnosis_prompt.strip(), knowledge_text
+        )
     else:
         cleaned = prompt_text.strip()
-        _PROMPT_CACHE["chat"] = cleaned
-        _PROMPT_CACHE["diagnosis"] = cleaned
+        _PROMPT_CACHE["chat"] = _append_knowledge_pack(cleaned, knowledge_text)
+        _PROMPT_CACHE["diagnosis"] = _append_knowledge_pack(cleaned, knowledge_text)
 
     return _PROMPT_CACHE
 
@@ -59,13 +103,25 @@ def _build_system_prompt(
     *,
     extra_context: Optional[Dict[str, Any]],
     is_diagnosis_mode: bool,
+    turn_mode: Optional[str] = None,
+    session_audience: Optional[str] = None,
 ) -> str:
     variants = _load_prompt_variants()
     prompt = variants["diagnosis"] if is_diagnosis_mode else variants["chat"]
-    if not extra_context:
-        return prompt
 
-    context_text = json.dumps(extra_context, indent=2, default=str)
+    mode = normalize_mode(turn_mode, diagnosis_mode=is_diagnosis_mode)
+    audience = normalize_session_audience(session_audience)
+    merged_context: Dict[str, Any] = {
+        "constitution": {
+            "conversationMode": mode,
+            "sessionAudience": audience,
+            "blinkyConstitution": capability_registry_for_prompt(),
+        }
+    }
+    if extra_context:
+        merged_context["cabinet"] = extra_context
+
+    context_text = json.dumps(merged_context, indent=2, default=str)
     return f"{prompt}\n\n--- CURRENT CABINET CONTEXT ---\n{context_text}"
 
 
@@ -74,9 +130,14 @@ def _extract_reply(result: Dict[str, Any]) -> str:
     if isinstance(candidates, list) and candidates:
         parts = (candidates[0].get("content") or {}).get("parts", [])
         if isinstance(parts, list) and parts:
-            text = parts[0].get("text", "")
-            if text:
-                return str(text).strip()
+            text_parts = [
+                str(part.get("text", "")).strip()
+                for part in parts
+                if isinstance(part, dict) and part.get("text")
+            ]
+            merged = "\n".join(part for part in text_parts if part).strip()
+            if merged:
+                return merged
 
     text = result.get("text")
     if isinstance(text, str) and text.strip():
@@ -102,47 +163,174 @@ def _extract_reply(result: Dict[str, Any]) -> str:
     return ""
 
 
+def _extract_stop_reason(result: Dict[str, Any]) -> str:
+    stop_reason = result.get("stop_reason") or result.get("finish_reason")
+    if isinstance(stop_reason, str) and stop_reason.strip():
+        return stop_reason.strip()
+
+    candidates = result.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        candidate_stop_reason = candidates[0].get("finishReason")
+        if isinstance(candidate_stop_reason, str) and candidate_stop_reason.strip():
+            return candidate_stop_reason.strip()
+    return "unknown"
+
+
+def _strip_turn_context_tag(reply: str) -> str:
+    return re.sub(r"(?i)\[mode=[^\];]*;\s*audience=[^\]]*\]\s*", "", reply).strip()
+
+
+def _history_content(turn: Dict[str, Any], *, diagnosis_mode: bool) -> str:
+    content = str(turn.get("content") or "").strip()
+    metadata = {
+        key: turn.get(key)
+        for key in ("turnId", "timestamp", "capabilityActions")
+        if turn.get(key) not in (None, [], "")
+    }
+    metadata["mode"] = normalize_mode(turn.get("mode"), diagnosis_mode=diagnosis_mode)
+    metadata["sessionAudience"] = normalize_session_audience(turn.get("sessionAudience"))
+    return f"[turn-context {json.dumps(metadata, default=str, separators=(',', ':'))}] {content}"
+
+
+def _provider_failure_fallback_reply() -> str:
+    return (
+        "Blinky's AI provider is unavailable right now, so I'm using local readiness. "
+        "Status: degraded. Software checks can continue, but physical LED proof still "
+        "requires the operator to visually confirm cabinet output. Run Device Doctor "
+        "or Roll Call before claiming cabinet lighting is ready."
+    )
+
+
 def chat_with_blinky(
     *,
     message: str,
-    history: List[Dict[str, str]],
+    history: List[Dict[str, Any]],
     cabinet_id: Optional[str],
     extra_context: Optional[Dict[str, Any]] = None,
     is_diagnosis_mode: bool = False,
+    turn_mode: Optional[str] = None,
+    session_audience: Optional[str] = None,
 ) -> Dict[str, Any]:
     client = SecureAIClient()
     resolved_cabinet_id = cabinet_id or client.cabinet_id or "unknown-cabinet"
+    mode = normalize_mode(turn_mode, diagnosis_mode=is_diagnosis_mode)
+    audience = normalize_session_audience(session_audience)
 
     logger.info(
-        "panel=blinky service_start cabinet_id=%s requested_diagnosis_mode=%s history_turns=%s",
+        "panel=blinky service_start cabinet_id=%s requested_diagnosis_mode=%s mode=%s audience=%s history_turns=%s",
         resolved_cabinet_id,
         is_diagnosis_mode,
+        mode,
+        audience,
         len(history or []),
     )
+
+    routed = route_for_text(message, mode=mode, session_audience=audience)
+    if routed:
+        return {
+            "reply": routed["message"],
+            "provider": "deterministic",
+            "model": "blinky_constitution",
+            "cabinet_id": resolved_cabinet_id,
+            "isDiagnosisMode": bool(is_diagnosis_mode),
+            "turnMode": mode,
+            "sessionAudience": audience,
+            "routed": routed,
+        }
+
+    direct = detect_direct_template(
+        message,
+        mode=mode,
+        session_audience=audience,
+        has_prior_turns=bool(history),
+    )
+    if direct:
+        return {
+            "reply": direct["message"],
+            "provider": "deterministic",
+            "model": "blinky_constitution",
+            "cabinet_id": resolved_cabinet_id,
+            "isDiagnosisMode": bool(is_diagnosis_mode),
+            "turnMode": mode,
+            "sessionAudience": audience,
+            "directTemplate": direct["situation"],
+        }
 
     messages: List[Dict[str, str]] = []
     for turn in history or []:
         role = turn.get("role")
         content = turn.get("content")
         if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
-            messages.append({"role": role, "content": content.strip()})
-    messages.append({"role": "user", "content": message.strip()})
-
-    result = client.call_ai(
-        panel="blinky",
-        messages=messages,
-        cabinet_id=resolved_cabinet_id,
-        system=_build_system_prompt(
-            extra_context=extra_context,
-            is_diagnosis_mode=is_diagnosis_mode,
-        ),
-        max_tokens=1024,
-        temperature=0.7,
+            messages.append(
+                {
+                    "role": role,
+                    "content": _history_content(turn, diagnosis_mode=is_diagnosis_mode),
+                }
+            )
+    messages.append(
+        {
+            "role": "user",
+            "content": f"[mode={mode}; audience={audience}] {message.strip()}",
+        }
     )
 
-    reply = _extract_reply(result)
+    system_prompt = _build_system_prompt(
+        extra_context=extra_context,
+        is_diagnosis_mode=is_diagnosis_mode,
+        turn_mode=mode,
+        session_audience=audience,
+    )
+
+    try:
+        result = client.call_ai(
+            panel="blinky",
+            messages=messages,
+            cabinet_id=resolved_cabinet_id,
+            system=system_prompt,
+            max_tokens=_BLINKY_CHAT_MAX_TOKENS,
+            temperature=0.7,
+        )
+    except (requests.HTTPError, requests.RequestException) as exc:
+        logger.warning(
+            "panel=blinky provider_failure_local_fallback cabinet_id=%s error=%s",
+            resolved_cabinet_id,
+            type(exc).__name__,
+        )
+        return {
+            "reply": _provider_failure_fallback_reply(),
+            "provider": "local",
+            "model": "provider-unavailable",
+            "cabinet_id": resolved_cabinet_id,
+            "isDiagnosisMode": bool(is_diagnosis_mode),
+            "turnMode": mode,
+            "sessionAudience": audience,
+        }
+
+    reply = _strip_turn_context_tag(_extract_reply(result))
     if not reply:
-        raise ValueError("panel=blinky SecureAIClient returned an empty response")
+        first_stop_reason = _extract_stop_reason(result)
+        logger.warning(
+            "panel=blinky empty_response_retry cabinet_id=%s stop_reason=%s",
+            resolved_cabinet_id,
+            first_stop_reason,
+        )
+        result = client.call_ai(
+            panel="blinky",
+            messages=messages,
+            cabinet_id=resolved_cabinet_id,
+            system=system_prompt,
+            max_tokens=_BLINKY_EMPTY_RETRY_MAX_TOKENS,
+            temperature=0.7,
+        )
+        reply = _strip_turn_context_tag(_extract_reply(result))
+        if not reply:
+            logger.warning(
+                "panel=blinky empty_response_fallback cabinet_id=%s first_stop_reason=%s retry_stop_reason=%s",
+                resolved_cabinet_id,
+                first_stop_reason,
+                _extract_stop_reason(result),
+            )
+            reply = _BLINKY_EMPTY_FALLBACK_REPLY
 
     provider = result.get("provider", "unknown")
     model = result.get("model", "unknown")
@@ -159,4 +347,6 @@ def chat_with_blinky(
         "model": model,
         "cabinet_id": resolved_cabinet_id,
         "isDiagnosisMode": bool(is_diagnosis_mode),
+        "turnMode": mode,
+        "sessionAudience": audience,
     }

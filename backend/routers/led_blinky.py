@@ -7,6 +7,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..services.blinky_constitution import (
+    BlinkyCapabilityFault,
+    reject_voice_write as reject_blinky_voice_write,
+)
 from ..services.led_mapping_service import LEDMappingService
 from ..services.policies import require_scope
 
@@ -103,6 +107,14 @@ def _mapping_service_from_request(request: Request) -> LEDMappingService:
     return LEDMappingService(request.app.state.drive_root, request.app.state.manifest)
 
 
+def _reject_blinky_voice_write(request: Request, action: str) -> None:
+    try:
+        confirmed = str(request.headers.get("x-aa-voice-confirmed") or "").strip().lower() == "true"
+        reject_blinky_voice_write(request.headers.get("x-turn-mode"), action, confirmed=confirmed)
+    except BlinkyCapabilityFault as fault:
+        raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
+
+
 async def log_led_change(request: Request, drive_root: Path, action: str, details: Dict[str, Any], backup_path: Optional[Path] = None):
     """Log LED action to changes.jsonl"""
     log_file = drive_root / ".aa" / "logs" / "led" / "changes.jsonl"
@@ -164,6 +176,7 @@ async def apply_led_mapping(request: Request, mapping_data: LEDMapping):
     """Apply LED mapping changes."""
     try:
         require_scope(request, "config")
+        _reject_blinky_voice_write(request, "led.mapping.apply")
         service = _mapping_service_from_request(request)
         profile_payload = mapping_data.to_profile_payload()
         preview_result = service.preview(profile_payload)

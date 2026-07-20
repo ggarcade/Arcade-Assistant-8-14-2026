@@ -1063,6 +1063,7 @@ export default function ControllerChuckPanel() {
   // Chat drawer
   const [chatOpen, setChatOpen] = useState(false);
   const [initialChatMessages, setInitialChatMessages] = useState([]);
+  const [handoffReady, setHandoffReady] = useState(false);
   const chuckSendRef = useRef(null);
   // F-10: live turn mode lifted from the chat sidebar so panel-owned writes can
   // send the real x-turn-mode header (the backend voice-write guard only rejects
@@ -1113,42 +1114,105 @@ export default function ControllerChuckPanel() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const url = new URL(window.location.href);
-    const handoffParam = url.searchParams.get('context');
+    const handoffContext = (url.searchParams.get('context') || '').trim();
     const noHandoff = url.searchParams.has('nohandoff');
-    let handoffContext = '';
+    let navigationHandoff = null;
 
     try {
-      handoffContext = decodeURIComponent(handoffParam || '').trim();
+      navigationHandoff = JSON.parse(url.searchParams.get('handoff') || 'null');
     } catch {
-      handoffContext = (handoffParam || '').trim();
+      navigationHandoff = null;
     }
 
-    const shouldHandoff = Boolean(handoffContext) && !noHandoff;
-    if (!shouldHandoff || handoffContext === handoffProcessedRef.current) {
-      return;
+    const shouldHandoff = !noHandoff && Boolean(handoffContext || navigationHandoff?.summary || navigationHandoff?.topic);
+    if (!shouldHandoff) {
+      setHandoffReady(true);
+      return undefined;
     }
 
-    handoffProcessedRef.current = handoffContext;
-    setInitialChatMessages([
-      {
-        id: 'chuck-handoff-user',
-        role: 'user',
-        content: `Dewey handoff context: ${handoffContext}`,
-        timestamp: new Date().toISOString(),
-      },
-      {
-        id: 'chuck-handoff-assistant',
-        role: 'assistant',
-        content: `I see Dewey sent you here for: "${handoffContext}"\n\nI'm Chuck. I can help with arcade controls, encoder wiring, and pin mapping. Tell me what you want to fix.`,
-        timestamp: new Date().toISOString(),
-      },
-    ]);
     setChatOpen(true);
 
-    url.searchParams.delete('context');
-    const nextSearch = url.searchParams.toString();
-    window.history.replaceState({}, '', `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`);
+    const visibleHandoffMessage = (record, sourceWarning = '') => {
+      const structured = record?.handoff || navigationHandoff || {};
+      const activeSubject = record?.active_subject || structured?.active_subject || null;
+      const summary = String(record?.summary || structured?.summary || handoffContext).trim();
+      const context = {
+        topic: record?.topic || structured?.topic || handoffContext || undefined,
+        title: structured?.title || activeSubject?.title || undefined,
+        platform: structured?.platform || activeSubject?.platform || undefined,
+        visual_intent: structured?.visual_intent || activeSubject?.visual_intent || undefined,
+        active_subject: activeSubject || undefined,
+      };
+      const visibleContext = Object.fromEntries(
+        Object.entries(context).filter(([, value]) => value !== undefined && value !== null && value !== '')
+      );
+      return [
+        'DEWEY HANDOFF',
+        `Summary: ${summary}`,
+        `Context: ${JSON.stringify(visibleContext)}`,
+        sourceWarning,
+        'Chuck received this handoff and is ready to continue the controller work.',
+      ].filter(Boolean).join('\n');
+    };
+
+    const loadHandoff = async () => {
+      let persistedHandoff = null;
+      let sourceWarning = '';
+      try {
+        const response = await fetch('/api/local/dewey/handoff/controller_chuck', {
+          headers: chuckHeaders('state'),
+          cache: 'no-store',
+        });
+        if (!response.ok) {
+          throw new Error(`Dewey handoff load failed (${response.status}).`);
+        }
+        const payload = await response.json();
+        persistedHandoff = payload?.handoff || null;
+        if (!persistedHandoff?.summary) {
+          throw new Error('Dewey handoff record did not contain a summary.');
+        }
+      } catch (error) {
+        console.error('[ControllerChuck] Dewey handoff load failed:', error);
+        sourceWarning = `Status: ${error?.message || 'Server handoff unavailable; using navigation context.'}`;
+      }
+
+      if (cancelled) return;
+
+      const fallbackRecord = navigationHandoff || (handoffContext
+        ? { summary: handoffContext, topic: handoffContext }
+        : null);
+      const handoffRecord = persistedHandoff || fallbackRecord;
+      const timestamp = new Date().toISOString();
+      setInitialChatMessages(handoffRecord ? [
+        {
+          id: 'chuck-dewey-handoff',
+          role: 'system',
+          content: visibleHandoffMessage(handoffRecord, sourceWarning),
+          timestamp,
+        },
+      ] : [
+        {
+          id: 'chuck-dewey-handoff-error',
+          role: 'system',
+          content: `DEWEY HANDOFF ERROR\n${sourceWarning || 'No handoff summary or context was available.'}`,
+          timestamp,
+        },
+      ]);
+      handoffProcessedRef.current = handoffRecord?.summary || handoffContext || 'error';
+      setHandoffReady(true);
+
+      url.searchParams.delete('context');
+      url.searchParams.delete('handoff');
+      const nextSearch = url.searchParams.toString();
+      window.history.replaceState({}, '', `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`);
+    };
+
+    loadHandoff();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Logo image — auto-loads from /gg-logo.png, falls back to text badge
@@ -1897,7 +1961,7 @@ export default function ControllerChuckPanel() {
     if (!transcript) return;
     setChatOpen(true);
     if (chuckSendRef.current) {
-      chuckSendRef.current(transcript);
+      chuckSendRef.current(transcript, { turnMode: 'voice' });
       return;
     }
     flash('Chuck chat is opening. Try the mic again once the drawer is ready.', 'error');
@@ -3655,18 +3719,22 @@ export default function ControllerChuckPanel() {
             >
               ✕
             </button>
-            <EngineeringBaySidebar
-              persona={CHUCK_PERSONA}
-              contextAssembler={chuckContextAssembler}
-              initialMessages={initialChatMessages}
-              micHandlers={chuckMicHandlers}
-              onSendRef={chuckSendRef}
-              onCapabilityAction={handleCapabilityAction}
-              autoExecuteCapabilityAction={shouldAutoExecuteChuckCapability}
-              onDiagnosticModeChange={setChuckDiagnosticModeActive}
-              onModeChange={setTurnMode}
-              onProposedFixFocus={handleProposedFixFocus}
-            />
+            {handoffReady ? (
+              <EngineeringBaySidebar
+                persona={CHUCK_PERSONA}
+                contextAssembler={chuckContextAssembler}
+                initialMessages={initialChatMessages}
+                micHandlers={chuckMicHandlers}
+                onSendRef={chuckSendRef}
+                onCapabilityAction={handleCapabilityAction}
+                autoExecuteCapabilityAction={shouldAutoExecuteChuckCapability}
+                onDiagnosticModeChange={setChuckDiagnosticModeActive}
+                onModeChange={setTurnMode}
+                onProposedFixFocus={handleProposedFixFocus}
+              />
+            ) : (
+              <div role="status" aria-live="polite">Loading Dewey handoff...</div>
+            )}
           </div>
 
         </div>{/* end chuck-layout */}

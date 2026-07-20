@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -23,8 +23,13 @@ router = APIRouter(tags=["blinky"])
 
 
 class ChatTurn(BaseModel):
+    turnId: Optional[str] = None
     role: str
     content: str
+    mode: Optional[str] = None
+    sessionAudience: Optional[str] = None
+    timestamp: Optional[Any] = None
+    capabilityActions: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class BlinkyChatRequest(BaseModel):
@@ -32,6 +37,8 @@ class BlinkyChatRequest(BaseModel):
     history: List[ChatTurn] = Field(default_factory=list)
     isDiagnosisMode: bool = False
     extraContext: Optional[Dict] = None
+    turnMode: Optional[str] = None
+    sessionAudience: Optional[str] = None
 
 
 class BlinkyChatResponse(BaseModel):
@@ -52,14 +59,19 @@ async def blinky_chat(request: Request, payload: BlinkyChatRequest) -> BlinkyCha
         len(payload.history),
     )
 
+    turn_mode = payload.turnMode or request.headers.get("x-turn-mode")
+    session_audience = payload.sessionAudience or request.headers.get("x-session-audience")
+
     try:
         result = await asyncio.to_thread(
             chat_with_blinky,
             message=payload.message,
-            history=[{"role": turn.role, "content": turn.content} for turn in payload.history],
+            history=[turn.model_dump() for turn in payload.history],
             cabinet_id=cabinet_id,
             extra_context=payload.extraContext,
             is_diagnosis_mode=payload.isDiagnosisMode,
+            turn_mode=turn_mode,
+            session_audience=session_audience,
         )
         logger.info(
             "panel=blinky route_complete route=/api/local/blinky/chat cabinet_id=%s provider=%s model=%s",

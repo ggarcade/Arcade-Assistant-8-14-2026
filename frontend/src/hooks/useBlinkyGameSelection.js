@@ -6,7 +6,7 @@
  * and rich game payloads:
  *   gameSelected({ id, title, platform, rom_path, application_path })
  */
-import { useState, useRef, useCallback } from 'react'
+import { useState, useRef, useCallback, useEffect } from 'react'
 import { getGatewayUrl } from '../services/gateway'
 import { buildStandardHeaders } from '../utils/identity'
 
@@ -38,7 +38,8 @@ const romFromPath = (value) => {
 }
 
 const normalizeBlinkyEmulator = (value) => {
-    const text = cleanText(value) || 'MAME'
+    const text = cleanText(value)
+    if (!text) return ''
     if (/\bmame\b/i.test(text)) {
         return 'MAME'
     }
@@ -86,7 +87,15 @@ const toGamePayload = (gameOrRom, emulator = 'MAME') => {
     }
 
     const game = (gameOrRom && typeof gameOrRom === 'object') ? gameOrRom : {}
-    const originalPlatform = cleanText(game.emulator || game.platform || emulator) || 'MAME'
+    const platform = cleanText(game.platform)
+    const configuredEmulator = cleanText(game.emulator || game.emulator_title || game.emulatorTitle)
+    const callerEmulator = cleanText(emulator)
+    const explicitEmulator = configuredEmulator || (
+        callerEmulator && callerEmulator.toLowerCase() !== platform.toLowerCase()
+            ? callerEmulator
+            : ''
+    )
+    const originalPlatform = platform || configuredEmulator || callerEmulator || 'MAME'
     const pathCandidate =
         game.application_path ||
         game.applicationPath ||
@@ -105,7 +114,9 @@ const toGamePayload = (gameOrRom, emulator = 'MAME') => {
         gameId: cleanText(game.gameId || game.id),
         title: cleanText(game.title || rom),
         originalPlatform,
-        emulator: normalizeBlinkyEmulator(originalPlatform)
+        platform,
+        emulatorId: cleanText(game.emulatorId || game.emulator_id),
+        ...(explicitEmulator ? { emulator: normalizeBlinkyEmulator(explicitEmulator) } : {})
     }
 }
 
@@ -113,9 +124,34 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
     const [isLoading, setIsLoading] = useState(false)
     const [lastSelectedGame, setLastSelectedGame] = useState(null)
     const debounceTimerRef = useRef(null)
+    const frontendSessionRef = useRef(null)
     const blinkyBaseUrl = `${getApiBase()}/api/local/blinky`
 
+    const ensureFrontendSession = useCallback(() => {
+        if (!frontendSessionRef.current) {
+            frontendSessionRef.current = fetch(`${blinkyBaseUrl}/system-start`, {
+                method: 'POST',
+                headers: buildStandardHeaders({
+                    panel: 'led-blinky',
+                    scope: 'config',
+                    extraHeaders: { 'Content-Type': 'application/json' }
+                })
+            }).then(async (response) => {
+                const data = await response.json().catch(() => ({}))
+                if (!response.ok || data?.success === false) {
+                    throw new Error(data?.message || `system-start failed: ${response.status}`)
+                }
+                return data
+            }).catch((error) => {
+                frontendSessionRef.current = null
+                throw error
+            })
+        }
+        return frontendSessionRef.current
+    }, [blinkyBaseUrl])
+
     const postBlinkyEvent = useCallback(async (eventName, payload) => {
+        await ensureFrontendSession()
         const response = await fetch(`${blinkyBaseUrl}/${eventName}`, {
             method: 'POST',
             headers: buildStandardHeaders({
@@ -131,7 +167,19 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
         }
 
         return await response.json().catch(() => ({}))
-    }, [blinkyBaseUrl])
+    }, [blinkyBaseUrl, ensureFrontendSession])
+
+    useEffect(() => {
+        ensureFrontendSession().catch((error) => {
+            console.warn('[Blinky] Frontend lighting session failed to start', error)
+        })
+        return () => {
+            if (debounceTimerRef.current) {
+                clearTimeout(debounceTimerRef.current)
+                debounceTimerRef.current = null
+            }
+        }
+    }, [ensureFrontendSession])
 
     const gameSelected = useCallback((gameOrRom, emulator = 'MAME') => {
         const payload = toGamePayload(gameOrRom, emulator)
@@ -151,11 +199,12 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
                 setLastSelectedGame(payload.title || payload.rom || payload.gameId)
             } catch (err) {
                 warnBlinkyError('game-selected', payload, err)
+                onToast(`LED preview failed: ${err.message}`, 'warning')
             } finally {
                 setIsLoading(false)
             }
         }, FRONTEND_DEBOUNCE_MS)
-    }, [postBlinkyEvent])
+    }, [onToast, postBlinkyEvent])
 
     const gameLaunch = useCallback(async (gameOrRom, emulator = 'MAME') => {
         if (debounceTimerRef.current) {

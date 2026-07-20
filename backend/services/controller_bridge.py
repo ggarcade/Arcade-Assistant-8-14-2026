@@ -86,6 +86,59 @@ def _backup_path(drive_root: Path, control_key: str) -> Path:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Sacred Button Law validator (module-level)
+# ─────────────────────────────────────────────────────────────────────────────
+# Kept as a standalone function (no instance state — only module constants) so
+# that bulk write paths such as controller.validate_mapping_structure can enforce
+# the same doctrine the bridge's single-control override path enforces.
+# See docs/audits/panels/controller-chuck-v2-audit.md finding F-12.
+
+def validate_sacred_law(
+    control_key: str,
+    button_num: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Assert the control_key respects the sacred button numbering.
+    Returns a conflict dict (severity "error") or None if clean.
+    """
+    parts = control_key.split(".")
+    if len(parts) < 2:
+        return None   # directional / util keys — no sacred law applies
+
+    player, control = parts[0], parts[1]
+    if not control.startswith("button"):
+        return None   # joystick / util — skip
+
+    if button_num is None:
+        try:
+            button_num = int("".join(filter(str.isdigit, control)))
+        except ValueError:
+            return None
+
+    if player in SACRED_PLAYERS_8BTN:
+        valid = SACRED_8BTN_TOP | SACRED_8BTN_BOTTOM
+    elif player in SACRED_PLAYERS_4BTN:
+        valid = SACRED_4BTN_TOP | SACRED_4BTN_BOTTOM
+    else:
+        return None   # unknown player — skip
+
+    if button_num not in valid:
+        return {
+            "type"        : "sacred_law_deviation",
+            "control_key" : control_key,
+            "button_num"  : button_num,
+            "valid_set"   : sorted(valid),
+            "message"     : (
+                f"Button {button_num} is not in the sacred set {sorted(valid)} for {player}. "
+                "The button numbering law is the Rosetta Stone for all 45+ emulator configs — "
+                "deviating from it will silently break controls across the whole stack."
+            ),
+            "severity"    : "error",
+        }
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # ControllerBridge
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -137,42 +190,11 @@ class ControllerBridge:
         """
         Assert the control_key respects the sacred button numbering.
         Returns a conflict dict or None if clean.
+
+        Delegates to the module-level validate_sacred_law so the same doctrine
+        is enforceable from non-bridge write paths (see F-12).
         """
-        parts = control_key.split(".")
-        if len(parts) < 2:
-            return None   # directional / util keys — no sacred law applies
-
-        player, control = parts[0], parts[1]
-        if not control.startswith("button"):
-            return None   # joystick / util — skip
-
-        if button_num is None:
-            try:
-                button_num = int("".join(filter(str.isdigit, control)))
-            except ValueError:
-                return None
-
-        if player in SACRED_PLAYERS_8BTN:
-            valid = SACRED_8BTN_TOP | SACRED_8BTN_BOTTOM
-        elif player in SACRED_PLAYERS_4BTN:
-            valid = SACRED_4BTN_TOP | SACRED_4BTN_BOTTOM
-        else:
-            return None   # unknown player — skip
-
-        if button_num not in valid:
-            return {
-                "type"        : "sacred_law_deviation",
-                "control_key" : control_key,
-                "button_num"  : button_num,
-                "valid_set"   : sorted(valid),
-                "message"     : (
-                    f"Button {button_num} is not in the sacred set {sorted(valid)} for {player}. "
-                    "The button numbering law is the Rosetta Stone for all 45+ emulator configs — "
-                    "deviating from it will silently break controls across the whole stack."
-                ),
-                "severity"    : "error",
-            }
-        return None
+        return validate_sacred_law(control_key, button_num)
 
     # ── Conflict detection ─────────────────────────────────────────────────────
 

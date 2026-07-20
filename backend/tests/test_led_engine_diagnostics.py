@@ -7,6 +7,20 @@ from backend.services.led_engine.engine import LEDEngine
 from backend.services.led_engine.ledwiz_discovery import DeviceInfo
 
 
+def test_led_router_exposes_one_websocket_protocol():
+    from backend.routers import led
+
+    websocket_routes = [
+        route
+        for route in led.router.routes
+        if getattr(route, "path", None) == "/ws"
+        and route.__class__.__name__ == "APIWebSocketRoute"
+    ]
+
+    assert len(websocket_routes) == 1
+    assert websocket_routes[0].endpoint.__name__ == "led_control_websocket"
+
+
 @pytest.mark.asyncio
 async def test_discover_devices_filters_supported_ids(monkeypatch):
     from backend.services.led_engine import ledwiz_discovery
@@ -63,9 +77,10 @@ async def test_device_registry_tracks_discovery(monkeypatch):
 
     registry = DeviceRegistry()
     await registry.refresh()
-    assert registry.simulation_mode() is False
+    assert registry.simulation_mode() is True
     devices = list(registry.all_devices())
     assert len(devices) == 1
+    assert devices[0].device_id == "mock-led-device"
     discovery = registry.discovery_snapshot()
     assert len(discovery) == 1
     assert discovery[0].serial_number == "LEDWIZ-XYZ"

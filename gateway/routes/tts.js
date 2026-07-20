@@ -1,4 +1,5 @@
 import express from 'express';
+import { Readable } from 'node:stream';
 import { errors } from '../lib/errors.js';
 
 const router = express.Router();
@@ -24,8 +25,27 @@ function hasElevenLabsApiKey() {
   return hasConfiguredValue(process.env.ELEVENLABS_API_KEY);
 }
 
+function getSupabaseTtsProxyAuth() {
+  const publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY;
+  const deviceId = process.env.AA_DEVICE_ID || process.env.AA_CABINET_ID;
+  const deviceToken = process.env.AA_DEVICE_TOKEN || process.env.AA_SERVICE_TOKEN;
+  if (
+    !hasConfiguredValue(process.env.SUPABASE_URL)
+    || !hasConfiguredValue(publishableKey)
+    || !hasConfiguredValue(deviceId)
+    || !hasConfiguredValue(deviceToken)
+  ) {
+    return null;
+  }
+  return {
+    apikey: publishableKey,
+    'x-device-id': deviceId,
+    'x-device-token': deviceToken
+  };
+}
+
 function hasSupabaseTtsProxy() {
-  return hasConfiguredValue(process.env.SUPABASE_URL) && hasConfiguredValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  return Boolean(getSupabaseTtsProxyAuth());
 }
 
 // ElevenLabs configuration
@@ -35,6 +55,7 @@ const ELEVENLABS_CONFIG = {
   maxTextLength: 2500,
   timeoutMs: 30000,
   voiceProfiles: {
+    dewey: process.env.DEWEY_VOICE_ID || 't0A4EWIngExKpUqW6AWI',
     vicky: process.env.VICKY_VOICE_ID || '21m00Tcm4TlvDq8ikWAM',
     lora: process.env.LORA_VOICE_ID || 'pFZP5JQG7iQjIQuC4Bku',
     sam: process.env.SAM_VOICE_ID || 'bIHbv24MWmeRgasZH58o', // Scorekeeper Sam - enthusiastic referee voice
@@ -48,6 +69,27 @@ const ELEVENLABS_CONFIG = {
   }
 };
 
+async function proxyTtsToFastApi(req, res) {
+  const backendUrl = req.app.locals.fastapiUrl;
+  const response = await fetch(`${backendUrl}/api/voice/tts`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(req.headers['x-device-id'] ? { 'x-device-id': req.headers['x-device-id'] } : {})
+    },
+    body: JSON.stringify(req.body || {})
+  });
+
+  res.status(response.status);
+  response.headers.forEach((value, key) => {
+    res.setHeader(key, value);
+  });
+  if (!response.body) {
+    return res.end();
+  }
+  return Readable.fromWeb(response.body).pipe(res);
+}
+
 router.post('/tts', async (req, res) => {
   console.log('[TTS Route] Request received:', {
     body: req.body,
@@ -56,6 +98,18 @@ router.post('/tts', async (req, res) => {
 
   // Guard: Return 501 if neither ELEVENLABS_API_KEY nor Supabase is configured
   if (!hasElevenLabsApiKey() && !hasSupabaseTtsProxy()) {
+    if (req.app.locals.fastapiUrl) {
+      try {
+        return await proxyTtsToFastApi(req, res);
+      } catch (error) {
+        console.error('[TTS Route] FastAPI fallback unavailable:', error);
+        return res.status(503).json({
+          code: 'TTS_BACKEND_UNAVAILABLE',
+          service: 'tts',
+          message: 'Local TTS service is unavailable'
+        });
+      }
+    }
     console.log('[TTS Route] Not configured - missing API key or Supabase credentials')
     return res.status(501).json({ code: 'NOT_CONFIGURED', service: 'tts' });
   }
@@ -98,12 +152,12 @@ router.post('/tts', async (req, res) => {
     const forceDirect = ['1', 'true', 'yes', 'on'].includes(String(process.env.TTS_FORCE_DIRECT || '').trim().toLowerCase())
 
     if (!forceDirect && hasSupabaseTtsProxy()) {
+      const supabaseAuth = getSupabaseTtsProxyAuth();
       // Use Supabase Edge Function
       apiUrl = `${process.env.SUPABASE_URL}/functions/v1/elevenlabs-proxy`;
       headers = {
         'Content-Type': 'application/json',
-        'apikey': process.env.SUPABASE_SERVICE_ROLE_KEY,
-        'Authorization': `Bearer ${process.env.SUPABASE_ANON_KEY}`
+        ...supabaseAuth
       };
       body = {
         text,
@@ -225,4 +279,3 @@ router.get('/voices', async (req, res) => {
 });
 
 export default router;
-

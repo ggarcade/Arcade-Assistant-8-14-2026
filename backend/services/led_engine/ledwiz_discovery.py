@@ -72,29 +72,22 @@ async def discover_devices() -> List[DeviceInfo]:
     return await asyncio.to_thread(_scan)
 
 
-async def register_devices(registry) -> Dict[str, "LEDWizShimDriver"]:
-    """Populate the LED registry with detected LED-Wiz drivers.
-    
-    Uses the C++ Shim-based driver for high-performance, reliable LED control.
-    """
-    from .ledwiz_shim_driver import LEDWizShimDriver
-    
-    devices_map: Dict[str, LEDWizShimDriver] = {}
-    try:
-        # Prioritize the C++ Shim driver as per the 'Day 5' mission briefing
-        logger.info("Initializing C++ Shim-based LED-Wiz drivers")
-        shim_drivers = await LEDWizShimDriver.discover()
+async def register_devices(registry) -> Dict[str, LEDWizDriver]:
+    """Refresh LED-Wiz discovery without claiming a writable custom driver.
 
-        # We also still perform HID discovery for UI reporting/discovery status
+    Commercial LEDBlinky is the physical-output authority.  The custom engine
+    keeps HID descriptors for diagnostics, but it must remain in simulation
+    until a separately verified driver is deliberately enabled.
+    """
+    devices_map: Dict[str, LEDWizDriver] = {}
+    try:
         discovered = await discover_devices()
         if hasattr(registry, "update_discovery"):
             registry.update_discovery(discovered)
-
-        # Register all potential shim drivers
-        for driver in shim_drivers:
-            devices_map[driver.device_id] = driver
-            
-        logger.info("Registered %d potential LED-Wiz units via C++ Shim", len(shim_drivers))
+        logger.info(
+            "Discovered %d LED-Wiz descriptor(s); custom output stays in simulation because LEDBlinky owns physical output",
+            len(discovered),
+        )
 
     except Exception as exc:  # pragma: no cover - defensive
         logger.error("LED-Wiz registration failed: %s", exc)

@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -11,48 +10,14 @@ from backend.services.drive_a_ai_client import (
 )
 
 
-class FakeQuery:
-    def __init__(self, response_data, log):
-        self._response_data = response_data
-        self._log = log
-        self._filters = []
-
-    def select(self, *args, **kwargs):
-        return self
-
-    def eq(self, column, value):
-        self._filters.append(("eq", column, value))
-        return self
-
-    def is_(self, column, value):
-        self._filters.append(("is_", column, value))
-        return self
-
-    def limit(self, value):
-        self._filters.append(("limit", value))
-        return self
-
-    def execute(self):
-        self._log.append(list(self._filters))
-        return SimpleNamespace(data=self._response_data)
-
-
-class FakeSupabase:
-    def __init__(self, responses):
-        self._responses = list(responses)
-        self.query_log = []
-
-    def table(self, name):
-        assert name == "panel_config"
-        response_data = self._responses.pop(0)
-        return FakeQuery(response_data, self.query_log)
-
-
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-role-key")
-    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "anon-key")
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "publishable-key")
+    monkeypatch.setenv("AA_SERVICE_TOKEN", "scoped-device-token")
+    monkeypatch.setenv("AA_DEVICE_ID", "cabinet-under-test")
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
     monkeypatch.setattr(
         SecureAIClient,
         "_get_cabinet_id",
@@ -62,71 +27,116 @@ def client(monkeypatch):
     return SecureAIClient()
 
 
-def test_resolver_returns_cabinet_override_when_present(client):
-    fake_supabase = FakeSupabase(
-        [[{"panel": "dewey", "cabinet_id": "cab-1", "provider": "openai", "enabled": True}]]
+def test_proxy_headers_use_scoped_cabinet_auth(client):
+    headers = client._proxy_headers()
+
+    assert headers == {
+        "Content-Type": "application/json",
+        "apikey": "publishable-key",
+        "x-device-id": "cabinet-under-test",
+        "x-device-token": "scoped-device-token",
+    }
+
+
+def test_query_panel_config_uses_cabinet_api(client, monkeypatch):
+    response = Mock(status_code=200)
+    response.json.return_value = {
+        "config": {
+            "panel": "dewey",
+            "cabinet_id": "cabinet-under-test",
+            "provider": "gemini",
+            "enabled": True,
+        }
+    }
+    post = Mock(return_value=response)
+    monkeypatch.setattr("backend.services.drive_a_ai_client.requests.post", post)
+
+    resolved = client._query_panel_config("dewey", "cabinet-under-test")
+
+    assert resolved["provider"] == "gemini"
+    post.assert_called_once_with(
+        "https://example.supabase.co/functions/v1/cabinet-api",
+        headers=client._proxy_headers(),
+        json={"action": "panel_config", "panel": "dewey"},
+        timeout=15,
     )
-    client._supabase_client = fake_supabase
+
+
+def test_resolver_returns_cabinet_override_when_present(client):
+    client._query_panel_config = Mock(
+        return_value={
+            "panel": "dewey",
+            "cabinet_id": "cab-1",
+            "provider": "openai",
+            "enabled": True,
+        }
+    )
 
     resolved = client._resolve_panel_config("dewey", "cab-1")
 
     assert resolved["provider"] == "openai"
-    assert len(fake_supabase.query_log) == 1
-    assert ("eq", "cabinet_id", "cab-1") in fake_supabase.query_log[0]
+    client._query_panel_config.assert_called_once_with("dewey", "cab-1")
 
 
 def test_resolver_falls_back_to_fleet_default_when_no_override(client):
-    fake_supabase = FakeSupabase(
-        [
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}],
-        ]
+    client._query_panel_config = Mock(
+        return_value={
+            "panel": "dewey",
+            "cabinet_id": None,
+            "provider": "gemini",
+            "enabled": True,
+        }
     )
-    client._supabase_client = fake_supabase
 
     resolved = client._resolve_panel_config("dewey", "cab-2")
 
     assert resolved["provider"] == "gemini"
-    assert len(fake_supabase.query_log) == 2
-    assert ("is_", "cabinet_id", "null") in fake_supabase.query_log[1]
+    client._query_panel_config.assert_called_once_with("dewey", "cab-2")
 
 
 def test_resolver_raises_panel_config_not_found_when_neither_exists(client):
-    fake_supabase = FakeSupabase([[], []])
-    client._supabase_client = fake_supabase
+    client._query_panel_config = Mock(return_value=None)
 
     with pytest.raises(PanelConfigNotFound):
         client._resolve_panel_config("dewey", "cab-3")
 
-    assert len(fake_supabase.query_log) == 2
+    client._query_panel_config.assert_called_once_with("dewey", "cab-3")
 
 
 def test_resolver_caches_result(client):
-    fake_supabase = FakeSupabase(
-        [
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}],
-        ]
+    client._query_panel_config = Mock(
+        return_value={
+            "panel": "dewey",
+            "cabinet_id": None,
+            "provider": "gemini",
+            "enabled": True,
+        }
     )
-    client._supabase_client = fake_supabase
 
     first = client._resolve_panel_config("dewey", "cab-4")
     second = client._resolve_panel_config("dewey", "cab-4")
 
     assert first == second
-    assert len(fake_supabase.query_log) == 2
+    client._query_panel_config.assert_called_once_with("dewey", "cab-4")
 
 
 def test_resolver_invalidate_cache_forces_requery(client):
-    fake_supabase = FakeSupabase(
-        [
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "gemini", "enabled": True}],
-            [],
-            [{"panel": "dewey", "cabinet_id": None, "provider": "openai", "enabled": True}],
+    client._query_panel_config = Mock(
+        side_effect=[
+            {
+                "panel": "dewey",
+                "cabinet_id": None,
+                "provider": "gemini",
+                "enabled": True,
+            },
+            {
+                "panel": "dewey",
+                "cabinet_id": None,
+                "provider": "openai",
+                "enabled": True,
+            },
         ]
     )
-    client._supabase_client = fake_supabase
 
     first = client._resolve_panel_config("dewey", "cab-5")
     client.invalidate_cache("dewey", None)
@@ -134,7 +144,7 @@ def test_resolver_invalidate_cache_forces_requery(client):
 
     assert first["provider"] == "gemini"
     assert second["provider"] == "openai"
-    assert len(fake_supabase.query_log) == 4
+    assert client._query_panel_config.call_count == 2
 
 
 def test_call_ai_raises_panel_disabled_when_enabled_false(client):

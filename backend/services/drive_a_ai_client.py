@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from backend.constants.drive_root import get_drive_root
+from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
 
 try:
     from supabase import create_client
@@ -120,11 +121,7 @@ class SecureAIClient:
         return self._supabase_client
 
     def _proxy_headers(self) -> Dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.supabase_request_key}",
-            "Content-Type": "application/json",
-            "apikey": self.supabase_request_key,
-        }
+        return build_supabase_proxy_headers({"Content-Type": "application/json"})
 
     def _get_cabinet_id(self) -> str:
         """Read cabinet ID from drive_root/.aa/device_id.txt."""
@@ -172,15 +169,18 @@ class SecureAIClient:
     def _query_panel_config(
         self, panel: str, cabinet_id: Optional[str]
     ) -> Optional[Dict[str, Any]]:
-        query = self._get_supabase_client().table("panel_config").select("*").eq("panel", panel)
-        if cabinet_id is None:
-            query = query.is_("cabinet_id", "null")
-        else:
-            query = query.eq("cabinet_id", cabinet_id)
-
-        response = query.limit(1).execute()
-        data = getattr(response, "data", None) or []
-        return data[0] if data else None
+        response = requests.post(
+            f"{self.supabase_url}/functions/v1/cabinet-api",
+            headers=self._proxy_headers(),
+            json={"action": "panel_config", "panel": panel},
+            timeout=15,
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        payload = response.json()
+        config = payload.get("config") if isinstance(payload, dict) else None
+        return config if isinstance(config, dict) else None
 
     def _resolve_panel_config(self, panel: str, cabinet_id: str) -> Dict[str, Any]:
         override_key = self._cache_key(panel, cabinet_id)
@@ -195,17 +195,14 @@ class SecureAIClient:
                 return dict(cached_default)
 
         try:
-            override = self._query_panel_config(panel, cabinet_id)
-            if override:
+            resolved = self._query_panel_config(panel, cabinet_id)
+            if resolved:
+                cache_key = (
+                    default_key if resolved.get("cabinet_id") is None else override_key
+                )
                 with self._cache_lock:
-                    self._panel_config_cache[override_key] = dict(override)
-                return dict(override)
-
-            fleet_default = self._query_panel_config(panel, None)
-            if fleet_default:
-                with self._cache_lock:
-                    self._panel_config_cache[default_key] = dict(fleet_default)
-                return dict(fleet_default)
+                    self._panel_config_cache[cache_key] = dict(resolved)
+                return dict(resolved)
         except Exception as exc:
             logger.exception(
                 "Failed resolving panel_config for panel=%s cabinet_id=%s",

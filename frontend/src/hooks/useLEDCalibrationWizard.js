@@ -270,12 +270,17 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setLastFinish(data)
             setLastPreview(data.preview ? { preview: data.preview } : null)
 
-            if (data.export?.success) {
+            if (data.export?.success && data.native_integration?.ready) {
                 onToast(`Mapped ${data.mapped_count} controls and updated LEDBlinkyInputMap.xml.`, 'success')
             } else if (data.export?.error) {
                 onToast(`Saved ${data.mapped_count} mappings but LEDBlinky export failed: ${data.export.error}`, 'warning')
+            } else if (data.native_integration?.error || data.native_integration?.ready === false) {
+                onToast(
+                    `Saved the LED mapping, but LaunchBox LEDBlinky integration failed: ${data.native_integration?.error || 'native integration is not ready'}`,
+                    'error'
+                )
             } else {
-                onToast(`Saved ${data.mapped_count} mappings to ${data.file_path}`, 'success')
+                onToast(`Saved ${data.mapped_count} mappings, but native game-lighting readiness was not proven.`, 'warning')
             }
 
             return data
