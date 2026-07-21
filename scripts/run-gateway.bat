@@ -18,4 +18,12 @@ if not defined NODE_ENV (
     set "NODE_ENV=production"
 )
 
+set "AA_GATEWAY_EXIT_MARKER=%AA_DRIVE_ROOT%.aa\logs\gateway.exit"
+if not exist "%AA_DRIVE_ROOT%.aa\logs" mkdir "%AA_DRIVE_ROOT%.aa\logs" >nul 2>&1
+if exist "%AA_GATEWAY_EXIT_MARKER%" del /Q "%AA_GATEWAY_EXIT_MARKER%" >nul 2>&1
+
 "%AA_REPO_ROOT%\.venv\Scripts\python.exe" "%AA_REPO_ROOT%\scripts\run_gateway_with_vault.py"
+set "AA_GATEWAY_EXIT_CODE=%ERRORLEVEL%"
+> "%AA_GATEWAY_EXIT_MARKER%.tmp" echo %AA_GATEWAY_EXIT_CODE%
+move /Y "%AA_GATEWAY_EXIT_MARKER%.tmp" "%AA_GATEWAY_EXIT_MARKER%" >nul 2>&1
+exit /b %AA_GATEWAY_EXIT_CODE%

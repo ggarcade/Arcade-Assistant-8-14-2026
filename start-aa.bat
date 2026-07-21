@@ -126,6 +126,8 @@ if exist "%CTRL_SRC%\*.png" (
 echo.
 
 echo [INFO] Starting FastAPI backend on 127.0.0.1:8000...
+set "BACKEND_EXIT_MARKER=%LOGDIR%\backend.exit"
+if exist "%BACKEND_EXIT_MARKER%" del /Q "%BACKEND_EXIT_MARKER%" >nul 2>&1
 start "AA-Backend" /min %ComSpec% /c call "%REPOROOT%scripts\run-backend.bat"
 
 echo [INFO] Waiting 8 seconds for backend initialization...
@@ -133,32 +135,43 @@ timeout /t 8 >nul
 
 echo [INFO] Waiting for backend to be ready (port 8000)...
 set BACKEND_READY=0
+set BACKEND_FAILED=0
+set BACKEND_EXIT_CODE=
 for /L %%i in (1,1,90) do (
-    if !BACKEND_READY! EQU 0 (
-        powershell -Command "if ((Test-NetConnection -ComputerName 127.0.0.1 -Port 8000 -WarningAction SilentlyContinue).TcpTestSucceeded) { exit 0 } else { exit 1 }" >nul 2>&1
-        if !ERRORLEVEL! EQU 0 (
-            set BACKEND_READY=1
-            echo.
-            echo [OK] Backend is listening on port 8000
+    if !BACKEND_READY! EQU 0 if !BACKEND_FAILED! EQU 0 (
+        if exist "%BACKEND_EXIT_MARKER%" (
+            set /p BACKEND_EXIT_CODE=<"%BACKEND_EXIT_MARKER%"
+            set BACKEND_FAILED=1
         ) else (
-            <nul set /p "=."
-            timeout /t 1 >nul
+            powershell -NoProfile -Command "$c = New-Object Net.Sockets.TcpClient; try { $a = $c.BeginConnect('127.0.0.1', 8000, $null, $null); if ($a.AsyncWaitHandle.WaitOne(500) -and $c.Connected) { $c.EndConnect($a); exit 0 }; exit 1 } catch { exit 1 } finally { $c.Dispose() }" >nul 2>&1
+            if !ERRORLEVEL! EQU 0 (
+                set BACKEND_READY=1
+                echo.
+                echo [OK] Internal backend is listening on port 8000
+            ) else (
+                <nul set /p "=."
+                timeout /t 1 >nul
+            )
         )
     )
 )
 if !BACKEND_READY! EQU 0 (
     echo.
-    echo [ERROR] Backend failed to start within 90 seconds!
+    if !BACKEND_FAILED! EQU 1 (
+        echo [ERROR] Internal backend exited before becoming ready ^(exit code !BACKEND_EXIT_CODE!^).
+    ) else (
+        echo [ERROR] Internal backend failed to start within the readiness window!
+    )
     echo         Check log: %LOGDIR%\backend.log
     echo.
     echo --- Last 20 lines of backend.log ---
     powershell -Command "Get-Content '%LOGDIR%\backend.log' -Tail 20 -ErrorAction SilentlyContinue"
     echo.
-    echo --- Probable cause (last error lines in backend.log) ---
+    echo --- Probable cause ^(last error lines in backend.log^) ---
     powershell -Command "Get-Content '%LOGDIR%\backend.log' -Tail 200 -ErrorAction SilentlyContinue | Select-String -Pattern 'RuntimeError|Traceback|rejected|refused|FATAL|ERROR' | Select-Object -Last 4 | ForEach-Object { $_.Line }"
     exit /b 1
 )
-echo [INFO] Backend startup window elapsed. Continuing to gateway startup.
+echo [INFO] Internal backend ready. Continuing to the user-facing gateway.
 
 echo [INFO] Starting Gateway server on 127.0.0.1:8787...
 rem WHY(STARTUP-READY-2): gateway stdout previously went nowhere, so a failed
@@ -166,6 +179,8 @@ rem cold start left only a stale gateway.log. Launch via start /min (same
 rem mechanism as the backend above) with output redirected so every run leaves
 rem current evidence. The AA-Gateway window title is what stop-aa.bat already
 rem targets in its taskkill fallback.
+set "GATEWAY_EXIT_MARKER=%LOGDIR%\gateway.exit"
+if exist "%GATEWAY_EXIT_MARKER%" del /Q "%GATEWAY_EXIT_MARKER%" >nul 2>&1
 start "AA-Gateway" /min %ComSpec% /c call "%REPOROOT%scripts\run-gateway.bat" ^> "%LOGDIR%\gateway.log" 2^>^&1
 
 rem WHY(STARTUP-READY-2): a fixed 6-second wait launched Electron long before
@@ -176,29 +191,40 @@ rem failure dialog. Gate the shell on the exact URL it loads: /assistants
 rem returning HTTP 200.
 echo [INFO] Waiting for gateway to serve /assistants (up to ~5 minutes on a cold start)...
 set GATEWAY_READY=0
+set GATEWAY_FAILED=0
+set GATEWAY_EXIT_CODE=
 for /L %%i in (1,1,300) do (
-    if !GATEWAY_READY! EQU 0 (
-        powershell -NoProfile -Command "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8787/assistants' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; exit 1" >nul 2>&1
-        if !ERRORLEVEL! EQU 0 (
-            set GATEWAY_READY=1
-            echo.
-            echo [OK] Gateway is serving /assistants on port 8787
+    if !GATEWAY_READY! EQU 0 if !GATEWAY_FAILED! EQU 0 (
+        if exist "%GATEWAY_EXIT_MARKER%" (
+            set /p GATEWAY_EXIT_CODE=<"%GATEWAY_EXIT_MARKER%"
+            set GATEWAY_FAILED=1
         ) else (
-            <nul set /p "=."
-            timeout /t 1 >nul
+            powershell -NoProfile -Command "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8787/assistants' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; exit 1" >nul 2>&1
+            if !ERRORLEVEL! EQU 0 (
+                set GATEWAY_READY=1
+                echo.
+                echo [OK] User-facing gateway is serving /assistants on port 8787
+            ) else (
+                <nul set /p "=."
+                timeout /t 1 >nul
+            )
         )
     )
 )
 if !GATEWAY_READY! EQU 0 (
     echo.
-    echo [ERROR] Gateway did not serve http://127.0.0.1:8787/assistants within the readiness window!
+    if !GATEWAY_FAILED! EQU 1 (
+        echo [ERROR] User-facing gateway exited before becoming ready ^(exit code !GATEWAY_EXIT_CODE!^).
+    ) else (
+        echo [ERROR] Gateway did not serve http://127.0.0.1:8787/assistants within the readiness window!
+    )
     echo         The Electron shell was NOT launched.
     echo         Check log: %LOGDIR%\gateway.log
     echo.
     echo --- Last 20 lines of gateway.log ---
     powershell -Command "Get-Content '%LOGDIR%\gateway.log' -Tail 20 -ErrorAction SilentlyContinue"
     echo.
-    echo --- Probable cause (last error lines in gateway.log) ---
+    echo --- Probable cause ^(last error lines in gateway.log^) ---
     powershell -Command "Get-Content '%LOGDIR%\gateway.log' -Tail 200 -ErrorAction SilentlyContinue | Select-String -Pattern 'RuntimeError|Traceback|rejected|refused|FATAL|ERROR' | Select-Object -Last 4 | ForEach-Object { $_.Line }"
     exit /b 1
 )
