@@ -34,7 +34,34 @@ if "%SPA_BUILD%"=="" (
 echo [OK] Golden-image frontend build verified.
 echo [INFO] SPA build hash: %SPA_BUILD%
 echo.
+echo [STEP 4] Building and proving offline Python runtime...
+set "PYTHON_EXE=%CD%\.venv\Scripts\python.exe"
+if not exist "%PYTHON_EXE%" set "PYTHON_EXE=py -3.11"
+%PYTHON_EXE% scripts\factory_seal.py prepare-runtime --repo-root "%CD%"
+if errorlevel 1 (
+  echo [ERROR] Offline Python wheelhouse preparation failed.
+  exit /b 1
+)
+
+echo [STEP 5] Verifying shipped Node and Electron runtime...
+node -e "const major=Number(process.versions.node.split('.')[0]); if(major^<18) process.exit(1)"
+if errorlevel 1 (
+  echo [ERROR] Node 18 or newer is required on the factory OS.
+  exit /b 1
+)
+if not exist "node_modules" (
+  echo [ERROR] Repo-root node_modules is missing; gateway cannot boot offline.
+  exit /b 1
+)
+if not exist "frontend\node_modules\electron\dist\electron.exe" (
+  echo [ERROR] Shipped Electron runtime is missing.
+  exit /b 1
+)
+
+echo [OK] Offline backend, gateway, Electron, and frontend assets are prepared.
+echo.
 echo Next steps:
 echo   1. Run start-aa.bat for a serve-only smoke test.
-echo   2. Run clean_for_clone.bat immediately before imaging the drive.
+echo   2. Clone through Drive Manager and mark the verified target.
+echo   3. Run clean_for_clone.bat from this source against the target.
 exit /b 0

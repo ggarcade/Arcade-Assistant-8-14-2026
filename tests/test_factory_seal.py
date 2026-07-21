@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "factory_seal.py"
+SPEC = importlib.util.spec_from_file_location("factory_seal", SCRIPT_PATH)
+factory_seal = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+sys.modules[SPEC.name] = factory_seal
+SPEC.loader.exec_module(factory_seal)
+
+PREFLIGHT_PATH = REPO_ROOT / "scripts" / "preflight_clone.py"
+PREFLIGHT_SPEC = importlib.util.spec_from_file_location("factory_seal_preflight", PREFLIGHT_PATH)
+preflight = importlib.util.module_from_spec(PREFLIGHT_SPEC)
+assert PREFLIGHT_SPEC.loader is not None
+sys.modules[PREFLIGHT_SPEC.name] = preflight
+PREFLIGHT_SPEC.loader.exec_module(preflight)
+
+
+def _write(path: Path, value: str | bytes = "fixture\n") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(value, bytes):
+        path.write_bytes(value)
+    else:
+        path.write_text(value, encoding="utf-8")
+
+
+def make_target(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "Arcade Assistant Target"
+    repo = root / factory_seal.REPO_DIR_NAME
+
+    _write(repo / "start-aa.bat", "@echo off\n")
+    _write(repo / "backend" / "app.py", "fixture\n")
+    _write(repo / "gateway" / "server.js", "fixture\n")
+    _write(
+        repo / ".env",
+        "\n".join(
+            [
+                "AA_DEVICE_ID=donor-device",
+                "AA_DEVICE_TOKEN=donor-token",
+                "AA_SERVICE_TOKEN=legacy-token",
+                "DEVICE_NAME=Greg Cabinet",
+                "DEVICE_SERIAL=DONOR-001",
+                "AA_DRIVE_ROOT=W:\\\\",
+                "AA_IDENTITY_ROOT=W:\\\\.aa",
+                "GEMINI_MODEL=gemini-3.5-flash",
+                "SUPABASE_URL=https://example.supabase.co",
+                "SUPABASE_PUBLISHABLE_KEY=sb_publishable_fixture",
+                "SUPABASE_SERVICE_ROLE_KEY=",
+                "",
+            ]
+        ),
+    )
+    _write(repo / "frontend" / "dist" / "index.html")
+    _write(repo / "frontend" / "node_modules" / "electron" / "dist" / "electron.exe", b"electron")
+    _write(repo / "node_modules" / "gateway-dependency" / "index.js")
+    _write(repo / "backend" / "data" / "known_encoders.json", "[]\n")
+    _write(repo / "backend" / "configs" / "encoder_boards.json", '{"profiles": []}\n')
+    _write(repo / "gateway" / "data" / "dewey_art_index.json", "{}\n")
+    _write(repo / "backend" / "data" / "dewey_library_index_v1.json", "{}\n")
+    _write(repo / "backend" / "data" / "dewey_library_index_nes_v1.json", "{}\n")
+    _write(repo / "prompts" / "dewey.prompt")
+    _write(repo / "backend" / "cache" / "launchbox_parser_cache.json", "{}\n")
+    _write(repo / "runtime" / "python" / "wheels" / "fixture.whl", b"wheel")
+    _write(repo / "backend" / "requirements.txt", "fixture==1\n")
+    runtime_manifest = factory_seal._wheel_manifest(
+        repo / "runtime" / "python" / "wheels",
+        repo / "backend" / "requirements.txt",
+    )
+    _write(repo / "runtime" / "python" / "manifest.json", json.dumps(runtime_manifest))
+    _write(repo / "docs" / "config" / "operational_sequence_manifest.yaml", "version: 1\n")
+
+    _write(root / "LaunchBox" / "Data" / "Emulators.xml", "<Emulators />\n")
+    _write(root / "LaunchBox" / "LaunchBox.exe", b"launchbox")
+    _write(root / "Gun Build" / "Emulators" / "RetroArch" / "retroarch.exe", b"retroarch")
+    _write(root / "LaunchBox" / "License.xml", "donor-launchbox-license\n")
+    _write(root / "LEDBlinky" / "Greg_Ferguson-greg@example.com_4.dat", b"donor-led-license")
+    _write(root / "LEDBlinky" / "reg.dat", b"donor-registration")
+    _write(root / "LEDBlinky" / "License.txt", "vendor eula\n")
+    _write(root / ".aa" / "manifest.json", '{"schema_version": 1}\n')
+    _write(root / ".aa" / "device_id.txt", "donor-device\n")
+    _write(root / ".aa" / "cabinet_manifest.json", '{"device_id":"donor-device"}\n')
+    _write(
+        root / ".aa" / "credentials.dat",
+        json.dumps({"version": 1, "machine_bound": True, "secrets": {"AA_DEVICE_TOKEN": "00"}}),
+    )
+    _write(root / ".aa" / "proofs" / "input-proof.json", "{}\n")
+    _write(root / ".aa" / "state" / "profile" / "active_actor.json", "{}\n")
+    _write(root / "state" / "scorekeeper" / "scores.jsonl", '{"score":1}\n')
+    _write(root / "state" / "console_wizard" / "controls_signature.json", "donor-hash\n")
+    _write(repo / "state" / "scorekeeper" / "scores.jsonl", '{"score":1}\n')
+    _write(repo / "ROLLING_LOG.md", "internal\n")
+    _write(repo / "docs" / "private-plan.md", "internal\n")
+    _write(repo / ".git" / "HEAD", "ref: refs/heads/v2-clean\n")
+    _write(root / "Emulators" / "MAME" / "cfg" / "galaga.cfg", "donor session\n")
+    _write(root / "Emulators" / "MAME" / "cfg" / "default.cfg", "old default\n")
+    _write(root / "Emulators" / "MAME Gamepad" / "cfg" / "pacman.cfg", "donor session\n")
+    _write(root / "Emulators" / "MAME Gamepad" / "cfg" / "default.cfg", "old default\n")
+    factory_controls = {"mappings": {"p1.button1": {"keycode": "A"}}}
+    _write(root / "config" / "mappings" / "factory-default.json", json.dumps(factory_controls))
+    _write(root / "config" / "mappings" / "controls.json", '{"donor":true}\n')
+    return root, repo
+
+
+def mark(root: Path) -> Path:
+    return factory_seal.mark_target(
+        source_root=REPO_ROOT.parent,
+        target_root=root,
+        verified=True,
+    )
+
+
+def seal(root: Path, report_dir: Path, **kwargs) -> Path:
+    return factory_seal.seal_target(
+        source_root=REPO_ROOT.parent,
+        target_root=root,
+        report_dir=report_dir,
+        scorekeeper_confirmation=factory_seal.SCOREKEEPER_CONFIRMATION,
+        **kwargs,
+    )
+
+
+def test_refuses_live_source_root(tmp_path):
+    with pytest.raises(factory_seal.SealBlocked, match="equal or nested"):
+        factory_seal.seal_target(
+            source_root=REPO_ROOT.parent,
+            target_root=REPO_ROOT.parent,
+            report_dir=tmp_path,
+            scorekeeper_confirmation=factory_seal.SCOREKEEPER_CONFIRMATION,
+        )
+
+
+def test_requires_verified_marker_and_exact_scorekeeper_confirmation(tmp_path):
+    root, _repo = make_target(tmp_path)
+    with pytest.raises(factory_seal.SealBlocked, match="marker"):
+        seal(root, tmp_path / "reports")
+
+    mark(root)
+    with pytest.raises(factory_seal.SealBlocked, match="DELETE SCOREKEEPER"):
+        factory_seal.seal_target(
+            source_root=REPO_ROOT.parent,
+            target_root=root,
+            report_dir=tmp_path / "reports",
+            scorekeeper_confirmation="Y",
+        )
+    assert (root / ".aa" / "device_id.txt").exists()
+
+
+def test_successful_seal_removes_donor_state_and_preserves_runtime(tmp_path):
+    root, repo = make_target(tmp_path)
+    mark(root)
+    preserved_before = factory_seal.snapshot_preserved(root)
+
+    report_path = seal(root, tmp_path / "reports")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert report["status"] == "sealed"
+    assert report["preserved"] == preserved_before
+    assert not (root / ".aa" / "device_id.txt").exists()
+    assert not (root / ".aa" / "credentials.dat").exists()
+    assert not (root / "state" / "scorekeeper" / "scores.jsonl").exists()
+    assert not (repo / "state" / "scorekeeper" / "scores.jsonl").exists()
+    assert not (repo / ".git").exists()
+    assert not (root / "LaunchBox" / "License.xml").exists()
+    assert not (root / "LEDBlinky" / "Greg_Ferguson-greg@example.com_4.dat").exists()
+    assert not (root / "LEDBlinky" / "reg.dat").exists()
+    assert (root / "LEDBlinky" / "License.txt").exists()
+    assert not (root / factory_seal.TARGET_MARKER).exists()
+    assert not (root / factory_seal.QUARANTINE_NAME).exists()
+    assert not (repo / "docs" / "private-plan.md").exists()
+    assert (repo / "docs" / "config" / "operational_sequence_manifest.yaml").exists()
+    assert not (root / "Emulators" / "MAME" / "cfg" / "galaga.cfg").exists()
+    assert not (root / "Emulators" / "MAME Gamepad" / "cfg" / "pacman.cfg").exists()
+    assert (root / "config" / "mappings" / "controls.json").read_bytes() == (
+        root / "config" / "mappings" / "factory-default.json"
+    ).read_bytes()
+
+    env = (repo / ".env").read_text(encoding="utf-8")
+    assert f"AA_DEVICE_ID={factory_seal.UNPROVISIONED_DEVICE_ID}" in env
+    assert "AA_DEVICE_TOKEN=\n" in env
+    assert "AA_SERVICE_TOKEN=\n" in env
+    assert "GEMINI_MODEL=gemini-3.5-flash" in env
+    assert "SUPABASE_PUBLISHABLE_KEY=sb_publishable_fixture" in env
+    assert report["removed_license_sha256"]
+
+
+def test_service_role_and_credential_backup_block_before_mutation(tmp_path):
+    root, repo = make_target(tmp_path)
+    mark(root)
+    _write(repo / ".env.credentials.bak", "SUPABASE_SERVICE_ROLE_KEY=sb_secret_fixture\n")
+
+    with pytest.raises(factory_seal.SealBlocked, match="pre-seal security blockers"):
+        seal(root, tmp_path / "reports")
+
+    assert (root / ".aa" / "device_id.txt").exists()
+    assert (repo / ".git").exists()
+
+
+def test_unreadable_vault_blocks_before_mutation(tmp_path):
+    root, repo = make_target(tmp_path)
+    mark(root)
+    _write(root / ".aa" / "credentials.dat", "not-json\n")
+
+    with pytest.raises(factory_seal.SealBlocked, match="unreadable credential vault"):
+        seal(root, tmp_path / "reports")
+
+    assert (repo / ".git").exists()
+
+
+def test_injected_failure_rolls_everything_back(tmp_path):
+    root, repo = make_target(tmp_path)
+    mark(root)
+    original_env = (repo / ".env").read_bytes()
+    original_score = (root / "state" / "scorekeeper" / "scores.jsonl").read_bytes()
+
+    with pytest.raises(RuntimeError, match="injected"):
+        seal(root, tmp_path / "reports", fail_after_mutations=3)
+
+    assert (repo / ".env").read_bytes() == original_env
+    assert (root / "state" / "scorekeeper" / "scores.jsonl").read_bytes() == original_score
+    assert (repo / ".git").exists()
+    assert not (root / factory_seal.QUARANTINE_NAME).exists()
+
+
+def test_verify_runtime_detects_hash_drift(tmp_path):
+    repo = tmp_path / "repo"
+    requirements = repo / "backend" / "requirements.txt"
+    wheel = repo / "runtime" / "python" / "wheels" / "fixture.whl"
+    _write(requirements, "fixture==1\n")
+    _write(wheel, b"wheel")
+    manifest = factory_seal._wheel_manifest(wheel.parent, requirements)
+    _write(repo / "runtime" / "python" / "manifest.json", json.dumps(manifest))
+
+    assert factory_seal.verify_runtime(repo) == manifest
+    _write(wheel, b"changed")
+    with pytest.raises(factory_seal.SealBlocked, match="does not match"):
+        factory_seal.verify_runtime(repo)
+
+
+def test_license_hash_is_non_secret_evidence(tmp_path):
+    root, _repo = make_target(tmp_path)
+    donor = root / "LaunchBox" / "License.xml"
+    expected = hashlib.sha256(donor.read_bytes()).hexdigest()
+    mark(root)
+    report = json.loads(seal(root, tmp_path / "reports").read_text(encoding="utf-8"))
+    assert report["removed_license_sha256"]["LaunchBox/License.xml"] == expected
+    assert "donor-launchbox-license" not in json.dumps(report)
+
+
+def test_sealed_fixture_passes_read_only_preflight(tmp_path):
+    root, _repo = make_target(tmp_path)
+    mark(root)
+    seal(root, tmp_path / "reports")
+    report = preflight.run_preflight(
+        root,
+        stage="sealed",
+        write_markdown=False,
+        check_host_runtime=False,
+    )
+    assert report.verdict == preflight.VERDICT_READY, report.blockers

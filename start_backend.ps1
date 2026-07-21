@@ -91,12 +91,17 @@ function Ensure-Venv {
     }
 
     $systemPython = Get-SystemPython
+    $RuntimeVerifier = Join-Path $RepoRoot "scripts\factory_seal.py"
     Write-Warn ".venv not found; creating it using '$systemPython'"
 
     try {
         if ($systemPython -eq 'py') {
-            & py -3 -m venv (Join-Path $RepoRoot '.venv')
+            & py -3.11 $RuntimeVerifier verify-runtime --repo-root $RepoRoot
+            if ($LASTEXITCODE -ne 0) { throw "Offline runtime verification failed." }
+            & py -3.11 -m venv (Join-Path $RepoRoot '.venv')
         } else {
+            & python $RuntimeVerifier verify-runtime --repo-root $RepoRoot
+            if ($LASTEXITCODE -ne 0) { throw "Offline runtime verification failed." }
             & python -m venv (Join-Path $RepoRoot '.venv')
         }
     } catch {
@@ -135,6 +140,7 @@ try {
 }
 
 $ReqFile = Join-Path $ScriptDir "backend\requirements.txt"
+$WheelDir = Join-Path $ScriptDir "runtime\python\wheels"
 if (Test-Path $ReqFile) {
     $HashFile = Join-Path $ScriptDir ".venv\.requirements.hash"
     $FingerprintFile = Join-Path $ScriptDir ".venv\.requirements.fingerprint.json"
@@ -176,10 +182,15 @@ if (Test-Path $ReqFile) {
     }
 
     if ($NeedInstall) {
-        Write-Host "Installing backend requirements..." -ForegroundColor Cyan
-        & $PythonExe -m pip install -r $ReqFile
+        Write-Host "Installing backend requirements from the shipped offline wheelhouse..." -ForegroundColor Cyan
+        & $PythonExe (Join-Path $ScriptDir "scripts\factory_seal.py") verify-runtime --repo-root $ScriptDir
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "ERROR: pip install failed." -ForegroundColor Red
+            Write-Host "ERROR: Offline runtime verification failed. Run scripts\prepare_golden_image.bat on the golden source." -ForegroundColor Red
+            exit 1
+        }
+        & $PythonExe -m pip install --no-index --find-links $WheelDir -r $ReqFile
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "ERROR: offline pip install failed; network fallback is intentionally disabled." -ForegroundColor Red
             exit 1
         }
 
@@ -225,6 +236,21 @@ Write-Host ""
 $env:PYTHONUNBUFFERED = '1'  # Phase0F: ensure logs flush immediately
 Write-Host "Starting uvicorn on ${BindHost}:$EffectivePort..." -ForegroundColor Cyan
 
+$BackendLog = $null
+$TranscriptStarted = $false
+if ($env:AA_DRIVE_ROOT) {
+    try {
+        $BackendLogDir = Join-Path $env:AA_DRIVE_ROOT ".aa\logs"
+        New-Item -ItemType Directory -Force -Path $BackendLogDir | Out-Null
+        $BackendLog = Join-Path $BackendLogDir "backend.log"
+        Start-Transcript -Path $BackendLog -Append | Out-Null
+        $TranscriptStarted = $true
+        Write-Info "Backend startup log: $BackendLog"
+    } catch {
+        Write-Warn "Could not start backend transcript at $BackendLog"
+    }
+}
+
 $args = @(
     '-m', 'uvicorn',
     'backend.app:app',
@@ -235,4 +261,13 @@ if ($Reload) {
     $args += '--reload'
 }
 
-& $PythonExe @args
+$BackendExitCode = 1
+try {
+    & $PythonExe @args
+    $BackendExitCode = $LASTEXITCODE
+} finally {
+    if ($TranscriptStarted) {
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+}
+exit $BackendExitCode
