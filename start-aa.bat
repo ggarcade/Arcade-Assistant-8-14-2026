@@ -153,6 +153,9 @@ if !BACKEND_READY! EQU 0 (
     echo.
     echo --- Last 20 lines of backend.log ---
     powershell -Command "Get-Content '%LOGDIR%\backend.log' -Tail 20 -ErrorAction SilentlyContinue"
+    echo.
+    echo --- Probable cause (last error lines in backend.log) ---
+    powershell -Command "Get-Content '%LOGDIR%\backend.log' -Tail 200 -ErrorAction SilentlyContinue | Select-String -Pattern 'RuntimeError|Traceback|rejected|refused|FATAL|ERROR' | Select-Object -Last 4 | ForEach-Object { $_.Line }"
     exit /b 1
 )
 echo [INFO] Backend startup window elapsed. Continuing to gateway startup.
@@ -194,6 +197,9 @@ if !GATEWAY_READY! EQU 0 (
     echo.
     echo --- Last 20 lines of gateway.log ---
     powershell -Command "Get-Content '%LOGDIR%\gateway.log' -Tail 20 -ErrorAction SilentlyContinue"
+    echo.
+    echo --- Probable cause (last error lines in gateway.log) ---
+    powershell -Command "Get-Content '%LOGDIR%\gateway.log' -Tail 200 -ErrorAction SilentlyContinue | Select-String -Pattern 'RuntimeError|Traceback|rejected|refused|FATAL|ERROR' | Select-Object -Last 4 | ForEach-Object { $_.Line }"
     exit /b 1
 )
 echo [INFO] Gateway ready. Opening UI.
