@@ -18,6 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+try:
+    from scripts.aa_topology import inspect_aa_topology
+except ModuleNotFoundError:  # Direct ``python scripts/preflight_clone.py`` execution.
+    from aa_topology import inspect_aa_topology
+
 
 SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_MASTER_ROOT = SCRIPT_PATH.parents[2]
@@ -520,6 +525,11 @@ def run_preflight(
     repo = root / REPO_DIR_NAME
     now = now or datetime.now()
     blockers, skipped, scanned = collect_secret_and_backup_blockers(root)
+    aa_topology = inspect_aa_topology(root, repo)
+    if not aa_topology.is_canonical:
+        blockers.append(
+            f".aa topology must be one real drive-root store ({aa_topology.kind}): {aa_topology.detail}"
+        )
     blockers.extend(collect_dev_leftover_blockers(root))
     blockers.extend(collect_missing_item_blockers(root))
     if stage == "sealed":

@@ -61,11 +61,37 @@ def _target(tmp_path: Path):
     root = tmp_path / "cabinet"
     repo = root / "Arcade Assistant Local"
     repo.mkdir(parents=True)
+    (root / ".aa").mkdir()
+    (root / ".aa" / "manifest.json").write_text('{"schema_version":1}\n', encoding="utf-8")
     (repo / ".env").write_text(
         "AA_DEVICE_ID=generate-a-uuid-on-first-boot\nAA_DEVICE_TOKEN=old\nAA_SERVICE_TOKEN=old\nAA_DRIVE_ROOT=X:\\\n",
         encoding="utf-8",
     )
     return root, repo
+
+
+def test_target_install_rejects_independent_aa_stores_before_mutation(tmp_path, monkeypatch):
+    root, repo = _target(tmp_path)
+    (repo / ".aa").mkdir()
+    (repo / ".aa" / "credentials.dat").write_text("{}\n", encoding="utf-8")
+    before = (repo / ".env").read_bytes()
+    for key in factory_provision.PRIVILEGED_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(RuntimeError, match="independent"):
+        factory_provision.install_scoped_identity(
+            repo_root=repo,
+            drive_root=root,
+            device_id=DEVICE_ID,
+            device_token="t" * 48,
+            supabase_url="https://example.supabase.co",
+            publishable_key="public",
+            device_name="Cabinet",
+            device_serial="Serial",
+        )
+
+    assert (repo / ".env").read_bytes() == before
+    assert not (root / ".aa" / "device_id.txt").exists()
 
 
 def _fake_vault_writer(secrets, credentials_path):
@@ -113,7 +139,7 @@ def test_target_install_writes_one_identity_and_scoped_vault(tmp_path, monkeypat
 def test_target_install_rolls_back_every_file_when_status_rejects(tmp_path, monkeypatch):
     root, repo = _target(tmp_path)
     manifest = root / ".aa" / "cabinet_manifest.json"
-    manifest.parent.mkdir(parents=True)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text('{"device_id":"old"}\n', encoding="utf-8")
     before = {path: path.read_bytes() for path in (repo / ".env", manifest)}
     for key in factory_provision.PRIVILEGED_KEYS:
@@ -160,7 +186,7 @@ def test_target_install_rejects_service_role_process_before_mutation(tmp_path, m
 def test_require_local_identity_rejects_mismatch_without_repair(tmp_path):
     root, repo = _target(tmp_path)
     (repo / ".env").write_text(f"AA_DEVICE_ID={DEVICE_ID}\n", encoding="utf-8")
-    (root / ".aa").mkdir(parents=True)
+    (root / ".aa").mkdir(parents=True, exist_ok=True)
     (root / ".aa" / "device_id.txt").write_text(DEVICE_ID + "\n", encoding="utf-8")
     (root / ".aa" / "cabinet_manifest.json").write_text(
         json.dumps({"device_id": "55a9cb7a-b67a-4bf1-ae0b-0ef19e303cb4"}), encoding="utf-8"

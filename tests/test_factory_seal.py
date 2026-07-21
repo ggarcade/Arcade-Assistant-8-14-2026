@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -128,6 +130,22 @@ def seal(root: Path, report_dir: Path, **kwargs) -> Path:
     )
 
 
+def make_shared_source_topology(root: Path, repo: Path) -> None:
+    drive_aa = root / ".aa"
+    repo_aa = repo / ".aa"
+    drive_aa.rename(repo_aa)
+    if os.name == "nt":
+        completed = subprocess.run(
+            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "mklink", "/J", str(drive_aa), str(repo_aa)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+    else:
+        drive_aa.symlink_to(repo_aa, target_is_directory=True)
+
+
 def test_refuses_live_source_root(tmp_path):
     with pytest.raises(factory_seal.SealBlocked, match="equal or nested"):
         factory_seal.seal_target(
@@ -190,6 +208,58 @@ def test_successful_seal_removes_donor_state_and_preserves_runtime(tmp_path):
     assert "GEMINI_MODEL=gemini-3.5-flash" in env
     assert "SUPABASE_PUBLISHABLE_KEY=sb_publishable_fixture" in env
     assert report["removed_license_sha256"]
+
+
+def test_shared_golden_topology_is_normalized_to_one_real_root_store(tmp_path):
+    root, repo = make_target(tmp_path)
+    make_shared_source_topology(root, repo)
+    mark(root)
+
+    report = json.loads(seal(root, tmp_path / "reports").read_text(encoding="utf-8"))
+
+    assert report["aa_topology"] == {"input": "shared-drive-alias", "sealed": "canonical-root"}
+    assert (root / ".aa" / "manifest.json").is_file()
+    assert not (repo / ".aa").exists()
+    assert not os.path.islink(root / ".aa")
+
+
+def test_independent_aa_stores_block_seal_before_mutation(tmp_path):
+    root, repo = make_target(tmp_path)
+    _write(repo / ".aa" / "manifest.json", '{"schema_version":2}\n')
+    mark(root)
+    before = (repo / ".env").read_bytes()
+
+    with pytest.raises(factory_seal.SealBlocked, match="independent"):
+        seal(root, tmp_path / "reports")
+
+    assert (repo / ".env").read_bytes() == before
+    assert (root / ".aa" / "device_id.txt").exists()
+    assert (repo / ".git").exists()
+
+
+def test_failure_after_shared_topology_normalization_restores_alias_and_files(tmp_path, monkeypatch):
+    root, repo = make_target(tmp_path)
+    make_shared_source_topology(root, repo)
+    mark(root)
+    original_env = (repo / ".env").read_bytes()
+    original_snapshot = factory_seal.snapshot_preserved
+    calls = 0
+
+    def fail_on_post_mutation_snapshot(target):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected post-normalization failure")
+        return original_snapshot(target)
+
+    monkeypatch.setattr(factory_seal, "snapshot_preserved", fail_on_post_mutation_snapshot)
+    with pytest.raises(RuntimeError, match="post-normalization"):
+        seal(root, tmp_path / "reports")
+
+    assert os.path.samefile(root / ".aa", repo / ".aa")
+    assert (repo / ".env").read_bytes() == original_env
+    assert (repo / ".git").exists()
+    assert not (root / factory_seal.QUARANTINE_NAME).exists()
 
 
 def test_service_role_and_credential_backup_block_before_mutation(tmp_path):

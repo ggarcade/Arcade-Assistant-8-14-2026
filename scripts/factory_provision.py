@@ -13,6 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    from scripts.aa_topology import inspect_aa_topology
+except ModuleNotFoundError:  # Direct ``python scripts/factory_provision.py`` execution.
+    from aa_topology import inspect_aa_topology
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -142,6 +147,11 @@ def install_scoped_identity(
     root = drive_root.resolve()
     if not repo.is_dir() or not root.is_dir() or repo.parent != root:
         raise ValueError("repo_root must be the Arcade Assistant repository directly under drive_root")
+    aa_topology = inspect_aa_topology(root, repo)
+    if not aa_topology.is_canonical:
+        raise RuntimeError(
+            f"target provisioning requires one real drive-root .aa store ({aa_topology.kind}): {aa_topology.detail}"
+        )
     try:
         canonical_id = str(uuid.UUID(device_id.strip()))
     except ValueError as exc:

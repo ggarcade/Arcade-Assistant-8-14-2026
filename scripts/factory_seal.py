@@ -23,6 +23,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
+try:
+    from scripts.aa_topology import inspect_aa_topology, normalize_seal_topology, restore_seal_topology
+except ModuleNotFoundError:  # Direct ``python scripts/factory_seal.py`` execution.
+    from aa_topology import inspect_aa_topology, normalize_seal_topology, restore_seal_topology
+
 
 REPO_DIR_NAME = "Arcade Assistant Local"
 TARGET_MARKER = Path(".aa/factory-seal-target.json")
@@ -520,6 +525,10 @@ def seal_target(
     if not (target_repo / "start-aa.bat").is_file() or not (target / "LaunchBox" / "Data").is_dir():
         raise SealBlocked("target is not a recognized Arcade Assistant clone")
 
+    aa_topology = inspect_aa_topology(target, target_repo)
+    if not aa_topology.accepted_seal_input:
+        raise SealBlocked(f"unsafe .aa topology ({aa_topology.kind}): {aa_topology.detail}")
+
     marker = _load_and_validate_marker(source=source, target=target)
     validate_no_service_keys_or_backups(target)
     verify_runtime(target_repo)
@@ -545,6 +554,7 @@ def seal_target(
     journal = MutationJournal(target)
     removed: list[str] = []
     mutation_count = 0
+    topology_normalized = False
     try:
         for path in removals:
             if journal.stage_remove(path):
@@ -561,6 +571,8 @@ def seal_target(
         # Marker proves permission to seal but is identity-bearing factory residue.
         journal.stage_remove(target / TARGET_MARKER)
         removed.append(TARGET_MARKER.as_posix())
+
+        topology_normalized = normalize_seal_topology(aa_topology)
 
         preserved_after = snapshot_preserved(target)
         for label, before in preserved_before.items():
@@ -586,12 +598,20 @@ def seal_target(
             "preserved": preserved_after,
             "env_audit": env_audit,
             "removed_license_sha256": license_hashes,
+            "aa_topology": {
+                "input": aa_topology.kind,
+                "sealed": "canonical-root",
+            },
         }
         _atomic_write(report_path, json.dumps(report, indent=2).encode("utf-8"))
         journal.commit()
         return report_path
     except Exception:
-        journal.rollback()
+        try:
+            if topology_normalized:
+                restore_seal_topology(aa_topology)
+        finally:
+            journal.rollback()
         raise
 
 

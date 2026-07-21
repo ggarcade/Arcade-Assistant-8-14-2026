@@ -1,6 +1,8 @@
 import importlib.util
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import uuid
 from datetime import datetime
@@ -98,6 +100,39 @@ def test_sealed_fixture_passes(tmp_path):
     report = run(make_master_build(tmp_path))
     assert report.verdict == preflight.VERDICT_READY, report.blockers
     assert report.blockers == []
+
+
+def test_preflight_rejects_independent_aa_stores(tmp_path):
+    root = make_master_build(tmp_path)
+    repo_aa = root / preflight.REPO_DIR_NAME / ".aa"
+    _write(repo_aa / "manifest.json", '{"schema_version":2}\n')
+
+    report = run(root)
+
+    assert report.verdict == preflight.VERDICT_BLOCKED
+    assert any("independent" in item and ".aa topology" in item for item in report.blockers)
+
+
+def test_preflight_rejects_shared_source_alias_until_seal_normalizes_it(tmp_path):
+    root = make_master_build(tmp_path)
+    repo_aa = root / preflight.REPO_DIR_NAME / ".aa"
+    drive_aa = root / ".aa"
+    drive_aa.rename(repo_aa)
+    if os.name == "nt":
+        completed = subprocess.run(
+            [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "mklink", "/J", str(drive_aa), str(repo_aa)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+    else:
+        drive_aa.symlink_to(repo_aa, target_is_directory=True)
+
+    report = run(root)
+
+    assert report.verdict == preflight.VERDICT_BLOCKED
+    assert any("shared-drive-alias" in item and ".aa topology" in item for item in report.blockers)
 
 
 def test_public_anon_jwt_is_not_treated_as_private_secret(tmp_path):
