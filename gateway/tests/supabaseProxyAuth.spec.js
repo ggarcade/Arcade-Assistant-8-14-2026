@@ -28,7 +28,8 @@ describe('Supabase proxy auth headers', () => {
 
   it('adds cabinet identity when AA_DEVICE_ID is configured', async () => {
     process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
-    process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
+    delete process.env.AA_SERVICE_TOKEN;
+    process.env.AA_DEVICE_TOKEN = 'scoped-device-token';
     process.env.AA_DEVICE_ID = 'cabinet-under-test';
 
     const { buildSupabaseProxyHeaders } = await importAuth();
@@ -43,7 +44,8 @@ describe('Supabase proxy auth headers', () => {
   it('marks shared AI providers configured without a service-role key', async () => {
     process.env.SUPABASE_URL = 'https://example.supabase.co';
     process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test_key';
-    process.env.AA_SERVICE_TOKEN = 'scoped-device-token';
+    delete process.env.AA_SERVICE_TOKEN;
+    process.env.AA_DEVICE_TOKEN = 'scoped-device-token';
     process.env.AA_DEVICE_ID = 'cabinet-under-test';
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
 

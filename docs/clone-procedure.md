@@ -54,11 +54,21 @@ Exit code 0 is required. The sealed gate proves:
 ## 5. Bench-provision on the final cabinet PC
 
 1. Install the sealed drive in the final cabinet PC before encrypting credentials; DPAPI is machine- and user-bound.
-2. Use the factory-station issuer to create one cabinet UUID and one scoped token. The privileged Supabase key stays on the factory station.
-3. Enter the UUID/token through the target provisioning prompt. The installer writes matching identity state, encrypts `AA_DEVICE_TOKEN` in the target vault, and verifies `cabinet-api` status.
-4. Activate a separately purchased LaunchBox seat and LEDBlinky seat on this cabinet. Never copy the donor license files.
-5. Run provisioned preflight with the original factory-seal report:
+2. Apply `supabase/migrations/20260720210904_factory_issue_cabinet_credential.sql` from the secured factory Supabase CLI session. Verify that `PUBLIC`, `anon`, and `authenticated` cannot execute it and only `service_role` can.
+3. On the secured factory station, put `SUPABASE_SERVICE_ROLE_KEY` in process memory and issue one credential. The command prints the UUID and plaintext token exactly once and writes neither to disk:
 
+   ```powershell
+   scripts\issue_factory_credential.ps1 -SupabaseUrl "https://<project>.supabase.co" -CabinetName "Cabinet 001" -CabinetSerial "AA-001"
+   ```
+
+4. On the final cabinet PC, install the issued values through the non-echoing prompt. This command refuses any process containing a service-role key, writes matching identity state, encrypts only the scoped credential set with DPAPI, and verifies `cabinet-api` status:
+
+   ```powershell
+   scripts\provision_and_verify.ps1 -Root "X:\Arcade Assistant Local" -DriveRoot "X:\" -DeviceId "<issued-uuid>"
+   ```
+
+5. Activate a separately purchased LaunchBox seat and LEDBlinky seat on this cabinet. Never copy the donor license files.
+6. Run provisioned preflight with the original factory-seal report:
    ```powershell
    py -3.11 scripts\preflight_clone.py --root X:\ --stage provisioned --seal-report "<factory-seal-report.json>" --report-dir "<external-report-dir>"
    ```

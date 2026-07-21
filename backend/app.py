@@ -39,20 +39,100 @@ load_env_file()
 
 # ── Load Tier 1 secrets from DPAPI vault ───────────────────────────────────
 if _VAULT_AVAILABLE:
-    _vault_loaded = _load_vault_secrets()
+    try:
+        _vault_loaded = _load_vault_secrets()
+    except Exception as _vault_error:  # noqa: BLE001
+        if os.getenv("AA_REQUIRE_PROVISIONED_IDENTITY", "").strip().lower() in {"1", "true", "yes"}:
+            raise RuntimeError("production startup could not resolve the scoped cabinet credential vault") from _vault_error
+        _logging.getLogger("aa.startup").warning("DPAPI vault could not be resolved in development: %s", _vault_error)
+        _vault_loaded = False
     if not _vault_loaded:
-        _logging.getLogger("aa.startup").warning(
-            "DPAPI vault not loaded — Supabase/fleet operations will use "
-            ".env values only. Run 'python encrypt_secrets.py' to initialize "
-            "the vault on this machine."
-        )
+        if os.getenv("AA_REQUIRE_PROVISIONED_IDENTITY", "").strip().lower() in {"1", "true", "yes"}:
+            raise RuntimeError("production startup requires a readable scoped cabinet credential vault")
+        _logging.getLogger("aa.startup").warning("DPAPI vault not loaded; development cloud operations are unavailable")
 else:
-    _logging.getLogger("aa.startup").warning(
-        "secrets_loader not found — running without DPAPI vault. "
-        "Expected at: <AA_DRIVE_ROOT>/Arcade Assistant Local/secrets_loader.py"
-    )
+    if os.getenv("AA_REQUIRE_PROVISIONED_IDENTITY", "").strip().lower() in {"1", "true", "yes"}:
+        raise RuntimeError("production startup requires the scoped credential vault loader")
+    _logging.getLogger("aa.startup").warning("secrets_loader not found; development cloud operations are unavailable")
 
 logger = _logging.getLogger("aa.startup")
+
+
+class _StructuredStartupLogger:
+    def info(self, event: str, **fields: Any) -> None:
+        logger.info("%s %s", event, fields)
+
+    def warning(self, event: str, **fields: Any) -> None:
+        logger.warning("%s %s", event, fields)
+
+    def error(self, event: str, **fields: Any) -> None:
+        logger.error("%s %s", event, fields)
+
+
+structured_startup_logger = _StructuredStartupLogger()
+CABINET_REGISTRATION_TIMEOUT_SECONDS = 15
+
+
+def _append_startup_warning(app: FastAPI, component: str, message: str) -> None:
+    warnings = getattr(app.state, "startup_warnings", None)
+    if not isinstance(warnings, list):
+        warnings = []
+        app.state.startup_warnings = warnings
+    warnings.append({"component": component, "message": message, "severity": "warning"})
+
+
+def _handle_cabinet_registration_result(app: FastAPI, result: Dict[str, Any]) -> None:
+    if result.get("success"):
+        structured_startup_logger.info(
+            "cabinet_registration_complete",
+            status=result.get("status", "unknown"),
+            action="startup_continues",
+        )
+        print(f"Cabinet credential verified: device_id={result.get('device_id')}")
+        return
+    message = "Cabinet registration did not complete. The cabinet will retry on the next heartbeat."
+    structured_startup_logger.warning(
+        "cabinet_registration_degraded",
+        error=str(result.get("error", "unknown")),
+        status=result.get("status", "unknown"),
+        action="registration_skipped_startup_continues",
+    )
+    _append_startup_warning(app, "cabinet_registration", message)
+
+
+async def _start_cabinet_registration_and_heartbeat(app: FastAPI) -> None:
+    from backend.services.cabinet_registration import register_cabinet_async
+    from backend.services.heartbeat import start_heartbeat_task
+
+    try:
+        result = await asyncio.wait_for(
+            register_cabinet_async(),
+            timeout=CABINET_REGISTRATION_TIMEOUT_SECONDS,
+        )
+        _handle_cabinet_registration_result(app, result)
+    except asyncio.TimeoutError:
+        message = "Cabinet registration timed out. The cabinet will retry on the next heartbeat."
+        structured_startup_logger.error(
+            "cabinet_registration_timeout",
+            timeout_seconds=CABINET_REGISTRATION_TIMEOUT_SECONDS,
+            action="registration_skipped_startup_continues",
+        )
+        _append_startup_warning(app, "cabinet_registration", message)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        structured_startup_logger.error(
+            "cabinet_registration_failed",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            action="registration_skipped_startup_continues",
+        )
+        _append_startup_warning(
+            app,
+            "cabinet_registration",
+            "Cabinet registration failed. The cabinet will retry on the next heartbeat.",
+        )
+    app.state._hb_task = start_heartbeat_task()
 
 print("DEBUG: .env file loaded")
 
@@ -588,20 +668,9 @@ async def lifespan(app: FastAPI):
                     f.write(json.dumps(record) + "\n")
         except Exception as e:
             print(f"WARNING: Failed to write startup timing: {e}")
-        # Cabinet self-registration and heartbeat — ENABLED for drive duplication readiness
+        # Scoped status verification is bounded so a cloud outage cannot stall local startup.
         try:
-            from backend.services.cabinet_registration import register_cabinet_async
-            from backend.services.heartbeat import start_heartbeat_task
-            try:
-                reg_result = await register_cabinet_async()
-                if reg_result.get('success'):
-                    print(f"Cabinet registered: device_id={reg_result.get('device_id')}, mac={reg_result.get('mac')}")
-                else:
-                    print(f"Cabinet registration skipped: {reg_result.get('error', 'unknown')}")
-                print(f"Cabinet status: {reg_result.get('status', 'unknown')}")
-            except Exception as reg_err:
-                print(f"WARNING: Cabinet registration failed (non-fatal): {reg_err}")
-            app.state._hb_task = start_heartbeat_task()
+            await _start_cabinet_registration_and_heartbeat(app)
             print("Heartbeat loop started (30s interval)")
         except Exception as he_init:
             print(f"WARNING: Cabinet registration/heartbeat not started: {he_init}")
@@ -785,10 +854,6 @@ if __name__ == "__main__":
         port=8000,
         reload=True if os.getenv("DEBUG") else False
     )
-
-
-
-
 
 
 

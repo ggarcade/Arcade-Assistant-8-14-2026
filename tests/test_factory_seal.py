@@ -240,6 +240,8 @@ def test_verify_runtime_detects_hash_drift(tmp_path):
     _write(repo / "runtime" / "python" / "manifest.json", json.dumps(manifest))
 
     assert factory_seal.verify_runtime(repo) == manifest
+    requirements.write_bytes(b"fixture==1\r\n")
+    assert factory_seal.verify_runtime(repo) == manifest
     _write(wheel, b"changed")
     with pytest.raises(factory_seal.SealBlocked, match="does not match"):
         factory_seal.verify_runtime(repo)

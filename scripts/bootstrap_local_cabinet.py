@@ -9,7 +9,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.services.cabinet_identity import ensure_local_identity
+from backend.services.cabinet_identity import ensure_local_identity, require_local_identity
 from backend.startup_manager import _bootstrap_manifest
 
 
@@ -27,6 +27,11 @@ def load_env_file() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description='Bootstrap local cabinet identity and clone-safe config files.')
     parser.add_argument('--drive-root', dest='drive_root', default=os.getenv('AA_DRIVE_ROOT', ''), help='Cabinet drive root (for example A:\\)')
+    parser.add_argument(
+        '--require-provisioned',
+        action='store_true',
+        help='Refuse sealed or mismatched identity instead of generating a development identity.',
+    )
     args = parser.parse_args()
 
     load_env_file()
@@ -45,7 +50,10 @@ def main() -> int:
     if not manifest_path.exists():
         _bootstrap_manifest(drive_root, raw_drive_root)
 
-    identity = ensure_local_identity(drive_root)
+    if args.require_provisioned:
+        identity = require_local_identity(drive_root)
+    else:
+        identity = ensure_local_identity(drive_root)
     print(f'BOOTSTRAP_DEVICE_ID={identity.device_id}')
     print(f'BOOTSTRAP_DEVICE_NAME={identity.device_name}')
     print(f'BOOTSTRAP_DEVICE_SERIAL={identity.device_serial}')

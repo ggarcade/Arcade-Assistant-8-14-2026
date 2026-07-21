@@ -68,7 +68,9 @@ def make_master_build(tmp_path: Path) -> Path:
             {
                 "schema_version": 1,
                 "python": "3.11",
-                "requirements_sha256": hashlib.sha256(requirements.read_bytes()).hexdigest(),
+                "requirements_sha256": hashlib.sha256(
+                    requirements.read_bytes().replace(b"\r\n", b"\n")
+                ).hexdigest(),
                 "wheels": {"fixture.whl": hashlib.sha256(wheel.read_bytes()).hexdigest()},
             }
         ),
@@ -94,7 +96,7 @@ def run(root: Path, *, stage: str = "sealed", **kwargs):
 
 def test_sealed_fixture_passes(tmp_path):
     report = run(make_master_build(tmp_path))
-    assert report.verdict == preflight.VERDICT_READY
+    assert report.verdict == preflight.VERDICT_READY, report.blockers
     assert report.blockers == []
 
 
@@ -155,7 +157,7 @@ def test_provisioned_stage_requires_consistent_identity_vault_receipt_and_new_li
     _write(root / ".aa" / "cabinet_manifest.json", json.dumps({"device_id": device_id}))
     _write(
         root / ".aa" / "credentials.dat",
-        json.dumps({"version": 1, "machine_bound": True, "secrets": {"AA_DEVICE_TOKEN": "00"}}),
+        json.dumps({"version": 2, "machine_bound": True, "credential_model": "scoped-device-token", "secrets": {"AA_DEVICE_TOKEN": "00"}}),
     )
     _write(root / ".aa" / "provisioning_receipt.json", json.dumps({"device_id": device_id, "registration_verified": True}))
     _write(root / "LaunchBox" / "License.xml", "new-launchbox")
@@ -169,7 +171,7 @@ def test_provisioned_stage_requires_consistent_identity_vault_receipt_and_new_li
         seal_report=report_path,
         vault_decryptor=lambda _repo, _path, _payload: True,
     )
-    assert report.verdict == preflight.VERDICT_READY
+    assert report.verdict == preflight.VERDICT_READY, report.blockers
 
 
 def test_provisioned_stage_rejects_donor_license_hash(tmp_path):
@@ -180,7 +182,7 @@ def test_provisioned_stage_rejects_donor_license_hash(tmp_path):
     env_path.write_text(env_path.read_text(encoding="utf-8").replace(preflight.UNPROVISIONED_DEVICE_ID, device_id), encoding="utf-8")
     _write(root / ".aa" / "device_id.txt", device_id)
     _write(root / ".aa" / "cabinet_manifest.json", json.dumps({"device_id": device_id}))
-    _write(root / ".aa" / "credentials.dat", json.dumps({"version": 1, "secrets": {"AA_DEVICE_TOKEN": "00"}}))
+    _write(root / ".aa" / "credentials.dat", json.dumps({"version": 2, "machine_bound": True, "credential_model": "scoped-device-token", "secrets": {"AA_DEVICE_TOKEN": "00"}}))
     _write(root / ".aa" / "provisioning_receipt.json", json.dumps({"device_id": device_id, "registration_verified": True}))
     license_path = root / "LaunchBox" / "License.xml"
     _write(license_path, "copied-donor")

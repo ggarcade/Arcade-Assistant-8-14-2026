@@ -606,7 +606,12 @@ def _wheel_manifest(wheel_dir: Path, requirements: Path) -> dict:
     return {
         "schema_version": 1,
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-        "requirements_sha256": _sha256_file(requirements),
+        # Git may materialize this text file as LF or CRLF on factory Windows
+        # hosts. Hash canonical LF bytes so an otherwise identical clone stays
+        # verifiable without weakening artifact hashes.
+        "requirements_sha256": hashlib.sha256(
+            requirements.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest(),
         "wheels": wheels,
     }
 
@@ -634,40 +639,66 @@ def prepare_runtime(repo_root: Path) -> Path:
     requirements = repo / "backend" / "requirements.txt"
     runtime_root = repo / "runtime" / "python"
     wheel_dir = runtime_root / "wheels"
-    if wheel_dir.exists():
-        shutil.rmtree(wheel_dir)
-    wheel_dir.mkdir(parents=True)
-    subprocess.run(
-        [sys.executable, "-m", "pip", "download", "--dest", str(wheel_dir), "--requirement", str(requirements)],
-        cwd=repo,
-        check=True,
-    )
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".wheelhouse-", dir=runtime_root) as staging_dir:
+        staged_wheels = Path(staging_dir) / "wheels"
+        staged_wheels.mkdir()
+        subprocess.run(
+            [sys.executable, "-m", "pip", "download", "--dest", str(staged_wheels), "setuptools", "wheel"],
+            cwd=repo,
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, "-m", "pip", "download", "--dest", str(staged_wheels), "--requirement", str(requirements)],
+            cwd=repo,
+            check=True,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="aa-offline-runtime-") as temp_dir:
+            venv_dir = Path(temp_dir) / ".venv"
+            subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+            python_exe = venv_dir / "Scripts" / "python.exe"
+            subprocess.run(
+                [
+                    str(python_exe),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-index",
+                    "--find-links",
+                    str(staged_wheels),
+                    "setuptools",
+                    "wheel",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    str(python_exe),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-index",
+                    "--no-build-isolation",
+                    "--find-links",
+                    str(staged_wheels),
+                    "--requirement",
+                    str(requirements),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [str(python_exe), "-c", "import fastapi, uvicorn, pydantic, structlog, psutil"],
+                check=True,
+            )
+
+        if wheel_dir.exists():
+            shutil.rmtree(wheel_dir)
+        shutil.move(str(staged_wheels), str(wheel_dir))
+
     manifest = _wheel_manifest(wheel_dir, requirements)
     manifest_path = runtime_root / "manifest.json"
     _atomic_write(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
-
-    with tempfile.TemporaryDirectory(prefix="aa-offline-runtime-") as temp_dir:
-        venv_dir = Path(temp_dir) / ".venv"
-        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-        python_exe = venv_dir / "Scripts" / "python.exe"
-        subprocess.run(
-            [
-                str(python_exe),
-                "-m",
-                "pip",
-                "install",
-                "--no-index",
-                "--find-links",
-                str(wheel_dir),
-                "--requirement",
-                str(requirements),
-            ],
-            check=True,
-        )
-        subprocess.run(
-            [str(python_exe), "-c", "import fastapi, uvicorn, pydantic, structlog, psutil"],
-            check=True,
-        )
     return manifest_path
 
 

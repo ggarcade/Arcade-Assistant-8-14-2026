@@ -6,7 +6,8 @@ from backend.services.supabase_proxy_auth import build_supabase_proxy_headers
 def test_build_supabase_proxy_headers_includes_device_id(monkeypatch):
     monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test_key")
-    monkeypatch.setenv("AA_SERVICE_TOKEN", "scoped-device-token")
+    monkeypatch.delenv("AA_SERVICE_TOKEN", raising=False)
+    monkeypatch.setenv("AA_DEVICE_TOKEN", "scoped-device-token")
     monkeypatch.setenv("AA_DEVICE_ID", "cabinet-under-test")
 
     headers = build_supabase_proxy_headers({"Content-Type": "application/json"})

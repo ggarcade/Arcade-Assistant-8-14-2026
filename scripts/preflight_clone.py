@@ -297,7 +297,10 @@ def collect_offline_runtime_blockers(repo: Path) -> list[str]:
         manifest = json.loads((runtime / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("python") != "3.11":
             raise ValueError("Python runtime is not 3.11")
-        if manifest.get("requirements_sha256") != _sha256(requirements):
+        canonical_requirements = hashlib.sha256(
+            requirements.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+        if manifest.get("requirements_sha256") != canonical_requirements:
             raise ValueError("requirements hash mismatch")
         recorded = manifest.get("wheels")
         if not isinstance(recorded, dict) or not recorded:
@@ -359,7 +362,7 @@ def _valid_uuid(value: str) -> bool:
 
 def _load_vault(path: Path) -> dict:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("version") != 1 or not isinstance(payload.get("secrets"), dict):
+    if payload.get("version") not in {1, 2} or payload.get("machine_bound") is not True or not isinstance(payload.get("secrets"), dict):
         raise ValueError("unsupported vault schema")
     for value in payload["secrets"].values():
         bytes.fromhex(value)

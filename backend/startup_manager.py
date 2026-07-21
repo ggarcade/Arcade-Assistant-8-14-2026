@@ -12,7 +12,12 @@ from backend.constants.drive_root import (
 )
 from backend.constants.sanctioned_paths import DEFAULT_SANCTIONED_PATHS
 from backend.services import audit_log
-from backend.services.cabinet_identity import ensure_local_identity, load_cabinet_identity, provision_device_id
+from backend.services.cabinet_identity import (
+    ensure_local_identity,
+    load_cabinet_identity,
+    provision_device_id,
+    require_local_identity,
+)
 
 
 async def validate_environment():
@@ -146,12 +151,21 @@ async def initialize_app_state(app: FastAPI):
     policies = {}
     app.state.manifest_missing = True
     early_device_id = ""
+    require_provisioned = os.getenv("AA_REQUIRE_PROVISIONED_IDENTITY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
     if not drive_root.exists():
         print(f"INFO: Development mode - using empty manifest (configured root unavailable: {drive_root})")
     else:
         try:
-            early_device_id = provision_device_id(drive_root)
+            if require_provisioned:
+                early_identity = require_local_identity(drive_root)
+                early_device_id = early_identity.device_id
+            else:
+                early_device_id = provision_device_id(drive_root)
             os.environ["AA_DEVICE_ID"] = early_device_id
             print(f"INFO: Device UUID ready before startup services: {early_device_id}")
         except Exception as exc:
@@ -215,7 +229,10 @@ async def initialize_app_state(app: FastAPI):
         (drive_root / "configs").mkdir(exist_ok=True)
 
         try:
-            identity = ensure_local_identity(drive_root)
+            if require_provisioned:
+                identity = require_local_identity(drive_root)
+            else:
+                identity = ensure_local_identity(drive_root)
             print(f"INFO: Cabinet identity ready ({identity.source}): {identity.device_id}")
         except Exception as exc:
             startup_errors.append(f"cabinet identity bootstrap failed: {exc}")

@@ -29,6 +29,7 @@ rem Original: if not defined AA_MARQUEE_ENABLED ( set "AA_MARQUEE_ENABLED=1" )
 set "AA_MARQUEE_ENABLED=0"
 set AA_UPDATES_ENABLED=0
 set "AA_BACKEND_AGENT_AUTOSTART=0"
+set "AA_REQUIRE_PROVISIONED_IDENTITY=1"
 
 echo ============================================================
 echo  Arcade Assistant - Starting...
@@ -83,10 +84,10 @@ for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":8787.*LISTENING"') d
 
 timeout /t 1 >nul
 
-echo [INFO] Bootstrapping cabinet identity and local config...
-"!PYTHON_EXE!" "%REPOROOT%scripts\bootstrap_local_cabinet.py" --drive-root "%DRIVE%\\"
+echo [INFO] Verifying factory-bench cabinet identity...
+"!PYTHON_EXE!" "%REPOROOT%scripts\bootstrap_local_cabinet.py" --drive-root "%DRIVE%\\" --require-provisioned
 if errorlevel 1 (
-    echo [ERROR] Cabinet bootstrap failed. Aborting launch.
+    echo [ERROR] Cabinet provisioning verification failed. Run scripts\provision_and_verify.ps1 on this cabinet. Aborting launch.
     exit /b 1
 )
 

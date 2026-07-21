@@ -60,6 +60,8 @@ The sealed state has no device identity or token in any of the three locations: 
 
 Factory-bench provisioning occurs on the final cabinet PC. A factory-station service role atomically creates the cabinet row and hashed scoped credential, but the privileged key never enters the customer drive. The target stores only the UUID and machine-bound `AA_DEVICE_TOKEN`. Customer first boot verifies registration; it never mints credentials or performs an admin upsert.
 
+`factory_issue_cabinet_credential` is a security-invoker database function. Execution is explicitly revoked from `PUBLIC`, `anon`, and `authenticated` and granted only to `service_role`. The function accepts a SHA-256 token hash, rotates the prior active credential atomically, grants exactly `ai`, `heartbeat`, `telemetry`, and `scores`, and never accepts or returns plaintext. Normal `start-aa.bat` startup refuses a sealed sentinel, mismatched identity, or unreadable scoped vault. Development bootstrap retains its explicit generation mode outside that launcher.
+
 ## Evidence and release gates
 
 1. Drive Manager verifies the blank target clone.

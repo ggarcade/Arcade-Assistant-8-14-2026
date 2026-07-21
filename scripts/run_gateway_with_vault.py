@@ -14,7 +14,14 @@ def main() -> int:
 
     from secrets_loader import load_secrets
 
-    load_secrets()
+    try:
+        loaded = load_secrets()
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: Gateway could not resolve the scoped cabinet credential vault: {exc}", file=sys.stderr)
+        return 1
+    if not loaded:
+        print("ERROR: Gateway refused to start without a readable scoped cabinet credential vault.", file=sys.stderr)
+        return 1
     gateway_root = repo_root / "gateway"
     return subprocess.call(["node", "server.js"], cwd=gateway_root, env=os.environ.copy())
 

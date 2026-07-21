@@ -19,6 +19,7 @@ CONTROLS_RELATIVE = Path("config/mappings/controls.json")
 KNOWLEDGE_BASE_RELATIVE = Path(".aa/state/knowledge_base")
 PROJECT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 PLACEHOLDER_DEVICE_ID = "00000000-0000-0000-0000-000000000001"
+UNPROVISIONED_DEVICE_ID = "generate-a-uuid-on-first-boot"
 
 
 @dataclass
@@ -166,7 +167,7 @@ def _identity_paths(drive_root: Optional[Path]) -> Dict[str, Optional[Path]]:
 
 def is_placeholder_device_id(device_id: Optional[str]) -> bool:
     value = (device_id or "").strip()
-    if not value or value == PLACEHOLDER_DEVICE_ID:
+    if not value or value in {PLACEHOLDER_DEVICE_ID, UNPROVISIONED_DEVICE_ID}:
         return True
 
     try:
@@ -175,6 +176,66 @@ def is_placeholder_device_id(device_id: Optional[str]) -> bool:
         return True
 
     return parsed.version != 4 or str(parsed) != value.lower()
+
+
+def _read_env_device_id(env_path: Path) -> str:
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith("#") and line.startswith("AA_DEVICE_ID="):
+                return line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def require_local_identity(
+    drive_root: Optional[Path],
+    *,
+    env: Optional[Dict[str, str]] = None,
+) -> CabinetProvisioningResult:
+    """Load a bench-provisioned identity without generating or repairing it."""
+    if not drive_root:
+        raise RuntimeError("AA_DRIVE_ROOT is required for provisioned cabinet startup")
+
+    env = env or os.environ
+    root = Path(drive_root)
+    device_id_path = root / DEVICE_ID_RELATIVE
+    manifest_path = root / CABINET_MANIFEST_RELATIVE
+    env_path = _resolve_env_path(env)
+
+    if not device_id_path.is_file():
+        raise RuntimeError(f"bench-provisioned device identity is missing: {device_id_path}")
+    if not manifest_path.is_file():
+        raise RuntimeError(f"bench-provisioned cabinet manifest is missing: {manifest_path}")
+    if not env_path.is_file():
+        raise RuntimeError(f"cabinet environment file is missing: {env_path}")
+
+    manifest = _read_json(manifest_path)
+    values = {
+        "device_id.txt": _read_device_id(device_id_path),
+        "cabinet_manifest.json": str(manifest.get("device_id") or manifest.get("id") or "").strip(),
+        ".env": _read_env_device_id(env_path),
+    }
+    invalid = [name for name, value in values.items() if is_placeholder_device_id(value)]
+    if invalid:
+        raise RuntimeError(
+            "cabinet is sealed but not bench-provisioned; invalid identity in " + ", ".join(invalid)
+        )
+
+    distinct = {value.lower() for value in values.values()}
+    if len(distinct) != 1:
+        detail = ", ".join(f"{name}={value}" for name, value in values.items())
+        raise RuntimeError(f"cabinet identity mismatch: {detail}")
+
+    device_id = values["device_id.txt"].lower()
+    env["AA_DEVICE_ID"] = device_id
+    os.environ["AA_DEVICE_ID"] = device_id
+    identity = load_cabinet_identity(root, env=env)
+    identity.device_id = device_id
+    identity.source = "bench_provisioned"
+    identity.auto_generated = False
+    return identity
 
 
 def provision_device_id(drive_root: Path) -> str:

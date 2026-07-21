@@ -1,11 +1,6 @@
-"""
-Cabinet heartbeat service for Supabase fleet management.
+"""Periodic cabinet heartbeat through the scoped Supabase Edge API."""
 
-Sends periodic heartbeats to Supabase every 30 seconds to indicate
-the cabinet is online and healthy.
-
-All operations are best-effort and non-blocking.
-"""
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -16,193 +11,121 @@ import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 
 from backend.constants.drive_root import get_drive_root
-from backend.services.cabinet_registration import load_device_id
+from backend.services.cabinet_api_client import post_cabinet_action
+from backend.services.cabinet_registration import load_device_identity
+from backend.services.network_identity import get_cabinet_ip
 
 logger = logging.getLogger(__name__)
-
-# Heartbeat interval in seconds
 HEARTBEAT_INTERVAL = 30
 
 
 def _ensure_local_ai_activated(device_id: str) -> None:
-    """
-    Check if local AI has been activated for this cabinet.
-    If not, write a signed activation token after successful heartbeat.
-    
-    This is the cloud-gated anti-piracy mechanism:
-    - Local AI ships on every drive but stays inert
-    - First successful heartbeat writes the activation token
-    - Token never expires (one-time-forever activation)
-    - Cloned drives without registration = no .activated file = AI stays inert
-    """
+    """Write or verify the local AI marker using only the scoped device token."""
     try:
-        drive_root = os.getenv("AA_DRIVE_ROOT", os.getcwd())
-        activation_dir = Path(drive_root) / "local-ai" / "activation"
+        root = Path(os.environ["AA_DRIVE_ROOT"])
+        activation_dir = root / "local-ai" / "activation"
         activation_file = activation_dir / ".activated"
-
-        # Skip if already activated
-        if activation_file.exists():
+        if not (root / "local-ai").exists():
             return
-
-        # Skip if local-ai directory doesn't exist (no Ollama installed)
-        if not (Path(drive_root) / "local-ai").exists():
-            return
-
-        # Generate activation token
-        activated_at = datetime.now(timezone.utc).isoformat()
-        
-        # Sign with HMAC-SHA256 using Supabase service role key as secret
-        # This prevents someone from creating a fake .activated file
-        secret = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+        secret = os.getenv("AA_DEVICE_TOKEN", "").strip()
         if not secret:
-            logger.warning("Cannot activate local AI: SUPABASE_SERVICE_ROLE_KEY not set")
+            logger.warning("Cannot activate local AI: AA_DEVICE_TOKEN is unavailable")
             return
-
+        if activation_file.exists():
+            try:
+                existing = json.loads(activation_file.read_text(encoding="utf-8"))
+                message = f"{existing.get('cabinet_id', '')}|{existing.get('activated_at', '')}"
+                expected = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+                if hmac.compare_digest(expected, str(existing.get("signature") or "")):
+                    return
+            except Exception:
+                pass
+            logger.warning("Replacing invalid local AI activation marker")
+        activated_at = datetime.now(timezone.utc).isoformat()
         message = f"{device_id}|{activated_at}"
-        signature = hmac.new(
-            secret.encode('utf-8'),
-            message.encode('utf-8'),
-            hashlib.sha256
-        ).hexdigest()
-
         token = {
             "cabinet_id": device_id,
             "activated_at": activated_at,
-            "signature": signature
+            "signature": hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest(),
         }
-
-        # Ensure activation directory exists
         activation_dir.mkdir(parents=True, exist_ok=True)
+        temporary = activation_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(token, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, activation_file)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Local AI activation check failed: %s", exc)
 
-        # Write token atomically
-        temp_file = activation_file.with_suffix('.tmp')
-        temp_file.write_text(json.dumps(token, indent=2), encoding='utf-8')
-        temp_file.replace(activation_file)
 
-        logger.info(f"Local AI activated for cabinet {device_id}")
-
-    except Exception as e:
-        # Activation failure is non-critical — log and continue
-        logger.warning(f"Local AI activation check failed: {e}")
+async def _build_panel_summary() -> dict:
+    return {
+        "overall_status": "unknown",
+        "source": "heartbeat_transport",
+        "detail": "Panel readiness is evaluated by the cabinet overview endpoint.",
+    }
 
 
 async def send_heartbeat() -> bool:
-    """
-    Send a single heartbeat to Supabase by updating devices.last_seen.
-    
-    Returns:
-        True if successful, False otherwise.
-    """
     try:
-        device_id = load_device_id()
+        identity = load_device_identity()
+        device_id = identity.get("device_id", "")
         if not device_id:
-            logger.warning("No device_id available for heartbeat")
-            return False
-        
-        from backend.services.supabase_client import get_client
-        sb = get_client()
-
+            raise RuntimeError("cabinet identity is unavailable")
         try:
             import psutil
+
             cpu = psutil.cpu_percent()
             ram = psutil.virtual_memory().percent
         except ImportError:
             cpu = 0.0
             ram = 0.0
-
-        heartbeat_time = datetime.now(timezone.utc).isoformat()
+        cabinet_ip = get_cabinet_ip()
         payload = {
             "cpu_usage": cpu,
             "memory_usage": ram,
-            "mac_address": os.getenv("DEVICE_SERIAL", "unknown"),
+            "mac_address": identity.get("mac_address", "") or "unknown",
+            "ip_address": cabinet_ip,
+            "panel_summary": await _build_panel_summary(),
         }
-        try:
-            usage = shutil.disk_usage(get_drive_root(context="heartbeat"))
-            disk_usage = round((usage.used / usage.total) * 100, 2)
-            payload["disk_usage"] = disk_usage
-        except Exception:
-            disk_usage = None
-        version = os.getenv("AA_VERSION")
-        if version:
-            payload["version"] = version
-
         data = {
-            "cabinet_id": device_id,
-            "observed_at": heartbeat_time,
             "status": "online",
             "cpu_usage": cpu,
             "memory_usage": ram,
             "payload": payload,
+            "ip_address": cabinet_ip,
+            "hostname": identity.get("device_name", ""),
         }
-        if disk_usage is not None:
-            data["disk_usage"] = disk_usage
+        try:
+            usage = shutil.disk_usage(get_drive_root(context="heartbeat"))
+            data["disk_usage"] = round((usage.used / usage.total) * 100, 2)
+        except Exception:
+            pass
+        version = os.getenv("AA_VERSION", "").strip()
         if version:
             data["version"] = version
+        build_id = os.getenv("AA_BUILD_ID") or os.getenv("GIT_COMMIT") or os.getenv("AA_GIT_COMMIT")
+        if build_id:
+            payload["build_id"] = build_id
 
-        admin = sb._get_client(admin=True)
-        admin.table('cabinet_heartbeat').insert(data).execute()
-
-        try:
-            admin.table('cabinet').update({
-                'last_seen': heartbeat_time,
-                'status': 'online',
-                'ip_address': '127.0.0.1'
-            }).eq('cabinet_id', device_id).execute()
-        except Exception:
-            try:
-                admin.table('cabinet').update({
-                    'last_seen_at': heartbeat_time,
-                    'status': 'online',
-                    'ip_address': '127.0.0.1'
-                }).eq('cabinet_id', device_id).execute()
-            except Exception:
-                pass
-        
-        logger.debug(f"Heartbeat sent for device {device_id}")
-        
-        # After successful heartbeat, ensure local AI is activated
+        await asyncio.to_thread(post_cabinet_action, "heartbeat", data)
         _ensure_local_ai_activated(device_id)
-        
+        logger.debug("Scoped heartbeat sent for %s", device_id)
         return True
-        
-    except Exception as e:
-        logger.warning(f"Heartbeat failed: {e}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Heartbeat failed: %s", exc)
         return False
 
 
 async def send_heartbeat_loop() -> None:
-    """
-    Send heartbeat to Supabase every 30 seconds.
-    
-    This coroutine runs indefinitely and should be started as a task
-    during app lifespan startup.
-    
-    Errors are caught and logged but never propagate - the loop
-    continues regardless of individual heartbeat failures.
-    """
-    logger.info(f"Starting heartbeat loop (interval: {HEARTBEAT_INTERVAL}s)")
-    
+    logger.info("Starting heartbeat loop (interval: %ss)", HEARTBEAT_INTERVAL)
     while True:
         try:
             await send_heartbeat()
-        except Exception as e:
-            logger.warning(f"Heartbeat loop error: {e}")
-        
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Heartbeat loop error: %s", exc)
         await asyncio.sleep(HEARTBEAT_INTERVAL)
 
 
 def start_heartbeat_task() -> asyncio.Task:
-    """
-    Create and return the heartbeat loop task.
-    
-    Call this from app lifespan startup to start the heartbeat service.
-    
-    Returns:
-        The asyncio Task running the heartbeat loop.
-    """
     return asyncio.create_task(send_heartbeat_loop())
-
-
