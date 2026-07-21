@@ -54,6 +54,7 @@ import cabinetRoutes from './routes/cabinet.js';
 // legacy /api/dewey/search alias. It must mount before the generic local proxy.
 import deweySearchRoutes from './routes/deweySearch.js';
 import deweyImagesRoutes from './routes/deweyImages.js';
+import deweyArtworkRoutes from './routes/deweyArtwork.js';
 import prospectsRouter from './routes/prospects.js';
 
 function extractSpaBuildId(indexHtml) {
@@ -190,7 +191,6 @@ async function createServer(options = {}) {
     app.use('/api/session', sessionBroadcastRoutes);
     app.use('/api/scores', localProxyRoutes);
     app.use('/api', profileRoutes);
-    app.use('/api/launchbox', launchboxProxyRoutes);
     app.use('/api/cabinet', cabinetRoutes);
     app.use('/api/dewey/search', deweySearchRoutes);
     app.use('/api/dewey/image', deweyImagesRoutes);
@@ -230,6 +230,10 @@ async function createServer(options = {}) {
         immutable: true
       }));
     }
+    // WHY(DEWEY-ART-SERVE): the resolver advertises /api/dewey/artwork URLs, and the
+    // media statics above must win over the generic launchbox proxy — the proxy
+    // mounts ONLY here, after them. Do not re-add an earlier duplicate mount.
+    app.use('/api/dewey/artwork', deweyArtworkRoutes);
     app.use('/api/launchbox', launchboxProxyRoutes);
     app.use('/api/cabinet', cabinetRoutes);
     try {
