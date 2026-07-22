@@ -603,3 +603,28 @@ def test_strict_render_skips_uncaptured_placeholder_rows():
     assert "JOYCODE_1_BUTTON1" in xml
     assert "COIN3" not in xml
     assert "START4" not in xml
+
+
+def test_render_mame_ini_claims_blank_ctrlr_slot_without_reading_next_line():
+    """A value-less `ctrlr` line is a FREE slot. The old `\s+` separator
+    crossed the newline and read the next option name ('mouse') as an
+    operator-owned profile — golden-cabinet false refusal, 2026-07-22."""
+    ini = (
+        "ctrlrpath                 ctrlr\n"
+        "ctrlr                     \n"
+        "mouse                     0\n"
+    )
+    out = appliance_mapping._render_mame_ini(ini)
+    assert "arcadeassistant_chuck" in out
+    assert "mouse                     0" in out
+    assert "arcadeassistant_chuck 0" not in out
+
+
+def test_render_mame_ini_still_refuses_real_operator_profile():
+    with pytest.raises(appliance_mapping.ChuckApplianceError):
+        appliance_mapping._render_mame_ini("ctrlr xarcade\n")
+
+
+def test_render_mame_ini_replaces_none_and_appends_when_absent():
+    assert "ctrlr arcadeassistant_chuck" in appliance_mapping._render_mame_ini("ctrlr none\n")
+    assert appliance_mapping._render_mame_ini("").strip() == "ctrlr arcadeassistant_chuck"

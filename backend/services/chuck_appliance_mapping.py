@@ -573,14 +573,21 @@ def _mame_install_path(drive_root: Path, emulator: str) -> Path:
 
 
 def _render_mame_ini(current: str) -> str:
-    active = re.compile(r"^(\s*ctrlr\s+)(\S+)(.*)$", re.IGNORECASE | re.MULTILINE)
-    match = active.search(current)
-    if match and match.group(2).strip().lower() not in {"", "none", "arcadeassistant_chuck"}:
+    # Separators must be HORIZONTAL whitespace only: `\s+` crossed the newline
+    # on a value-less `ctrlr` line and read the next option's name ("mouse",
+    # the mouse-input toggle) as an operator-owned profile, falsely refusing
+    # an empty slot (golden cabinet, 2026-07-22).
+    assigned = re.compile(r"^(\s*ctrlr[ \t]+)(\S+)([ \t]*)$", re.IGNORECASE | re.MULTILINE)
+    match = assigned.search(current)
+    if match and match.group(2).strip().lower() not in {"none", "arcadeassistant_chuck"}:
         raise ChuckApplianceError(
             f"MAME already uses operator-owned ctrlr profile '{match.group(2)}'; Chuck will not replace it."
         )
     if match:
-        return active.sub(r"\1arcadeassistant_chuck\3", current, count=1)
+        return assigned.sub(r"\1arcadeassistant_chuck\3", current, count=1)
+    blank = re.compile(r"^([ \t]*ctrlr)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+    if blank.search(current):
+        return blank.sub(r"\1 arcadeassistant_chuck", current, count=1)
     separator = "" if not current or current.endswith(("\n", "\r")) else "\n"
     return f"{current}{separator}ctrlr arcadeassistant_chuck\n"
 
