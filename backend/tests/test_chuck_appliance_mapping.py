@@ -14,6 +14,7 @@ from backend.services import chuck_appliance_mapping as appliance_mapping  # noq
 from backend.services import chuck_transaction  # noqa: E402
 from backend.services.mame_config_generator import (  # noqa: E402
     MAMEConfigError,
+    _convert_captured_to_mame_joycode,
     generate_mame_config,
 )
 
@@ -555,3 +556,29 @@ def test_voice_mode_rejects_chuck_appliance_writes(tmp_path, monkeypatch):
     )
     assert delete_response.status_code == 403
     assert "Switch to chat" in delete_response.json()["detail"]
+
+
+def test_winmm_trigger_axis_translates_to_mame_sliders():
+    """The 360-family driver exposes both triggers as one shared Z axis via
+    WinMM (LT positive, RT negative). Same physical controls as the XINPUT_*
+    trigger names, so they must land on the same MAME sliders — golden-cabinet
+    capture 2026-07-22 (p1.button3 = WINMM_0_Z_NEGATIVE etc.)."""
+    assert _convert_captured_to_mame_joycode(
+        "WINMM_0_Z_POSITIVE", "p1.button7", strict=True
+    ) == "JOYCODE_1_SLIDER1_POS_SWITCH"
+    assert _convert_captured_to_mame_joycode(
+        "WINMM_0_Z_NEGATIVE", "p1.button3", strict=True
+    ) == "JOYCODE_1_SLIDER2_POS_SWITCH"
+    assert _convert_captured_to_mame_joycode(
+        "WINMM_1_Z_NEGATIVE", "p2.button8", strict=True
+    ) == "JOYCODE_2_SLIDER2_POS_SWITCH"
+    assert _convert_captured_to_mame_joycode(
+        "WINMM_1_Z_POSITIVE", "p2.button6", strict=True
+    ) == "JOYCODE_2_SLIDER1_POS_SWITCH"
+
+
+def test_unknown_winmm_axis_still_fails_strict():
+    """Only the verified Z-trigger pair is translated; any other WinMM axis
+    vocabulary must keep failing loud instead of guessing a binding."""
+    with pytest.raises(MAMEConfigError):
+        _convert_captured_to_mame_joycode("WINMM_0_R_NEGATIVE", "p1.button5", strict=True)

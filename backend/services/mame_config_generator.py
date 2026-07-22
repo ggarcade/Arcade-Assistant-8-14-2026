@@ -312,6 +312,17 @@ def _convert_captured_to_mame_joycode(
         return f"JOYCODE_{js_num}_SLIDER1_POS_SWITCH"
     if xinput_match and xinput_suffix in {"RIGHT_TRIGGER", "RT"}:
         return f"JOYCODE_{js_num}_SLIDER2_POS_SWITCH"
+    # WinMM reports the same trigger pair as one shared Z axis on the
+    # 360-family driver: LT pulls Z positive, RT pulls Z negative. They are
+    # the same physical controls as the XINPUT_* trigger names above, so they
+    # translate to the same MAME sliders. Evidence: golden-cabinet teach
+    # 2026-07-22 captured p1.button3/p2.button8 as WINMM_N_Z_NEGATIVE and
+    # p1.button7/p2.button6 as WINMM_N_Z_POSITIVE. If MAME's Tab > Input shows
+    # LT/RT swapped on first hardware pass, flip these two lines.
+    if winmm_match and code_upper.endswith("_Z_POSITIVE"):
+        return f"JOYCODE_{js_num}_SLIDER1_POS_SWITCH"
+    if winmm_match and code_upper.endswith("_Z_NEGATIVE"):
+        return f"JOYCODE_{js_num}_SLIDER2_POS_SWITCH"
 
     # Select/back is the cabinet coin action for MAME. Do this before generic
     # button math so BTN_6_JS0 cannot turn coin into BUTTON7.
