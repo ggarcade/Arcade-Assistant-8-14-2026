@@ -628,3 +628,14 @@ def test_render_mame_ini_still_refuses_real_operator_profile():
 def test_render_mame_ini_replaces_none_and_appends_when_absent():
     assert "ctrlr arcadeassistant_chuck" in appliance_mapping._render_mame_ini("ctrlr none\n")
     assert appliance_mapping._render_mame_ini("").strip() == "ctrlr arcadeassistant_chuck"
+
+
+def test_render_mame_ini_claims_blank_ctrlr_slot_with_crlf_endings():
+    """Windows inis use CRLF; the blank-slot claim must substitute in place
+    instead of appending a duplicate line (live-cabinet finding #4)."""
+    ini = "ctrlrpath                 ctrlr\r\nctrlr                     \r\nmouse                     0\r\n"
+    out = appliance_mapping._render_mame_ini(ini)
+    assert out.count("ctrlr arcadeassistant_chuck") == 1
+    assert "\r\nmouse                     0\r\n" in out
+    ctrlr_lines = [l for l in out.replace("\r\n", "\n").splitlines() if l.startswith("ctrlr ") and "ctrlrpath" not in l]
+    assert ctrlr_lines == ["ctrlr arcadeassistant_chuck"]
