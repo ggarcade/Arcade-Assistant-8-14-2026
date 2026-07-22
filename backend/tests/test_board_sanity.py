@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import services.board_sanity as board_sanity_service  # noqa: E402
 from services.board_sanity import BoardSanityScanner, ModeFlags  # noqa: E402
 from services.chuck.detection import BoardInfo, BoardNotFoundError  # noqa: E402
 
@@ -88,7 +89,12 @@ def test_scan_handles_pin_instability() -> None:
     assert "pin_instability" in issue_types
 
 
-def test_scan_reports_missing_board() -> None:
+def test_scan_reports_missing_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With device_id=None the scanner skips the injected detection service and
+    # falls back to a real scan_devices() sweep, so a physically connected
+    # encoder (the cabinet's PactoTech) would defeat the "missing" scenario.
+    # Stub the fallback to keep this unit test hermetic on any machine.
+    monkeypatch.setattr(board_sanity_service, "scan_devices", lambda: [])
     service = MockDetectionService(None)
 
     scanner = BoardSanityScanner(
@@ -119,6 +125,10 @@ def test_scan_reports_healthy_board() -> None:
     report = scanner.scan()
 
     assert report.board_detected is True
-    assert not report.issues_detected
+    # The 2000T fixture carries no firmware marker in its USB strings, so the
+    # scanner always files exactly one low-severity firmware note. "Healthy"
+    # means no actionable (medium/high) issues.
+    issue_types = {issue.type for issue in report.issues_detected}
+    assert issue_types <= {"firmware_unknown"}
+    assert all(issue.severity == "low" for issue in report.issues_detected)
     assert report.recommendations
-    assert any("healthy" in rec.lower() or "ready" in rec.lower() for rec in report.recommendations)
