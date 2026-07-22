@@ -580,6 +580,22 @@ def generate_mame_config(
             port_name = mame_mapping["port"]
             control_type = mame_mapping["type"]
 
+            # Teach writes placeholder rows for every player slot, so a
+            # two-player cabinet carries p3/p4 entries with no captured input.
+            # In strict mode those are not renderable bindings — skip them
+            # instead of refusing the lane. This cannot hide a genuinely
+            # missing control: completeness for the ACTIVE player mode is
+            # enforced by the cabinet snapshot before any strict render runs.
+            if strict_captures:
+                _probe_raw = control_data.get("raw_input") if isinstance(control_data.get("raw_input"), dict) else {}
+                if not (
+                    control_data.get("keycode")
+                    or _probe_raw.get("keycode")
+                    or _probe_raw.get("code")
+                ):
+                    logger.debug(f"Skipping uncaptured placeholder control: {control_key}")
+                    continue
+
             # Create port entry
             port_key = _mame_port_tag(port_name, control_type)
             if port_key not in ports_added:

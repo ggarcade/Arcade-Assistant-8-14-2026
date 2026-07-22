@@ -582,3 +582,24 @@ def test_unknown_winmm_axis_still_fails_strict():
     vocabulary must keep failing loud instead of guessing a binding."""
     with pytest.raises(MAMEConfigError):
         _convert_captured_to_mame_joycode("WINMM_0_R_NEGATIVE", "p1.button5", strict=True)
+
+
+def test_strict_render_skips_uncaptured_placeholder_rows():
+    """Teach writes empty rows for every player slot, so a 2-player cabinet
+    carries p3/p4 placeholders with no captured input. Strict render must skip
+    them (the cabinet snapshot enforces active-mode completeness upstream)
+    instead of refusing the whole lane — golden-cabinet finding 2026-07-22."""
+    controls = {
+        "encoder_mode": "xinput",
+        "mappings": {
+            "p1.button1": _control("XINPUT_0_A", "P1 Button 1"),
+            "p3.coin": {"keycode": "", "label": "P3 Coin", "type": "button"},
+            "p4.start": {"keycode": "", "label": "P4 Start", "type": "button"},
+        },
+    }
+
+    xml = generate_mame_config(controls, strict_captures=True)
+
+    assert "JOYCODE_1_BUTTON1" in xml
+    assert "COIN3" not in xml
+    assert "START4" not in xml
