@@ -512,6 +512,7 @@ export default function CemuControllerProfileLane({
   const canRequestApplyPlan = Boolean(
     previewFingerprint
     && proposedHash
+    && cemuIntentAvailable
     && selectedBackupPath
     && selectedBackupRestoreEligible
     && onRequestApplyPlan
@@ -523,9 +524,11 @@ export default function CemuControllerProfileLane({
     || (
       !previewFingerprint
         ? 'Run preview first.'
-        : !proposedHash
-          ? 'Generate the proposed diff first.'
-          : !selectedBackupPath
+          : !proposedHash
+            ? 'Generate the proposed diff first.'
+            : !cemuIntentAvailable
+              ? 'Connect the saved 8BitDo profile in a verified live XInput slot, then refresh preview.'
+            : !selectedBackupPath
             ? 'Select a backend-eligible saved backup first.'
             : ''
     );
@@ -661,6 +664,34 @@ export default function CemuControllerProfileLane({
           <span>{previewResult?.config_kind || 'not reported'}</span>
         </div>
         <div>
+          <label>Active Wizard profile</label>
+          <span>{previewResult?.controller_profile_name || previewResult?.controller_profile_id || 'not verified'}</span>
+        </div>
+        <div>
+          <label>Physical controller</label>
+          <span>{previewResult?.controller_binding?.product || 'not connected'}</span>
+        </div>
+        <div>
+          <label>Cemu binding</label>
+          <span>
+            {previewResult?.controller_binding?.api || 'unverified'}
+            {' / slot '}
+            {previewResult?.controller_binding?.slot ?? 'unverified'}
+          </span>
+        </div>
+        <div>
+          <label>Complete mapping safe</label>
+          <span>{formatBackendBooleanLabel(previewResult?.safe_to_apply)}</span>
+        </div>
+        <div>
+          <label>Native controls verified</label>
+          <span>
+            {previewResult?.mapping_coverage?.mapped_count ?? 0}
+            {' / '}
+            {previewResult?.mapping_coverage?.required_count ?? 24}
+          </span>
+        </div>
+        <div>
           <label>Preview fingerprint</label>
           <code>{shortText(previewFingerprint)}</code>
         </div>
@@ -686,6 +717,17 @@ export default function CemuControllerProfileLane({
       )}
 
       <WarningList title="Preview warnings" warnings={previewWarnings(previewResult)} />
+
+      {Array.isArray(previewResult?.game_profile_overrides)
+        && previewResult.game_profile_overrides.length > 0 && (
+        <WarningList
+          title="Per-game Cemu overrides"
+          warnings={previewResult.game_profile_overrides.map((override) => ({
+            code: override.controller_keys || 'controller override',
+            reason: `${override.relative_path}: ${override.reason}`,
+          }))}
+        />
+      )}
 
       <div className="wiz-cemu-backup-prepare" aria-label="Rollback backup preparation">
         <div className="wiz-cemu-backup-prepare__header">
@@ -782,7 +824,7 @@ export default function CemuControllerProfileLane({
             type="button"
             className="wiz-btn wiz-btn--ghost"
             onClick={onRequestProposedConfig}
-            disabled={cemuProposedConfigLoading || !previewFingerprint}
+            disabled={cemuProposedConfigLoading || !previewFingerprint || !cemuIntentAvailable}
           >
             <span className="material-symbols-outlined">difference</span>
             {cemuProposedConfigLoading ? 'Generating diff...' : 'Generate proposed diff'}
@@ -791,6 +833,11 @@ export default function CemuControllerProfileLane({
 
         {!previewFingerprint && (
           <div className="wiz-cemu-readonly-empty">Run preview first.</div>
+        )}
+        {previewFingerprint && !cemuIntentAvailable && (
+          <div className="wiz-cemu-readonly-empty">
+            Proposed diff is locked until the active 8BitDo profile is connected and its live Cemu XInput slot is verified.
+          </div>
         )}
 
         {cemuProposedConfigState?.error && (

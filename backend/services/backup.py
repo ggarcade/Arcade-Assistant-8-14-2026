@@ -34,6 +34,10 @@ def create_backup(target_path: Path, drive_root: Path) -> Path:
     backup_filename = f"{time_suffix}_{backup_filename}"
 
     backup_path = backup_dir / backup_filename
+    collision_index = 1
+    while backup_path.exists():
+        backup_path = backup_dir / f"{backup_filename}.{collision_index}"
+        collision_index += 1
 
     # Copy the file
     shutil.copy2(target_path, backup_path)

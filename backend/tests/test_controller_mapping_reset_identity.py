@@ -30,6 +30,23 @@ def _reset_headers():
     }
 
 
+def _preview_and_reset(client):
+    preview = client.post(
+        "/api/local/controller/mapping/reset/preview",
+        headers={**_reset_headers(), "x-scope": "state"},
+    )
+    if preview.status_code != 200:
+        return preview
+    return client.post(
+        "/api/local/controller/mapping/reset",
+        headers={
+            **_reset_headers(),
+            "x-preview-id": preview.json()["preview_id"],
+            "x-confirmation": "FACTORY RESET",
+        },
+    )
+
+
 def test_factory_reset_replaces_poisoned_identity_with_brook_seed():
     factory = {
         "board": {
@@ -150,10 +167,7 @@ def test_mapping_reset_endpoint_does_not_restore_poisoned_factory_identity(tmp_p
     _write_json(tmp_path / "config" / "mappings" / "controls.json", controls)
     monkeypatch.setenv("AA_DRIVE_ROOT", str(tmp_path))
 
-    response = _controller_client(tmp_path).post(
-        "/api/local/controller/mapping/reset",
-        headers=_reset_headers(),
-    )
+    response = _preview_and_reset(_controller_client(tmp_path))
 
     assert response.status_code == 200
     payload = response.json()
@@ -186,10 +200,7 @@ def test_mapping_reset_fails_loud_when_drive_root_env_missing(tmp_path, monkeypa
     _write_json(tmp_path / "config" / "mappings" / "controls.json", controls)
     monkeypatch.delenv("AA_DRIVE_ROOT", raising=False)
 
-    response = _controller_client(tmp_path).post(
-        "/api/local/controller/mapping/reset",
-        headers=_reset_headers(),
-    )
+    response = _preview_and_reset(_controller_client(tmp_path))
 
     assert response.status_code == 500
     assert "AA_DRIVE_ROOT" in response.json()["detail"]
@@ -197,7 +208,7 @@ def test_mapping_reset_fails_loud_when_drive_root_env_missing(tmp_path, monkeypa
     assert saved == controls
 
 
-def test_mapping_reset_restores_controls_when_mame_regeneration_fails(tmp_path, monkeypatch):
+def test_mapping_reset_does_not_cascade_into_mame_regeneration(tmp_path, monkeypatch):
     factory = {
         "version": "1.0",
         "board": {"name": "Brook Universal Fighting Board"},
@@ -217,15 +228,12 @@ def test_mapping_reset_restores_controls_when_mame_regeneration_fails(tmp_path, 
 
     monkeypatch.setattr(controller, "_regenerate_mame_default_config", fail_regen)
 
-    response = _controller_client(tmp_path, backup_on_write=True).post(
-        "/api/local/controller/mapping/reset",
-        headers=_reset_headers(),
-    )
+    response = _preview_and_reset(_controller_client(tmp_path, backup_on_write=True))
 
-    assert response.status_code == 500
-    assert "MAME config regeneration failed after controls reset" in response.json()["detail"]
+    assert response.status_code == 200
+    assert "Emulator configs were not changed" in response.json()["message"]
     saved = json.loads((tmp_path / "config" / "mappings" / "controls.json").read_text(encoding="utf-8"))
-    assert saved == controls
+    assert saved["mappings"] == factory["mappings"]
     assert list((tmp_path / ".aa" / "backups").glob("**/*controls.json"))
 
 

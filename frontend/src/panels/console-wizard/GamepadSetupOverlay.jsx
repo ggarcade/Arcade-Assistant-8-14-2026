@@ -30,6 +30,13 @@ function isEncoderBoard(gamepad) {
   return ENCODER_BOARD_KEYWORDS.some(keyword => id.includes(keyword));
 }
 
+function isWizardRuntimeGamepad(device) {
+  if (!device || device.selectable_by_wizard === false) return false;
+  if (device.controller_domain && device.controller_domain !== 'controller_wizard') return false;
+  const role = String(device.suggested_role || device.device_class || '').toLowerCase();
+  return role.includes('gamepad') || role.includes('console') || device.xinput === true;
+}
+
 /* ── Wizard sequence: the order in which we ask the user to press buttons ── */
 const WIZARD_SEQUENCE = [
   { key: 'up',     label: 'D-Pad UP ↑',      group: 'dpad' },
@@ -76,6 +83,9 @@ function buildGamepadIdentity({
   transportName,
   transportSource,
   profileSource,
+  joystickIndex,
+  interfaceName,
+  deviceId,
 }) {
   const identity = {
     transport_name: transportName || null,
@@ -86,6 +96,10 @@ function buildGamepadIdentity({
     physical_alias: physicalAlias || null,
     confidence: transportName && profileId ? 'medium' : 'low',
     notes: '',
+    joystick_index: Number.isInteger(joystickIndex) ? joystickIndex : null,
+    interface: interfaceName || null,
+    device_id: deviceId || null,
+    xinput: String(interfaceName || '').toLowerCase().includes('xinput'),
   };
 
   const lowerTransport = String(transportName || '').toLowerCase();
@@ -217,6 +231,7 @@ export default function GamepadSetupOverlay({
   const [gamepadIndex, setGamepadIndex]       = useState(null);
   const [gamepadName, setGamepadName]         = useState('');
   const [connected, setConnected]   = useState(false);
+  const [wizardRuntimeDevices, setWizardRuntimeDevices] = useState([]);
 
   // Wizard state
   const [wizardStep, setWizardStep] = useState(0);
@@ -235,6 +250,7 @@ export default function GamepadSetupOverlay({
   const [targetPreviewError, setTargetPreviewError] = useState(null);
   const [applying, setApplying]           = useState(false);
   const [applyResult, setApplyResult]     = useState(null);
+  const [applyError, setApplyError]       = useState(null);
   const [prefsSaved, setPrefsSaved]       = useState(false);
   const [preferenceSource, setPreferenceSource] = useState('none');
   const [preferenceWarning, setPreferenceWarning] = useState(null);
@@ -255,8 +271,10 @@ export default function GamepadSetupOverlay({
         });
         const data = await fn('/api/local/console/profiles');
         setProfiles(data?.profiles ?? []);
+        const runtimeData = await fn('/api/local/console_wizard/devices');
+        setWizardRuntimeDevices(runtimeData?.devices ?? []);
       } catch (err) {
-        console.warn('[GamepadSetup] Failed to load profiles:', err);
+        console.warn('[GamepadSetup] Failed to load profiles or runtime devices:', err);
       }
     };
     load();
@@ -274,6 +292,23 @@ export default function GamepadSetupOverlay({
   );
 
   const transportDisplayName = gamepadName || gamepadIdentity?.transport_name || gamepadIdentity?.transportName || '';
+  const runtimeGamepadDevice = useMemo(() => {
+    const candidates = wizardRuntimeDevices.filter(isWizardRuntimeGamepad);
+    const savedDeviceId = gamepadIdentity?.device_id;
+    if (savedDeviceId) {
+      const savedMatch = candidates.find(device => device.device_id === savedDeviceId);
+      if (savedMatch) return savedMatch;
+    }
+    const normalizedTransport = transportDisplayName.trim().toLowerCase();
+    if (normalizedTransport) {
+      const nameMatch = candidates.find(device =>
+        String(device.product || device.name || '').trim().toLowerCase() === normalizedTransport
+      );
+      if (nameMatch) return nameMatch;
+    }
+    if (candidates.length === 1) return candidates[0];
+    return null;
+  }, [wizardRuntimeDevices, gamepadIdentity, transportDisplayName]);
   const profileDisplayName = useMemo(
     () => buildProfileDisplayName(selectedProfileInfo, physicalAlias),
     [selectedProfileInfo, physicalAlias]
@@ -287,6 +322,9 @@ export default function GamepadSetupOverlay({
         transportName: transportDisplayName,
         transportSource: gamepadName ? 'browser_gamepad_api' : 'saved_preference',
         profileSource,
+        joystickIndex: runtimeGamepadDevice?.joystick_index,
+        interfaceName: runtimeGamepadDevice?.interface || gamepadIdentity?.interface || 'browser_gamepad_api',
+        deviceId: runtimeGamepadDevice?.device_id || gamepadIdentity?.device_id,
       }).notes
       : ''
   );
@@ -330,7 +368,11 @@ export default function GamepadSetupOverlay({
           headers: HEADERS(opts?.scope ?? 'state'),
           body: opts?.body ? JSON.stringify(opts.body) : undefined,
         });
-        return r.json();
+        const payload = await r.json();
+        if (!r.ok) {
+          throw new Error(payload?.detail?.message || payload?.detail || payload?.message || `Request failed (${r.status})`);
+        }
+        return payload;
       });
       const result = await fn('/api/local/console/gamepad/preferences', {
         method: 'POST',
@@ -348,6 +390,9 @@ export default function GamepadSetupOverlay({
             transportName: transportDisplayName,
             transportSource: gamepadName ? 'browser_gamepad_api' : 'saved_preference',
             profileSource,
+            joystickIndex: runtimeGamepadDevice?.joystick_index,
+            interfaceName: runtimeGamepadDevice?.interface || gamepadIdentity?.interface || 'browser_gamepad_api',
+            deviceId: runtimeGamepadDevice?.device_id || gamepadIdentity?.device_id,
           }),
           usb_identity: usbIdentity || null,
           mappings: finalMappings || mappings,
@@ -381,6 +426,9 @@ export default function GamepadSetupOverlay({
     deadzone,
     fetchJSON,
     userProfileId,
+    gamepadIndex,
+    gamepadIdentity,
+    runtimeGamepadDevice,
   ]);
 
   // ── Browser Gamepad API polling loop ──────────────────
@@ -594,6 +642,12 @@ export default function GamepadSetupOverlay({
 
   const handlePreviewConfig = useCallback(async () => {
     if (!selectedProfile) return;
+    if (!runtimeGamepadDevice || runtimeGamepadDevice.joystick_index == null) {
+      setApplyError(
+        'Wizard could not match this browser controller to one authoritative backend gamepad slot. Reconnect the handheld controller and run Detect Controllers again.'
+      );
+      return;
+    }
     try {
       const fn = fetchJSON || (async (url, opts) => {
         const r = await fetch(`${API_BASE}${url}`, {
@@ -601,23 +655,36 @@ export default function GamepadSetupOverlay({
           headers: HEADERS(opts?.scope ?? 'state'),
           body: opts?.body ? JSON.stringify(opts.body) : undefined,
         });
-        return r.json();
+        const payload = await r.json();
+        if (!r.ok) {
+          throw new Error(payload?.detail?.message || payload?.detail || payload?.message || `Request failed (${r.status})`);
+        }
+        return payload;
       });
       const data = await fn('/api/local/console/retroarch/config/preview', {
         method: 'POST',
-        scope: 'state',
+        scope: 'config',
         body: {
           profile_id: selectedProfile,
+          user_profile_id: userProfileId,
           player: 1,
           mappings: Object.keys(mappings).length > 0 ? mappings : undefined,
           deadzone,
+          device_id: runtimeGamepadDevice.device_id,
+          joystick_index: runtimeGamepadDevice.joystick_index,
+          interface: runtimeGamepadDevice.interface || 'xinput',
         },
       });
+      if (!data?.preview_id || data?.status !== 'preview_ready') {
+        throw new Error(data?.detail || data?.message || 'RetroArch runtime preview was not created.');
+      }
       setConfigPreview(data);
+      setApplyError(null);
     } catch (err) {
       console.error('[GamepadSetup] Preview failed:', err);
+      setApplyError(err?.message || 'RetroArch preview failed.');
     }
-  }, [selectedProfile, mappings, deadzone, fetchJSON]);
+  }, [selectedProfile, mappings, deadzone, fetchJSON, userProfileId, runtimeGamepadDevice]);
 
   const handlePreviewWizardTargets = useCallback(async () => {
     if (!selectedProfile) return;
@@ -670,7 +737,13 @@ export default function GamepadSetupOverlay({
 
   const handleApplyConfig = useCallback(async () => {
     if (!selectedProfile) return;
+    if (!configPreview?.preview_id) {
+      await handlePreviewConfig();
+      setApplyError('Preview created. Review the runtime target, then confirm Apply again.');
+      return;
+    }
     setApplying(true);
+    setApplyError(null);
     try {
       const fn = fetchJSON || (async (url, opts) => {
         const r = await fetch(`${API_BASE}${url}`, {
@@ -678,26 +751,41 @@ export default function GamepadSetupOverlay({
           headers: HEADERS(opts?.scope ?? 'state'),
           body: opts?.body ? JSON.stringify(opts.body) : undefined,
         });
-        return r.json();
+        const payload = await r.json();
+        if (!r.ok) {
+          throw new Error(payload?.detail?.message || payload?.detail || payload?.message || `Request failed (${r.status})`);
+        }
+        return payload;
       });
       const data = await fn('/api/local/console/retroarch/config/apply', {
         method: 'POST',
         scope: 'config',
         body: {
           profile_id: selectedProfile,
+          user_profile_id: userProfileId,
           player: 1,
           mappings: Object.keys(mappings).length > 0 ? mappings : undefined,
           deadzone,
+          device_id: runtimeGamepadDevice?.device_id,
+          joystick_index: runtimeGamepadDevice?.joystick_index,
+          interface: runtimeGamepadDevice?.interface || 'xinput',
+          preview_id: configPreview.preview_id,
+          confirmed: true,
         },
       });
+      if (data?.status !== 'applied') {
+        throw new Error(data?.detail || data?.message || 'RetroArch runtime apply did not complete.');
+      }
       setApplyResult(data);
       setPhase('complete');
     } catch (err) {
       console.error('[GamepadSetup] Apply failed:', err);
+      setApplyError(err?.message || 'RetroArch apply failed.');
+      setConfigPreview(null);
     } finally {
       setApplying(false);
     }
-  }, [selectedProfile, mappings, deadzone, fetchJSON]);
+  }, [selectedProfile, mappings, deadzone, fetchJSON, userProfileId, runtimeGamepadDevice, configPreview, handlePreviewConfig]);
 
   const handleFinishCalibration = useCallback(() => {
     if (selectedProfile) {
@@ -1106,7 +1194,7 @@ export default function GamepadSetupOverlay({
           <div className="gp-complete__sub">
             {Object.keys(mappings).length} of {WIZARD_SEQUENCE.length} buttons mapped
             {prefsSaved ? ' • Preferences saved' : ''}
-            {applyResult ? ' • RetroArch config written' : ''}
+            {applyResult?.status === 'applied' ? ' • LaunchBox RetroArch config verified' : ''}
           </div>
           <div className="gp-complete__note">
             Preferences saved here are the source for Console Wizard configure-all.
@@ -1122,7 +1210,7 @@ export default function GamepadSetupOverlay({
                 onClick={handleApplyConfig}
                 disabled={applying}
               >
-                {applying ? 'Applying…' : '📝 Apply RetroArch Config'}
+                {applying ? 'Applying…' : '📝 Confirm & Apply RetroArch Config'}
               </button>
             )}
             {selectedProfile && (
@@ -1142,10 +1230,23 @@ export default function GamepadSetupOverlay({
           </div>
         </div>
 
+        {applyError && (
+          <div className="gp-section">
+            <div className="gp-section__title">RetroArch Configuration Needs Attention</div>
+            <div className="gp-target-preview__error">{applyError}</div>
+          </div>
+        )}
+
         {/* Show config preview if available */}
         {configPreview?.cfg_content && (
           <div className="gp-section">
             <div className="gp-section__title">RetroArch Config Preview</div>
+            <div className="gp-target-preview__note">
+              Runtime target: {configPreview.runtime_target || configPreview.target_file}
+              {configPreview.runtime_alignment_status === 'repair_required'
+                ? ` • ${configPreview.runtime_repairs?.length || 0} stale LaunchBox path(s) will be repaired in the same transaction.`
+                : ' • LaunchBox runtime paths are aligned.'}
+            </div>
             <pre style={{
               background: 'rgba(15, 23, 42, 0.8)',
               padding: '0.75rem',

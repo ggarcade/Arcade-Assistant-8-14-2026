@@ -22,7 +22,7 @@
  *   reconciled source for board identity and mapping drift context.
  */
 
-import { buildStandardHeaders } from '../../utils/identity';
+import { buildStandardHeaders } from '../../utils/identity.js';
 
 const STATUS_API = '/api/local/controller/status';
 
@@ -32,10 +32,10 @@ async function safeFetch(url) {
         const res = await fetch(url, {
             headers: buildStandardHeaders({ panel: 'controller-chuck', scope: 'state' }),
         });
-        if (!res.ok) return null;
-        return await res.json();
-    } catch {
-        return null;
+        if (!res.ok) return { data: null, error: `Controller status returned ${res.status}.` };
+        return { data: await res.json(), error: null };
+    } catch (error) {
+        return { data: null, error: error?.message || 'Controller status is unavailable.' };
     }
 }
 
@@ -43,10 +43,12 @@ async function safeFetch(url) {
  * Main assembler — exported and consumed by useDiagnosisMode.
  * @returns {Promise<{tier1, tier2, tier3}>}
  */
-export async function chuckContextAssembler() {
+export async function chuckContextAssembler({ mode = 'chat', sessionAudience = 'operator', history = [] } = {}) {
     // ── Tier 1: Always included ──────────────────────────────────────────────
     // Pull from the canonical status surface — already reconciled by the backend.
-    const status = await safeFetch(STATUS_API);
+    const statusResult = await safeFetch(STATUS_API);
+    const status = statusResult.data;
+    const snapshot = status?.cabinet_snapshot ?? {};
 
     // connected_board: live board from the canonical detection lane
     const connectedBoard = status?.connected_board ?? {};
@@ -62,6 +64,8 @@ export async function chuckContextAssembler() {
     const tier1 = {
         diagMode: true,
         timestamp: new Date().toISOString(),
+        contextStatus: statusResult.error ? 'unavailable' : 'ready',
+        contextError: statusResult.error,
         hardware: {
             // Live board identity — the canonical truth
             boardStatus: liveBoardStatus,
@@ -91,8 +95,21 @@ export async function chuckContextAssembler() {
             detail: w.detail,
         })),
         session: {
-            playerMode: window._chuckPlayerMode ?? '4p',
-            profileId: window?.AA_PROFILE_ID ?? 'default',
+            playerMode: snapshot?.topology?.player_mode ?? 'unknown',
+            playerCapacity: snapshot?.topology?.player_capacity ?? null,
+            turnMode: mode,
+            sessionAudience,
+            recentTurnCount: Array.isArray(history) ? history.length : 0,
+        },
+        mappingReadiness: {
+            ready: snapshot?.ready === true,
+            status: snapshot?.mapping?.status ?? 'unknown',
+            requiredCount: snapshot?.topology?.required_count ?? null,
+            missingControls: snapshot?.mapping?.missing_controls ?? [],
+            emptyControls: snapshot?.mapping?.empty_controls ?? [],
+            duplicateControls: snapshot?.mapping?.duplicate_controls ?? [],
+            blockers: snapshot?.blockers ?? [],
+            inputProof: snapshot?.input_proof ?? null,
         },
     };
 
@@ -122,18 +139,17 @@ export async function chuckContextAssembler() {
     }
 
     // ── Tier 3: Static knowledge ─────────────────────────────────────────────
-    // Sacred numbering is the Rosetta Stone for all 45+ emulator configs.
-    // Hard-coded here so the AI always has it available mid-session.
+    // The visible cabinet numbering and Chuck's four-lane boundary are law.
     const tier3 = {
         sacredLaw: {
-            description: 'This numbering is immutable — it maps to all 45+ emulator configs.',
+            description: 'This numbering is immutable for Chuck-owned cabinet lanes.',
             p1p2: { topRow: '1-2-3-7', bottomRow: '4-5-6-8' },
             p3p4: { topRow: '1-2', bottomRow: '3-4', note: '4-button only' },
         },
         writeTargets: {
             cabinetBase: '${AA_DRIVE_ROOT}/config/mappings/controls.json',
             profileGameOverrides: '${AA_DRIVE_ROOT}/Arcade Assistant/profiles/{userId}/tendencies.json panels.controller_chuck.overrides',
-            renderedTargets: 'mame, mame_gamepad, model2, supermodel',
+            renderedTargets: 'MAME, MAME Gamepad, and Supermodel are supported native writes; Model 2 stays blocked until its binary CFG/*.input schema is proven.',
         },
         aiToolAvailable: 'chuck_capability_action structured preview/apply blocks',
         identityRules: {
@@ -141,6 +157,12 @@ export async function chuckContextAssembler() {
             savedMapping: 'What controls.json says the cabinet is configured as.',
             runtimeEndpoints: 'Child HID/XInput nodes Windows sees — not separate boards.',
             precedence: 'Live board > saved mapping. Show both. Do not hide mismatch.',
+        },
+        ownership: {
+            chuckOwns: ['mame', 'mame_gamepad', 'model2', 'supermodel'],
+            wizardOwns: 'Console gamepads and non-gun RetroArch console configuration.',
+            gunnerOwns: 'Lightgun and gun-specific Flycast configuration.',
+            forbiddenActions: 'Do not configure Flycast, RetroArch console controllers, TeknoParrot, or console gamepads.',
         },
     };
 

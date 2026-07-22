@@ -1039,21 +1039,41 @@ def test_service_status_applied_returns_200_success_true(tmp_path, monkeypatch):
     assert response.json()["route_status"] == "applied"
 
 
-def test_service_status_applied_but_audit_log_failed_returns_200_with_warning(
+def test_service_status_audit_log_failed_rolled_back_returns_422_with_warning(
     tmp_path,
     monkeypatch,
 ):
     response = _response_with_fake_apply_status(
         tmp_path,
         monkeypatch,
-        "applied_but_audit_log_failed",
+        "audit_log_failed_rolled_back",
     )
 
     body = response.json()
-    assert response.status_code == 200
-    assert body["success"] is True
-    assert body["route_status"] == "applied_but_audit_log_failed"
-    assert any(w["code"] == "applied_but_audit_log_failed" for w in body["warnings"])
+    assert response.status_code == 422
+    assert body["success"] is False
+    assert body["route_status"] == "audit_log_failed_rolled_back"
+    assert any(w["code"] == "audit_log_failed_rolled_back" for w in body["warnings"])
+
+
+def test_service_status_settings_cleanup_failed_rolled_back_returns_422_with_warning(
+    tmp_path,
+    monkeypatch,
+):
+    response = _response_with_fake_apply_status(
+        tmp_path,
+        monkeypatch,
+        "settings_cleanup_failed_rolled_back",
+    )
+
+    body = response.json()
+    assert response.status_code == 422
+    assert body["success"] is False
+    assert body["route_status"] == "settings_cleanup_failed_rolled_back"
+    assert any(
+        warning["code"] == "settings_cleanup_failed_rolled_back"
+        for warning in body["warnings"]
+    )
 
 
 def test_service_status_post_apply_hash_mismatch_returns_500_loud_warning(

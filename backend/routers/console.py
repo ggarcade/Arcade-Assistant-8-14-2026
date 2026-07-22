@@ -5,12 +5,14 @@ Supports Xbox, PlayStation, and Nintendo Switch controllers.
 """
 
 from fastapi import APIRouter, HTTPException, Query, Request, BackgroundTasks
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from datetime import datetime
 import json
 import logging
+import time
+import uuid
 
 from ..services.gamepad_detector import (
     detect_controllers,
@@ -34,13 +36,16 @@ from ..services.retroarch_config_generator import (
     RetroArchConfigError
 )
 from ..services.backup import create_backup, restore_from_backup
+from ..services.controller_shared import reject_voice_write
 from ..services.diffs import compute_diff, has_changes
 from ..services.policies import require_scope, is_allowed_file
-from ..services.controller_cascade import enqueue_cascade_job, run_cascade_job
-from ..services.controller_baseline import get_cascade_preference
+from ..services import gamepad_preferences as gamepad_prefs
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_RETROARCH_PREVIEW_TTL_SECONDS = 600
+_retroarch_previews: Dict[str, Dict[str, Any]] = {}
 
 
 class ControllerDetectionResponse(BaseModel):
@@ -71,6 +76,12 @@ class RetroArchConfigRequest(BaseModel):
     include_deadzones: bool = True
     mappings: Optional[Dict[str, Any]] = None  # Custom button mappings from wizard
     deadzone: Optional[float] = None  # Custom deadzone from calibration
+    user_profile_id: Optional[str] = None
+    device_id: Optional[str] = None
+    joystick_index: Optional[int] = Field(default=None, ge=0)
+    interface: Optional[str] = None
+    preview_id: Optional[str] = None
+    confirmed: bool = False
 
 
 class RetroArchRestoreRequest(BaseModel):
@@ -85,6 +96,8 @@ class ConsoleApplyConfigRequest(BaseModel):
     context: str = "configs"
     emulator_ids: Optional[List[str]] = None
     preview_summary: Optional[str] = None
+    preview_fingerprint: str = Field(..., min_length=1)
+    confirmed: bool = False
 
 
 # Utility functions
@@ -150,6 +163,8 @@ def _console_wizard_manager(request: Request):
             "backups",
             "logs",
             "emulators",
+            "LaunchBox/Emulators/RetroArch",
+            "LaunchBox/Data/Emulators.xml",
         ]
 
     return ConsoleWizardManager(drive_root, manifest)
@@ -477,6 +492,9 @@ async def console_health_check():
 async def apply_console_wizard_config(request: Request, payload: ConsoleApplyConfigRequest):
     """ExecutionCard-gated apply endpoint for Wiz config previews."""
     require_scope(request, "config")
+    reject_voice_write(request, "console_wizard.execution_card_apply")
+    if not payload.confirmed:
+        raise HTTPException(status_code=409, detail="Explicit confirmation is required before applying Wizard configs.")
 
     try:
         manager = _console_wizard_manager(request)
@@ -485,6 +503,15 @@ async def apply_console_wizard_config(request: Request, payload: ConsoleApplyCon
         context = (payload.context or "configs").strip().lower()
 
         if context == "configs":
+            preview_results = manager.generate_configs(
+                emulator_filter,
+                dry_run=True,
+                log_action="execution_card_apply",
+                device_id=device_id,
+            )
+            current_fingerprint = manager.preview_fingerprint(context="configs", results=preview_results)
+            if current_fingerprint != payload.preview_fingerprint:
+                raise HTTPException(status_code=409, detail="Wizard config preview is stale. Refresh it before applying.")
             results = manager.generate_configs(
                 emulator_filter,
                 dry_run=False,
@@ -492,6 +519,18 @@ async def apply_console_wizard_config(request: Request, payload: ConsoleApplyCon
                 device_id=device_id,
             )
         elif context == "chuck":
+            preview_result = manager.sync_from_chuck(
+                emulator_filter,
+                force=False,
+                dry_run=True,
+                device_id=device_id,
+            )
+            current_fingerprint = manager.preview_fingerprint(
+                context="chuck",
+                results=preview_result.get("results") or [],
+            )
+            if current_fingerprint != payload.preview_fingerprint:
+                raise HTTPException(status_code=409, detail="Chuck sync preview is stale. Refresh it before applying.")
             sync_result = manager.sync_from_chuck(
                 emulator_filter,
                 force=True,
@@ -523,82 +562,99 @@ async def apply_console_wizard_config(request: Request, payload: ConsoleApplyCon
             "results": results,
             "message": summary,
         }
-    except HTTPException as exc:
-        detail = exc.detail
-        if isinstance(detail, (dict, list)):
-            detail = json.dumps(detail)
-        logger.warning("Console Wizard apply-config rejected: %s", detail)
-        return {
-            "status": "error",
-            "message": str(detail),
-        }
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Console Wizard apply-config failed: %s", exc)
-        return {
-            "status": "error",
-            "message": f"Failed to apply config: {exc}",
-        }
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to apply Console Wizard config transaction: {exc}",
+        ) from exc
 
 
 # ========== RetroArch Config Generation Endpoints ==========
 
+def _retroarch_mapping_from_cfg(cfg_content: str, player: int) -> Dict[str, str]:
+    """Extract only the player binding keys generated by the profile service."""
+
+    prefix = f"input_player{player}_"
+    mapping: Dict[str, str] = {}
+    for raw_line in cfg_content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")) or "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith(prefix):
+            mapping[key] = raw_value.strip().strip('"')
+    if not mapping:
+        raise HTTPException(status_code=400, detail="Generated RetroArch profile contains no player bindings.")
+    return mapping
+
+
+def _generate_retroarch_request(config_request: RetroArchConfigRequest) -> tuple[str, Dict[str, str], Dict[str, Any]]:
+    profile = get_profile_details(config_request.profile_id)
+    if profile is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Profile '{config_request.profile_id}' not found",
+        )
+    cfg_content = generate_retroarch_config(
+        profile=profile,
+        player=config_request.player,
+        system=config_request.system,
+        include_hotkeys=config_request.include_hotkeys,
+        include_deadzones=config_request.include_deadzones,
+        custom_mappings=config_request.mappings,
+        deadzone_override=config_request.deadzone,
+    )
+    validation_errors = validate_retroarch_config(cfg_content)
+    if validation_errors:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Generated RetroArch config failed validation: {', '.join(validation_errors)}",
+        )
+    return cfg_content, _retroarch_mapping_from_cfg(cfg_content, config_request.player), profile
+
+
+def _retroarch_device(config_request: RetroArchConfigRequest) -> Dict[str, Any]:
+    return {
+        "device_id": config_request.device_id,
+        "joystick_index": config_request.joystick_index,
+        "interface": config_request.interface,
+    }
+
 @router.post("/retroarch/config/preview")
 @router.post("/retroarch/preview")
 async def preview_retroarch_config(request: Request, config_request: RetroArchConfigRequest):
-    """Preview RetroArch config generated from controller profile
-
-    Generates RetroArch .cfg file content from the specified controller profile
-    without writing to disk. Returns config content, validation results,
-    and summary statistics.
-
-    Args:
-        config_request: RetroArch config generation parameters
-
-    Returns:
-        Preview with config content, validation, and summary
-    """
+    """Preview the exact RetroArch runtime files used by LaunchBox."""
     try:
-        # Get the profile
-        profile = get_profile_details(config_request.profile_id)
-
-        if profile is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Profile '{config_request.profile_id}' not found"
-            )
-
-        # Generate RetroArch config
-        cfg_content = generate_retroarch_config(
-            profile=profile,
-            player=config_request.player,
-            system=config_request.system,
-            include_hotkeys=config_request.include_hotkeys,
-            include_deadzones=config_request.include_deadzones,
-            custom_mappings=config_request.mappings,
-            deadzone_override=config_request.deadzone,
-        )
-
-        # Validate generated config
-        validation_errors = validate_retroarch_config(cfg_content)
-
-        # Get summary statistics
+        require_scope(request, "config")
+        cfg_content, mapping, _profile = _generate_retroarch_request(config_request)
         summary = get_retroarch_config_summary(cfg_content)
-
-        # Determine target file path
-        system_part = f"_{config_request.system}" if config_request.system else ""
-        target_file = f"config/retroarch/{config_request.profile_id}{system_part}_p{config_request.player}.cfg"
-
+        manager = _console_wizard_manager(request)
+        runtime_preview = manager.preview_retroarch_runtime_config(
+            mapping,
+            device=_retroarch_device(config_request),
+        )
+        preview_id = uuid.uuid4().hex
+        _retroarch_previews[preview_id] = {
+            "expires_at": time.time() + _RETROARCH_PREVIEW_TTL_SECONDS,
+            "preview_fingerprint": runtime_preview["preview_fingerprint"],
+            "profile_id": config_request.profile_id,
+            "user_profile_id": config_request.user_profile_id,
+            "player": config_request.player,
+            "device": _retroarch_device(config_request),
+        }
         return {
+            **runtime_preview,
+            "preview_id": preview_id,
             "cfg_content": cfg_content,
-            "validation": {
-                "valid": len(validation_errors) == 0,
-                "errors": validation_errors
-            },
+            "validation": {"valid": True, "errors": []},
             "summary": summary,
             "source_profile": config_request.profile_id,
-            "target_file": target_file,
             "player": config_request.player,
-            "system": config_request.system
+            "system": config_request.system,
         }
 
     except RetroArchConfigError as e:
@@ -615,129 +671,54 @@ async def preview_retroarch_config(request: Request, config_request: RetroArchCo
 
 @router.post("/retroarch/config/apply")
 @router.post("/retroarch/apply")
-async def apply_retroarch_config(request: Request, config_request: RetroArchConfigRequest, background_tasks: BackgroundTasks):
-    """Generate and write RetroArch config from controller profile
-
-    Creates RetroArch .cfg file from the specified controller profile,
-    validates it, and writes to config/retroarch/ with backup.
-
-    Args:
-        config_request: RetroArch config generation parameters
-
-    Returns:
-        Apply status with backup path and summary
-    """
+async def apply_retroarch_config(request: Request, config_request: RetroArchConfigRequest):
+    """Apply a fresh explicit preview to the LaunchBox RetroArch runtime."""
     try:
-        # Validate scope header
         require_scope(request, "config")
-
-        drive_root = request.app.state.drive_root
-        manifest = request.app.state.manifest
-
-        # Get the profile
-        profile = get_profile_details(config_request.profile_id)
-
-        if profile is None:
+        reject_voice_write(request, "apply RetroArch controller configuration")
+        if not config_request.confirmed or not config_request.preview_id:
             raise HTTPException(
-                status_code=404,
-                detail=f"Profile '{config_request.profile_id}' not found"
+                status_code=409,
+                detail="Run Preview, then explicitly confirm that preview before applying.",
+            )
+        preview_record = _retroarch_previews.get(config_request.preview_id)
+        if preview_record is None:
+            raise HTTPException(status_code=409, detail="RetroArch preview is missing or was already used.")
+        if float(preview_record.get("expires_at") or 0) < time.time():
+            _retroarch_previews.pop(config_request.preview_id, None)
+            raise HTTPException(status_code=409, detail="RetroArch preview expired. Preview again.")
+        expected_request = {
+            "profile_id": config_request.profile_id,
+            "user_profile_id": config_request.user_profile_id,
+            "player": config_request.player,
+            "device": _retroarch_device(config_request),
+        }
+        actual_request = {
+            key: preview_record.get(key)
+            for key in ("profile_id", "user_profile_id", "player", "device")
+        }
+        if actual_request != expected_request:
+            raise HTTPException(
+                status_code=409,
+                detail="RetroArch preview does not match this controller/profile request. Preview again.",
             )
 
-        # Determine config file path
-        system_part = f"_{config_request.system}" if config_request.system else ""
-        filename = f"{config_request.profile_id}{system_part}_p{config_request.player}.cfg"
-        config_file = drive_root / "config" / "retroarch" / filename
-
-        # Validate path is in sanctioned areas
-        if not is_allowed_file(config_file, drive_root, manifest["sanctioned_paths"]):
-            raise HTTPException(
-                status_code=403,
-                detail=f"RetroArch config path not in sanctioned areas: {config_file}"
-            )
-
-        # Generate RetroArch config
-        cfg_content = generate_retroarch_config(
-            profile=profile,
-            player=config_request.player,
-            system=config_request.system,
-            include_hotkeys=config_request.include_hotkeys,
-            include_deadzones=config_request.include_deadzones,
-            custom_mappings=config_request.mappings,
-            deadzone_override=config_request.deadzone,
-        )
-
-        # Validate generated config
-        validation_errors = validate_retroarch_config(cfg_content)
-        if validation_errors:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Generated RetroArch config failed validation: {', '.join(validation_errors)}"
-            )
-
-        # Ensure directory exists
-        config_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Create backup if file exists
-        backup_path = None
-        if config_file.exists() and request.app.state.backup_on_write:
-            backup_path = create_backup(config_file, drive_root)
-
-        # Write RetroArch config
-        with open(config_file, 'w', encoding='utf-8') as f:
-            f.write(cfg_content)
-
-        # Get summary for response
+        cfg_content, mapping, _profile = _generate_retroarch_request(config_request)
         summary = get_retroarch_config_summary(cfg_content)
-
-        # Log the change
-        log_console_wizard_change(
-            request, drive_root, "retroarch_config_apply",
-            {
-                "action": "generate_retroarch_config",
-                "profile_id": config_request.profile_id,
-                "player": config_request.player,
-                "system": config_request.system,
-                "button_count": summary["button_count"],
-                "axis_count": summary["axis_count"],
-                "has_deadzones": summary["has_deadzones"],
-                "has_hotkeys": summary["has_hotkeys"]
-            },
-            backup_path
+        manager = _console_wizard_manager(request)
+        _retroarch_previews.pop(config_request.preview_id, None)
+        result = manager.apply_retroarch_runtime_config(
+            mapping,
+            device=_retroarch_device(config_request),
+            preview_fingerprint=str(preview_record["preview_fingerprint"]),
+            operator_id=request.headers.get("x-device-id"),
         )
-
-        # Trigger cascade to propagate gamepad config to all emulators
-        device_id = request.headers.get("x-device-id", "console-wizard")
-        cascade_pref = get_cascade_preference(drive_root)
-        
-        if cascade_pref == "auto":
-            # Auto-trigger cascade in background
-            job_record = enqueue_cascade_job(
-                drive_root,
-                requested_by=device_id,
-                metadata={"source": "console_wizard", "profile_id": config_request.profile_id, "player": config_request.player},
-                backup=request.app.state.backup_on_write,
-            )
-            background_tasks.add_task(
-                run_cascade_job,
-                drive_root,
-                manifest,
-                job_record["job_id"],
-                backup=request.app.state.backup_on_write,
-            )
-            logger.info(f"[Console Wizard] Auto-cascade triggered: job_id={job_record['job_id']}")
-
         return {
-            "status": "applied",
-            "target_file": f"config/retroarch/{filename}",
-            "backup_path": str(backup_path) if backup_path else None,
+            **result,
             "summary": summary,
-            "validation": {
-                "valid": True,
-                "errors": []
-            },
             "profile_id": config_request.profile_id,
             "player": config_request.player,
-            "cascade_triggered": cascade_pref == "auto"
+            "cascade_triggered": False,
         }
 
     except RetroArchConfigError as e:
@@ -1343,20 +1324,38 @@ async def classify_single_platform(platform: str):
 
 class GamepadPreferencesRequest(BaseModel):
     """Request model for saving gamepad wizard preferences"""
+    model_config = ConfigDict(extra="allow")
+
     profile_id: str
+    user_profile_id: Optional[str] = None
+    physical_alias: Optional[str] = None
     gamepad_name: Optional[str] = None
+    gamepad_identity: Optional[Dict[str, Any]] = None
+    usb_identity: Optional[Dict[str, Any]] = None
     mappings: Dict[str, Any]          # { "up": 12, "down": 13, "a": 0, ... }
     deadzone: float = 0.15
     calibration: Optional[Dict[str, Any]] = None  # stick range data
 
 
+class WizardDeviceRoutingRequest(BaseModel):
+    """Wizard-only per-device routing decision for gamepad scans."""
+    model_config = ConfigDict(extra="allow")
+
+    user_profile_id: Optional[str] = None
+    action: str = "use_gamepad"
+    device: Dict[str, Any] = Field(default_factory=dict)
+
+
 def _prefs_path(drive_root: Path) -> Path:
     """Canonical path for the gamepad preferences JSON file."""
-    return drive_root / ".aa" / "state" / "controller" / "gamepad_preferences.json"
+    return gamepad_prefs.global_preferences_path(drive_root)
 
 
 @router.get("/gamepad/preferences")
-async def get_gamepad_preferences(request: Request):
+async def get_gamepad_preferences(
+    request: Request,
+    user_profile_id: Optional[str] = Query(None),
+):
     """Load previously saved gamepad preferences.
 
     Returns the JSON blob written by the wizard, or status='none' if no
@@ -1364,13 +1363,26 @@ async def get_gamepad_preferences(request: Request):
     """
     try:
         drive_root = request.app.state.drive_root
-        path = _prefs_path(drive_root)
-
-        if not path.exists():
-            return {"status": "none"}
-
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return {"status": "ok", "preferences": data}
+        result = gamepad_prefs.read_gamepad_preferences(
+            drive_root,
+            user_profile_id=user_profile_id,
+        )
+        if result.get("status") == "none":
+            return {
+                "status": "none",
+                "source": "none",
+                "user_profile_id": result.get("user_profile_id"),
+                "connected": False,
+                "warning": result.get("warning"),
+            }
+        return {
+            "status": "ok",
+            "preferences": result.get("preferences"),
+            "source": result.get("source"),
+            "user_profile_id": result.get("user_profile_id"),
+            "connected": result.get("connected"),
+            "warning": result.get("warning"),
+        }
 
     except json.JSONDecodeError as e:
         logger.warning(f"Corrupt gamepad preferences file: {e}")
@@ -1388,44 +1400,29 @@ async def save_gamepad_preferences(request: Request, prefs: GamepadPreferencesRe
     the atomic temp-file + rename pattern.  This file becomes the single
     source of truth that emulator config generators read from.
     """
+    reject_voice_write(request, "console_wizard.gamepad_preferences")
     try:
         drive_root = request.app.state.drive_root
-        path = _prefs_path(drive_root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        payload = {
-            "version": 1,
-            "saved_at": datetime.now().isoformat(),
-            "profile_id": prefs.profile_id,
-            "gamepad_name": prefs.gamepad_name,
-            "mappings": prefs.mappings,
-            "deadzone": prefs.deadzone,
-            "calibration": prefs.calibration,
-        }
-
-        # Atomic write: temp file then rename
-        import tempfile
-        tmp_fd, tmp_path = tempfile.mkstemp(
-            dir=str(path.parent), suffix=".tmp", prefix="gamepad_prefs_"
+        payload = gamepad_prefs.normalize_gamepad_preferences(
+            prefs.model_dump(),
+            saved_at=datetime.now().isoformat(),
+            transport_source="browser_gamepad_api",
+            profile_source="user_selected",
         )
-        try:
-            import os as _os
-            with _os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            Path(tmp_path).replace(path)
-        except Exception:
-            # Clean up temp file on failure
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-            raise
+        save_result = gamepad_prefs.save_gamepad_preferences(
+            drive_root,
+            payload,
+            user_profile_id=prefs.user_profile_id,
+            saved_at=payload.get("saved_at"),
+        )
 
         # Log the change
         log_console_wizard_change(
             request, drive_root, "gamepad_preferences_save",
             {
                 "profile_id": prefs.profile_id,
+                "user_profile_id": save_result.get("user_profile_id"),
+                "source": save_result.get("source"),
                 "mapped_buttons": len(prefs.mappings),
                 "deadzone": prefs.deadzone,
             },
@@ -1435,7 +1432,10 @@ async def save_gamepad_preferences(request: Request, prefs: GamepadPreferencesRe
 
         return {
             "status": "saved",
-            "path": str(path.relative_to(drive_root)),
+            "source": save_result.get("source"),
+            "path": save_result.get("path"),
+            "global_path": save_result.get("global_path"),
+            "user_profile_id": save_result.get("user_profile_id"),
             "profile_id": prefs.profile_id,
             "mapped_buttons": len(prefs.mappings),
         }
@@ -1443,3 +1443,49 @@ async def save_gamepad_preferences(request: Request, prefs: GamepadPreferencesRe
     except Exception as e:
         logger.error(f"Failed to save gamepad preferences: {e}")
         raise HTTPException(status_code=500, detail=f"Save failed: {str(e)}")
+
+
+@router.get("/gamepad/cabinet-exclusions")
+async def get_wizard_cabinet_exclusions(
+    request: Request,
+    user_profile_id: Optional[str] = Query(None),
+):
+    """Read Wizard-only device ignores from the active user's tendencies."""
+    require_scope(request, "state")
+    drive_root = request.app.state.drive_root
+    return gamepad_prefs.read_wizard_cabinet_exclusions(
+        drive_root,
+        user_profile_id=user_profile_id,
+    )
+
+
+@router.post("/gamepad/cabinet-exclusions")
+async def save_wizard_device_routing(
+    request: Request,
+    payload: WizardDeviceRoutingRequest,
+):
+    """Persist Wizard visibility only; never mutate Chuck or emulator state."""
+    require_scope(request, "state")
+    reject_voice_write(request, "console_wizard.device_routing")
+    try:
+        drive_root = request.app.state.drive_root
+        result = gamepad_prefs.set_wizard_device_routing(
+            drive_root,
+            user_profile_id=payload.user_profile_id,
+            action=payload.action,
+            device=payload.device,
+        )
+        log_console_wizard_change(
+            request,
+            drive_root,
+            "wizard_device_routing",
+            {
+                "user_profile_id": result.get("user_profile_id"),
+                "action": result.get("action"),
+                "fingerprint": result.get("fingerprint"),
+                "source": result.get("source"),
+            },
+        )
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+import xml.etree.ElementTree as ET
 
 from backend.services.cemu_controller_config_apply_plan import (
     BACKUP_SCHEMA,
@@ -184,6 +186,26 @@ def apply_cemu_controller_profile(
             warnings=[proof_refusal],
         )
 
+    settings_cleanup = _prepare_settings_cleanup(root, target_path)
+    if settings_cleanup.get("status") == "failed":
+        return _result(
+            status="settings_cleanup_backup_failed",
+            root=root,
+            backup_metadata_path=backup_path,
+            backup_metadata_relative_path=backup_relative_path,
+            backup_metadata=backup_metadata,
+            target_path=target_path,
+            target_relative_path=target_relative_path,
+            operator_consent=operator_consent,
+            confirmation_phrase_provided=confirmation_phrase_provided,
+            sha256_before=sha256_before,
+            environmental_proof_before=plan.get("environmental_proof"),
+            environmental_proof_after=_environmental_proof_result_block(environmental_proof_before_write),
+            settings_cleanup=settings_cleanup,
+            plan=plan,
+            warnings=list(settings_cleanup.get("warnings") or []),
+        )
+
     proposed_bytes = proposed_xml_text.encode("utf-8")
     proposed_sha256 = hashlib.sha256(proposed_bytes).hexdigest()
     temp_path = _temp_path_for_target(target_path, _utc_timestamp_for_filename())
@@ -289,25 +311,12 @@ def apply_cemu_controller_profile(
     )
 
     if sha256_after != proposed_sha256:
-        status = "post_apply_hash_mismatch"
-        audit_written, audit_warning = _try_append_audit_log(
-            root=root,
-            status=status,
-            target_relative_path=target_relative_path,
-            backup_metadata_relative_path=backup_relative_path,
-            sha256_before=sha256_before,
-            sha256_after=sha256_after,
-            proposed_sha256=proposed_sha256,
-            environmental_proof_before=environmental_proof_before_write,
-            environmental_proof_after=environmental_proof_after,
-            operator_consent=operator_consent,
-            confirmation_phrase_provided=confirmation_phrase_provided,
-        )
-        warnings = [_warning("post_apply", "post_apply_hash_mismatch", "Live target hash after replace did not match proposed hash.")]
-        if audit_warning is not None:
-            warnings.append(audit_warning)
+        rollback_succeeded, rollback_warning = _rollback_target_bytes(target_path, target_bytes)
+        warnings = [_warning("post_apply", "post_apply_hash_mismatch", "Live target hash after replace did not match proposed hash; the original bytes were restored.")]
+        if rollback_warning is not None:
+            warnings.append(rollback_warning)
         return _result(
-            status=status,
+            status="post_apply_hash_mismatch_rolled_back" if rollback_succeeded else "post_apply_hash_mismatch_rollback_failed",
             root=root,
             backup_metadata_path=backup_path,
             backup_metadata_relative_path=backup_relative_path,
@@ -316,7 +325,7 @@ def apply_cemu_controller_profile(
             target_relative_path=target_relative_path,
             operator_consent=operator_consent,
             confirmation_phrase_provided=confirmation_phrase_provided,
-            apply_succeeded=True,
+            apply_succeeded=False,
             apply_completed_at=apply_completed_at,
             proposed_sha256=proposed_sha256,
             proposed_bytes_count=len(proposed_bytes),
@@ -329,7 +338,41 @@ def apply_cemu_controller_profile(
             replace_succeeded=True,
             environmental_proof_before=plan.get("environmental_proof"),
             environmental_proof_after=_environmental_proof_result_block(environmental_proof_after),
-            audit_log_written=audit_written,
+            audit_log_written=False,
+            rollback_attempted=True,
+            rollback_succeeded=rollback_succeeded,
+            settings_cleanup=settings_cleanup,
+            plan=plan,
+            warnings=warnings,
+        )
+
+    settings_warning = _apply_settings_cleanup(settings_cleanup)
+    if settings_warning is not None:
+        target_rollback, target_rollback_warning = _rollback_target_bytes(target_path, target_bytes)
+        settings_rollback, settings_rollback_warning = _rollback_settings_cleanup(settings_cleanup)
+        warnings = [settings_warning]
+        if target_rollback_warning is not None:
+            warnings.append(target_rollback_warning)
+        if settings_rollback_warning is not None:
+            warnings.append(settings_rollback_warning)
+        rolled_back = target_rollback and settings_rollback
+        return _result(
+            status="settings_cleanup_failed_rolled_back" if rolled_back else "settings_cleanup_failed_rollback_failed",
+            root=root,
+            backup_metadata_path=backup_path,
+            backup_metadata_relative_path=backup_relative_path,
+            backup_metadata=backup_metadata,
+            target_path=target_path,
+            target_relative_path=target_relative_path,
+            operator_consent=operator_consent,
+            confirmation_phrase_provided=confirmation_phrase_provided,
+            proposed_sha256=proposed_sha256,
+            proposed_bytes_count=len(proposed_bytes),
+            sha256_before=sha256_before,
+            sha256_after=sha256_after,
+            settings_cleanup=settings_cleanup,
+            rollback_attempted=True,
+            rollback_succeeded=rolled_back,
             plan=plan,
             warnings=warnings,
         )
@@ -346,10 +389,19 @@ def apply_cemu_controller_profile(
         environmental_proof_after=environmental_proof_after,
         operator_consent=operator_consent,
         confirmation_phrase_provided=confirmation_phrase_provided,
+        settings_cleanup=settings_cleanup,
     )
     if audit_warning is not None:
+        rollback_succeeded, rollback_warning = _rollback_target_bytes(target_path, target_bytes)
+        settings_rollback_succeeded, settings_rollback_warning = _rollback_settings_cleanup(settings_cleanup)
+        warnings = [audit_warning]
+        if rollback_warning is not None:
+            warnings.append(rollback_warning)
+        if settings_rollback_warning is not None:
+            warnings.append(settings_rollback_warning)
+        rollback_succeeded = rollback_succeeded and settings_rollback_succeeded
         return _result(
-            status="applied_but_audit_log_failed",
+            status="audit_log_failed_rolled_back" if rollback_succeeded else "audit_log_failed_rollback_failed",
             root=root,
             backup_metadata_path=backup_path,
             backup_metadata_relative_path=backup_relative_path,
@@ -358,7 +410,7 @@ def apply_cemu_controller_profile(
             target_relative_path=target_relative_path,
             operator_consent=operator_consent,
             confirmation_phrase_provided=confirmation_phrase_provided,
-            apply_succeeded=True,
+            apply_succeeded=False,
             apply_completed_at=apply_completed_at,
             proposed_sha256=proposed_sha256,
             proposed_bytes_count=len(proposed_bytes),
@@ -372,8 +424,11 @@ def apply_cemu_controller_profile(
             environmental_proof_before=plan.get("environmental_proof"),
             environmental_proof_after=_environmental_proof_result_block(environmental_proof_after),
             audit_log_written=False,
+            rollback_attempted=True,
+            rollback_succeeded=rollback_succeeded,
+            settings_cleanup=settings_cleanup,
             plan=plan,
-            warnings=[audit_warning],
+            warnings=warnings,
         )
 
     return _result(
@@ -400,6 +455,7 @@ def apply_cemu_controller_profile(
         environmental_proof_before=plan.get("environmental_proof"),
         environmental_proof_after=_environmental_proof_result_block(environmental_proof_after),
         audit_log_written=audit_written,
+        settings_cleanup=settings_cleanup,
         plan=plan,
     )
 
@@ -486,6 +542,209 @@ def _cleanup_temp_file(temp_path: Path) -> Tuple[bool, bool]:
         return True, False
 
 
+def _rollback_target_bytes(target_path: Path, original_bytes: bytes) -> Tuple[bool, Optional[Dict[str, str]]]:
+    rollback_temp = target_path.parent / f"{target_path.name}.rollback.tmp.{_utc_timestamp_for_filename()}"
+    try:
+        _write_temp_file(rollback_temp, original_bytes)
+        os.replace(rollback_temp, target_path)
+        if target_path.read_bytes() != original_bytes:
+            raise OSError("rollback readback did not match the original bytes")
+        return True, None
+    except Exception as exc:
+        _cleanup_temp_file(rollback_temp)
+        return False, _warning(
+            "rollback",
+            "rollback_failed",
+            f"Could not restore original Cemu bytes after transaction failure: {type(exc).__name__}: {exc}",
+        )
+
+
+def _prepare_settings_cleanup(root: Path, target_path: Path) -> Dict[str, Any]:
+    settings_path = (target_path.parent.parent / "settings.xml").resolve()
+    settings_relative_path = _relative_path_or_none(root, settings_path)
+    result: Dict[str, Any] = {
+        "status": "not_needed",
+        "changed": False,
+        "settings_path": settings_path,
+        "settings_relative_path": settings_relative_path,
+        "removed_nodes": 0,
+        "warnings": [],
+    }
+    if settings_relative_path is None or not settings_path.is_file():
+        return result
+
+    try:
+        original_bytes = settings_path.read_bytes()
+        ET.fromstring(original_bytes)
+    except Exception as exc:
+        result.update(
+            status="failed",
+            warnings=[
+                _warning(
+                    "settings_cleanup",
+                    "settings_xml_invalid",
+                    f"Cemu settings.xml could not be verified before migration cleanup: {type(exc).__name__}: {exc}",
+                )
+            ],
+        )
+        return result
+
+    proposed_bytes = original_bytes
+    removed_nodes = 0
+    patterns = (
+        rb"<cemu_preview\b[^>]*>.*?wizard_snapshot_mapping.*?</cemu_preview\s*>",
+        rb"<(controller\d+)\b[^>]*>.*?cemu_controller_profile_live_intent.*?</\1\s*>",
+    )
+    for pattern in patterns:
+        proposed_bytes, removed = re.subn(
+            pattern,
+            b"",
+            proposed_bytes,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        removed_nodes += removed
+
+    if proposed_bytes == original_bytes:
+        return result
+
+    try:
+        ET.fromstring(proposed_bytes)
+    except Exception as exc:
+        result.update(
+            status="failed",
+            warnings=[
+                _warning(
+                    "settings_cleanup",
+                    "settings_cleanup_invalid_xml",
+                    f"Removing legacy Wizard nodes would invalidate settings.xml: {type(exc).__name__}: {exc}",
+                )
+            ],
+        )
+        return result
+
+    original_sha256 = hashlib.sha256(original_bytes).hexdigest()
+    proposed_sha256 = hashlib.sha256(proposed_bytes).hexdigest()
+    timestamp = _utc_timestamp_for_filename()
+    backup_dir = (
+        root
+        / ".aa"
+        / "backups"
+        / "cemu-settings-migration"
+        / _utc_now().strftime("%Y%m%d")
+    ).resolve()
+    backup_root = (root / ".aa" / "backups" / "cemu-settings-migration").resolve()
+    try:
+        backup_dir.relative_to(backup_root)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        artifact_base = f"{timestamp}-{original_sha256[:12]}-migration"
+        backup_path = backup_dir / f"{artifact_base}.bak"
+        metadata_path = backup_dir / f"{artifact_base}.metadata.json"
+        if backup_path.exists() or metadata_path.exists():
+            raise FileExistsError("settings cleanup backup artifact already exists")
+        metadata = {
+            "backup_schema": "cemu_settings_cleanup_backup.v1",
+            "original_relative_path": settings_relative_path,
+            "backup_relative_path": _relative_path_or_none(root, backup_path),
+            "sha256_before": original_sha256,
+            "proposed_sha256": proposed_sha256,
+            "removed_nodes": removed_nodes,
+            "created_at": _utc_now().isoformat().replace("+00:00", "Z"),
+            "generated_by": APPLY_HELPER_ID,
+        }
+        _write_temp_file(backup_path, original_bytes)
+        try:
+            _write_temp_file(
+                metadata_path,
+                (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
+        except Exception:
+            _cleanup_temp_file(backup_path)
+            raise
+    except Exception as exc:
+        if "backup_path" in locals():
+            _cleanup_temp_file(backup_path)
+        if "metadata_path" in locals():
+            _cleanup_temp_file(metadata_path)
+        result.update(
+            status="failed",
+            warnings=[
+                _warning(
+                    "settings_cleanup",
+                    "settings_cleanup_backup_failed",
+                    f"Could not create the all-or-nothing settings.xml migration backup: {type(exc).__name__}: {exc}",
+                )
+            ],
+        )
+        return result
+
+    result.update(
+        status="prepared",
+        changed=True,
+        original_bytes=original_bytes,
+        proposed_bytes=proposed_bytes,
+        sha256_before=original_sha256,
+        proposed_sha256=proposed_sha256,
+        removed_nodes=removed_nodes,
+        backup_path=backup_path,
+        backup_relative_path=_relative_path_or_none(root, backup_path),
+        metadata_path=metadata_path,
+        metadata_relative_path=_relative_path_or_none(root, metadata_path),
+        replace_succeeded=False,
+    )
+    return result
+
+
+def _apply_settings_cleanup(settings_cleanup: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    if settings_cleanup.get("changed") is not True:
+        return None
+    settings_path = Path(settings_cleanup["settings_path"])
+    proposed_bytes = bytes(settings_cleanup["proposed_bytes"])
+    temp_path = settings_path.parent / f"{settings_path.name}.tmp.{_utc_timestamp_for_filename()}"
+    try:
+        _write_temp_file(temp_path, proposed_bytes)
+        os.replace(temp_path, settings_path)
+        settings_cleanup["replace_succeeded"] = True
+        readback = settings_path.read_bytes()
+        if readback != proposed_bytes:
+            raise OSError("settings.xml migration readback did not match proposed bytes")
+        ET.fromstring(readback)
+        settings_cleanup["sha256_after"] = hashlib.sha256(readback).hexdigest()
+        settings_cleanup["status"] = "applied"
+        return None
+    except Exception as exc:
+        _cleanup_temp_file(temp_path)
+        settings_cleanup["status"] = "failed"
+        return _warning(
+            "settings_cleanup",
+            "settings_cleanup_apply_failed",
+            f"Legacy Wizard settings.xml cleanup failed: {type(exc).__name__}: {exc}",
+        )
+
+
+def _rollback_settings_cleanup(settings_cleanup: Mapping[str, Any]) -> Tuple[bool, Optional[Dict[str, str]]]:
+    if settings_cleanup.get("changed") is not True or settings_cleanup.get("replace_succeeded") is not True:
+        return True, None
+    settings_path = Path(settings_cleanup["settings_path"])
+    return _rollback_target_bytes(settings_path, bytes(settings_cleanup["original_bytes"]))
+
+
+def _public_settings_cleanup(settings_cleanup: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    if settings_cleanup is None:
+        return None
+    return {
+        "status": settings_cleanup.get("status"),
+        "changed": settings_cleanup.get("changed") is True,
+        "settings_relative_path": settings_cleanup.get("settings_relative_path"),
+        "removed_nodes": int(settings_cleanup.get("removed_nodes") or 0),
+        "sha256_before": settings_cleanup.get("sha256_before"),
+        "sha256_after": settings_cleanup.get("sha256_after"),
+        "proposed_sha256": settings_cleanup.get("proposed_sha256"),
+        "backup_relative_path": settings_cleanup.get("backup_relative_path"),
+        "metadata_relative_path": settings_cleanup.get("metadata_relative_path"),
+        "replace_succeeded": settings_cleanup.get("replace_succeeded") is True,
+    }
+
+
 def _try_append_audit_log(
     *,
     root: Path,
@@ -499,6 +758,7 @@ def _try_append_audit_log(
     environmental_proof_after: Mapping[str, Any],
     operator_consent: bool,
     confirmation_phrase_provided: bool,
+    settings_cleanup: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bool, Optional[Dict[str, str]]]:
     try:
         _append_audit_log_line(
@@ -514,11 +774,12 @@ def _try_append_audit_log(
                 environmental_proof_after=environmental_proof_after,
                 operator_consent=operator_consent,
                 confirmation_phrase_provided=confirmation_phrase_provided,
+                settings_cleanup=settings_cleanup,
             ),
         )
         return True, None
     except Exception as exc:
-        return False, _warning("audit_log", "audit_log_write_failed", f"Cemu Apply completed but audit log append failed: {type(exc).__name__}: {exc}")
+        return False, _warning("audit_log", "audit_log_write_failed", f"Cemu Apply audit append failed: {type(exc).__name__}: {exc}")
 
 
 def _append_audit_log_line(root: Path, line: Mapping[str, Any]) -> None:
@@ -540,8 +801,9 @@ def _audit_log_line(
     environmental_proof_after: Mapping[str, Any],
     operator_consent: bool,
     confirmation_phrase_provided: bool,
+    settings_cleanup: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    return {
+    line = {
         "utc_iso": _utc_now().isoformat().replace("+00:00", "Z"),
         "target_relative_path": target_relative_path,
         "backup_metadata_relative_path": backup_metadata_relative_path,
@@ -556,6 +818,9 @@ def _audit_log_line(
         "apply_schema_version": APPLY_SCHEMA_VERSION,
         "generated_by": APPLY_HELPER_ID,
     }
+    if settings_cleanup and settings_cleanup.get("changed") is True:
+        line["settings_cleanup"] = _public_settings_cleanup(settings_cleanup)
+    return line
 
 
 def _result(
@@ -585,6 +850,9 @@ def _result(
     operator_consent: bool = False,
     confirmation_phrase_provided: bool = False,
     audit_log_written: bool = False,
+    rollback_attempted: bool = False,
+    rollback_succeeded: bool = False,
+    settings_cleanup: Optional[Mapping[str, Any]] = None,
     plan: Optional[Mapping[str, Any]] = None,
     warnings: Optional[List[Mapping[str, str]]] = None,
 ) -> Dict[str, Any]:
@@ -619,6 +887,9 @@ def _result(
         "audit_log_path": str(audit_log_path),
         "audit_log_relative_path": _relative_path_or_none(root, audit_log_path),
         "audit_log_written": audit_log_written,
+        "rollback_attempted": rollback_attempted,
+        "rollback_succeeded": rollback_succeeded,
+        "settings_cleanup": _public_settings_cleanup(settings_cleanup),
         "plan": dict(plan) if plan else None,
         "warnings": [_normalize_warning(warning) for warning in warnings or []],
         "operator_rules": _operator_rules(),
@@ -738,9 +1009,9 @@ def _safety_metadata() -> Dict[str, Any]:
         "applies_config": True,
         "restores_config": False,
         "creates_directories": True,
-        "creates_backups": False,
+        "creates_backups": True,
         "appends_audit_log": True,
-        "mutates_xml": False,
+        "mutates_xml": True,
         "deletes_files": True,
         "service_only": True,
         "route_exposed": False,

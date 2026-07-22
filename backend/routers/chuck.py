@@ -29,6 +29,7 @@ from backend.services.chuck_appliance_mapping import (
     apply_override,
     delete_override,
     preview_configure_all,
+    preview_delete_override,
     preview_override,
 )
 from backend.services.chuck_config_preview import get_chuck_config_preview
@@ -388,12 +389,39 @@ async def chuck_override_delete(
     override_id: str,
     request: Request,
     user_profile_id: Optional[str] = Query(default=None),
+    preview_id: Optional[str] = Query(default=None),
 ):
-    """Remove a saved Chuck override from the active user's tendency memory."""
+    """Remove and republish a saved override after an exact preview."""
     require_scope(request, "config")
     reject_chuck_voice_write(request, "controller_chuck.override.delete")
     try:
         return delete_override(
+            _drive_root_from_request(request),
+            manifest=_manifest_from_request(request),
+            user_profile_id=user_profile_id,
+            override_id=override_id,
+            preview_id=preview_id,
+        )
+    except ChuckApplianceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("panel=chuck override_delete failed")
+        raise HTTPException(status_code=500, detail="Chuck override delete failed.") from exc
+
+
+@router.post("/overrides/{override_id}/delete-preview")
+async def chuck_override_delete_preview(
+    override_id: str,
+    request: Request,
+    user_profile_id: Optional[str] = Query(default=None),
+):
+    """Preview override removal and the base configs that would replace it."""
+
+    require_scope(request, "state")
+    try:
+        return preview_delete_override(
             _drive_root_from_request(request),
             user_profile_id=user_profile_id,
             override_id=override_id,
@@ -403,5 +431,5 @@ async def chuck_override_delete(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("panel=chuck override_delete failed")
-        raise HTTPException(status_code=500, detail="Chuck override delete failed.") from exc
+        logger.exception("panel=chuck override_delete_preview failed")
+        raise HTTPException(status_code=500, detail="Chuck override removal preview failed.") from exc

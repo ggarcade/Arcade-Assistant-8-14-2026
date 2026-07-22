@@ -308,8 +308,13 @@ def test_ai_context_to_dict():
 
 def test_full_chat_flow_with_mock_client(mock_drive_root):
     """Test complete chat flow using mock Claude client (offline mode)."""
-    # Use default initialization (will use mock client)
-    service = ControllerAIService()
+    mock_client = _create_mock_claude_client()
+    service = ControllerAIService(
+        llm_client=lambda payload, prompt: mock_client.call_claude_with_system(
+            payload,
+            system_prompt=prompt,
+        )
+    )
 
     # Chat about USB connection issue
     result = service.chat(

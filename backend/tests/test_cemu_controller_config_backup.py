@@ -121,8 +121,7 @@ def test_successful_backup_from_preview_ready_controller_profile(tmp_path, monke
     assert Path(result["backup_path"]).read_bytes() == original_bytes
     assert result["backup_relative_path"] == (
         ".aa/backups/cemu/controller_profile_xml/20260518/"
-        f"cemu_controller_profile_xml_{FIXED_STAMP}_"
-        f"{hashlib.sha256(original_bytes).hexdigest()[:12]}_controller0.xml.bak"
+        f"{FIXED_STAMP}-{hashlib.sha256(original_bytes).hexdigest()[:12]}.bak"
     )
 
 
@@ -136,7 +135,7 @@ def test_successful_backup_from_preview_ready_settings_xml(tmp_path, monkeypatch
     assert result["chosen_candidate"]["config_kind"] == "cemu_settings"
     assert Path(result["backup_path"]).read_bytes() == settings_path.read_bytes()
     assert "/cemu_settings/20260518/" in result["backup_relative_path"]
-    assert result["backup_relative_path"].endswith("_settings.xml.bak")
+    assert result["backup_relative_path"].endswith(".bak")
 
 
 def test_backup_accepts_running_process_names_and_succeeds_when_cemu_is_not_running(tmp_path):
@@ -294,8 +293,8 @@ def test_uses_suffix_fallback_without_overwriting_existing_backup_and_metadata(t
     short_hash = hashlib.sha256(source_bytes).hexdigest()[:12]
     backup_dir = tmp_path / ".aa" / "backups" / "cemu" / "controller_profile_xml" / "20260518"
     backup_dir.mkdir(parents=True)
-    preferred = backup_dir / f"cemu_controller_profile_xml_{FIXED_STAMP}_{short_hash}_controller0.xml.bak"
-    preferred_metadata = preferred.with_name(f"{preferred.name}.metadata.json")
+    preferred = backup_dir / f"{FIXED_STAMP}-{short_hash}.bak"
+    preferred_metadata = backup_dir / f"{FIXED_STAMP}-{short_hash}.metadata.json"
     preferred.write_text("existing backup remains\n", encoding="utf-8")
     preferred_metadata.write_text("{}\n", encoding="utf-8")
 
@@ -303,7 +302,7 @@ def test_uses_suffix_fallback_without_overwriting_existing_backup_and_metadata(t
 
     assert result["status"] == "backed_up"
     assert result["backup_path"] != str(preferred)
-    assert result["backup_relative_path"].endswith("controller0.xml-01.bak")
+    assert result["backup_relative_path"].endswith(f"{short_hash}-01.bak")
     assert preferred.read_text(encoding="utf-8") == "existing backup remains\n"
     assert preferred_metadata.read_text(encoding="utf-8") == "{}\n"
 
@@ -315,11 +314,11 @@ def test_refuses_when_backup_filename_attempts_are_exhausted(tmp_path, monkeypat
     short_hash = hashlib.sha256(source_bytes).hexdigest()[:12]
     backup_dir = tmp_path / ".aa" / "backups" / "cemu" / "controller_profile_xml" / "20260518"
     backup_dir.mkdir(parents=True)
-    base_name = f"cemu_controller_profile_xml_{FIXED_STAMP}_{short_hash}_controller0.xml"
+    base_name = f"{FIXED_STAMP}-{short_hash}"
     for suffix in ["", "-01", "-02", "-03"]:
         backup_path = backup_dir / f"{base_name}{suffix}.bak"
         backup_path.write_text("occupied\n", encoding="utf-8")
-        backup_path.with_name(f"{backup_path.name}.metadata.json").write_text("{}\n", encoding="utf-8")
+        (backup_dir / f"{base_name}{suffix}.metadata.json").write_text("{}\n", encoding="utf-8")
 
     result = backup_cemu_controller_config(tmp_path)
 
@@ -448,7 +447,7 @@ def test_no_live_config_write_to_original_path(tmp_path, monkeypatch):
     assert result["safety"]["writes_live_config"] is False
 
 
-def test_metadata_write_error_keeps_written_backup_and_reports_truth(tmp_path, monkeypatch):
+def test_metadata_write_error_removes_incomplete_backup_pair(tmp_path, monkeypatch):
     _write_profile(tmp_path)
     original_write_text_exclusive = cemu_backup._write_text_exclusive
 
@@ -460,9 +459,9 @@ def test_metadata_write_error_keeps_written_backup_and_reports_truth(tmp_path, m
     result = backup_cemu_controller_config(tmp_path)
 
     assert result["status"] == "metadata_write_error"
-    assert result["backup_written"] is True
+    assert result["backup_written"] is False
     assert result["metadata_written"] is False
-    assert Path(result["backup_path"]).exists()
+    assert not Path(result["backup_path"]).exists()
     assert not Path(result["metadata_path"]).exists()
     assert any("metadata denied" in warning["reason"] for warning in result["warnings"])
     monkeypatch.setattr(cemu_backup, "_write_text_exclusive", original_write_text_exclusive)

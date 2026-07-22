@@ -9763,3 +9763,403 @@ Stand down as directed. All further work paused.
 - Operational note for the next handoff: the repo code is fixed for future
   Chuck saves, but the currently running backend process will not use the new
   dual-write helper until the next backend restart.
+
+## 2026-07-20 - Natural Fit, LEDBlinky Round 2, Voice Recovery, Chuck/Wizard Repairs, and Factory Seal
+
+**Net Progress:** This was a major cabinet-readiness day. The team completed
+the first two major LEDBlinky product rounds, restored the scoped gateway
+authentication needed by persona chat/STT/TTS, repaired Controller Chuck's AI
+provider and physical encoder awareness, restored the Console Wizard device
+scan contract, and reconstructed the factory seal plus scoped cabinet
+provisioning system. The branch ended clean at `5075fad0`; all work was
+committed locally on `v2-clean`, nothing was pushed, and no factory seal was run
+against the live `W:` golden source.
+
+### Work Completed Today
+
+#### 1. LEDBlinky cabinet truth and Natural Fit
+
+- Updated the LEDBlinky panel to initialize from the cabinet's actual two-player
+  channel map instead of presenting an incomplete one-player assumption
+  (`dd84fdb0`). The wired channel map remains the source of physical layout
+  truth.
+- Authored and refined the Natural Fit product rules: explicit operator intent
+  outranks inferred plans, no uncontrolled cascades are allowed, lighting and
+  controller concerns remain separated, and physical confirmation remains the
+  final authority.
+- Implemented Natural Fit across the LED router, cabinet bindings, controller
+  baseline/cascade services, the LEDBlinky UI, and focused backend/frontend
+  tests (`cef13e1c`, 39 files, 2,125 insertions). Claude independently reviewed
+  that implementation before committing it.
+- Added the first deterministic RetroArch-Arcade lane for Controller Chuck,
+  including stable gamepad pinning and focused adapter/lane coverage
+  (`e72b6458`).
+
+#### 2. LEDBlinky Round 2 - conversational control and permanence
+
+- Completed profile-scoped per-game lighting so Bobby, Sarah, or another active
+  profile can retain an independent arrangement for the same ROM.
+- Added the design-permanence bridge that publishes confirmed per-button designs
+  into managed LEDBlinky vendor control groups while preserving commercial
+  LEDBlinky as the physical-output authority.
+- Added the MAME and OTHER vendor lanes, ownership refusal, exact managed
+  snapshots, backup/readback/rollback behavior, and strict transactional audit
+  support.
+- Added console platform schemes using managed per-ROM groups under OTHER rather
+  than one global default. Per-game profile arrangements outrank platform
+  schemes, which outrank Natural Fit.
+- Added game/profile/Natural Fit/player-count context to Blinky chat, suggestion
+  chips, descriptive result banners, and the composite technician playbook.
+- Preserved preview-then-confirm and voice-origin fail-closed rules for every
+  persistent mutation.
+- The reviewed Round 2 implementation was committed as `a18e8ff7` (20 files,
+  2,494 insertions, 212 deletions), followed by the production frontend rebuild
+  `2e6d214b`.
+- Physical LED color correctness, real LEDBlinky schema acceptance, and visible
+  stop behavior remain operator validation items; software tests cannot claim
+  those physical outcomes.
+
+#### 3. Persona voice and gateway scoped-auth recovery
+
+- Isolated the persona voice failure to the gateway authentication lanes rather
+  than TTS synthesis or the persona brains: typed backend chat and direct audio
+  synthesis were healthy, while `/ws/audio` and `/api/ai/chat` were rejecting
+  requests before they reached the AI.
+- Removed the old runtime dependency on a customer-side Supabase service-role
+  key from the gateway chat/STT/TTS path. Restored scoped publishable-key plus
+  device-token authentication through the machine-bound vault wrapper.
+- Updated the Anthropic, Gemini, OpenAI, STT, AI health, LaunchBox AI, panel
+  resolver, startup, and gateway launch paths without creating a general gateway
+  redesign.
+- Claude independently reviewed and committed the scoped-auth restoration as
+  `d74c44ca` (14 files, 114 insertions, 167 deletions). This is the shared
+  foundation for microphone and spoken-response testing across all nine
+  personas.
+
+#### 4. Controller Chuck provider and physical topology recovery
+
+- Restored Chuck's provider resolution and live-board awareness so he can
+  describe the installed PactoTech board rather than claim that no controller
+  hardware is known (`758a403d`, 10 files, 660 insertions).
+- Made the canonical encoder detector separate same-VID/PID XInput devices by
+  physical USB container. A spare gamepad can no longer be merged into the
+  cabinet encoder record (`0b43f4b7`). The captured basement fixture is locked
+  as one authoritative PactoTech 2000T.
+- Generalized the Sonnet 5 temperature compatibility rule to the dated model
+  family while leaving other Anthropic models unchanged (`21be3adf`).
+- Replaced Chuck's duplicate Pacto topology logic with a compatibility twin that
+  delegates to the canonical detector (`fa324450`). Focused tests cover a Pacto
+  board plus a separate same-VID/PID gamepad, two standalone pads, the basement
+  fixture, and exact equality with canonical output.
+
+#### 5. Console Wizard route repair
+
+- Restored the current Console Wizard device-scan route and its response contract
+  (`c2b02c86`, 2 files, 328 insertions). This removed the observed frontend 404
+  without changing shared gateway architecture or unrelated Wizard behavior.
+
+#### 6. Factory Seal Phase 1 - safe clone sealing and offline runtime
+
+- Replaced the destructive clone-cleanup batch logic with a testable Python seal
+  engine while retaining `clean_for_clone.bat` as the operator wrapper.
+- Added refusal rules for the live source, equal/nested/unresolved roots,
+  missing or mismatched source markers, and report paths inside the target.
+- Made all credential and runtime blockers execute before mutation. Service-role
+  material, credential backups, unreadable vaults, and missing required assets
+  now abort the seal before deletion.
+- Added the exact `DELETE SCOREKEEPER` confirmation gate. Missing confirmation
+  aborts the entire seal without partially cleaning the target.
+- Added identity, cabinet, hardware, proof, mapping, handoff, log, cache, audit,
+  controller, MAME, Wizard, Git, and internal-document cleanup according to the
+  clone protocol.
+- Added donor LaunchBox and LEDBlinky license removal while preserving vendor
+  binaries, configuration, and generic license/EULA files.
+- Added the hash-backed preservation manifest for the prebuilt frontend,
+  Electron, complete frontend dependencies, root gateway dependencies, future
+  gateway dependencies, drive manifest, encoder catalogs, Dewey indexes,
+  prompts, and warm LaunchBox cache.
+- Removed the nonportable cloned virtual environment and added an exact offline
+  Python wheelhouse workflow. Backend startup now installs with `--no-index`
+  only and writes its real log to `<drive>\.aa\logs\backend.log`.
+- Added `sealed` and `provisioned` preflight stages plus failure/rollback
+  evidence and operator-selected reports outside the target.
+- Committed Phase 1 as `aad1b980` (`fix(clone): reconstruct factory seal and
+  offline runtime`; 10 files, 1,814 insertions, 712 deletions).
+
+#### 7. Factory Seal Phase 2 - scoped factory-bench provisioning
+
+- Replaced customer-side service-role provisioning with two explicit roles:
+  factory-station credential issuance and final-cabinet installation/verification.
+- Added UUIDv4 plus cryptographically random device-token issuance. Only the
+  SHA-256 token hash is stored remotely; the plaintext token is displayed once
+  for secure transfer and is never written to reports.
+- Added the Supabase factory issuance migration. The function is security
+  invoker, revokes execution from PUBLIC/anon/authenticated, grants only
+  service_role, upserts the cabinet, revokes the previous credential, inserts
+  the new scoped hash, and returns identifiers/scopes only.
+- Added target-side non-echoing installation. The same UUID is written
+  atomically to `.env`, drive-root `.aa/device_id.txt`, and the cabinet manifest.
+  The token, Supabase URL, and publishable key are stored in a machine-bound
+  DPAPI vault; legacy `AA_SERVICE_TOKEN` stays absent.
+- Corrected vault helpers to derive the real `AA_DRIVE_ROOT` instead of assuming
+  `A:`. Normal startup now requires a bench-provisioned, internally consistent
+  identity; direct development bootstrap retains its explicit generation mode.
+- Removed backend admin upsert/heartbeat behavior. Registration, status, and
+  heartbeat now use the scoped cabinet API.
+- Repaired the shared Edge Function auth contract so device tokens are hashed,
+  checked for revocation/expiry/scope, and never fall back to device-ID-only
+  authentication after a scoped credential failure.
+- Generated and hash-recorded 71 offline Python artifacts (about 22.84 MB), then
+  proved a clean offline installation with networking disabled.
+- Committed Phase 2 as `5075fad0` (`fix(provisioning): replace service-role flow
+  with scoped bench provisioning`; 97 files, 1,534 text insertions, 1,041 text
+  deletions, 71 binary runtime artifacts).
+
+### Verification Completed
+
+- Focused factory seal, preflight, cabinet identity, registration, startup, and
+  auth Python suites: 43 passed.
+- Clone safety and gateway scoped-auth Jest suites: 6 passed across 2 suites.
+- Natural Fit, LEDBlinky Round 2, Chuck topology/provider, and Wizard route work
+  received focused regression coverage in their respective reviewed commits.
+- Offline Python runtime verification: passed.
+- Clean offline Python installation from the wheelhouse with no network
+  fallback: passed.
+- Vite production build: passed, 230 modules transformed.
+- PowerShell parser checks, Python compilation, `git diff --check`, protected
+  file checks, and final secret scan: passed.
+- The secret scanner found only the deliberate `AA_SERVICE_TOKEN=old` fixture
+  used to prove legacy-token removal; no real privileged credential was staged.
+- End-of-session Git state before this log entry: clean `v2-clean` at
+  `5075fad0`; no push, deployment, Supabase mutation, final-cabinet provisioning,
+  or destructive operation against `W:` occurred.
+
+### Plan for 2026-07-21 - Close Every Deferred Gate
+
+The order below is intentional: physical evidence first, then privileged cloud
+setup, then a disposable clone rehearsal, and only afterward lower-risk release
+riders.
+
+#### Priority 1 - Greg's live cabinet validation
+
+1. Restart the complete current stack and confirm the production launcher reaches
+   `/assistants` without the prior white-screen/startup refusal.
+2. Exercise microphone -> STT -> persona chat -> streamed response -> TTS/audio
+   for all nine personas. Record the exact failing request/log if any persona does
+   not complete the full loop; silent success is not acceptable.
+3. Validate LEDBlinky on real hardware:
+   - correct two-player channel map;
+   - correct game-specific colors from LaunchBox and LoRa-launched games;
+   - confirmed Remember Game permanence under MAME and OTHER;
+   - profile isolation and one console platform scheme;
+   - Natural Fit precedence and explicit-arrangement precedence;
+   - stop-effects/idempotent stop;
+   - no LEDBlinky modal/schema rejection and a clean vendor log.
+4. Validate Chuck on the basement hardware:
+   - provider resolves;
+   - PactoTech 2000T is identified authoritatively;
+   - a separate same-VID/PID gamepad stays separate;
+   - readiness, proof, preview/confirm/apply, backup/readback/audit, and
+     RetroArch-Arcade pinning complete end to end.
+5. Validate Console Wizard device scan, controller list, typed chat, microphone,
+   and its current configuration flows.
+6. Run the Dewey handoff proof through navigation and target consumption, with
+   the destination visibly surfacing the exact summary and structured context.
+
+#### Priority 2 - Supabase factory-function verification
+
+1. Install or make available the Supabase CLI and Deno on the secured factory
+   station, not on a customer cabinet.
+2. Compile/lint the new migration and shared Edge auth code.
+3. Apply the factory issuance migration through the approved Supabase workflow.
+4. Prove PUBLIC, anon, and authenticated cannot execute the function and only
+   service_role can execute it.
+5. Issue one test cabinet UUID/token, prove only a 64-character SHA-256 hash was
+   stored, and prove the plaintext token exists only at the one-time transfer
+   boundary.
+6. Verify incorrect, revoked, expired, mismatched, and insufficient-scope
+   credentials all fail loudly.
+
+#### Priority 3 - Blank-target Phase 3 rehearsal
+
+1. Obtain Claude's independent review of `aad1b980` and `5075fad0` before using
+   them for a factory rehearsal.
+2. Create a disposable blank target clone; never use the live `W:` source as the
+   seal target.
+3. Create and verify its source marker, select an external report directory,
+   run the seal, and pass the `sealed` preflight.
+4. Install the sealed clone on the intended final cabinet PC and use the
+   non-echoing bench-provisioning prompt with the issued UUID/token.
+5. Prove `.env`, `.aa/device_id.txt`, and the cabinet manifest contain the same
+   UUID; prove the DPAPI vault is readable only on the provisioned machine.
+6. Prove scoped cabinet API status and heartbeat succeed, while revoked or
+   mismatched credentials fail.
+7. Activate newly purchased LaunchBox and LEDBlinky seats. Prove both license
+   artifacts exist and their hashes differ from the donor licenses removed by
+   the seal.
+8. Pass `provisioned` preflight and perform two complete zero-download boots of
+   backend, vault-wrapped gateway, Electron, and the prebuilt frontend.
+9. Preserve the external seal/provisioning reports and all removed/preserved
+   hash evidence for the release-candidate record.
+
+#### Priority 4 - Remaining release riders and regression debt
+
+1. Repair and verify the deferred `/api/local/profile/active-actor` contract.
+2. Align the hotkey ping with the required JSON response contract.
+3. Correct StartupGate timing/error classification using evidence from the two
+   zero-download boots.
+4. Consolidate the remaining model fallback behavior without disturbing the
+   now-working provider paths.
+5. Investigate the known unrelated `test_preflight_appliance.py` baseline
+   failures (last observation: 9 failed, 12 passed) and repair only convicted
+   current contracts.
+6. Revisit the previously deferred unused cabinet-exclusions 404 only if the
+   current Wizard UI actually calls it and produces an operator-visible failure.
+7. Run the full release regression matrix, Vite build, final secret scan, clean
+   worktree check, and generate a new release-candidate report.
+
+#### Priority 5 - Final physical acceptance
+
+- Complete Greg's release pass for lighting, controls, voice, launching, media
+  capture, calibration, handoff visibility, and Doc readiness.
+- Record physical evidence honestly. Software checks may prove contracts and
+  transactions, but they must not be used to claim that real LEDs illuminated,
+  real controls moved the intended game actions, or cabinet audio was audible.
+- Push or distribution remains a separate explicit owner decision after the
+  reviewed rehearsal and physical acceptance are complete.
+
+## 2026-07-22 - Controller Wizard Cemu Recovery and Physical-Test Handoff
+
+### Session Outcome
+
+Controller Wizard's Cemu lane is now software-complete enough for a real-cabinet
+acceptance pass. The key cabinet-specific defect was proven read-only before any
+live configuration was touched: the PactoTech board owns XInput slot 0, while
+the separate Controller Wizard gamepad is the live XInput device in slot 1.
+Cemu's existing `controller0.xml` still targeted UUID 0, so the GUI could not
+truthfully promise that its saved 8BitDo arrangement controlled the device Cemu
+would actually load.
+
+The repair remains deliberately uncommitted for review and physical acceptance.
+No live Cemu configuration was applied during this software pass.
+
+### Implementation Completed
+
+- Replaced the Cemu drawer's browser-side XML scraping and inferred button
+  numbers with backend-owned intent derived from the active Arcade Assistant
+  user profile and its saved 8BitDo Ultimate mapping.
+- Made the live device scan authoritative for Cemu's physical binding. The
+  cabinet proof resolves the Wizard-owned gamepad as XInput UUID `1`, slot 1,
+  display name `Controller 2`; PactoTech remains Chuck-owned and non-selectable.
+- Corrected the native Cemu 1.26.2 control contract using the installed
+  vendor-generated `controller1.xml` as evidence:
+  - mapping IDs 1-10 and 12-25;
+  - mapping ID 11 reserved for Home/Guide and not claimed by Wizard;
+  - all 24 face, shoulder, trigger, D-pad, stick, and stick-click controls;
+  - Cemu-native XInput button/axis identifiers instead of browser indices.
+- Added a deterministic migration for the old contiguous 1-24 profile shape:
+  the obsolete ID-11 entry becomes the required ID-25 RightStickRight entry,
+  preserving the XML structure while producing the vendor-correct schema.
+- Made preview fail closed when the controller is disconnected, outside XInput
+  slots 0-3, backed only by saved preferences, incomplete, non-XInput, stale, or
+  bound differently from the reviewed fingerprint.
+- Added detection and visible reporting for per-game Cemu controller overrides
+  that can supersede the global `controller0.xml` profile.
+- Shortened Cemu backup and metadata artifact names so ordinary Windows
+  `MAX_PATH` limits cannot create partial/orphan backup pairs.
+- Made backup creation all-or-nothing and made Apply/Restore transactional:
+  backup -> sibling temp -> atomic replace -> byte/hash/parse readback -> strict
+  audit, with original-byte rollback after replace, readback, or audit failure.
+- Added a first-Apply migration for the exact stale Wizard bookkeeping nodes in
+  Cemu `settings.xml`. It preserves unrelated bytes and XML layout, creates a
+  separate migration backup outside the selectable controller-backup inventory,
+  and rolls both `settings.xml` and `controller0.xml` back if any transaction
+  stage fails.
+- Updated the Cemu UI to show the active Wizard profile, physical controller,
+  resolved XInput slot, 24-control coverage, fail-loud blockers, and per-game
+  override warnings. Apply remains preview/preflight/arm/confirm gated.
+
+### Verification Evidence
+
+- Full Cemu backend sweep: 504 passed. After adding the final settings-cleanup
+  route assertion, the complete Apply route file passed 59/59.
+- Non-Cemu shared Controller Wizard backend regression: 89 passed.
+- Controller Wizard frontend regression: 174 passed across 18 suites.
+- Vite production build: passed; 230 modules transformed.
+- `git diff --check`: passed. Reported messages were existing Windows LF/CRLF
+  conversion warnings, not whitespace errors.
+- Live read-only cabinet proof:
+  - PactoTech XInput slot 0: Chuck-owned;
+  - separate gamepad XInput slot 1: Wizard-owned;
+  - active saved profile: `fergdaddy` / `8bitdo_ultimate`;
+  - generated binding: UUID 1 / Controller 2;
+  - native mapping coverage: 24/24;
+  - generated XML parse validation: passed;
+  - per-game controller overrides: none found;
+  - renderer warnings: none.
+- The live proposal contains the correct IDs 1-10 and 12-25 and requires 27
+  changes from the stale profile, including device binding and schema repair.
+- `Cemu.exe` was not running at handoff. Production files were read only:
+  `controller0.xml` retained its 2026-07-05 timestamp and `settings.xml`
+  retained its 2026-07-06 timestamp.
+
+### Physical Acceptance Checklist - Greg's Next Basement Pass
+
+1. Start Arcade Assistant through the normal production launcher and open
+   Controller Wizard without a visible error or new browser/backend exception.
+2. Confirm the panel identifies PactoTech as Chuck-owned and the separate
+   gamepad as Wizard-owned.
+3. Open the Cemu lane and verify it visibly reports:
+   - active 8BitDo Ultimate profile;
+   - connected physical controller;
+   - XInput slot 1 / Controller 2;
+   - native controls verified 24/24;
+   - no unexplained per-game override.
+4. Run Preview -> Prepare rollback backup -> Generate proposed diff -> Run
+   preflight. Confirm every step is read-only until the arm/Apply action.
+5. Close Cemu, arm Apply, and confirm the transaction. Preserve the displayed
+   backup and audit references.
+6. Launch Cemu and inspect Input Settings. Test every face button, shoulder,
+   trigger, D-pad direction, stick direction, stick-click, Start, and Select.
+7. Launch one Wii U game and prove those controls work in actual gameplay.
+8. Exit Cemu and verify it did not rewrite the profile unexpectedly or display
+   a modal/profile error.
+9. Exercise Restore and prove the selected original backup is restored with a
+   retained pre-restore backup and successful audit evidence.
+10. Record the exact request, response, browser error, and backend log lines if
+    any step fails. Do not accept a success banner without physical behavior.
+
+### Tomorrow's Ordered Continuation
+
+1. Close the Cemu physical acceptance checklist above. If it passes, Controller
+   Wizard can be treated as release-candidate quality for the Cemu lane.
+2. Recheck Atari 2600/RetroArch and then sample every other emulator lane Wizard
+   promises to configure. Each sample must prove preview, apply, real gameplay,
+   backup/readback/audit, and restore--not merely a 200 response.
+3. Complete the nine-persona microphone -> STT -> streamed AI -> TTS/audio pass,
+   capturing any exact failure instead of treating silent output as success.
+4. Complete LEDBlinky physical color, Remember Game, Natural Fit precedence,
+   platform-scheme, LaunchBox/LoRa lifecycle, and stop-effects validation.
+5. Complete Chuck's basement PactoTech readiness/proof/configuration pass while
+   keeping the separate gamepad in Wizard ownership.
+6. Repeat the Dewey write -> 2xx -> navigate -> exact handoff summary/context
+   surface proof for Wizard and at least one additional target.
+7. Resume the factory-seal/scoped-provisioning rehearsal only after the current
+   golden cabinet passes the panel-level physical checks. The disposable clone
+   must prove canonical `.aa` identity, per-cabinet licenses, and two complete
+   zero-download boots before duplication is called ready.
+8. Finish the deferred release riders from the prior entry: active-actor route,
+   JSON hotkey ping, StartupGate classification, model-fallback consolidation,
+   current preflight debt, full release regression, secret scan, and a fresh
+   release-candidate report.
+
+### State at Handoff
+
+- Branch: `v2-clean`.
+- Cemu recovery and the broader in-progress Wizard work remain uncommitted.
+- The existing user-owned rolling-log and earlier Wizard/RetroArch changes were
+  preserved; no unrelated file was reverted or committed.
+- No production Cemu file, game profile, emulator process, cloud resource, or
+  cabinet credential was mutated by this final software verification pass.
+- The immediate decision point is physical evidence from Greg's basement test,
+  not additional speculative Cemu code changes.

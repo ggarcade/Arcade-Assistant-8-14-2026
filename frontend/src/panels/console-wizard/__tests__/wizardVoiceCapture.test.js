@@ -17,16 +17,17 @@ function readKitSource(fileName) {
   return readFileSync(new URL(`../../_kit/${fileName}`, import.meta.url), 'utf8');
 }
 
-test('Wiz-owned mic handler disables fallback Web Speech auto-listen', () => {
+test('Wiz-owned mic handler is preferred over the shared gateway mic', () => {
   const sidebarSource = readKitSource('EngineeringBaySidebar.jsx');
-  const guardIndex = sidebarSource.indexOf('if (micHandlers) return;');
-  const startIndex = sidebarSource.indexOf('startListeningRef.current?.();');
-
-  assert.ok(guardIndex > -1, 'EngineeringBaySidebar must guard panels that provide micHandlers');
-  assert.ok(startIndex > -1, 'EngineeringBaySidebar must still support internal Web Speech for panels without micHandlers');
-  assert.ok(
-    guardIndex < startIndex,
-    'micHandlers guard must run before the fallback Web Speech listener starts',
+  assert.match(
+    sidebarSource,
+    /const activeMicHandlers = micHandlers \|\| defaultMic;/,
+    'EngineeringBaySidebar must use Wizard micHandlers before its shared /ws/audio handler',
+  );
+  assert.doesNotMatch(
+    sidebarSource,
+    /startListeningRef\.current\?\.\(\)/,
+    'EngineeringBaySidebar must not retain a competing Web Speech listener',
   );
 });
 
@@ -59,5 +60,15 @@ test('Wizard voice stop waits for pending chunks before final transcription sign
     panelSource,
     /sendVoiceMessage\(\{ type: 'stop_recording' \}\);/,
     'stopVoiceRecording must not finalize STT before MediaRecorder emits its final dataavailable chunk',
+  );
+});
+
+test('Wizard microphone transcripts are explicitly marked as voice turns', () => {
+  const panelSource = readSource('useWizardVoice.js');
+
+  assert.match(
+    panelSource,
+    /wizSendRef\.current\(text, \{ turnMode: 'voice' \}\)/,
+    'the authoritative backend voice-write guard depends on the microphone path carrying x-turn-mode=voice',
   );
 });

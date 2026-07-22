@@ -89,7 +89,7 @@ const TEACH_LISTENER_STATES = new Set([
 
 /** CHUCK-2/D7: Chuck presents only the four native cabinet config lanes. */
 const CHUCK_PREVIEW_EMULATORS = [
-  'mame', 'mame_gamepad', 'model2', 'supermodel', 'arcade_profiles',
+  'mame', 'mame_gamepad', 'model2', 'supermodel',
 ];
 const MAME_FIRST_TARGETS = ['mame'];
 
@@ -1126,13 +1126,11 @@ export default function ControllerChuckPanel() {
       navigationHandoff = null;
     }
 
-    const shouldHandoff = !noHandoff && Boolean(handoffContext || navigationHandoff?.summary || navigationHandoff?.topic);
-    if (!shouldHandoff) {
+    if (noHandoff) {
       setHandoffReady(true);
       return undefined;
     }
-
-    setChatOpen(true);
+    const navigationExpected = Boolean(handoffContext || navigationHandoff?.summary || navigationHandoff?.topic);
 
     const visibleHandoffMessage = (record, sourceWarning = '') => {
       const structured = record?.handoff || navigationHandoff || {};
@@ -1170,7 +1168,7 @@ export default function ControllerChuckPanel() {
         }
         const payload = await response.json();
         persistedHandoff = payload?.handoff || null;
-        if (!persistedHandoff?.summary) {
+        if (persistedHandoff && !persistedHandoff?.summary) {
           throw new Error('Dewey handoff record did not contain a summary.');
         }
       } catch (error) {
@@ -1185,22 +1183,27 @@ export default function ControllerChuckPanel() {
         : null);
       const handoffRecord = persistedHandoff || fallbackRecord;
       const timestamp = new Date().toISOString();
-      setInitialChatMessages(handoffRecord ? [
-        {
-          id: 'chuck-dewey-handoff',
+      const handoffKey = handoffRecord
+        ? `${handoffRecord?.timestamp || ''}:${handoffRecord?.summary || ''}`
+        : null;
+      if (handoffRecord && handoffProcessedRef.current !== handoffKey) {
+        setInitialChatMessages([{
+          id: `chuck-dewey-handoff-${handoffRecord?.timestamp || 'latest'}`,
           role: 'system',
           content: visibleHandoffMessage(handoffRecord, sourceWarning),
           timestamp,
-        },
-      ] : [
-        {
+        }]);
+        handoffProcessedRef.current = handoffKey;
+        setChatOpen(true);
+      } else if (navigationExpected && !handoffRecord) {
+        setInitialChatMessages([{
           id: 'chuck-dewey-handoff-error',
           role: 'system',
           content: `DEWEY HANDOFF ERROR\n${sourceWarning || 'No handoff summary or context was available.'}`,
           timestamp,
-        },
-      ]);
-      handoffProcessedRef.current = handoffRecord?.summary || handoffContext || 'error';
+        }]);
+        setChatOpen(true);
+      }
       setHandoffReady(true);
 
       url.searchParams.delete('context');
@@ -1222,6 +1225,7 @@ export default function ControllerChuckPanel() {
   // Pending changes flash
   const [flashMsg, setFlashMsg] = useState(null);
   const [hardwareState, setHardwareState] = useState(null);
+  const [cabinetSnapshot, setCabinetSnapshot] = useState(null);
   const [hardwareReconnecting, setHardwareReconnecting] = useState(false);
   const [hardwareError, setHardwareError] = useState(null);
   const [previewState, setPreviewState] = useState(null);
@@ -1233,6 +1237,7 @@ export default function ControllerChuckPanel() {
   const [configureAllLoading, setConfigureAllLoading] = useState(false);
   const [configureAllApplying, setConfigureAllApplying] = useState(false);
   const [overridePreview, setOverridePreview] = useState(null);
+  const [overrideDeletePreview, setOverrideDeletePreview] = useState(null);
   const [statusRefreshKey, setStatusRefreshKey] = useState(0);
   // Prioritized always-visible Full Arcade + Assistant Override section (tweak)
   const [fullArcadeRemapInput, setFullArcadeRemapInput] = useState('');
@@ -1417,9 +1422,14 @@ export default function ControllerChuckPanel() {
   }, [loadMapping]);
 
   const refreshControllerState = useCallback(async () => {
-    const [baselineResult, cascadeResult] = await Promise.allSettled([
+    const [baselineResult, cascadeResult, statusResult] = await Promise.allSettled([
       fetchBaseline(),
       fetchCascadeStatus(),
+      fetch(`${API_BASE}/status`, { headers: chuckHeaders('state'), cache: 'no-store' }).then(async (response) => {
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(extractErrorMessage(payload, `Controller status failed (${response.status})`));
+        return payload;
+      }),
     ]);
 
     if (baselineResult.status === 'fulfilled') {
@@ -1427,6 +1437,14 @@ export default function ControllerChuckPanel() {
     }
     if (cascadeResult.status === 'fulfilled') {
       setCascadeState(cascadeResult.value);
+    }
+    if (statusResult.status === 'fulfilled') {
+      const snapshot = statusResult.value?.cabinet_snapshot || null;
+      setCabinetSnapshot(snapshot);
+      const canonicalMode = snapshot?.topology?.player_mode;
+      if (canonicalMode === '2p' || canonicalMode === '4p') {
+        setPlayerMode(canonicalMode);
+      }
     }
     bumpStatusRefresh();
   }, [bumpStatusRefresh]);
@@ -2159,8 +2177,29 @@ export default function ControllerChuckPanel() {
     if (!overrideId) {
       throw new Error('No Chuck override id was supplied.');
     }
+    const previewId = payload.preview_id || (
+      overrideDeletePreview?.override_id === overrideId
+        ? overrideDeletePreview.preview_id
+        : null
+    );
+    if (!previewId) {
+      const previewRes = await fetch(
+        `${CHUCK_API}/overrides/${encodeURIComponent(overrideId)}/delete-preview?user_profile_id=${encodeURIComponent(activeUserProfileId)}`,
+        {
+          method: 'POST',
+          headers: { ...getChuckHeaders('state', true) },
+        },
+      );
+      const previewData = await previewRes.json().catch(() => ({}));
+      if (!previewRes.ok) {
+        throw new Error(extractErrorMessage(previewData, `Chuck override removal preview failed (${previewRes.status}).`));
+      }
+      setOverrideDeletePreview(previewData);
+      flash(previewData?.message || 'Override removal preview ready. Confirm removal again.', 'info');
+      return previewData;
+    }
     const res = await fetch(
-      `${CHUCK_API}/overrides/${encodeURIComponent(overrideId)}?user_profile_id=${encodeURIComponent(activeUserProfileId)}`,
+      `${CHUCK_API}/overrides/${encodeURIComponent(overrideId)}?user_profile_id=${encodeURIComponent(activeUserProfileId)}&preview_id=${encodeURIComponent(previewId)}`,
       {
         method: 'DELETE',
         headers: { ...chuckHeaders('config', false, mode) },
@@ -2170,11 +2209,19 @@ export default function ControllerChuckPanel() {
     if (!res.ok) {
       throw new Error(extractErrorMessage(data, `Chuck override removal failed (${res.status}).`));
     }
+    setOverrideDeletePreview(null);
     setOverridePreview(null);
     setConfigureAllPreview(null);
     flash(data?.message || 'Chuck override removed. Run Apply All to render the base mapping.', 'success');
     return data;
-  }, [activeUserProfileId, flash, overridePreview?.override?.override_id, turnMode]);
+  }, [
+    activeUserProfileId,
+    flash,
+    getChuckHeaders,
+    overrideDeletePreview,
+    overridePreview?.override?.override_id,
+    turnMode,
+  ]);
 
   // ── AI Chat ─────────────────────────────────────────────────────────────────
   // ── Preview / Apply / Reset ─────────────────────────────────────────────────
@@ -2358,7 +2405,14 @@ export default function ControllerChuckPanel() {
       const res = await fetch(`${API_BASE}/mapping/preview`, {
         method: 'POST',
         headers: chuckHeaders('state', true),
-        body: JSON.stringify({ mappings: pendingMappings }),
+        body: JSON.stringify({
+          mappings: {
+            mappings: pendingMappings,
+            board: cabinetSnapshot?.board || {},
+            player_mode: playerMode,
+            schema_version: 'controller_chuck.mapping.v3',
+          },
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -2383,7 +2437,7 @@ export default function ControllerChuckPanel() {
       flash(extractErrorMessage(err, 'Preview failed.'), 'error');
       throw err;
     }
-  }, [flash, hasPending, pendingMappings]);
+  }, [cabinetSnapshot?.board, flash, hasPending, pendingMappings, playerMode]);
 
   const handleCabinetMappingPreview = useCallback(async () => {
     setConfigPreviewOpen(true);
@@ -2431,10 +2485,23 @@ export default function ControllerChuckPanel() {
 
     setSubmitting(true);
     try {
+      const confirmedPreview = previewState?.preview_id ? previewState : await handlePreview();
+      if (!confirmedPreview?.preview_id) {
+        throw new Error('A current mapping preview is required before saving controls.json.');
+      }
       const res = await fetch(`${API_BASE}/mapping/apply`, {
         method: 'POST',
         headers: getChuckHeaders('config', true),
-        body: JSON.stringify({ mappings: pendingMappings }),
+        body: JSON.stringify({
+          mappings: {
+            mappings: pendingMappings,
+            board: cabinetSnapshot?.board || {},
+            player_mode: playerMode,
+            schema_version: 'controller_chuck.mapping.v3',
+          },
+          preview_id: confirmedPreview.preview_id,
+          confirmed: true,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
@@ -2485,7 +2552,7 @@ export default function ControllerChuckPanel() {
       throw err;
     }
     finally { setSubmitting(false); }
-  }, [flash, mapping, pendingMappings, refreshControllerState, getChuckHeaders]);
+  }, [cabinetSnapshot?.board, flash, getChuckHeaders, handlePreview, mapping, pendingMappings, playerMode, previewState, refreshControllerState]);
 
   const handleGuidedSavePreview = useCallback(async () => {
     if (!inputProofAccepted) {
@@ -2621,11 +2688,27 @@ export default function ControllerChuckPanel() {
   }, [flash, loadMapping]);
 
   const handleReset = useCallback(async () => {
-    if (!window.confirm('Restore controller mappings from factory-default.json and overwrite current saved mappings?')) return;
+    if (factoryConfirmText.trim().toUpperCase() !== 'FACTORY RESET') {
+      flash('Type FACTORY RESET before previewing this destructive action.', 'error');
+      return;
+    }
     try {
+      const previewRes = await fetch(`${API_BASE}/mapping/reset/preview`, {
+        method: 'POST',
+        headers: getChuckHeaders('state'),
+      });
+      const resetPreview = await previewRes.json().catch(() => ({}));
+      if (!previewRes.ok || !resetPreview?.preview_id) {
+        throw new Error(extractErrorMessage(resetPreview, `Factory reset preview failed (${previewRes.status}).`));
+      }
+      if (!window.confirm('Factory reset preview is ready. Overwrite controls.json now?')) return;
       const res = await fetch(`${API_BASE}/mapping/reset`, {
         method: 'POST',
-        headers: getChuckHeaders('config'),
+        headers: {
+          ...getChuckHeaders('config'),
+          'x-preview-id': resetPreview.preview_id,
+          'x-confirmation': 'FACTORY RESET',
+        },
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
@@ -2648,7 +2731,7 @@ export default function ControllerChuckPanel() {
     } catch (err) {
       flash(extractErrorMessage(err, 'Factory reset failed.'), 'error');
     }
-  }, [flash, refreshControllerState, getChuckHeaders]);
+  }, [factoryConfirmText, flash, refreshControllerState, getChuckHeaders]);
 
   const handleCascadeApply = useCallback(async ({ turnMode = 'chat' } = {}) => {
     setCascadeSubmitting(true);
@@ -2927,8 +3010,8 @@ export default function ControllerChuckPanel() {
     [mapping, pendingMappings],
   );
   const teachReview = useMemo(
-    () => buildChuckTeachReview({ mapping, pendingMappings }),
-    [mapping, pendingMappings],
+    () => buildChuckTeachReview({ mapping, pendingMappings, playerMode }),
+    [mapping, pendingMappings, playerMode],
   );
   const workflowLabel = formatWorkflowStateLabel(setupWorkflow.state);
   const workflowMessage = setupWorkflow.lastMessage || 'Start Control Setup when you are ready.';
@@ -3156,6 +3239,10 @@ export default function ControllerChuckPanel() {
           <button
             className={`chuck-mode-btn ${playerMode === '4p' ? 'active' : ''}`}
             onClick={() => setPlayerMode('4p')}
+            disabled={(cabinetSnapshot?.topology?.player_capacity || 0) < 4}
+            title={(cabinetSnapshot?.topology?.player_capacity || 0) < 4
+              ? 'The detected encoder supports two players.'
+              : 'Use the four-player cabinet topology.'}
           >
             4P
           </button>

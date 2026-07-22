@@ -72,6 +72,7 @@ AUDIT_ONLY_DOMAIN_IDS: Set[str] = {
 
 PCSX2_PORTABLE_CONFIG_HINTS: Sequence[str] = (
     "LaunchBox/Emulators/PCSX2/inis/PCSX2.ini",
+    "Emulators/PCSX2/inis/PCSX2.ini",
 )
 
 
@@ -1625,6 +1626,11 @@ def _build_domain_record(
 
     install_hints = _merge_hints(policy.install_path_hints, _registry_install_hints(pattern, display_name))
     config_hints = _merge_hints(policy.config_path_hints, _registry_config_hints(pattern, display_name))
+    if normalized == "pcsx2":
+        # The dedicated PCSX2 lane is portable-only.  Registry Documents/AppData
+        # hints are useful to generic discovery but are forbidden in Wizard's
+        # target contract.
+        config_hints = tuple(PCSX2_PORTABLE_CONFIG_HINTS)
 
     executable_patterns = list(pattern.executable_patterns) if pattern else []
     status = _effective_classification(normalized, base_id, policy)

@@ -104,6 +104,29 @@ def get_chuck_config_preview(
             "owner": "controller_chuck",
         }
 
+    if domain.domain_id == "model2":
+        cfg_dir = drive_root / "Emulators" / "Sega Model 2" / "CFG"
+        fixture_count = len(list(cfg_dir.glob("*.input"))) if cfg_dir.exists() else 0
+        return {
+            "emulator": domain.domain_id,
+            "display_name": domain.display_name,
+            "status": "blocked",
+            "path": "Emulators/Sega Model 2/CFG/*.input",
+            "config_format": "native binary .input",
+            "config_scope": "per-game",
+            "read_strategy": "fixture inventory only",
+            "preview_strategy": "native schema proof required",
+            "entries": [],
+            "entry_count": 0,
+            "fixture_count": fixture_count,
+            "reason": (
+                "Model 2 controller mappings are native binary CFG/*.input files. "
+                "Chuck will not write invented EMULATOR.INI keys until the binary schema is proven on hardware."
+            ),
+            "write_support": False,
+            "owner": "controller_chuck",
+        }
+
     cc = domain.controller_config
     if not cc.read_support or not cc.preview_support:
         return {
@@ -210,8 +233,9 @@ def get_chuck_config_preview(
         "preview_strategy": cc.preview_strategy,
         "entries": entries,
         "entry_count": len(entries),
-        "write_support": cc.write_support,
+        "write_support": False,
         "reason": cc.support_evidence,
+        "native_apply": "Use Chuck's mapping preview and confirmed configure-all flow.",
         "owner": "controller_chuck",
     }
 

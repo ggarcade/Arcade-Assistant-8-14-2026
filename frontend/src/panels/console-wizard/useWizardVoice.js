@@ -169,7 +169,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
     setListeningLabel(false);
     if (!payload) return;
     if (payload.code === 'NOT_CONFIGURED') {
-      surfaceVoiceWarning('Voice transcription is not configured. Add an OpenAI key in settings.');
+      surfaceVoiceWarning('Voice transcription is not configured for this cabinet. Check the scoped voice service credentials.');
       return;
     }
     // Error payloads from gateway/ws/audio.js carry `status` and/or `code`.
@@ -184,7 +184,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
       setWarning('');
       setChatOpen(true);
       if (wizSendRef.current) {
-        wizSendRef.current(text);
+        wizSendRef.current(text, { turnMode: 'voice' });
       } else {
         console.warn('[ConsoleWizard] Wiz chat send bridge was not ready for transcript delivery.');
         surfaceVoiceWarning('Wiz chat is opening. Try the mic again once the drawer is ready.');

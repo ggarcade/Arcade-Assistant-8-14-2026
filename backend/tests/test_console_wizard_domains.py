@@ -1,5 +1,6 @@
 """Tests for Controller Wizard emulator-domain classification."""
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -671,9 +672,9 @@ def test_discovery_finds_expected_emulator_exe_patterns(tmp_path):
         "ppsspp",
         "xenia",
         "vita3k",
-        "teknoparrot",
-        "hypseus",
     } <= discovered_types
+    assert "teknoparrot" not in discovered_types
+    assert "hypseus" not in discovered_types
 
 
 def test_manager_filter_uses_only_live_and_snapshot_domains(tmp_path):
@@ -776,6 +777,12 @@ def test_manager_list_emulators_includes_classification_truth(tmp_path):
 
 def test_cabinet_context_targets_include_controller_config_truth(tmp_path):
     manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    controls_path = tmp_path / "config/mappings/controls.json"
+    controls_path.parent.mkdir(parents=True, exist_ok=True)
+    controls_path.write_text(
+        json.dumps({"mappings": _complete_controls()}),
+        encoding="utf-8",
+    )
     mock_emulators = [
         _info("retroarch", "RetroArch"),
         _info("dolphin", "Dolphin"),
@@ -787,6 +794,7 @@ def test_cabinet_context_targets_include_controller_config_truth(tmp_path):
 
     targets = {target["id"]: target for target in context["targets"]}
     domains = {domain["id"]: domain for domain in context["domains"]}
+    assert context["player_count"] == 2
     assert domains["dolphin"]["renderer"]["emulator_shape"] == "dolphin_gcpad"
     assert domains["dolphin"]["renderer"]["live_write_authority"] == "dolphin"
     assert targets["retroarch"]["controller_config_write_support"] is True

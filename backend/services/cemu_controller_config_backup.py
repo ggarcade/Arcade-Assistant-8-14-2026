@@ -250,6 +250,7 @@ def backup_cemu_controller_config(
             json.dumps(metadata, indent=2, sort_keys=True) + "\n",
         )
     except Exception as exc:
+        cleanup_succeeded = _unlink_if_present(backup_path)
         return _result(
             status="metadata_write_error",
             root=root,
@@ -264,13 +265,17 @@ def backup_cemu_controller_config(
             metadata_relative_path=metadata_relative_path,
             sha256_before=sha256_before,
             bytes_copied=len(source_bytes),
-            backup_written=True,
+            backup_written=False,
             metadata_written=False,
             warnings=[
                 _warning(
                     "metadata",
                     "metadata_write_error",
-                    f"Backup was written but metadata sidecar failed: {type(exc).__name__}: {exc}",
+                    (
+                        "Backup metadata sidecar failed; the incomplete backup pair was "
+                        f"{'removed' if cleanup_succeeded else 'not removable'}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
                 )
             ],
         )
@@ -367,13 +372,14 @@ def _first_available_backup_pair(
             "Rejected Cemu backup directory because it resolves outside the Cemu backup root.",
         )
 
-    safe_filename = _safe_filename(original_filename)
-    base_name = f"cemu_{config_kind}_{timestamp}_{short_sha256}_{safe_filename}"
+    # Keep the descriptive target name in metadata, not in both artifact names.
+    # The former name exceeded MAX_PATH on ordinary Windows test/workspace roots.
+    base_name = f"{timestamp}-{short_sha256}"
     suffixes = [""] + [f"-{suffix_number:02d}" for suffix_number in range(1, MAX_SUFFIX_ATTEMPTS + 1)]
 
     for suffix in suffixes:
         backup_path = backup_dir / f"{base_name}{suffix}.bak"
-        metadata_path = backup_path.with_name(f"{backup_path.name}.metadata.json")
+        metadata_path = backup_dir / f"{base_name}{suffix}.metadata.json"
         if not backup_path.exists() and not metadata_path.exists():
             return (backup_path, metadata_path), None
 
@@ -513,6 +519,15 @@ def _write_bytes_exclusive(path: Path, value: bytes) -> None:
 def _write_text_exclusive(path: Path, value: str) -> None:
     with path.open("x", encoding="utf-8") as metadata_file:
         metadata_file.write(value)
+
+
+def _unlink_if_present(path: Path) -> bool:
+    try:
+        if path.exists():
+            path.unlink()
+        return not path.exists()
+    except OSError:
+        return False
 
 
 def _relative_path_or_none(root: Path, path: Path) -> Optional[str]:

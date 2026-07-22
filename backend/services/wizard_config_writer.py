@@ -34,10 +34,13 @@ SAFETY ARCHITECTURE
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .backup import create_backup, restore_from_backup
+from . import audit_log
 from .console_wizard_domains import (
     DOMAIN_POLICIES,
     DomainPolicy,
@@ -163,7 +166,11 @@ def apply_wizard_config_patch(
     if cc is None:
         return _result("unresolved", reason="No controller_config defined for this domain.")
 
-    resolved_path = _resolve_writable_config(drive_root, cc.config_path_hints, policy.config_path_hints)
+    resolved_path = _resolve_writable_config(
+        drive_root,
+        cc.controller_config_path_hints,
+        policy.config_path_hints,
+    )
     if resolved_path is None:
         return _result("unresolved", reason="No writable config path found.")
 
@@ -184,6 +191,26 @@ def apply_wizard_config_patch(
             reason="Config file does not exist at the resolved path.",
         )
 
+    # Compute the requested change before creating a backup.  A no-op is not a
+    # write and should not create misleading transaction evidence.
+    try:
+        original_bytes = resolved_path.read_bytes()
+        original_text = original_bytes.decode("utf-8", errors="replace")
+        patched_text, keys_changed = _apply_config_patch(original_text, sanitized_patch)
+    except Exception as exc:
+        return _result(
+            "read_failed",
+            path=rel_path,
+            reason=f"Config could not be read before previewing the write: {exc}",
+        )
+
+    if not keys_changed:
+        return _result(
+            "no_changes",
+            path=rel_path,
+            reason="No matching keys found in config; nothing was changed.",
+        )
+
     # SAFETY: Create backup BEFORE any mutation.
     try:
         backup_path = create_backup(resolved_path, drive_root)
@@ -196,36 +223,42 @@ def apply_wizard_config_patch(
             reason=f"Backup creation failed: {exc}",
         )
 
-    # Apply the patch.
+    # Apply, verify, and audit as one transaction.  Audit is part of success:
+    # if it cannot be written, restore the exact original bytes.
     try:
-        original_text = resolved_path.read_text(encoding="utf-8", errors="replace")
-        patched_text, keys_changed = _apply_config_patch(original_text, sanitized_patch)
+        _atomic_replace_bytes(resolved_path, patched_text.encode("utf-8"))
+        validation = _validate_write(resolved_path, keys_changed, sanitized_patch)
+        if validation.get("status") != "pass":
+            raise RuntimeError(f"Readback validation failed: {validation}")
 
-        if not keys_changed:
-            return _result(
-                "no_changes",
-                path=rel_path,
-                backup_path=backup_rel,
-                reason="No matching keys found in config; nothing was changed.",
-            )
-
-        resolved_path.write_text(patched_text, encoding="utf-8")
+        audit_log.append_strict(
+            {
+                "scope": "controller_wizard",
+                "action": "controller_config_apply",
+                "emulator": normalized,
+                "path": rel_path,
+                "backup_path": backup_rel,
+                "keys_changed": keys_changed,
+                "result": "applied",
+            },
+            drive_root=drive_root,
+        )
     except Exception as exc:
-        logger.error("Wizard write failed: emulator=%s error=%s", emulator, exc)
+        logger.error("Wizard transaction failed: emulator=%s error=%s", emulator, exc)
+        rollback_verified = False
         try:
-            restore_from_backup(backup_path, resolved_path)
-            logger.info("Wizard auto-rollback succeeded after write failure.")
-        except Exception:
-            logger.error("Wizard auto-rollback also failed!")
+            _atomic_replace_bytes(resolved_path, original_bytes)
+            rollback_verified = resolved_path.read_bytes() == original_bytes
+            logger.info("Wizard byte-exact rollback completed after transaction failure.")
+        except Exception as rollback_exc:
+            logger.error("Wizard byte-exact rollback failed: %s", rollback_exc)
         return _result(
-            "write_failed",
+            "transaction_failed",
             path=rel_path,
             backup_path=backup_rel,
-            reason=f"Config write failed: {exc}. Rollback attempted.",
+            rollback_verified=rollback_verified,
+            reason=f"Config transaction failed: {exc}. Original bytes were restored: {rollback_verified}.",
         )
-
-    # Post-write validation.
-    validation = _validate_write(resolved_path, keys_changed, sanitized_patch)
 
     return {
         "emulator": normalized,
@@ -236,6 +269,9 @@ def apply_wizard_config_patch(
         "keys_changed": keys_changed,
         "keys_requested": list(sanitized_patch.keys()),
         "validation": validation,
+        "readback_verified": True,
+        "audit_log_written": True,
+        "transactional": True,
         "owner": "controller_wizard",
     }
 
@@ -263,7 +299,11 @@ def restore_wizard_config(
     if cc is None:
         return _result("unresolved", reason="No controller_config defined.")
 
-    resolved_path = _resolve_writable_config(drive_root, cc.config_path_hints, policy.config_path_hints)
+    resolved_path = _resolve_writable_config(
+        drive_root,
+        cc.controller_config_path_hints,
+        policy.config_path_hints,
+    )
     if resolved_path is None:
         return _result("unresolved", reason="No config path found to restore.")
 
@@ -284,13 +324,46 @@ def restore_wizard_config(
     backup_rel = _safe_relative(backup, drive_root) or str(backup)
 
     try:
-        restore_from_backup(backup, resolved_path)
+        original_bytes = resolved_path.read_bytes()
+        pre_restore_backup = create_backup(resolved_path, drive_root)
+        pre_restore_backup_rel = _safe_relative(pre_restore_backup, drive_root) or str(pre_restore_backup)
     except Exception as exc:
-        logger.error("Wizard restore failed: emulator=%s error=%s", emulator, exc)
         return _result(
-            "restore_failed",
+            "backup_failed",
             path=rel_path,
-            reason=f"Restore failed: {exc}",
+            reason=f"Could not back up the current config before restore: {exc}",
+        )
+
+    try:
+        restored_bytes = backup.read_bytes()
+        _atomic_replace_bytes(resolved_path, restored_bytes)
+        if resolved_path.read_bytes() != restored_bytes:
+            raise RuntimeError("Restored file did not match the selected backup during readback.")
+        audit_log.append_strict(
+            {
+                "scope": "controller_wizard",
+                "action": "controller_config_restore",
+                "emulator": normalized,
+                "path": rel_path,
+                "restored_from": backup_rel,
+                "pre_restore_backup": pre_restore_backup_rel,
+                "result": "restored",
+            },
+            drive_root=drive_root,
+        )
+    except Exception as exc:
+        logger.error("Wizard restore transaction failed: emulator=%s error=%s", emulator, exc)
+        rollback_verified = False
+        try:
+            _atomic_replace_bytes(resolved_path, original_bytes)
+            rollback_verified = resolved_path.read_bytes() == original_bytes
+        except Exception as rollback_exc:
+            logger.error("Wizard restore rollback failed: %s", rollback_exc)
+        return _result(
+            "transaction_failed",
+            path=rel_path,
+            rollback_verified=rollback_verified,
+            reason=f"Restore transaction failed: {exc}. Original bytes were restored: {rollback_verified}.",
         )
 
     return {
@@ -299,6 +372,10 @@ def restore_wizard_config(
         "status": "restored",
         "path": rel_path,
         "restored_from": backup_rel,
+        "pre_restore_backup": pre_restore_backup_rel,
+        "readback_verified": True,
+        "audit_log_written": True,
+        "transactional": True,
         "owner": "controller_wizard",
     }
 
@@ -312,6 +389,24 @@ def _result(status: str, **kwargs) -> Dict[str, Any]:
     base = {"status": status, "owner": "controller_wizard"}
     base.update(kwargs)
     return base
+
+
+def _atomic_replace_bytes(target: Path, payload: bytes) -> None:
+    """Atomically replace *target* with *payload* in the same directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _resolve_writable_config(

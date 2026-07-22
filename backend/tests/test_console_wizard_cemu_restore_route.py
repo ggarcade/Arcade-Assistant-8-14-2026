@@ -835,20 +835,20 @@ def test_service_status_restored_returns_200_success_true(tmp_path, monkeypatch)
     assert response.json()["success"] is True
 
 
-def test_service_status_restored_but_audit_log_failed_returns_200_with_warning(
+def test_service_status_audit_log_failed_rolled_back_returns_422_with_warning(
     tmp_path,
     monkeypatch,
 ):
     response = _response_with_fake_restore_status(
         tmp_path,
         monkeypatch,
-        "restored_but_audit_log_failed",
+        "audit_log_failed_rolled_back",
     )
 
     body = response.json()
-    assert response.status_code == 200
-    assert body["success"] is True
-    assert any(w["code"] == "restored_but_audit_log_failed" for w in body["warnings"])
+    assert response.status_code == 422
+    assert body["success"] is False
+    assert any(w["code"] == "audit_log_failed_rolled_back" for w in body["warnings"])
 
 
 def test_service_status_post_restore_hash_mismatch_returns_500_loud_warning(

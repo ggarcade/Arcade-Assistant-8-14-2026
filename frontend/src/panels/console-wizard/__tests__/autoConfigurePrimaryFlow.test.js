@@ -80,3 +80,19 @@ test('GamepadSetupOverlay target preview uses current Wizard backend truth', () 
     assert.doesNotMatch(source, /Stage 1/);
     assert.doesNotMatch(source, /not sanctioned/);
 });
+
+test('GamepadSetupOverlay applies the proven LaunchBox RetroArch runtime preview', () => {
+    const source = readWizardSource('GamepadSetupOverlay.jsx');
+
+    assert.match(source, /runtime_target/);
+    assert.match(source, /runtime_alignment_status/);
+    assert.match(source, /\/api\/local\/console_wizard\/devices/);
+    assert.match(source, /joystick_index:\s*runtimeGamepadDevice\.joystick_index/);
+    assert.match(source, /selectable_by_wizard === false/);
+    assert.match(source, /user_profile_id:\s*userProfileId/);
+    assert.match(source, /preview_id:\s*configPreview\.preview_id/);
+    assert.match(source, /confirmed:\s*true/);
+    assert.match(source, /Confirm & Apply RetroArch Config/);
+    assert.match(source, /RetroArch Configuration Needs Attention/);
+    assert.doesNotMatch(source, /config\/retroarch\/\$\{filename\}/);
+});

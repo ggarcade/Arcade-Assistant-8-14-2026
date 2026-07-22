@@ -365,10 +365,7 @@ def test_dolphin_preview_route_is_read_only(tmp_path, monkeypatch):
 
 def test_dolphin_route_family_contains_only_preview_apply_and_restore(tmp_path):
     client = _client(tmp_path)
-    route_paths = {
-        getattr(route, "path", "")
-        for route in client.app.routes
-    }
+    route_paths = set(client.app.openapi()["paths"])
     dolphin_paths = {
         path for path in route_paths if "/dolphin/gcpadnew" in path
     }

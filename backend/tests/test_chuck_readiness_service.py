@@ -109,6 +109,14 @@ def patch_ready_dependencies(monkeypatch):
         "game": {"title": "Robotron"},
         "mapping_source": "controls_json",
     })
+    monkeypatch.setattr(service, "build_chuck_cabinet_snapshot", lambda drive_root, **kwargs: {
+        "ready": True,
+        "board": {"fingerprint": "fixture-board"},
+        "mapping": {"status": "ready", "sha256": "fixture-mapping"},
+        "input_proof": {"status": "ready"},
+        "topology": {"player_mode": "2p", "player_capacity": 2},
+        "blockers": [],
+    })
 
 
 def test_chuck_readiness_ready_with_board_mapping_lanes_and_input_proof(tmp_path, monkeypatch):
@@ -129,6 +137,14 @@ def test_chuck_readiness_needs_setup_when_no_board_or_declaration(tmp_path, monk
     write_controls(tmp_path)
     patch_ready_dependencies(monkeypatch)
     monkeypatch.setattr(service, "detect_arcade_boards", lambda: [])
+    monkeypatch.setattr(service, "build_chuck_cabinet_snapshot", lambda drive_root, **kwargs: {
+        "ready": False,
+        "board": None,
+        "mapping": {"status": "ready"},
+        "input_proof": {"status": "missing"},
+        "topology": {"player_mode": "2p", "player_capacity": 0},
+        "blockers": [{"code": "board_not_detected", "detail": "No authoritative cabinet encoder is live."}],
+    })
 
     result = service.build_chuck_readiness(tmp_path)
 
@@ -141,6 +157,14 @@ def test_chuck_readiness_degrades_when_scanner_unavailable(tmp_path, monkeypatch
     write_controls(tmp_path)
     patch_ready_dependencies(monkeypatch)
     monkeypatch.setattr(service, "detect_arcade_boards", lambda: [])
+    monkeypatch.setattr(service, "build_chuck_cabinet_snapshot", lambda drive_root, **kwargs: {
+        "ready": False,
+        "board": None,
+        "mapping": {"status": "ready"},
+        "input_proof": {"status": "missing"},
+        "topology": {"player_mode": "2p", "player_capacity": 0},
+        "blockers": [{"code": "board_not_detected", "detail": "No authoritative cabinet encoder is live."}],
+    })
     monkeypatch.setattr(service, "get_scanner_capabilities", lambda: {
         "platform": "Windows",
         "hid_import_ok": False,
@@ -185,10 +209,18 @@ def test_chuck_readiness_blocks_missing_controls_json(tmp_path, monkeypatch):
 def test_chuck_readiness_degrades_when_core_mapping_is_incomplete(tmp_path, monkeypatch):
     write_controls(tmp_path, omit_key="p2.button2")
     patch_ready_dependencies(monkeypatch)
+    monkeypatch.setattr(service, "build_chuck_cabinet_snapshot", lambda drive_root, **kwargs: {
+        "ready": False,
+        "board": {"fingerprint": "fixture-board"},
+        "mapping": {"status": "incomplete"},
+        "input_proof": {"status": "ready"},
+        "topology": {"player_mode": "2p", "player_capacity": 2},
+        "blockers": [{"code": "mapping_incomplete", "detail": "One required control is missing."}],
+    })
 
     result = service.build_chuck_readiness(tmp_path)
 
-    assert result["status"] == "degraded"
+    assert result["status"] == "blocked"
     assert any(item["code"] == "sacred_button_law_incomplete" for item in result["warnings"])
 
 
@@ -196,6 +228,14 @@ def test_chuck_diagnosis_returns_one_safe_next_action(tmp_path, monkeypatch):
     write_controls(tmp_path)
     patch_ready_dependencies(monkeypatch)
     monkeypatch.setattr(service, "detect_arcade_boards", lambda: [])
+    monkeypatch.setattr(service, "build_chuck_cabinet_snapshot", lambda drive_root, **kwargs: {
+        "ready": False,
+        "board": None,
+        "mapping": {"status": "ready"},
+        "input_proof": {"status": "missing"},
+        "topology": {"player_mode": "2p", "player_capacity": 0},
+        "blockers": [{"code": "board_not_detected", "detail": "No authoritative cabinet encoder is live."}],
+    })
 
     readiness = service.build_chuck_readiness(tmp_path)
     diagnosis = service.diagnose_chuck_readiness(readiness)

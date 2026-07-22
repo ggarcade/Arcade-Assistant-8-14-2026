@@ -353,9 +353,9 @@ test('Chuck prompt routes config-health questions to MAME-first configure-all pr
     assert.match(promptSource, /will this configuration work\?/);
     assert.match(promptSource, /payload: \{ "targets": \["mame"\] \}/);
     assert.match(promptSource, /Use `controls\.cabinet_mapping` only when unsaved teach edits/);
-    assert.match(promptSource, /RetroArch-Arcade lane used by Chuck-owned arcade platforms/);
-    assert.match(promptSource, /console\/handheld RetroArch configuration\. Route those to Wiz/);
-    assert.doesNotMatch(promptSource, /MUST NEVER touch RetroArch/);
+    assert.match(promptSource, /exactly four native cabinet lanes/);
+    assert.match(promptSource, /MUST NEVER touch RetroArch/);
+    assert.doesNotMatch(promptSource, /RetroArch-Arcade lane used by Chuck-owned arcade platforms/);
     assert.doesNotMatch(promptSource, /six Chuck-owned arcade emulator lanes/);
 });
 

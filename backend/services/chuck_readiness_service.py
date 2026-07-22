@@ -21,6 +21,7 @@ from .chuck_appliance_mapping import (
     resolve_game_context,
 )
 from .chuck_config_preview import get_chuck_config_preview
+from .chuck_cabinet_snapshot import build_chuck_cabinet_snapshot
 from .chuck_encoder_catalog import load_encoder_catalog
 from .chuck_encoder_declarations import (
     encoder_declaration_for_vid_pid,
@@ -525,12 +526,17 @@ def build_chuck_readiness(
     """Return Chuck's cabinet-control readiness verdict."""
 
     catalog = load_encoder_catalog()
+    live_detection = _detect_live_boards()
+    cabinet_snapshot = build_chuck_cabinet_snapshot(
+        drive_root,
+        live_boards=live_detection.get("boards") or [],
+    )
     controls = _read_controls_health(drive_root)
     declared_encoder_state = read_chuck_encoder_declarations(drive_root)
     declaration_entries = declared_encoder_state.get("declarations") or []
     evidence: Dict[str, Any] = {
         "encoder_catalog": catalog,
-        "live_board_detection": _detect_live_boards(),
+        "live_board_detection": live_detection,
         "declared_encoder_state": declared_encoder_state,
         "controls_json": controls,
         "saved_board_catalog": _saved_board_catalog_status(
@@ -543,11 +549,40 @@ def build_chuck_readiness(
         "last_input_test_result": _input_test_result(latest_input_event),
         "recent_chuck_errors": [],
         "owner_boundary": OWNER_BOUNDARY,
+        "cabinet_snapshot": cabinet_snapshot,
     }
 
     issues = _build_blockers_and_warnings(evidence)
     blockers = issues["blockers"]
     warnings = issues["warnings"]
+    snapshot_codes = {item.get("code") for item in blockers}
+    snapshot_authoritative: List[Dict[str, Any]] = []
+    # A missing live board is already classified below as needs_setup (or as a
+    # degraded scanner when inventory itself is unavailable).  The canonical
+    # snapshot deliberately lists every consequence of that missing board, but
+    # promoting those derivative facts to hard blockers would erase the more
+    # useful operator diagnosis.  Reconciliation blockers become authoritative
+    # only once there is a live board to reconcile against.
+    snapshot_blockers = (
+        cabinet_snapshot.get("blockers", [])
+        if cabinet_snapshot.get("board")
+        else []
+    )
+    for snapshot_blocker in snapshot_blockers:
+        code = str(snapshot_blocker.get("code") or "cabinet_snapshot_blocked")
+        if code in snapshot_codes:
+            continue
+        snapshot_authoritative.append({
+            "code": code,
+            "summary": snapshot_blocker.get("detail") or "Chuck cabinet evidence is not ready.",
+            "evidence": cabinet_snapshot,
+            "next_action": "Run Chuck's control setup and accept a fresh input proof for the connected board.",
+        })
+        snapshot_codes.add(code)
+    # When a live board exists, hardware/mapping reconciliation is the first
+    # thing the operator must fix. Lane health is secondary until that source
+    # evidence is trustworthy.
+    blockers = snapshot_authoritative + blockers
     evidence["control_proof"] = _control_proof(evidence, blockers)
 
     if blockers:

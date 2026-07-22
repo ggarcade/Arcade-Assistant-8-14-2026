@@ -99,7 +99,10 @@ function jsonResponse(payload) {
     };
 }
 
-function installFetchStub({ chuckSync = { currentMappingHash: 'h1', lastSyncedHash: 'h1', isOutOfSync: false } } = {}) {
+function installFetchStub({
+    chuckSync = { currentMappingHash: 'h1', lastSyncedHash: 'h1', isOutOfSync: false },
+    controllers = [],
+} = {}) {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (url) => {
         const path = typeof url === 'string' ? url : String(url);
@@ -122,7 +125,7 @@ function installFetchStub({ chuckSync = { currentMappingHash: 'h1', lastSyncedHa
             return jsonResponse({ status: ALL_BACKEND_DOMAINS.map((d) => ({ emulator: d.id, status: 'ok' })) });
         }
         if (path === ENDPOINTS.controllers) {
-            return jsonResponse({ controllers: [] });
+            return jsonResponse({ controllers });
         }
         if (path === ENDPOINTS.chuckSync) {
             return jsonResponse(chuckSync);
@@ -250,6 +253,46 @@ test('controller scan uses unified gamepad and encoder endpoint', () => {
     assert.doesNotMatch(dashboardSource, /Scan Gamepads/);
     assert.match(dashboardSource, /Arcade encoder/);
     assert.match(dashboardSource, /Console gamepad/);
+});
+
+test('chat context preserves Wizard and Chuck controller ownership', async () => {
+    restoreFetch();
+    restoreFetch = installFetchStub({
+        controllers: [
+            {
+                name: 'Xbox 360 Controller',
+                device_class: 'console_gamepad',
+                controller_domain: 'controller_wizard',
+                selectable_by_wizard: true,
+            },
+            {
+                name: 'PactoTech 2000T',
+                device_class: 'arcade_encoder',
+                controller_domain: 'controller_chuck',
+                selectable_by_wizard: false,
+            },
+        ],
+    });
+    const assembleWizContext = await loadAssembler();
+
+    const ctx = await assembleWizContext();
+
+    assert.deepEqual(ctx.detectedControllers.map((controller) => ({
+        name: controller.name,
+        owner: controller.owner,
+        selectableByWizard: controller.selectableByWizard,
+    })), [
+        {
+            name: 'Xbox 360 Controller',
+            owner: 'controller_wizard',
+            selectableByWizard: true,
+        },
+        {
+            name: 'PactoTech 2000T',
+            owner: 'controller_chuck',
+            selectableByWizard: false,
+        },
+    ]);
 });
 
 test('context includes mode-tagged conversation and Wiz capability registry', async () => {

@@ -5,29 +5,6 @@ import { generateCorrelationId } from '../../utils/network';
 
 const API_BASE = getGatewayUrl();
 
-const CEMU_PROPOSED_DIFF_CONTROL_NAMES = new Set([
-  'ButtonA',
-  'ButtonB',
-  'ButtonX',
-  'ButtonY',
-  'ButtonL',
-  'ButtonR',
-  'ButtonMinus',
-  'ButtonPlus',
-  'ButtonLStick',
-  'ButtonRStick',
-  'ButtonZL',
-  'ButtonZR',
-  'DPadUp',
-  'DPadDown',
-  'DPadLeft',
-  'DPadRight',
-  'LeftStickX',
-  'LeftStickY',
-  'RightStickX',
-  'RightStickY',
-]);
-const CEMU_SAFE_CONTROL_VALUE_PATTERN = /^[A-Za-z0-9_.:+-]+$/;
 const CEMU_UNSAFE_REQUEST_TEXT_PATTERN = /(?:[A-Za-z]:[\\/]|\\\\|<\s*\/?\s*[A-Za-z]|(?:apply|restore|backup)\s+(?:cemu|dolphin))/i;
 const CEMU_METADATA_RELATIVE_PATH_PATTERN = /^\.aa\/backups\/cemu\/.+\.metadata\.json$/;
 const CEMU_BACKUP_CREATE_ROUTE_ACKNOWLEDGEMENT = 'BACKUP CEMU CONTROLLER PROFILE';
@@ -48,45 +25,16 @@ const cemuTargetIdentityHash = (previewResult = null) => {
     : null;
 };
 
-const cemuSelectedProfileId = (previewResult = null) => {
-  const relativePath = previewResult?.chosen_candidate_relative_path;
-  if (typeof relativePath !== 'string' || !relativePath.trim()) return null;
-  if (CEMU_UNSAFE_REQUEST_TEXT_PATTERN.test(relativePath)) return null;
-  const fileName = relativePath.replaceAll('\\', '/').split('/').pop();
-  if (!fileName || CEMU_UNSAFE_REQUEST_TEXT_PATTERN.test(fileName)) return null;
-  return fileName.replace(/\.xml$/i, '') || fileName;
-};
+const buildCemuProposedConfigIntent = (previewResult = null, userProfileId = null) => {
+  const normalizedProfileId = typeof userProfileId === 'string' ? userProfileId.trim() : '';
+  const bindingFingerprint = previewResult?.controller_binding_fingerprint;
+  if (!normalizedProfileId || previewResult?.safe_to_apply !== true) return null;
+  if (typeof bindingFingerprint !== 'string' || !bindingFingerprint.trim()) return null;
 
-const cemuSafeCurrentControls = (previewResult = null) => {
-  const mappings = previewResult?.preview?.parsed?.mappings;
-  if (!Array.isArray(mappings)) return null;
-
-  const mapping = mappings.find((entry) => {
-    const name = entry?.name;
-    const value = entry?.value;
-    return (
-      typeof name === 'string'
-      && CEMU_PROPOSED_DIFF_CONTROL_NAMES.has(name)
-      && typeof value === 'string'
-      && CEMU_SAFE_CONTROL_VALUE_PATTERN.test(value)
-      && !CEMU_UNSAFE_REQUEST_TEXT_PATTERN.test(value)
-    );
-  });
-
-  if (!mapping) return null;
-  return { [mapping.name]: mapping.value };
-};
-
-const buildCemuProposedConfigIntent = (previewResult = null) => {
-  const cemuControls = cemuSafeCurrentControls(previewResult);
-  if (!cemuControls) return null;
-
-  const selectedProfileId = cemuSelectedProfileId(previewResult);
-  const intent = { cemu_controls: cemuControls };
-  if (selectedProfileId) {
-    intent.selected_profile_id = selectedProfileId;
-  }
-  return intent;
+  return {
+    user_profile_id: normalizedProfileId,
+    controller_binding_fingerprint: bindingFingerprint.trim(),
+  };
 };
 
 const cemuBackupMetadataRelativePath = (backup = null) => {
@@ -200,8 +148,8 @@ const cemuApplyErrorMessage = (result = null, fallback = 'Cemu controller profil
   if (routeStatus === 'backup_metadata_missing' || serviceStatus === 'backup_metadata_missing') {
     return 'The selected rollback backup is no longer available. Refresh backups or prepare a new rollback backup.';
   }
-  if (serviceStatus === 'post_apply_hash_mismatch' || routeStatus === 'post_apply_hash_mismatch') {
-    return 'Cemu Apply wrote the live profile, but the post-apply hash did not match. Inspect the live profile and keep the rollback backup.';
+  if (combinedStatus.includes('rolled_back')) {
+    return 'Cemu Apply did not complete; the backend restored the original profile bytes.';
   }
   if (serviceStatus === 'temp_written_replace_failed' || routeStatus === 'temp_written_replace_failed') {
     return 'Cemu Apply could not replace the live profile after writing a temp file. Inspect the live profile and temp file before retrying.';
@@ -267,8 +215,8 @@ const cemuRestoreErrorMessage = (result = null, fallback = 'Cemu controller prof
   ) {
     return 'The selected rollback backup is unavailable or failed integrity checks. Refresh backups or select another eligible backup.';
   }
-  if (routeStatus === 'post_restore_hash_mismatch' || serviceStatus === 'post_restore_hash_mismatch') {
-    return 'Cemu Restore wrote the live profile, but the post-restore hash did not match. Inspect the live profile and keep the pre-restore backup.';
+  if (combinedStatus.includes('rolled_back')) {
+    return 'Cemu Restore did not complete; the backend restored the pre-restore state.';
   }
   if (routeStatus === 'service_error' || serviceStatus === 'service_error') {
     return 'Cemu Restore service failed. Inspect backup references before retrying.';
@@ -278,6 +226,7 @@ const cemuRestoreErrorMessage = (result = null, fallback = 'Cemu controller prof
 };
 
 export function useCemuControllerProfile({
+  userProfileId,
   wizDiagnosticModeActive,
   setPanelError,
   setToast,
@@ -429,6 +378,7 @@ export function useCemuControllerProfile({
           }),
           body: JSON.stringify({
             correlation_id: correlationId,
+            user_profile_id: userProfileId,
           }),
         });
 
@@ -496,7 +446,7 @@ export function useCemuControllerProfile({
         setCemuPreviewLoading(false);
       }
     },
-    [logEvent, showErrorToast, wizDiagnosticModeActive],
+    [logEvent, showErrorToast, userProfileId, wizDiagnosticModeActive],
   );
 
   const handleCemuControllerProfileBackupsList = useCallback(
@@ -906,7 +856,7 @@ export function useCemuControllerProfile({
         return;
       }
 
-      const intent = buildCemuProposedConfigIntent(previewResult);
+      const intent = buildCemuProposedConfigIntent(previewResult, userProfileId);
       if (!intent) {
         const error = 'Current Cemu preview has no known structured control mapping for a safe proposed diff request.';
         setCemuProposedConfigState({
@@ -1044,7 +994,7 @@ export function useCemuControllerProfile({
         setCemuProposedConfigLoading(false);
       }
     },
-    [cemuPreviewState.result, logEvent, showErrorToast],
+    [cemuPreviewState.result, logEvent, showErrorToast, userProfileId],
   );
 
   const handleCemuControllerProfileSelectBackup = useCallback(
@@ -1093,7 +1043,7 @@ export function useCemuControllerProfile({
         cemuBackupsState.result,
         cemuSelectedBackupMetadataRelativePath,
       );
-      const intent = buildCemuProposedConfigIntent(previewResult);
+      const intent = buildCemuProposedConfigIntent(previewResult, userProfileId);
       const correlationId = generateCorrelationId('cemu-controller-profile-apply-plan');
 
       if (!previewFingerprint) {
@@ -1266,6 +1216,7 @@ export function useCemuControllerProfile({
       cemuSelectedBackupMetadataRelativePath,
       logEvent,
       showErrorToast,
+      userProfileId,
     ],
   );
 
@@ -1288,7 +1239,7 @@ export function useCemuControllerProfile({
         cemuBackupsState.result,
         cemuSelectedBackupMetadataRelativePath,
       );
-      const intent = buildCemuProposedConfigIntent(previewResult);
+      const intent = buildCemuProposedConfigIntent(previewResult, userProfileId);
       const correlationId = generateCorrelationId('cemu-controller-profile-apply');
 
       if (wizDiagnosticModeActive) {
@@ -1631,6 +1582,7 @@ export function useCemuControllerProfile({
       cemuSelectedBackupMetadataRelativePath,
       logEvent,
       showErrorToast,
+      userProfileId,
       wizDiagnosticModeActive,
     ],
   );
@@ -1940,7 +1892,9 @@ export function useCemuControllerProfile({
     ],
   );
 
-  const cemuIntentAvailable = Boolean(buildCemuProposedConfigIntent(cemuPreviewState.result));
+  const cemuIntentAvailable = Boolean(
+    buildCemuProposedConfigIntent(cemuPreviewState.result, userProfileId),
+  );
 
   return {
     cemuPreviewLoading,

@@ -7,6 +7,7 @@ import {
   CHUCK_SETUP_STATES,
   createInitialChuckSetupWorkflowState,
   getChuckTeachTarget,
+  getChuckSetupTargets,
   mappingKeyForTarget,
 } from '../chuckSetupWorkflow.js';
 
@@ -99,4 +100,34 @@ test('teach review reports required missing targets, duplicate raw inputs, and w
   );
   assert.deepEqual(review.mismatches.map((entry) => entry.mappingKey), ['p1.left']);
   assert.equal(review.ready, false);
+});
+
+test('guided setup derives the required control set from the authoritative cabinet topology', () => {
+  const twoPlayer = getChuckSetupTargets('2p');
+  const fourPlayer = getChuckSetupTargets('4p');
+
+  assert.equal(twoPlayer.length, 28);
+  assert.equal(fourPlayer.length, 48);
+  assert.ok(fourPlayer.some((entry) => entry.id === 'p3.button3'));
+  assert.ok(fourPlayer.some((entry) => entry.id === 'p4.button4'));
+  assert.ok(!fourPlayer.some((entry) => entry.id === 'p3.button5'));
+  assert.ok(!fourPlayer.some((entry) => entry.id === 'p4.button5'));
+});
+
+test('two-player review does not invent player-three or player-four requirements', () => {
+  const mapping = Object.fromEntries(
+    getChuckSetupTargets('2p').map((entry, index) => [
+      mappingKeyForTarget(entry),
+      {
+        raw_input: { keycode: `XINPUT_${index < 14 ? 0 : 1}_CONTROL_${index}` },
+        source_matches_cabinet: true,
+      },
+    ]),
+  );
+
+  const review = buildChuckTeachReview({ mapping, pendingMappings: {}, playerMode: '2p' });
+
+  assert.equal(review.requiredMissing.length, 0);
+  assert.equal(review.duplicates.length, 0);
+  assert.equal(review.ready, true);
 });

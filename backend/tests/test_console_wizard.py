@@ -214,13 +214,17 @@ class TestLoggingEnhancements:
         # Create logs directory
         logs_dir = mock_drive_root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
+        mock_manifest["sanctioned_paths"].append("Emulators")
+        retroarch_config = mock_drive_root / "Emulators" / "RetroArch" / "retroarch.cfg"
+        retroarch_config.parent.mkdir(parents=True, exist_ok=True)
+        retroarch_config.write_text("# test fixture\n", encoding="utf-8")
 
         mock_emulator = EmulatorInfo(
             name="RetroArch",
             type="retroarch",
             path=Path("/fake/path"),
             executable=None,
-            config_path=None,
+            config_path=retroarch_config,
             config_format="cfg",
             enabled=True,
             priority=20,
@@ -230,26 +234,19 @@ class TestLoggingEnhancements:
 
         with patch.object(manager.mapping_service, "load_current", return_value=mock_controls_complete):
             with patch.object(manager.discovery, "discover_emulators", return_value=[mock_emulator]):
-                with patch.object(manager, "_json_writer"):
-                    # Call with dry_run=False to trigger logging
-                    results = manager.generate_configs(
-                        dry_run=False,
-                        device_id=test_device_id
-                    )
+                # Call with dry_run=False to trigger logging
+                results = manager.generate_configs(
+                    dry_run=False,
+                    device_id=test_device_id
+                )
 
-                    # Check log file
-                    log_file = mock_drive_root / "logs" / "changes.jsonl"
-                    if log_file.exists():
-                        with open(log_file, "r") as f:
-                            log_line = f.readline()
-                            if log_line:
-                                log_entry = json.loads(log_line)
-                                # Verify log structure
-                                assert "panel" in log_entry
-                                assert log_entry["panel"] == "console_wizard"
-                                # These fields should be present
-                                assert "device_id" in log_entry
-                                assert "target_files" in log_entry or log_entry.get("device_id") == test_device_id
+                # Check log file
+                log_file = mock_drive_root / "logs" / "changes.jsonl"
+                assert log_file.exists()
+                log_entry = json.loads(log_file.read_text(encoding="utf-8").splitlines()[0])
+                assert log_entry["panel"] == "console_wizard"
+                assert log_entry["device_id"] == test_device_id
+                assert log_entry["target_files"]
 
 
 class TestSyncFromChuck:
@@ -279,16 +276,17 @@ class TestSyncFromChuck:
         manager = ConsoleWizardManager(mock_drive_root, mock_manifest)
 
         with patch.object(manager.mapping_service, "load_current", return_value=mock_controls_complete):
-            with patch.object(manager, "_controls_signature", return_value="new_hash"):
-                with patch.object(manager, "_load_signature", return_value="old_hash"):
-                    with patch.object(manager, "_store_signature") as mock_store:
+                with patch.object(manager, "_controls_signature", return_value="new_hash"):
+                    with patch.object(manager, "_load_signature", return_value="old_hash"):
                         with patch.object(manager.discovery, "discover_emulators", return_value=[]):
                             # Apply mode (dry_run=False) should update signature
                             result = manager.sync_from_chuck(dry_run=False, force=True)
 
                             assert result["changed"] == True
-                            # Signature should be stored in apply mode
-                            mock_store.assert_called_once_with("new_hash")
+                            signature_payload = json.loads(
+                                (mock_drive_root / manager.SIGNATURE_PATH).read_text(encoding="utf-8")
+                            )
+                            assert signature_payload["hash"] == "new_hash"
 
 
 class TestProfileLoading:
@@ -312,6 +310,4 @@ class TestProfileLoading:
         profile2 = manager._load_profile("nonexistent")
 
         assert profile1 is profile2  # Same object from cache
-
-
 

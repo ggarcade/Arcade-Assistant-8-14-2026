@@ -54,11 +54,6 @@ logger = logging.getLogger(__name__)
 # PERMANENT BOUNDARY (AGENTS.md chuck_lane_lock): Chuck ONLY arcade (MAME + mame_gamepad + model2 + supermodel + arcade_profiles + overrides). NEVER RetroArch/console. See domains.py. # CHUCK-2/D7 (Greg 2026-06-11): live writes limited to Chuck's arcade lanes.
 # native cabinet lanes; Demul/Flycast routes no longer belong to Chuck.
 CHUCK_LIVE_WRITE_DOMAIN_IDS: Set[str] = {
-    "mame",
-    "mame_gamepad",
-    "model2",
-    "supermodel",
-    "arcade_profiles",
 }
 
 # ---------------------------------------------------------------------------

@@ -59,6 +59,29 @@ def _profile_path(root: Path) -> Path:
     )
 
 
+def _settings_path(root: Path) -> Path:
+    return root / "LaunchBox" / "Emulators" / "Cemu" / "settings.xml"
+
+
+def _write_settings_with_legacy_wizard_nodes(root: Path) -> tuple[Path, bytes, bytes]:
+    path = _settings_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = (
+        b'<?xml version="1.0" encoding="utf-8"?>\r\n'
+        b'<content><keep value="operator" />'
+        b'<cemu_preview>preserve nothing wizard_snapshot_mapping</cemu_preview>'
+        b'<controller0>legacy cemu_controller_profile_live_intent</controller0>'
+        b'<keep2>unchanged</keep2></content>\r\n'
+    )
+    expected = (
+        b'<?xml version="1.0" encoding="utf-8"?>\r\n'
+        b'<content><keep value="operator" />'
+        b'<keep2>unchanged</keep2></content>\r\n'
+    )
+    path.write_bytes(original)
+    return path, original, expected
+
+
 def _metadata_path(root: Path) -> Path:
     return (
         root
@@ -177,6 +200,46 @@ def test_happy_path_writes_native_emulated_controller_root(tmp_path):
     assert target_path.read_bytes() == proposed_bytes
     assert result["plan"]["proposed_parse"]["root_tag"] == "emulated_controller"
     assert result["sha256_after"] == hashlib.sha256(proposed_bytes).hexdigest()
+
+
+def test_apply_removes_only_verified_legacy_wizard_settings_nodes_transactionally(tmp_path):
+    target_path = _write_profile(tmp_path)
+    settings_path, _, expected_settings = _write_settings_with_legacy_wizard_nodes(tmp_path)
+    metadata_path = _write_metadata(tmp_path, target_path=target_path)
+
+    result = _apply(tmp_path, metadata_path)
+
+    assert result["status"] == "applied"
+    assert target_path.read_text(encoding="utf-8") == PROPOSED_XML
+    assert settings_path.read_bytes() == expected_settings
+    assert result["settings_cleanup"]["status"] == "applied"
+    assert result["settings_cleanup"]["removed_nodes"] == 2
+    assert result["settings_cleanup"]["settings_relative_path"].endswith("/settings.xml")
+    assert (tmp_path / result["settings_cleanup"]["backup_relative_path"]).is_file()
+    assert (tmp_path / result["settings_cleanup"]["metadata_relative_path"]).is_file()
+    assert _audit_lines(tmp_path)[0]["settings_cleanup"]["removed_nodes"] == 2
+
+
+def test_settings_cleanup_failure_rolls_back_controller_and_settings_bytes(tmp_path, monkeypatch):
+    target_path = _write_profile(tmp_path)
+    settings_path, original_settings, _ = _write_settings_with_legacy_wizard_nodes(tmp_path)
+    metadata_path = _write_metadata(tmp_path, target_path=target_path)
+    original_replace = os.replace
+
+    def fail_settings_replace(source, destination):
+        if Path(destination).resolve() == settings_path.resolve() and ".tmp." in Path(source).name:
+            raise OSError("settings replace denied")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(cemu_apply.os, "replace", fail_settings_replace)
+
+    result = _apply(tmp_path, metadata_path)
+
+    assert result["status"] == "settings_cleanup_failed_rolled_back"
+    assert result["rollback_succeeded"] is True
+    assert target_path.read_text(encoding="utf-8") == PROFILE_XML
+    assert settings_path.read_bytes() == original_settings
+    assert not _audit_log_path(tmp_path).exists()
 
 
 def test_refuses_when_operator_consent_missing(tmp_path):
@@ -456,11 +519,30 @@ def test_audit_log_failure_after_replace_reports_truth(tmp_path, monkeypatch):
 
     result = _apply(tmp_path, metadata_path)
 
-    assert result["status"] == "applied_but_audit_log_failed"
-    assert result["apply_succeeded"] is True
-    assert target_path.read_text(encoding="utf-8") == PROPOSED_XML
+    assert result["status"] == "audit_log_failed_rolled_back"
+    assert result["apply_succeeded"] is False
+    assert result["rollback_succeeded"] is True
+    assert target_path.read_text(encoding="utf-8") == PROFILE_XML
     assert result["audit_log_written"] is False
     assert any("audit denied" in warning["reason"] for warning in result["warnings"])
+
+
+def test_audit_failure_rolls_back_controller_and_settings_cleanup(tmp_path, monkeypatch):
+    target_path = _write_profile(tmp_path)
+    settings_path, original_settings, _ = _write_settings_with_legacy_wizard_nodes(tmp_path)
+    metadata_path = _write_metadata(tmp_path, target_path=target_path)
+
+    def fail_audit(*args, **kwargs):
+        raise OSError("audit denied")
+
+    monkeypatch.setattr(cemu_apply, "_append_audit_log_line", fail_audit)
+
+    result = _apply(tmp_path, metadata_path)
+
+    assert result["status"] == "audit_log_failed_rolled_back"
+    assert result["rollback_succeeded"] is True
+    assert target_path.read_text(encoding="utf-8") == PROFILE_XML
+    assert settings_path.read_bytes() == original_settings
 
 
 def test_live_write_domains_remain_retroarch_only(tmp_path):
@@ -503,7 +585,9 @@ def test_source_guard_for_service_only_apply_symbols():
         "json",
         "os",
         "pathlib",
+        "re",
         "typing",
+        "xml.etree.ElementTree",
     }
     assert class_names == []
     assert forbidden_names == set()
@@ -543,9 +627,9 @@ def test_safety_and_provenance_strict_contract(tmp_path):
         "applies_config": True,
         "restores_config": False,
         "creates_directories": True,
-        "creates_backups": False,
+        "creates_backups": True,
         "appends_audit_log": True,
-        "mutates_xml": False,
+        "mutates_xml": True,
         "deletes_files": True,
         "service_only": True,
         "route_exposed": False,

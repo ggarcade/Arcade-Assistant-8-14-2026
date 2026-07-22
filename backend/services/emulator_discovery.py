@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 60.0
 
-# Base emulator types for health monitoring.
+# Base console/handheld emulator types owned by Controller Wizard.
 # Variant types (e.g. "mame_gamepad", "retroarch_4x3") are auto-included
 # because the filter uses prefix matching against these base names.
 _MONITORED_BASE_TYPES = {
@@ -35,14 +35,6 @@ _MONITORED_BASE_TYPES = {
     "snes9x",
     "epsxe",
     "redream",
-    # Arcade & specialty emulators (included for full health monitoring)
-    "mame",
-    "teknoparrot",
-    "model2",
-    "supermodel",
-    "flycast",
-    "demul",
-    "hypseus",
 }
 
 
@@ -111,6 +103,8 @@ class EmulatorDiscoveryService:
         emulator_roots = [
             # Paths relative to drive_root (AA_DRIVE_ROOT — the project folder)
             self.drive_root / "emulators",
+            self.drive_root / "Emulators",
+            self.drive_root / "LaunchBox" / "Emulators",
             # Paths relative to project parent (sibling directories)
             project_parent / "Emulators",
             project_parent / "Gun Build" / "Emulators",

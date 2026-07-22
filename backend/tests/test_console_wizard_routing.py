@@ -131,6 +131,132 @@ def test_controllers_all_deduplicates(monkeypatch) -> None:
     assert payload["controllers"][0]["device_class"] == "console_gamepad"
 
 
+def test_controllers_all_keeps_pacto_and_separate_same_vid_pid_gamepad(monkeypatch) -> None:
+    shared_vid_pid = "045e:028e"
+    monkeypatch.setattr(console_wizard, "detect_controllers", lambda use_cache=True: [])
+    monkeypatch.setattr(console_wizard, "scan_devices", lambda: [
+        {
+            "device_id": "pacto-container",
+            "vid_pid": shared_vid_pid,
+            "product": "PactoTech 2000T",
+            "suggested_role": "arcade_encoder",
+            "controller_domain": "controller_chuck",
+        },
+        {
+            "device_id": "xinput-slot-1",
+            "vid_pid": shared_vid_pid,
+            "product": "Xbox Controller",
+            "suggested_role": "gamepad",
+            "controller_domain": "controller_wizard",
+            "xinput": True,
+            "joystick_index": 1,
+        },
+    ])
+    monkeypatch.setattr(console_wizard, "enrich_with_hints", lambda device: dict(device))
+
+    payload = _client().get(
+        "/api/local/console_wizard/controllers/all", headers=_state_headers()
+    ).json()
+
+    assert payload["count"] == 2
+    by_domain = {row["controller_domain"]: row for row in payload["controllers"]}
+    assert by_domain["controller_chuck"]["selectable_by_wizard"] is False
+    assert by_domain["controller_wizard"]["selectable_by_wizard"] is True
+
+
+def test_controllers_all_keeps_two_same_vid_pid_gamepad_instances(monkeypatch) -> None:
+    monkeypatch.setattr(console_wizard, "detect_controllers", lambda use_cache=True: [])
+    monkeypatch.setattr(console_wizard, "scan_devices", lambda: [
+        {
+            "device_id": f"xinput-slot-{slot}",
+            "vid_pid": "045e:028e",
+            "product": "Xbox Controller",
+            "suggested_role": "gamepad",
+            "xinput": True,
+            "joystick_index": slot,
+        }
+        for slot in (0, 1)
+    ])
+    monkeypatch.setattr(console_wizard, "enrich_with_hints", lambda device: dict(device))
+
+    payload = _client().get(
+        "/api/local/console_wizard/controllers/all", headers=_state_headers()
+    ).json()
+
+    assert payload["count"] == 2
+    assert {device["device_id"] for device in payload["controllers"]} == {
+        "xinput-slot-0",
+        "xinput-slot-1",
+    }
+
+
+def test_controllers_all_collapses_live_pacto_shadows_and_gamepad_fallback(monkeypatch) -> None:
+    monkeypatch.setattr(console_wizard, "scan_devices", lambda: [
+        {
+            "device_id": "XINPUT\\JOYSTICK_0\\XBOX_360_CONTROLLER",
+            "product": "Xbox 360 Controller",
+            "suggested_role": "arcade_encoder",
+            "joystick_index": 0,
+        },
+        {
+            "device_id": "XINPUT\\JOYSTICK_1\\XBOX_360_CONTROLLER",
+            "product": "Xbox 360 Controller",
+            "suggested_role": "gamepad",
+            "xinput": True,
+            "joystick_index": 1,
+        },
+        {
+            "device_id": "PNP\\VID_045E&PID_028E",
+            "vid_pid": "045e:028e",
+            "product": "Xbox 360 Controller",
+            "suggested_role": "arcade_encoder",
+            "source": "windows_pnp",
+        },
+        {
+            "device_id": "ENCODER_TOPOLOGY\\045E:028E:fixture",
+            "vid_pid": "045e:028e",
+            "name": "Xbox 360 / XInput-Spoofed Arcade Encoder",
+            "product": "PactoTech 2000T",
+            "suggested_role": "arcade_encoder",
+            "source": "encoder_detector_pnp_topology",
+        },
+    ])
+    monkeypatch.setattr(
+        console_wizard,
+        "detect_controllers",
+        lambda use_cache=True: [_gamepad(), _gamepad()],
+    )
+    monkeypatch.setattr(console_wizard, "enrich_with_hints", lambda device: dict(device))
+
+    payload = _client().get(
+        "/api/local/console_wizard/controllers/all", headers=_state_headers()
+    ).json()
+
+    assert payload["count"] == 2
+    assert [(row["name"], row["controller_domain"]) for row in payload["controllers"]] == [
+        ("Xbox 360 Controller", "controller_wizard"),
+        ("PactoTech 2000T", "controller_chuck"),
+    ]
+
+
+def test_controllers_all_does_not_promote_generic_system_controller(monkeypatch) -> None:
+    monkeypatch.setattr(console_wizard, "detect_controllers", lambda use_cache=True: [])
+    monkeypatch.setattr(console_wizard, "scan_devices", lambda: [{
+        "device_id": "PNP\\VID_25A7&PID_FA61",
+        "vid_pid": "25a7:fa61",
+        "product": "HID-compliant system controller",
+        "suggested_role": "unknown_hid",
+    }])
+    monkeypatch.setattr(console_wizard, "enrich_with_hints", lambda device: dict(device))
+
+    payload = _client().get(
+        "/api/local/console_wizard/controllers/all", headers=_state_headers()
+    ).json()
+
+    assert payload["controllers"] == []
+    assert payload["count"] == 0
+
+
 def test_controllers_all_graceful_on_gamepad_failure(monkeypatch) -> None:
     def fail_gamepads(use_cache: bool = True) -> List[Dict[str, Any]]:
         raise console_wizard.GamepadDetectionError("gamepad scan failed")

@@ -357,6 +357,7 @@ function compactCabinetContext(packet = {}) {
     return {
         generatedAt: packet.generated_at,
         deviceId: packet.device_id,
+        playerCount: packet.player_count ?? null,
         ownership: packet.ownership,
         domains: Array.isArray(packet.domains)
             ? packet.domains.map((domain) => ({
@@ -414,10 +415,13 @@ async function safeFetch(url, { method = 'GET', body = null, scope = 'state' } =
             headers,
             body: body ? JSON.stringify(body) : undefined,
         });
-        if (!res.ok) return null;
+        if (!res.ok) {
+            const detail = await res.text().catch(() => '');
+            throw new Error(`${url} returned ${res.status}${detail ? `: ${detail.slice(0, 240)}` : ''}`);
+        }
         return await res.json();
-    } catch {
-        return null;
+    } catch (error) {
+        throw new Error(error?.message || `${url} is unavailable.`);
     }
 }
 
@@ -443,6 +447,7 @@ export async function assembleWizContext(options = {}) {
         panel: 'console-wizard',
         mode,
         sessionAudience,
+        activeUserProfile: options.activeUserProfile || null,
         conversation: {
             mode,
             sessionAudience,
@@ -491,22 +496,36 @@ export async function assembleWizContext(options = {}) {
     };
 
     // Tier 2 - fetched in parallel
-    const [healthData, emulatorData, controllerData, chuckSyncData, cabinetContextData, writeStatusData] = await Promise.allSettled([
-        safeFetch(ENDPOINTS.health),
-        safeFetch(ENDPOINTS.emulators),
-        safeFetch(ENDPOINTS.controllers),
-        safeFetch(ENDPOINTS.chuckSync),
-        safeFetch(ENDPOINTS.cabinetContext),
-        safeFetch(ENDPOINTS.generateConfigs, {
+    const contextRequests = [
+        ['health', safeFetch(ENDPOINTS.health)],
+        ['emulators', safeFetch(ENDPOINTS.emulators)],
+        ['controllers', safeFetch(ENDPOINTS.controllers)],
+        ['chuckSync', safeFetch(ENDPOINTS.chuckSync)],
+        ['cabinetContext', safeFetch(ENDPOINTS.cabinetContext)],
+        ['writeStatus', safeFetch(ENDPOINTS.generateConfigs, {
             method: 'POST',
             body: { dry_run: true },
             scope: 'state',
-        }),
-    ]);
+        })],
+    ];
+    const [healthData, emulatorData, controllerData, chuckSyncData, cabinetContextData, writeStatusData] = await Promise.allSettled(
+        contextRequests.map(([, request]) => request),
+    );
+    const settledContext = [healthData, emulatorData, controllerData, chuckSyncData, cabinetContextData, writeStatusData];
+    const contextErrors = settledContext.flatMap((result, index) => (
+        result.status === 'rejected'
+            ? [{ source: contextRequests[index][0], message: result.reason?.message || 'Context request failed.' }]
+            : []
+    ));
+    ctx.contextStatus = {
+        status: contextErrors.length ? 'degraded' : 'ready',
+        errors: contextErrors,
+    };
 
     const cabinetContext = cabinetContextData.status === 'fulfilled' ? cabinetContextData.value : null;
     if (cabinetContext?.panel === 'console-wizard') {
         ctx.cabinetContext = compactCabinetContext(cabinetContext);
+        ctx.cabinet = { playerCount: cabinetContext.player_count ?? null };
         if (Array.isArray(cabinetContext.domains)) {
             ctx.controllerConfigSummary = summarizeControllerConfigDomains(cabinetContext.domains);
         }
@@ -571,11 +590,14 @@ export async function assembleWizContext(options = {}) {
             player: c.player ?? i + 1,
             name: c.name || c.displayName || c.id || 'Unknown',
             deviceClass: c.device_class || c.deviceClass || 'unknown',
+            owner: c.controller_domain || c.controllerDomain || null,
+            selectableByWizard: c.selectable_by_wizard ?? c.selectableByWizard ?? false,
             connected: c.connected ?? true,
         }));
     } else {
         ctx.detectedControllers = [];
     }
+    ctx.controllerContextStatus = controllerData.status === 'fulfilled' ? 'ready' : 'unavailable';
 
     // Chuck sync status - useful only when the user asks for status, preview, or config alignment.
     const chuckSync = chuckSyncData.status === 'fulfilled' ? chuckSyncData.value : null;

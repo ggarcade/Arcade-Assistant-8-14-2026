@@ -47,7 +47,7 @@ export const CHUCK_SETUP_TARGETS = Object.freeze([
       label: `${playerId.toUpperCase()} ${controlKey === 'select' ? 'Select / Coin' : titleCase(controlKey)}`,
       required: false,
     })),
-    ...[1, 2, 4, 5].map((num) => ({
+    ...[1, 2, 3, 4].map((num) => ({
       id: `${playerId}.button${num}`,
       playerId,
       controlKey: `button${num}`,
@@ -199,6 +199,15 @@ export function getChuckTeachTarget(targetId) {
   return CHUCK_SETUP_TARGETS.find((target) => target.id === targetId) || null;
 }
 
+export function getChuckSetupTargets(playerMode = '2p') {
+  const activePlayers = String(playerMode).toLowerCase() === '4p'
+    ? new Set(['p1', 'p2', 'p3', 'p4'])
+    : new Set(['p1', 'p2']);
+  return CHUCK_SETUP_TARGETS
+    .filter((target) => activePlayers.has(target.playerId))
+    .map((target) => ({ ...target, required: true }));
+}
+
 export function mappingKeyForTarget(target) {
   if (!target) return null;
   return target.mappingKey || `${target.playerId}.${target.controlKey}`;
@@ -210,17 +219,17 @@ export function formatWorkflowStateLabel(state) {
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
-export function buildChuckTeachReview({ mapping = {}, pendingMappings = {} } = {}) {
+export function buildChuckTeachReview({ mapping = {}, pendingMappings = {}, playerMode = '2p' } = {}) {
   const merged = { ...mapping, ...pendingMappings };
   const completed = [];
   const missing = [];
   const mismatches = [];
   const rawToTargets = new Map();
 
-  for (const target of CHUCK_SETUP_TARGETS) {
+  for (const target of getChuckSetupTargets(playerMode)) {
     const mappingKey = mappingKeyForTarget(target);
     const entry = merged[mappingKey];
-    if (entry) {
+    if (entry && rawKeyForEntry(entry)) {
       completed.push({ target, mappingKey, entry });
       if (entry.source_matches_cabinet === false) {
         mismatches.push({ target, mappingKey, entry });
@@ -244,7 +253,7 @@ export function buildChuckTeachReview({ mapping = {}, pendingMappings = {} } = {
     requiredMissing,
     duplicates,
     mismatches,
-    ready: requiredMissing.length === 0 && mismatches.length === 0,
+    ready: requiredMissing.length === 0 && mismatches.length === 0 && duplicates.length === 0,
   };
 }
 

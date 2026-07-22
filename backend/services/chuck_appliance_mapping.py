@@ -13,8 +13,10 @@ import difflib
 import hashlib
 import json
 import re
+import secrets
 import shutil
 import tempfile
+import time
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,11 +24,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .backup import create_backup
 from .controller_chuck_domains import forbidden_chuck_domain_message, get_chuck_domain
+from .chuck_cabinet_snapshot import build_chuck_cabinet_snapshot
+from .chuck_transaction import ChuckTransactionError, transactional_write_set
 from .gamepad_preferences import sanitize_user_profile_id, tendency_profiles_root, tendency_path
 from .mame_config_generator import MAMEConfigError, generate_mame_config, validate_mame_config
 from .policies import is_allowed_file
 from .runtime_state import load_runtime_state
-from .tendency_service import TendencyService
+from .tendency_service import DEFAULT_TENDENCY_SCHEMA, TendencyService
 from . import audit_log
 
 import logging
@@ -41,19 +45,20 @@ CHUCK_TARGETS = ("mame", "mame_gamepad", "model2", "supermodel")
 MANAGED_BEGIN = "; BEGIN CONTROLLER CHUCK GENERATED"
 MANAGED_END = "; END CONTROLLER CHUCK GENERATED"
 RUNTIME_STATE_FRESHNESS_SECONDS = 300
+PREVIEW_TTL_SECONDS = 600
+_PREVIEWS: Dict[str, Dict[str, Any]] = {}
 
 EXTRA_INSTALL_HINTS: Dict[str, Tuple[Path, ...]] = {
     "mame": (Path("Emulators") / "MAME",),
-    "mame_gamepad": (Path("Emulators") / "MAME Gamepad", Path("Emulators") / "MAME"),
+    "mame_gamepad": (Path("Emulators") / "MAME Gamepad",),
     "model2": (Path("Emulators") / "Sega Model 2",),
     "supermodel": (Path("Emulators") / "Super Model",),
 }
 
 EXTRA_CONFIG_HINTS: Dict[str, Tuple[Path, ...]] = {
-    "mame": (Path("Emulators") / "MAME" / "cfg" / "default.cfg",),
+    "mame": (Path("Emulators") / "MAME" / "ctrlr" / "arcadeassistant_chuck.cfg",),
     "mame_gamepad": (
-        Path("Emulators") / "MAME Gamepad" / "cfg" / "default.cfg",
-        Path("Emulators") / "MAME" / "cfg" / "default.cfg",
+        Path("Emulators") / "MAME Gamepad" / "ctrlr" / "arcadeassistant_chuck.cfg",
     ),
     "model2": (
         Path("Emulators") / "Sega Model 2" / "EMULATOR.INI",
@@ -370,7 +375,10 @@ def _player_num(control_key: str) -> int:
 
 
 def _joy_binding(control_key: str, control_data: Dict[str, Any]) -> str:
-    keycode = str(control_data.get("keycode") or "").strip().upper()
+    raw = control_data.get("raw_input") if isinstance(control_data.get("raw_input"), dict) else {}
+    keycode = str(control_data.get("keycode") or raw.get("keycode") or raw.get("code") or "").strip().upper()
+    if not keycode:
+        raise ChuckApplianceError(f"No physical input was captured for {control_key}.")
     js_match = re.search(r"_JS(\d+)$", keycode)
     player = int(js_match.group(1)) + 1 if js_match else _player_num(control_key)
 
@@ -379,8 +387,19 @@ def _joy_binding(control_key: str, control_data: Dict[str, Any]) -> str:
         try:
             return f"JOY{player}_BUTTON{int(parts[1]) + 1}"
         except (IndexError, ValueError) as exc:
-            logger.warning("joy_button_binding_failed key=%s err=%s", control_key, exc)
-            return f"JOY{player}_BUTTON1"  # fallback logged failure, no silent pass
+            raise ChuckApplianceError(f"Invalid captured button '{keycode}' for {control_key}.") from exc
+    xinput_button = re.match(r"^XINPUT_\d+_(A|B|X|Y|LEFT_SHOULDER|RIGHT_SHOULDER|LEFT_THUMB|RIGHT_THUMB)$", keycode)
+    if xinput_button:
+        button_number = {
+            "A": 1, "B": 2, "X": 3, "Y": 4,
+            "LEFT_SHOULDER": 5, "RIGHT_SHOULDER": 6,
+            "LEFT_THUMB": 7, "RIGHT_THUMB": 8,
+        }[xinput_button.group(1)]
+        return f"JOY{player}_BUTTON{button_number}"
+    if re.match(r"^XINPUT_\d+_(LEFT_TRIGGER|LT)$", keycode):
+        return f"JOY{player}_ZAXIS_POS"
+    if re.match(r"^XINPUT_\d+_(RIGHT_TRIGGER|RT)$", keycode):
+        return f"JOY{player}_RZAXIS_POS"
     if "DPAD_UP" in keycode:
         return f"JOY{player}_POV1_UP"
     if "DPAD_DOWN" in keycode:
@@ -390,22 +409,9 @@ def _joy_binding(control_key: str, control_data: Dict[str, Any]) -> str:
     if "DPAD_RIGHT" in keycode:
         return f"JOY{player}_POV1_RIGHT"
 
-    if control_key.endswith(".coin"):
-        return f"JOY{player}_BUTTON7"
-    if control_key.endswith(".start"):
-        return f"JOY{player}_BUTTON8"
-    if control_key.endswith(".up"):
-        return f"JOY{player}_YAXIS_NEG"
-    if control_key.endswith(".down"):
-        return f"JOY{player}_YAXIS_POS"
-    if control_key.endswith(".left"):
-        return f"JOY{player}_XAXIS_NEG"
-    if control_key.endswith(".right"):
-        return f"JOY{player}_XAXIS_POS"
-    button_match = re.search(r"\.button(\d+)$", control_key)
-    if button_match:
-        return f"JOY{player}_BUTTON{int(button_match.group(1))}"
-    return f"JOY{player}_BUTTON1"
+    raise ChuckApplianceError(
+        f"Unsupported captured input '{keycode}' for {control_key}; rerun Chuck's guided setup."
+    )
 
 
 def _quoted_joy(control_key: str, control_data: Dict[str, Any]) -> str:
@@ -432,33 +438,37 @@ def _model2_patch(mappings: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _supermodel_patch(mappings: Dict[str, Any]) -> Dict[str, str]:
+    # Supermodel exposes one input vocabulary shared across game families.
+    # Map the same proven physical buttons to each digital action alias while
+    # leaving wheels, guns, twin sticks, and other specialty inputs untouched.
     key_map = {
-        "p1.start": "InputStart1",
-        "p2.start": "InputStart2",
-        "p1.coin": "InputCoin1",
-        "p2.coin": "InputCoin2",
-        "p1.up": "InputJoyUp",
-        "p1.down": "InputJoyDown",
-        "p1.left": "InputJoyLeft",
-        "p1.right": "InputJoyRight",
-        "p2.up": "InputJoyUp2",
-        "p2.down": "InputJoyDown2",
-        "p2.left": "InputJoyLeft2",
-        "p2.right": "InputJoyRight2",
-        "p1.button1": "InputGuard",
-        "p1.button2": "InputPunch",
-        "p1.button3": "InputKick",
-        "p1.button4": "InputEscape",
-        "p2.button1": "InputGuard2",
-        "p2.button2": "InputPunch2",
-        "p2.button3": "InputKick2",
-        "p2.button4": "InputEscape2",
+        "p1.start": ("InputStart1",),
+        "p2.start": ("InputStart2",),
+        "p1.coin": ("InputCoin1",),
+        "p2.coin": ("InputCoin2",),
+        "p1.up": ("InputJoyUp",),
+        "p1.down": ("InputJoyDown",),
+        "p1.left": ("InputJoyLeft",),
+        "p1.right": ("InputJoyRight",),
+        "p2.up": ("InputJoyUp2",),
+        "p2.down": ("InputJoyDown2",),
+        "p2.left": ("InputJoyLeft2",),
+        "p2.right": ("InputJoyRight2",),
+        "p1.button1": ("InputGuard", "InputShift", "InputShortPass"),
+        "p1.button2": ("InputPunch", "InputBeat", "InputLongPass"),
+        "p1.button3": ("InputKick", "InputCharge", "InputShoot"),
+        "p1.button4": ("InputEscape", "InputJump"),
+        "p2.button1": ("InputGuard2", "InputShortPass2"),
+        "p2.button2": ("InputPunch2", "InputLongPass2"),
+        "p2.button3": ("InputKick2", "InputShoot2"),
+        "p2.button4": ("InputEscape2",),
     }
     patch = {}
-    for control_key, native_key in key_map.items():
+    for control_key, native_keys in key_map.items():
         data = mappings.get(control_key)
         if isinstance(data, dict):
-            patch[native_key] = _quoted_joy(control_key, data)
+            for native_key in native_keys:
+                patch[native_key] = _quoted_joy(control_key, data)
     return patch
 
 
@@ -498,14 +508,126 @@ def _replace_managed_block(original: str, block: str) -> str:
     return f"{stripped}\n\n{block}" if stripped else block
 
 
+def _captured_index(control_data: Dict[str, Any]) -> Optional[int]:
+    raw = control_data.get("raw_input") if isinstance(control_data.get("raw_input"), dict) else {}
+    identity = control_data.get("device_identity") if isinstance(control_data.get("device_identity"), dict) else {}
+    for source in (control_data, raw, identity):
+        for key in ("xinput_index", "joystick_index", "winmm_device_index", "index"):
+            if source.get(key) is not None:
+                try:
+                    return int(source[key])
+                except (TypeError, ValueError):
+                    pass
+    code = str(control_data.get("keycode") or raw.get("keycode") or raw.get("code") or "").upper()
+    match = re.search(r"^(?:XINPUT|WINMM)_(\d+)_|_JS(\d+)$", code)
+    if not match:
+        return None
+    return int(match.group(1) if match.group(1) is not None else match.group(2))
+
+
+def _mame_device_bindings(mappings: Dict[str, Any]) -> List[Dict[str, str]]:
+    bindings: List[Dict[str, str]] = []
+    for player in range(1, 5):
+        indices = {
+            index
+            for key, data in mappings.items()
+            if key.startswith(f"p{player}.") and isinstance(data, dict)
+            for index in [_captured_index(data)]
+            if index is not None
+        }
+        if not indices:
+            continue
+        if len(indices) != 1:
+            raise ChuckApplianceError(
+                f"Player {player} controls span multiple Windows controller slots: {sorted(indices)}. "
+                "Rerun Chuck's guided setup."
+            )
+        source_index = next(iter(indices))
+        bindings.append({
+            "device": f"XInput Player {source_index + 1}",
+            "controller": f"JOYCODE_{player}",
+        })
+    return bindings
+
+
 def _render_for_emulator(emulator: str, effective_controls: Dict[str, Any], current_text: str = "") -> str:
     if emulator in {"mame", "mame_gamepad"}:
-        xml = generate_mame_config(effective_controls)
+        xml = generate_mame_config(
+            effective_controls,
+            strict_captures=True,
+            device_bindings=_mame_device_bindings(effective_controls.get("mappings") or {}),
+        )
         errors = validate_mame_config(xml)
         if errors:
             raise MAMEConfigError("; ".join(errors[:3]))
         return xml + "\n"
     return _replace_managed_block(current_text, _render_text_config(emulator, effective_controls))
+
+
+def _mame_install_path(drive_root: Path, emulator: str) -> Path:
+    folder = "MAME" if emulator == "mame" else "MAME Gamepad"
+    path = drive_root / "Emulators" / folder
+    if not path.exists():
+        raise ChuckApplianceError(f"{folder} is not installed on this drive.")
+    return path
+
+
+def _render_mame_ini(current: str) -> str:
+    active = re.compile(r"^(\s*ctrlr\s+)(\S+)(.*)$", re.IGNORECASE | re.MULTILINE)
+    match = active.search(current)
+    if match and match.group(2).strip().lower() not in {"", "none", "arcadeassistant_chuck"}:
+        raise ChuckApplianceError(
+            f"MAME already uses operator-owned ctrlr profile '{match.group(2)}'; Chuck will not replace it."
+        )
+    if match:
+        return active.sub(r"\1arcadeassistant_chuck\3", current, count=1)
+    separator = "" if not current or current.endswith(("\n", "\r")) else "\n"
+    return f"{current}{separator}ctrlr arcadeassistant_chuck\n"
+
+
+def _lane_writes(
+    drive_root: Path,
+    emulator: str,
+    effective_controls: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    if emulator == "model2":
+        cfg_dir = drive_root / "Emulators" / "Sega Model 2" / "CFG"
+        fixture_count = len(list(cfg_dir.glob("*.input"))) if cfg_dir.exists() else 0
+        raise ChuckApplianceError(
+            "Model 2 uses native binary CFG/*.input files. Chuck will not write invented EMULATOR.INI keys; "
+            f"{fixture_count} native fixture(s) are present, but the binary control schema still needs hardware proof."
+        )
+
+    if emulator in {"mame", "mame_gamepad"}:
+        install = _mame_install_path(drive_root, emulator)
+        ctrlr_path = install / "ctrlr" / "arcadeassistant_chuck.cfg"
+        ini_path = install / "mame.ini"
+        ctrlr_before = ctrlr_path.read_bytes() if ctrlr_path.exists() else None
+        ini_before = ini_path.read_bytes() if ini_path.exists() else None
+        xml = _render_for_emulator(emulator, effective_controls)
+        ini_text = _render_mame_ini(ini_before.decode("utf-8", errors="replace") if ini_before is not None else "")
+        return [
+            {"target_path": ctrlr_path, "expected_before": ctrlr_before, "payload": (xml + ("" if xml.endswith("\n") else "\n")).encode("utf-8")},
+            {"target_path": ini_path, "expected_before": ini_before, "payload": ini_text.encode("utf-8")},
+        ], {
+            "controller_profile": _safe_relative(ctrlr_path, drive_root),
+            "activation_file": _safe_relative(ini_path, drive_root),
+            "mapdevice": _mame_device_bindings(effective_controls.get("mappings") or {}),
+        }
+
+    target_path, status, reason = _resolve_target_path(drive_root, emulator)
+    if status not in {"ready", "missing"} or target_path is None:
+        raise ChuckApplianceError(reason or f"No {emulator} config path could be resolved.")
+    before = target_path.read_bytes() if target_path.exists() else None
+    current = before.decode("utf-8", errors="replace") if before is not None else ""
+    proposed = _render_for_emulator(emulator, effective_controls, current)
+    specialty_keys = len([
+        line for line in current.splitlines()
+        if line.lstrip().startswith("Input") and not line.startswith(tuple(_supermodel_patch({}).keys()))
+    ]) if emulator == "supermodel" else 0
+    return [
+        {"target_path": target_path, "expected_before": before, "payload": proposed.encode("utf-8")},
+    ], {"specialty_inputs_preserved": specialty_keys}
 
 
 def _candidate_config_hints(emulator: str) -> List[Path]:
@@ -568,9 +690,13 @@ def _effective_mapping(
     user_profile_id: str,
     game: Optional[Dict[str, Any]],
     transient_override: Optional[Dict[str, Any]] = None,
+    *,
+    ignore_saved_override: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], str]:
     base = load_base_controls(drive_root)
-    override = transient_override or _matching_override(drive_root, user_profile_id, game)
+    override = transient_override or (
+        None if ignore_saved_override else _matching_override(drive_root, user_profile_id, game)
+    )
     effective = apply_override_to_controls(base, override)
     # Guard: load arcade_encoders_misc before any generator call for arcade games + Assistant override
     is_arcade = game and 'arcade' in str(game.get('title', '')).lower()
@@ -593,73 +719,95 @@ def preview_configure_all(
     game: Optional[Dict[str, Any]] = None,
     transient_override: Optional[Dict[str, Any]] = None,
     targets: Optional[List[str]] = None,
+    ignore_saved_override: bool = False,
 ) -> Dict[str, Any]:
     safe_user = sanitize_user_profile_id(user_profile_id)
     game_context = resolve_game_context(drive_root, game)
     effective_game = game_context.get("game")
     selected_targets = _normalize_targets(targets)
+    snapshot = build_chuck_cabinet_snapshot(drive_root)
+    if not snapshot.get("ready"):
+        details = "; ".join(str(item.get("detail") or item.get("code")) for item in snapshot.get("blockers") or [])
+        raise ChuckApplianceError(
+            "Chuck's cabinet snapshot is not ready for native writes. " + (details or "Rerun guided setup.")
+        )
     effective, override, mapping_source = _effective_mapping(
         drive_root,
         safe_user,
         effective_game,
         transient_override=transient_override,
+        ignore_saved_override=ignore_saved_override,
     )
 
     lanes: List[Dict[str, Any]] = []
-    ready = changed = missing = not_installed = failed = 0
+    transaction_writes: List[Dict[str, Any]] = []
+    ready = changed = missing = not_installed = failed = blocked = 0
     for emulator in selected_targets:
-        target_path, status, reason = _resolve_target_path(drive_root, emulator)
         domain = get_chuck_domain(emulator)
         lane: Dict[str, Any] = {
             "emulator": emulator,
             "display_name": domain.display_name if domain else emulator,
-            "status": status,
-            "path": _safe_relative(target_path, drive_root),
-            "reason": reason,
+            "status": "ready",
+            "path": None,
+            "paths": [],
+            "reason": "",
             "changed": False,
             "diff": "",
         }
-        if status in {"ready", "missing"} and target_path is not None:
-            try:
-                current = target_path.read_text(encoding="utf-8", errors="replace") if target_path.exists() else ""
-                proposed = _render_for_emulator(emulator, effective, current)
-                lane["proposed_hash"] = hashlib.sha256(proposed.encode("utf-8")).hexdigest()
-                lane["changed"] = current != proposed
-                lane["diff"] = _diff_text(current, proposed, lane["path"] or emulator)
-                ready += 1
-                if lane["changed"]:
-                    changed += 1
-            except (ChuckApplianceError, MAMEConfigError, OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
-                logger.warning("configure_all_preview_render_failed emulator=%s err=%s", emulator, exc)
+        try:
+            writes, evidence = _lane_writes(drive_root, emulator, effective)
+            lane["evidence"] = evidence
+            lane["paths"] = [_safe_relative(Path(item["target_path"]), drive_root) for item in writes]
+            lane["path"] = lane["paths"][0] if lane["paths"] else None
+            diffs = []
+            hashes = []
+            lane_changed = False
+            for item in writes:
+                before = item["expected_before"] or b""
+                payload = item["payload"]
+                file_changed = item["expected_before"] is None or before != payload
+                lane_changed = lane_changed or file_changed
+                hashes.append(hashlib.sha256(payload).hexdigest())
+                diffs.append(_diff_text(
+                    before.decode("utf-8", errors="replace"),
+                    payload.decode("utf-8", errors="replace"),
+                    _safe_relative(Path(item["target_path"]), drive_root) or emulator,
+                ))
+                if file_changed:
+                    transaction_writes.append({**item, "emulator": emulator})
+            lane["changed"] = lane_changed
+            lane["proposed_hashes"] = hashes
+            lane["diff"] = "".join(diffs)
+            ready += 1
+            if lane_changed:
+                changed += 1
+        except ChuckApplianceError as exc:
+            reason = str(exc)
+            lane["reason"] = reason
+            if emulator == "model2" or "operator-owned" in reason:
+                lane["status"] = "blocked"
+                blocked += 1
+            elif "not installed" in reason:
+                lane["status"] = "not_installed"
+                not_installed += 1
+            else:
                 lane["status"] = "failed"
-                lane["reason"] = f"Render failed: {exc}"
                 failed += 1
-        elif status == "not_installed":
-            not_installed += 1
-        else:
-            missing += 1
+        except (MAMEConfigError, OSError, UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("configure_all_preview_render_failed emulator=%s err=%s", emulator, exc)
+            lane["status"] = "failed"
+            lane["reason"] = f"Render failed: {exc}"
+            failed += 1
         lanes.append(lane)
 
-    payload = {
-        "user_profile_id": safe_user,
-        "game_key": _game_key(effective_game),
-        "mapping_source": mapping_source,
-        "override_id": override.get("override_id") if override else None,
-        "targets": list(selected_targets),
-        "lanes": [
-            {
-                "emulator": lane["emulator"],
-                "status": lane["status"],
-                "path": lane["path"],
-                "changed": lane["changed"],
-                "proposed_hash": lane.get("proposed_hash"),
-            }
-            for lane in lanes
-        ],
-    }
-    return {
+    now = time.monotonic()
+    for stale_id in [key for key, value in _PREVIEWS.items() if value["expires_at"] <= now]:
+        _PREVIEWS.pop(stale_id, None)
+    preview_id = "chuckcfg_" + secrets.token_urlsafe(18)
+    public = {
         "status": "preview_ready",
-        "preview_id": _preview_id(payload),
+        "preview_id": preview_id,
+        "expires_in_seconds": PREVIEW_TTL_SECONDS,
         "user_profile_id": safe_user,
         "game": effective_game,
         "game_context": game_context,
@@ -668,6 +816,8 @@ def preview_configure_all(
         "override": override,
         "source_mapping": "config/mappings/controls.json",
         "lanes": lanes,
+        "can_apply": failed == 0 and blocked == 0 and missing == 0,
+        "cabinet_snapshot": snapshot,
         "summary": {
             "targets": len(selected_targets),
             "ready": ready,
@@ -675,8 +825,21 @@ def preview_configure_all(
             "missing": missing,
             "not_installed": not_installed,
             "failed": failed,
+            "blocked": blocked,
         },
     }
+    _PREVIEWS[preview_id] = {
+        "expires_at": now + PREVIEW_TTL_SECONDS,
+        "drive_root": str(Path(drive_root).resolve()),
+        "user_profile_id": safe_user,
+        "game_key": _game_key(effective_game),
+        "targets": list(selected_targets),
+        "mapping_sha256": snapshot.get("mapping", {}).get("sha256"),
+        "board_fingerprint": snapshot.get("board", {}).get("fingerprint"),
+        "writes": transaction_writes,
+        "public": deepcopy(public),
+    }
+    return public
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -760,157 +923,90 @@ def apply_configure_all(
     transient_override: Optional[Dict[str, Any]] = None,
     targets: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    preview = preview_configure_all(
-        drive_root,
-        user_profile_id=user_profile_id,
-        game=game,
-        transient_override=transient_override,
-        targets=targets,
-    )
-    if not preview_id or preview_id != preview["preview_id"]:
+    if not preview_id:
         raise ChuckApplianceError("Preview confirmation is required before applying Chuck target configs.")
+    record = _PREVIEWS.get(preview_id)
+    if not record:
+        raise ChuckApplianceError("Chuck preview is missing, expired, or already consumed. Preview again.")
+    if record["expires_at"] <= time.monotonic():
+        _PREVIEWS.pop(preview_id, None)
+        raise ChuckApplianceError("Chuck preview expired. Preview again before applying.")
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    selected_targets = list(_normalize_targets(targets))
+    game_context = resolve_game_context(drive_root, game)
+    if (
+        record["drive_root"] != str(Path(drive_root).resolve())
+        or record["user_profile_id"] != safe_user
+        or record["targets"] != selected_targets
+        or record["game_key"] != _game_key(game_context.get("game"))
+    ):
+        raise ChuckApplianceError("Chuck preview confirmation does not match this profile, game, or target set.")
+    preview = record["public"]
+    if not preview.get("can_apply"):
+        raise ChuckApplianceError("Chuck preview contains a blocked or failed native lane and cannot be applied.")
+    snapshot = build_chuck_cabinet_snapshot(drive_root)
+    if not snapshot.get("ready"):
+        raise ChuckApplianceError("Chuck's cabinet snapshot changed or is no longer ready. Preview again.")
+    if (
+        snapshot.get("mapping", {}).get("sha256") != record["mapping_sha256"]
+        or snapshot.get("board", {}).get("fingerprint") != record["board_fingerprint"]
+    ):
+        raise ChuckApplianceError("Chuck's hardware or mapping changed after preview. Preview again.")
 
     sanctioned_paths = manifest.get("sanctioned_paths", []) if isinstance(manifest, dict) else []
-    results: List[Dict[str, Any]] = []
-    written_hash_by_path: Dict[str, str] = {}
-    applied = skipped = failed = 0
-
-    for lane in preview["lanes"]:
-        emulator = lane["emulator"]
-        target_path, _status, _reason = _resolve_target_path(drive_root, emulator)
-        result = {key: lane.get(key) for key in ("emulator", "display_name", "path", "changed")}
-        if lane.get("status") not in {"ready", "missing"} or target_path is None:
-            result.update({"status": lane.get("status"), "reason": lane.get("reason")})
-            skipped += 1
-            results.append(result)
-            continue
+    for item in record["writes"]:
+        target_path = Path(item["target_path"])
         if not _is_under_root(target_path, drive_root) or not is_allowed_file(target_path, drive_root, sanctioned_paths):
-            result.update({"status": "blocked", "reason": "Target path is outside sanctioned Chuck write areas."})
-            failed += 1
-            results.append(result)
-            continue
-        try:
-            effective, _override, _source = _effective_mapping(
-                drive_root,
-                preview["user_profile_id"],
-                preview.get("game"),
-                transient_override=transient_override,
-            )
-            current = target_path.read_text(encoding="utf-8", errors="replace") if target_path.exists() else ""
-            proposed = _render_for_emulator(emulator, effective, current)
-            proposed_hash = hashlib.sha256(proposed.encode("utf-8")).hexdigest()
-            path_key = str(target_path.resolve()).lower()
-            if written_hash_by_path.get(path_key) == proposed_hash:
-                result.update({"status": "shared_target", "reason": "Same target already written by another Chuck lane."})
-                skipped += 1
-                results.append(result)
-                continue
-            if current == proposed:
-                result.update({"status": "no_changes", "backup_path": None})
-                skipped += 1
-                results.append(result)
-                continue
-            backup_path = create_backup(target_path, drive_root) if target_path.exists() else None
-            if backup_path:
-                result["backup_path"] = _safe_relative(backup_path, drive_root)
-            _atomic_write_text(target_path, proposed)
-            readback = target_path.read_text(encoding="utf-8", errors="replace")
-            if readback != proposed:
-                raise ChuckApplianceError("Readback validation failed after write.")
-            written_hash_by_path[path_key] = proposed_hash
-            result.update({
-                "status": "applied",
-                "backup_path": result.get("backup_path"),
-                "validation": {"readback": "ok"},
-            })
-            applied += 1
-        except ChuckApplianceError as exc:
-            logger.warning("configure_all_lane_failed emulator=%s err=%s", emulator, exc)
-            result.update({"status": "failed", "reason": str(exc)})
-            failed += 1
-        except (MAMEConfigError, OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            logger.exception("configure_all_lane_unexpected_failure emulator=%s", emulator)
-            result.update({"status": "failed", "reason": str(exc)})
-            failed += 1
-        results.append(result)
+            raise ChuckApplianceError("Target path is outside sanctioned Chuck write areas.")
 
-    rollback_stats = {"rolled_back": 0, "rollback_failed": 0}
-    if failed > 0:
-        rollback_stats = _rollback_configure_all_results(
-            drive_root,
-            results,
-            reason="rolled back due to partial failure in configure_all",
-        )
-
-    summary = {
-        "applied": applied,
-        "skipped": skipped,
-        "failed": failed,
-        "targets": len(results),
-        **rollback_stats,
-    }
-    try:
-        audit_log.append_strict({
-            "scope": "controller_chuck",
-            "action": "configure_all_apply",
-            "user_profile_id": preview["user_profile_id"],
-            "game": preview.get("game"),
-            "mapping_source": preview.get("mapping_source"),
-            "summary": summary,
-            "backup_paths": [r.get("backup_path") for r in results if r.get("backup_path")],
-            "lanes_with_backup": [r for r in results if r.get("backup_path")],
-        })
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        logger.error("configure_all_audit_log_failed err=%s", exc)
-        audit_rollback = _rollback_configure_all_results(
-            drive_root,
-            results,
-            reason="rolled back because configure_all audit log append failed",
-        )
-        summary = {
-            **summary,
-            "audit_failed": 1,
-            "rolled_back": summary.get("rolled_back", 0) + audit_rollback["rolled_back"],
-            "rollback_failed": summary.get("rollback_failed", 0) + audit_rollback["rollback_failed"],
-            "rollback_complete": summary.get("rollback_complete", True) and audit_rollback["rollback_complete"],
-        }
-        return {
-            "status": "failed",
-            "preview_id": preview["preview_id"],
-            "user_profile_id": preview["user_profile_id"],
-            "game": preview.get("game"),
-            "mapping_source": preview.get("mapping_source"),
-            "target_ids": preview.get("target_ids"),
-            "summary": summary,
-            "audit_log_written": False,
-            "audit_error": str(exc),
-            "lanes": results,
-        }
-
-    _save_chuck_panel(
-        drive_root,
-        preview["user_profile_id"],
+    _PREVIEWS.pop(preview_id, None)
+    changed_lanes = {item["emulator"] for item in record["writes"]}
+    results = [
         {
-            "last_configure_all": {
-                "saved_at": _now_iso(),
-                "game": preview.get("game"),
-                "mapping_source": preview.get("mapping_source"),
-                "target_ids": preview.get("target_ids"),
-                "override_id": preview.get("override", {}).get("override_id") if preview.get("override") else None,
-                "summary": summary,
-                "lanes": results,
-            }
-        },
-    )
+            **{key: lane.get(key) for key in ("emulator", "display_name", "path", "paths", "changed")},
+            "status": "applied" if lane["emulator"] in changed_lanes else "no_changes",
+            "validation": {"readback": "ok"} if lane["emulator"] in changed_lanes else None,
+        }
+        for lane in preview["lanes"]
+    ]
+    if record["writes"]:
+        try:
+            transaction = transactional_write_set(
+                drive_root=drive_root,
+                writes=record["writes"],
+                audit_entry={
+                    "scope": "controller_chuck",
+                    "action": "configure_all_apply",
+                    "user_profile_id": safe_user,
+                    "game": preview.get("game"),
+                    "mapping_source": preview.get("mapping_source"),
+                    "target_ids": selected_targets,
+                    "preview_id": preview_id,
+                },
+            )
+        except ChuckTransactionError as exc:
+            raise ChuckApplianceError(str(exc)) from exc
+    else:
+        transaction = {"targets": [], "backups": {}, "readback_verified": True, "audit_log_written": False}
+    summary = {
+        "applied": len(changed_lanes),
+        "skipped": len(results) - len(changed_lanes),
+        "failed": 0,
+        "targets": len(results),
+        "files_written": len(record["writes"]),
+        "rolled_back": 0,
+        "rollback_failed": 0,
+    }
     return {
-        "status": "applied" if failed == 0 else "partial",
+        "status": "applied" if changed_lanes else "no_changes",
         "preview_id": preview["preview_id"],
         "user_profile_id": preview["user_profile_id"],
         "game": preview.get("game"),
         "mapping_source": preview.get("mapping_source"),
         "target_ids": preview.get("target_ids"),
         "summary": summary,
-        "audit_log_written": True,
+        "audit_log_written": transaction["audit_log_written"],
+        "transaction": transaction,
         "lanes": results,
     }
 
@@ -946,6 +1042,7 @@ def preview_override(
         user_profile_id=safe_user,
         game=resolved_game,
         transient_override=override,
+        targets=["mame", "mame_gamepad", "supermodel"],
     )
     return {
         "status": "preview_ready",
@@ -954,6 +1051,7 @@ def preview_override(
         "game": resolved_game,
         "override": override,
         "configure_preview": configure_preview,
+        "deferred_targets": ["model2"],
     }
 
 
@@ -968,35 +1066,48 @@ def apply_override(
     reason: Optional[str] = None,
     source: str = "ai",
 ) -> Dict[str, Any]:
-    preview = preview_override(
-        drive_root,
-        user_profile_id=user_profile_id,
-        game=game,
-        remaps=remaps,
-        reason=reason,
-        source=source,
-    )
-    if preview.get("status") != "preview_ready":
-        return preview
-    if not preview_id or preview_id != preview["preview_id"]:
+    if not preview_id or preview_id not in _PREVIEWS:
         raise ChuckApplianceError("Override preview confirmation is required before applying.")
+    record = _PREVIEWS[preview_id]
+    configure_preview = record["public"]
+    override = configure_preview.get("override")
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    if not isinstance(override, dict) or override.get("profile_id") != safe_user:
+        raise ChuckApplianceError("Override preview does not match this user profile.")
+    if _game_key(override.get("game")) != _game_key(game):
+        raise ChuckApplianceError("Override preview does not match this game.")
+    if normalize_remaps(remaps) != override.get("remaps"):
+        raise ChuckApplianceError("Override preview does not match these remaps.")
 
-    safe_user = preview["user_profile_id"]
-    override = preview["override"]
     existing = [
         item for item in _saved_overrides(drive_root, safe_user)
         if item.get("override_id") != override["override_id"]
         and item.get("game", {}).get("key") != override["game"].get("key")
     ]
     existing.append(override)
-    _save_chuck_panel(
-        drive_root,
-        safe_user,
-        {
-            "overrides": existing,
-            "overrides_updated_at": _now_iso(),
-        },
-    )
+    state_path = tendency_path(drive_root, safe_user)
+    state_before = state_path.read_bytes() if state_path.exists() else None
+    if state_before is not None:
+        try:
+            state = json.loads(state_before.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ChuckApplianceError(f"Controller Chuck profile state is unreadable: {exc}") from exc
+    else:
+        state = deepcopy(DEFAULT_TENDENCY_SCHEMA)
+        state["profile_id"] = safe_user
+        state["core"]["display_name"] = safe_user.title()
+        state["core"]["initials"] = safe_user[:3].upper()
+        state["meta"]["created_at"] = _now_iso()
+    panel = state.setdefault("panels", {}).setdefault(CHUCK_PANEL, {})
+    panel.update({"overrides": existing, "overrides_updated_at": _now_iso()})
+    state.setdefault("meta", {})["last_modified"] = _now_iso()
+    state_payload = (json.dumps(state, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    record["writes"].append({
+        "target_path": state_path,
+        "expected_before": state_before,
+        "payload": state_payload,
+        "emulator": "profile_state",
+    })
 
     apply_result = apply_configure_all(
         drive_root,
@@ -1005,21 +1116,10 @@ def apply_override(
         game=override["game"],
         preview_id=preview_id,
         transient_override=override,
-    )
-    override["last_apply_summary"] = apply_result.get("summary")
-    _save_chuck_panel(
-        drive_root,
-        safe_user,
-        {
-            "overrides": [
-                override if item.get("override_id") == override["override_id"] else item
-                for item in _saved_overrides(drive_root, safe_user)
-            ],
-            "overrides_updated_at": _now_iso(),
-        },
+        targets=record["targets"],
     )
     return {
-        "status": "applied",
+        "status": apply_result.get("status"),
         "user_profile_id": safe_user,
         "game": override["game"],
         "override": override,
@@ -1027,24 +1127,96 @@ def apply_override(
     }
 
 
-def delete_override(drive_root: Path, *, user_profile_id: Optional[str], override_id: str) -> Dict[str, Any]:
+def preview_delete_override(
+    drive_root: Path,
+    *,
+    user_profile_id: Optional[str],
+    override_id: str,
+) -> Dict[str, Any]:
+    """Preview restoring the base mapping and removing one saved override."""
+
     safe_user = sanitize_user_profile_id(user_profile_id)
     target = str(override_id or "").strip()
     current = _saved_overrides(drive_root, safe_user)
+    override = next((item for item in current if item.get("override_id") == target), None)
+    if override is None:
+        return {"status": "not_found", "user_profile_id": safe_user, "override_id": target}
+
+    configure_preview = preview_configure_all(
+        drive_root,
+        user_profile_id=safe_user,
+        game=override["game"],
+        targets=["mame", "mame_gamepad", "supermodel"],
+        ignore_saved_override=True,
+    )
+    record = _PREVIEWS[configure_preview["preview_id"]]
+    record["delete_override_id"] = target
+    record["public"]["delete_override_id"] = target
+    return {
+        "status": "preview_ready",
+        "preview_id": configure_preview["preview_id"],
+        "user_profile_id": safe_user,
+        "override_id": target,
+        "game": override["game"],
+        "configure_preview": configure_preview,
+        "message": "Override removal preview ready. Confirm removal again to restore the base mapping transactionally.",
+    }
+
+
+def delete_override(
+    drive_root: Path,
+    *,
+    manifest: Dict[str, Any],
+    user_profile_id: Optional[str],
+    override_id: str,
+    preview_id: Optional[str],
+) -> Dict[str, Any]:
+    """Remove an override and republish base mappings in one transaction."""
+
+    safe_user = sanitize_user_profile_id(user_profile_id)
+    target = str(override_id or "").strip()
+    if not preview_id or preview_id not in _PREVIEWS:
+        raise ChuckApplianceError("Override removal preview confirmation is required.")
+    record = _PREVIEWS[preview_id]
+    if record.get("delete_override_id") != target or record.get("user_profile_id") != safe_user:
+        raise ChuckApplianceError("Override removal preview does not match this profile or override.")
+
+    current = _saved_overrides(drive_root, safe_user)
     remaining = [item for item in current if item.get("override_id") != target]
     if len(remaining) == len(current):
-        return {"status": "not_found", "user_profile_id": safe_user, "override_id": target}
-    _save_chuck_panel(
+        raise ChuckApplianceError("The saved override changed after preview. Preview removal again.")
+
+    state_path = tendency_path(drive_root, safe_user)
+    state_before = state_path.read_bytes() if state_path.exists() else None
+    if state_before is None:
+        raise ChuckApplianceError("The profile state changed after preview. Preview removal again.")
+    try:
+        state = json.loads(state_before.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ChuckApplianceError(f"Controller Chuck profile state is unreadable: {exc}") from exc
+    panel = state.setdefault("panels", {}).setdefault(CHUCK_PANEL, {})
+    panel.update({"overrides": remaining, "overrides_updated_at": _now_iso()})
+    state.setdefault("meta", {})["last_modified"] = _now_iso()
+    state_payload = (json.dumps(state, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    record["writes"].append({
+        "target_path": state_path,
+        "expected_before": state_before,
+        "payload": state_payload,
+        "emulator": "profile_state",
+    })
+
+    result = apply_configure_all(
         drive_root,
-        safe_user,
-        {
-            "overrides": remaining,
-            "overrides_updated_at": _now_iso(),
-        },
+        manifest=manifest,
+        user_profile_id=safe_user,
+        game=record["public"].get("game"),
+        preview_id=preview_id,
+        targets=record["targets"],
     )
     return {
         "status": "removed",
         "user_profile_id": safe_user,
         "override_id": target,
-        "message": "Override removed. Run Apply All Chuck Targets to render the base cabinet mapping again.",
+        "apply_result": result,
+        "message": "Override removed and the base cabinet mapping was restored to the supported Chuck targets.",
     }

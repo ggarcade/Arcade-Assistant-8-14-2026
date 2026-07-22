@@ -8,16 +8,30 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from backend.constants.drive_root import get_drive_root
 from backend.services.drive_a_ai_client import SecureAIClient
+from backend.services.wiz_constitution import (
+    detect_direct_template,
+    normalize_mode,
+    normalize_session_audience,
+    route_for_text,
+)
 
 logger = logging.getLogger(__name__)
 
 _CANONICAL_DRIVE_ROOT = get_drive_root(context="wiz_service")
 _PROMPT_CACHE: Dict[str, str] = {}
+# Gemini 2.5 Pro spends hidden reasoning tokens; 4096 avoids empty visible replies.
+_WIZ_CHAT_MAX_TOKENS = 4096
+# One retry gets extra headroom before falling back for the cabinet user.
+_WIZ_EMPTY_RETRY_MAX_TOKENS = 8192
+_WIZ_EMPTY_FALLBACK_REPLY = (
+    "I'm having trouble with that one -- give me a second and ask again."
+)
 
 
 def _prompt_candidates() -> List[Path]:
@@ -89,6 +103,25 @@ def _build_system_prompt(
     return f"{prompt}\n\n--- CURRENT CABINET CONTEXT ---\n{context_text}"
 
 
+def _format_mode_tagged_content(
+    *,
+    content: str,
+    mode: Optional[str] = None,
+    session_audience: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> str:
+    tags: List[str] = []
+    if mode:
+        tags.append(f"mode={normalize_mode(mode)}")
+    if session_audience:
+        tags.append(f"sessionAudience={normalize_session_audience(session_audience)}")
+    if timestamp:
+        tags.append(f"timestamp={timestamp}")
+    if not tags:
+        return content.strip()
+    return f"[{'; '.join(tags)}]\n{content.strip()}"
+
+
 def _extract_reply(result: Dict[str, Any]) -> str:
     candidates = result.get("candidates")
     if isinstance(candidates, list) and candidates:
@@ -122,47 +155,175 @@ def _extract_reply(result: Dict[str, Any]) -> str:
     return ""
 
 
+def _extract_stop_reason(result: Dict[str, Any]) -> str:
+    stop_reason = result.get("stop_reason") or result.get("finish_reason")
+    if isinstance(stop_reason, str) and stop_reason.strip():
+        return stop_reason.strip()
+
+    candidates = result.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        candidate_stop_reason = candidates[0].get("finishReason")
+        if isinstance(candidate_stop_reason, str) and candidate_stop_reason.strip():
+            return candidate_stop_reason.strip()
+
+    return "unknown"
+
+
+def _strip_turn_context_tag(reply: str) -> str:
+    # Gemini can echo Wiz's internal routing tag; strip it before UI/TTS sees it.
+    return re.sub(
+        r"(?i)\[mode=[^\];]*;\s*(?:session)?audience=[^\]]*\]\s*",
+        "",
+        reply,
+    ).strip()
+
+
 def chat_with_wiz(
     *,
     message: str,
-    history: List[Dict[str, str]],
+    history: List[Dict[str, Any]],
     cabinet_id: Optional[str],
     extra_context: Optional[Dict[str, Any]] = None,
     is_diagnosis_mode: bool = False,
+    turn_mode: Optional[str] = None,
+    session_audience: Optional[str] = None,
 ) -> Dict[str, Any]:
-    client = SecureAIClient()
-    resolved_cabinet_id = cabinet_id or client.cabinet_id or "unknown-cabinet"
+    resolved_cabinet_id = cabinet_id or "unknown-cabinet"
+    resolved_mode = normalize_mode(turn_mode, diagnosis_mode=is_diagnosis_mode)
+    resolved_audience = normalize_session_audience(
+        session_audience
+        or (extra_context or {}).get("sessionAudience")
+        or ((extra_context or {}).get("conversation") or {}).get("sessionAudience")
+    )
 
     logger.info(
-        "panel=wiz service_start cabinet_id=%s requested_diagnosis_mode=%s history_turns=%s",
+        "panel=wiz service_start cabinet_id=%s requested_diagnosis_mode=%s mode=%s session_audience=%s history_turns=%s",
         resolved_cabinet_id,
         is_diagnosis_mode,
+        resolved_mode,
+        resolved_audience,
         len(history or []),
     )
+
+    routed = route_for_text(
+        message,
+        mode=resolved_mode,
+        session_audience=resolved_audience,
+    )
+    if routed:
+        logger.info(
+            "panel=wiz deterministic_route target=%s reason=%s mode=%s session_audience=%s",
+            routed["targetGem"],
+            routed["reason"],
+            resolved_mode,
+            resolved_audience,
+        )
+        return {
+            "reply": routed["message"],
+            "provider": "deterministic",
+            "model": "wiz_constitution",
+            "cabinet_id": resolved_cabinet_id,
+            "isDiagnosisMode": bool(is_diagnosis_mode),
+        }
+
+    direct = detect_direct_template(
+        message,
+        mode=resolved_mode,
+        session_audience=resolved_audience,
+        has_prior_turns=bool(history),
+    )
+    if direct:
+        logger.info(
+            "panel=wiz deterministic_template situation=%s mode=%s session_audience=%s",
+            direct["situation"],
+            resolved_mode,
+            resolved_audience,
+        )
+        return {
+            "reply": direct["message"],
+            "provider": "deterministic",
+            "model": "wiz_constitution",
+            "cabinet_id": resolved_cabinet_id,
+            "isDiagnosisMode": bool(is_diagnosis_mode),
+        }
+
+    client = SecureAIClient()
+    resolved_cabinet_id = cabinet_id or client.cabinet_id or "unknown-cabinet"
 
     messages: List[Dict[str, str]] = []
     for turn in history or []:
         role = turn.get("role")
         content = turn.get("content")
         if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
-            messages.append({"role": role, "content": content.strip()})
-    messages.append({"role": "user", "content": message.strip()})
+            messages.append(
+                {
+                    "role": role,
+                    "content": _format_mode_tagged_content(
+                        content=content,
+                        mode=turn.get("mode"),
+                        session_audience=turn.get("sessionAudience"),
+                        timestamp=turn.get("timestamp"),
+                    ),
+                }
+            )
+    messages.append(
+        {
+            "role": "user",
+            "content": _format_mode_tagged_content(
+                content=message,
+                mode=resolved_mode,
+                session_audience=resolved_audience,
+            ),
+        }
+    )
+
+    system_prompt = _build_system_prompt(
+        extra_context=extra_context,
+        is_diagnosis_mode=is_diagnosis_mode,
+    )
 
     result = client.call_ai(
         panel="wiz",
         messages=messages,
         cabinet_id=resolved_cabinet_id,
-        system=_build_system_prompt(
-            extra_context=extra_context,
-            is_diagnosis_mode=is_diagnosis_mode,
-        ),
-        max_tokens=1024,
+        system=system_prompt,
+        max_tokens=_WIZ_CHAT_MAX_TOKENS,
         temperature=0.7,
     )
 
-    reply = _extract_reply(result)
+    reply = _strip_turn_context_tag(_extract_reply(result))
     if not reply:
-        raise ValueError("panel=wiz SecureAIClient returned an empty response")
+        first_stop_reason = _extract_stop_reason(result)
+        logger.warning(
+            "panel=wiz empty_response_retry cabinet_id=%s provider=%s model=%s stop_reason=%s max_tokens=%s retry_max_tokens=%s",
+            resolved_cabinet_id,
+            result.get("provider", "unknown"),
+            result.get("model", "unknown"),
+            first_stop_reason,
+            _WIZ_CHAT_MAX_TOKENS,
+            _WIZ_EMPTY_RETRY_MAX_TOKENS,
+        )
+        result = client.call_ai(
+            panel="wiz",
+            messages=messages,
+            cabinet_id=resolved_cabinet_id,
+            system=system_prompt,
+            max_tokens=_WIZ_EMPTY_RETRY_MAX_TOKENS,
+            temperature=0.7,
+        )
+        reply = _strip_turn_context_tag(_extract_reply(result))
+        if not reply:
+            logger.warning(
+                "panel=wiz empty_response_fallback cabinet_id=%s provider=%s model=%s first_stop_reason=%s retry_stop_reason=%s retry_max_tokens=%s",
+                resolved_cabinet_id,
+                result.get("provider", "unknown"),
+                result.get("model", "unknown"),
+                first_stop_reason,
+                _extract_stop_reason(result),
+                _WIZ_EMPTY_RETRY_MAX_TOKENS,
+            )
+            # Keep the cabinet user out of a hard 422 while logs retain the model failure trail.
+            reply = _WIZ_EMPTY_FALLBACK_REPLY
 
     provider = result.get("provider", "unknown")
     model = result.get("model", "unknown")

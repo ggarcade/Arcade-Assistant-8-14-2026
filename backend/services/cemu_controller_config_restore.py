@@ -214,6 +214,31 @@ def restore_cemu_controller_profile(
             warnings=drift_warnings + pre_restore_result["warnings"],
         )
 
+    target_existed_before_restore = bool(pre_restore_result.get("backup_written"))
+    original_target_bytes = b""
+    if target_existed_before_restore:
+        try:
+            original_target_bytes = Path(str(pre_restore_result["backup_path"])).read_bytes()
+        except OSError as exc:
+            return _result(
+                status="pre_restore_backup_readback_failed",
+                root=root,
+                backup_metadata_path=metadata_path,
+                backup_metadata_relative_path=metadata_relative_path,
+                backup_metadata=metadata,
+                backup_bak_path=backup_bak_path,
+                backup_bak_relative_path=backup_bak_relative_path,
+                sha256_backup_bak=backup_hash,
+                target_path=target_path,
+                target_relative_path=target_relative_path,
+                pre_restore_backup_path=pre_restore_result["backup_path"],
+                pre_restore_backup_relative_path=pre_restore_result["backup_relative_path"],
+                pre_restore_metadata_path=pre_restore_result["metadata_path"],
+                pre_restore_metadata_relative_path=pre_restore_result["metadata_relative_path"],
+                pre_restore_backup_written=True,
+                warnings=drift_warnings + [_warning("pre_restore_backup", "pre_restore_backup_readback_failed", f"Could not read back the pre-restore backup: {type(exc).__name__}: {exc}")],
+            )
+
     temp_path = target_path.parent / f"{target_path.name}.restore.tmp.{_utc_timestamp_for_filename()}"
     temp_relative_path = _relative_path_or_none(root, temp_path)
     temp_warning = _validate_temp_path(root, target_path, temp_path)
@@ -366,21 +391,48 @@ def restore_cemu_controller_profile(
         running_process_names=running_process_names,
     )
 
-    status = "restored"
     restore_warnings = drift_warnings + pre_restore_result["warnings"]
     if sha256_after_restore != backup_hash:
-        status = "post_restore_hash_mismatch"
+        rollback_succeeded, rollback_warning = _rollback_restore_target(
+            target_path,
+            existed_before=target_existed_before_restore,
+            original_bytes=original_target_bytes,
+        )
         restore_warnings.append(
             _warning(
                 "post_restore",
                 "post_restore_hash_mismatch",
-                "Live target hash after restore did not match the backup .bak hash.",
+                "Live target hash after restore did not match the backup .bak hash; the prior state was restored.",
             )
+        )
+        if rollback_warning is not None:
+            restore_warnings.append(rollback_warning)
+        return _result(
+            status="post_restore_hash_mismatch_rolled_back" if rollback_succeeded else "post_restore_hash_mismatch_rollback_failed",
+            root=root,
+            backup_metadata_path=metadata_path,
+            backup_metadata_relative_path=metadata_relative_path,
+            backup_metadata=metadata,
+            backup_bak_path=backup_bak_path,
+            backup_bak_relative_path=backup_bak_relative_path,
+            sha256_backup_bak=backup_hash,
+            sha256_before_restore=pre_restore_result["sha256_before_restore"],
+            sha256_after_restore=sha256_after_restore,
+            target_path=target_path,
+            target_relative_path=target_relative_path,
+            pre_restore_backup_path=pre_restore_result["backup_path"],
+            pre_restore_backup_relative_path=pre_restore_result["backup_relative_path"],
+            pre_restore_metadata_path=pre_restore_result["metadata_path"],
+            pre_restore_metadata_relative_path=pre_restore_result["metadata_relative_path"],
+            pre_restore_backup_written=pre_restore_result["backup_written"],
+            rollback_attempted=True,
+            rollback_succeeded=rollback_succeeded,
+            warnings=restore_warnings,
         )
 
     audit_written, audit_warning = _try_append_audit_log(
         root=root,
-        status=status,
+        status="restored",
         target_relative_path=target_relative_path,
         backup_metadata_relative_path=metadata_relative_path,
         backup_bak_relative_path=backup_bak_relative_path,
@@ -393,11 +445,20 @@ def restore_cemu_controller_profile(
         confirmation_phrase_provided=confirmation_phrase_provided,
         accept_environmental_proof_drift=accept_environmental_proof_drift,
     )
-    if audit_warning is not None and status == "restored":
-        status = "restored_but_audit_log_failed"
+    status = "restored"
+    rollback_attempted = False
+    rollback_succeeded = False
+    if audit_warning is not None:
+        rollback_attempted = True
+        rollback_succeeded, rollback_warning = _rollback_restore_target(
+            target_path,
+            existed_before=target_existed_before_restore,
+            original_bytes=original_target_bytes,
+        )
+        status = "audit_log_failed_rolled_back" if rollback_succeeded else "audit_log_failed_rollback_failed"
         restore_warnings.append(audit_warning)
-    elif audit_warning is not None:
-        restore_warnings.append(audit_warning)
+        if rollback_warning is not None:
+            restore_warnings.append(rollback_warning)
 
     return _result(
         status=status,
@@ -429,8 +490,10 @@ def restore_cemu_controller_profile(
         confirmation_phrase_provided=confirmation_phrase_provided,
         accept_environmental_proof_drift=accept_environmental_proof_drift,
         audit_log_written=audit_written,
-        restore_succeeded=True,
+        restore_succeeded=(status == "restored"),
         restore_completed_at=restore_completed_at,
+        rollback_attempted=rollback_attempted,
+        rollback_succeeded=rollback_succeeded,
         warnings=restore_warnings,
     )
 
@@ -540,10 +603,10 @@ def _create_pre_restore_backup(
     timestamp = _utc_timestamp_for_filename()
     date_part = _utc_now().strftime("%Y%m%d")
     config_kind = str(metadata.get("config_kind") or CONTROLLER_PROFILE_CONFIG_KIND)
-    safe_filename = _safe_filename(target_path.name)
     backup_dir = (root / BACKUP_ROOT_RELATIVE / config_kind / date_part).resolve()
-    backup_path = backup_dir / f"cemu_{config_kind}_{timestamp}_{sha256_before_restore[:12]}_{safe_filename}.pre_restore.bak"
-    metadata_sidecar_path = backup_path.with_name(f"{backup_path.name}.metadata.json")
+    base_name = f"{timestamp}-{sha256_before_restore[:12]}-pre"
+    backup_path = backup_dir / f"{base_name}.bak"
+    metadata_sidecar_path = backup_dir / f"{base_name}.metadata.json"
 
     try:
         backup_dir.relative_to((root / BACKUP_ROOT_RELATIVE).resolve())
@@ -577,19 +640,25 @@ def _create_pre_restore_backup(
             + "\n",
         )
     except Exception as exc:
+        backup_removed = _unlink_if_present(backup_path)
+        metadata_removed = _unlink_if_present(metadata_sidecar_path)
         return {
             "status": "failed",
             "backup_path": backup_path,
             "backup_relative_path": _relative_path_or_none(root, backup_path),
             "metadata_path": metadata_sidecar_path,
             "metadata_relative_path": _relative_path_or_none(root, metadata_sidecar_path),
-            "backup_written": backup_path.exists(),
+            "backup_written": False,
             "sha256_before_restore": sha256_before_restore,
             "warnings": [
                 _warning(
                     "pre_restore_backup",
                     "pre_restore_backup_failed",
-                    f"Could not create pre-restore backup: {type(exc).__name__}: {exc}",
+                    (
+                        "Could not create the complete pre-restore backup pair; "
+                        f"partial artifacts removed={backup_removed and metadata_removed}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
                 )
             ],
         }
@@ -677,6 +746,43 @@ def _cleanup_temp_file(temp_path: Path) -> Tuple[bool, bool]:
         return True, False
 
 
+def _rollback_restore_target(
+    target_path: Path,
+    *,
+    existed_before: bool,
+    original_bytes: bytes,
+) -> Tuple[bool, Optional[Dict[str, str]]]:
+    rollback_temp = target_path.parent / f"{target_path.name}.rollback.tmp.{_utc_timestamp_for_filename()}"
+    try:
+        if existed_before:
+            _write_temp_file(rollback_temp, original_bytes)
+            os.replace(rollback_temp, target_path)
+            if target_path.read_bytes() != original_bytes:
+                raise OSError("rollback readback did not match the pre-restore bytes")
+        else:
+            if target_path.exists():
+                target_path.unlink()
+            if target_path.exists():
+                raise OSError("rollback could not remove the newly created target")
+        return True, None
+    except Exception as exc:
+        _cleanup_temp_file(rollback_temp)
+        return False, _warning(
+            "rollback",
+            "rollback_failed",
+            f"Could not restore the pre-restore Cemu state: {type(exc).__name__}: {exc}",
+        )
+
+
+def _unlink_if_present(path: Path) -> bool:
+    try:
+        if path.exists():
+            path.unlink()
+        return not path.exists()
+    except OSError:
+        return False
+
+
 def _try_append_audit_log(
     *,
     root: Path,
@@ -713,7 +819,7 @@ def _try_append_audit_log(
         )
         return True, None
     except Exception as exc:
-        return False, _warning("audit_log", "audit_log_write_failed", f"Cemu Restore completed but audit log append failed: {type(exc).__name__}: {exc}")
+        return False, _warning("audit_log", "audit_log_write_failed", f"Cemu Restore audit append failed: {type(exc).__name__}: {exc}")
 
 
 def _append_restore_audit_log_line(root: Path, line: Mapping[str, Any]) -> None:
@@ -792,6 +898,8 @@ def _result(
     confirmation_phrase_provided: bool = False,
     accept_environmental_proof_drift: bool = False,
     audit_log_written: bool = False,
+    rollback_attempted: bool = False,
+    rollback_succeeded: bool = False,
     warnings: Optional[List[Mapping[str, str]]] = None,
 ) -> Dict[str, Any]:
     audit_log_path = (root / RESTORE_AUDIT_LOG_RELATIVE).resolve()
@@ -833,6 +941,8 @@ def _result(
         "audit_log_path": str(audit_log_path),
         "audit_log_relative_path": _relative_path_or_none(root, audit_log_path),
         "audit_log_written": audit_log_written,
+        "rollback_attempted": rollback_attempted,
+        "rollback_succeeded": rollback_succeeded,
         "warnings": [_normalize_warning(warning) for warning in warnings or []],
         "operator_rules": _operator_rules(),
         "safety": _safety_metadata(),

@@ -260,9 +260,9 @@ def test_happy_path_returns_200_service_status_backed_up_and_full_envelope_liter
 
     backup_relative_path = (
         ".aa/backups/cemu/controller_profile_xml/20260519/"
-        f"cemu_controller_profile_xml_{FIXED_STAMP}_{original_hash[:12]}_controller0.xml.bak"
+        f"{FIXED_STAMP}-{original_hash[:12]}.bak"
     )
-    metadata_relative_path = f"{backup_relative_path}.metadata.json"
+    metadata_relative_path = backup_relative_path.replace(".bak", ".metadata.json")
     backup_artifact_hash = console_wizard._canonical_json_hash(
         {
             "original_relative_path": LIVE_TARGET_RELATIVE,
@@ -768,7 +768,7 @@ def test_backup_write_error_returns_500(tmp_path, monkeypatch):
     assert response.json()["route_status"] == "backup_write_error"
 
 
-def test_metadata_write_error_returns_500_surfaces_orphan_and_orphan_persists(
+def test_metadata_write_error_returns_500_and_removes_incomplete_pair(
     tmp_path,
     monkeypatch,
 ):
@@ -785,15 +785,15 @@ def test_metadata_write_error_returns_500_surfaces_orphan_and_orphan_persists(
     response = _post_backup_create(client, payload=payload)
 
     body = response.json()
-    backup_relative_path = body["backup_artifact"]["backup_relative_path"]
     assert response.status_code == 500
     assert body["route_status"] == "metadata_write_error"
-    assert backup_relative_path
-    assert any(
+    assert body["backup_artifact"] is None
+    assert body["fingerprints"]["backup_artifact_hash"] is None
+    assert not any(
         warning["code"] == "orphan_backup_artifact_requires_manual_cleanup"
         for warning in body["warnings"]
     )
-    assert (tmp_path / Path(*backup_relative_path.split("/"))).exists()
+    assert not list((tmp_path / ".aa" / "backups" / "cemu").rglob("*.bak"))
 
 
 def test_response_backup_artifact_paths_match_on_disk_files(tmp_path, monkeypatch):

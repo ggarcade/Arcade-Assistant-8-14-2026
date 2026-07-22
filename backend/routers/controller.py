@@ -27,7 +27,9 @@ Shared helpers live in  ->  services/controller_shared.py
 import json
 import logging
 import os
+import secrets
 import shutil
+import time
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from datetime import datetime
@@ -74,6 +76,7 @@ from ..services.mame_hot_swap import (
     get_ephemeral_status,
 )
 from ..services.controller_shared import log_controller_change, reject_voice_write
+from ..services.chuck_transaction import ChuckTransactionError, transactional_write_set
 from ..services.cabinet_bindings import CabinetBindingError, CabinetBindingStore
 from ..services.blinky_service import BlinkyProcessManager
 from ..services.natural_fit import NaturalFitError, NaturalFitService
@@ -107,6 +110,9 @@ router = APIRouter()
 
 # Audit log (in-memory, capped)
 audit_log: List[Dict[str, Any]] = []
+MAPPING_PREVIEW_TTL_SECONDS = 600
+_MAPPING_PREVIEWS: Dict[str, Dict[str, Any]] = {}
+_RESET_PREVIEWS: Dict[str, Dict[str, Any]] = {}
 _DRIVE_ROOT_LOGGED = {"success": False, "failure": False}
 
 BROOK_UFB_FACTORY_BOARD_IDENTITY: Dict[str, Any] = {
@@ -335,6 +341,8 @@ def _regenerate_mame_default_config(drive_root: Path, mapping_data: Dict[str, An
 
 class MappingUpdate(BaseModel):
     mappings: Dict[str, Any]
+    preview_id: Optional[str] = None
+    confirmed: bool = False
 
 class MappingValidation(BaseModel):
     valid: bool
@@ -1004,6 +1012,7 @@ async def preview_controller_mapping(request: Request, update: MappingUpdate):
     Returns diff and validation results for proposed changes.
     """
     try:
+        require_scope(request, "state")
         drive_root = _drive_root_from_request(request, "controller_mapping_preview")
         mapping_file, _factory_file = _mapping_paths(drive_root)
         current_data, file_exists, seed_source = _load_mapping_seed(drive_root)
@@ -1026,6 +1035,10 @@ async def preview_controller_mapping(request: Request, update: MappingUpdate):
         # Update board info if provided
         if "board" in update.mappings:
             new_data["board"] = {**new_data.get("board", {}), **update.mappings["board"]}
+        if update.mappings.get("player_mode") in {"2p", "4p"}:
+            new_data["player_mode"] = update.mappings["player_mode"]
+        if update.mappings.get("schema_version"):
+            new_data["schema_version"] = str(update.mappings["schema_version"])
 
         # Update metadata
         new_data["last_modified"] = datetime.now().isoformat()
@@ -1038,16 +1051,16 @@ async def preview_controller_mapping(request: Request, update: MappingUpdate):
         new_content = json.dumps(new_data, indent=2)
         diff = compute_diff(current_content, new_content, "controls.json")
 
+        current_mappings = current_data.get("mappings", {})
+        new_mappings = new_data.get("mappings", {})
+        changed_controls = [
+            control_key
+            for control_key, control_value in new_mappings.items()
+            if current_mappings.get(control_key) != control_value
+        ]
         cascade_preview = None
         try:
             baseline_snapshot = load_controller_baseline(drive_root)
-            current_mappings = current_data.get("mappings", {})
-            new_mappings = new_data.get("mappings", {})
-            changed_controls = []
-            for control_key, control_value in new_mappings.items():
-                if current_mappings.get(control_key) != control_value:
-                    changed_controls.append(control_key)
-
             cascade_preview = {
                 "needs_cascade": bool(changed_controls),
                 "changed_controls": changed_controls,
@@ -1061,7 +1074,26 @@ async def preview_controller_mapping(request: Request, update: MappingUpdate):
         except ControllerBaselineError as exc:
             logger.debug("Baseline unavailable during preview: %s", exc)
 
+        now = time.monotonic()
+        for stale_id in [key for key, value in _MAPPING_PREVIEWS.items() if value["expires_at"] <= now]:
+            _MAPPING_PREVIEWS.pop(stale_id, None)
+        preview_id = "chuckmap_" + secrets.token_urlsafe(18)
+        _MAPPING_PREVIEWS[preview_id] = {
+            "expires_at": now + MAPPING_PREVIEW_TTL_SECONDS,
+            "drive_root": str(drive_root.resolve()),
+            "request_fingerprint": json.dumps(update.mappings, sort_keys=True, default=str),
+            "target_path": mapping_file,
+            "expected_before": mapping_file.read_bytes() if file_exists else None,
+            "payload": new_content.encode("utf-8"),
+            "new_data": new_data,
+            "changed_controls": changed_controls,
+            "file_exists": file_exists,
+            "seed_source": seed_source,
+            "validation_warnings": validation.warnings,
+        }
         return {
+            "preview_id": preview_id,
+            "expires_in_seconds": MAPPING_PREVIEW_TTL_SECONDS,
             "target_file": "config/mappings/controls.json",
             "has_changes": has_changes(current_content, new_content),
             "diff": diff,
@@ -1097,163 +1129,71 @@ async def apply_controller_mapping(
         reject_voice_write(request, "controller mapping apply")
         _ensure_writes_allowed(request)
 
+        if not update.confirmed or not update.preview_id:
+            raise HTTPException(
+                status_code=409,
+                detail="A matching mapping preview and explicit confirmation are required before apply.",
+            )
+        preview = _MAPPING_PREVIEWS.get(update.preview_id)
+        if not preview:
+            raise HTTPException(status_code=409, detail="Mapping preview is missing, expired, or already consumed.")
+        if preview["expires_at"] <= time.monotonic():
+            _MAPPING_PREVIEWS.pop(update.preview_id, None)
+            raise HTTPException(status_code=409, detail="Mapping preview expired. Preview again before applying.")
+
         drive_root = _drive_root_from_request(request, "controller_mapping_apply")
+        if (
+            preview["drive_root"] != str(drive_root.resolve())
+            or preview["request_fingerprint"] != json.dumps(update.mappings, sort_keys=True, default=str)
+        ):
+            raise HTTPException(status_code=409, detail="Mapping preview does not match this apply request.")
+
         manifest = request.app.state.manifest
-        mapping_file, _factory_file = _mapping_paths(drive_root)
-
-        # Validate path is in sanctioned areas
+        mapping_file = Path(preview["target_path"])
         if not is_allowed_file(mapping_file, drive_root, manifest["sanctioned_paths"]):
-            raise HTTPException(
-                status_code=403,
-                detail=f"File not in sanctioned areas: {mapping_file}"
+            raise HTTPException(status_code=403, detail="Mapping file is outside sanctioned areas.")
+
+        _MAPPING_PREVIEWS.pop(update.preview_id, None)
+        try:
+            transaction = transactional_write_set(
+                drive_root=drive_root,
+                writes=[{
+                    "target_path": mapping_file,
+                    "expected_before": preview["expected_before"],
+                    "payload": preview["payload"],
+                }],
+                audit_entry={
+                    "scope": "controller_chuck",
+                    "action": "mapping_apply",
+                    "preview_id": update.preview_id,
+                    "changed_controls": preview["changed_controls"],
+                    "device_id": request.headers.get("x-device-id", "unknown"),
+                },
             )
+        except ChuckTransactionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        baseline_path = get_baseline_path(drive_root)
-        if not is_allowed_file(baseline_path, drive_root, manifest["sanctioned_paths"]):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Baseline path not in sanctioned areas: {baseline_path}"
-            )
-
-        # Ensure directory exists
-        mapping_file.parent.mkdir(parents=True, exist_ok=True)
-
-        current_data, file_exists, seed_source = _load_mapping_seed(drive_root)
-        current_content = (
-            mapping_file.read_text(encoding="utf-8")
-            if file_exists
-            else json.dumps(current_data, indent=2)
-        )
-
-        # Merge with new mappings
-        new_data = json.loads(json.dumps(current_data))
-
-        if "mappings" in update.mappings:
-            new_data["mappings"] = {**new_data.get("mappings", {}), **update.mappings["mappings"]}
-        else:
-            new_data["mappings"] = {**new_data.get("mappings", {}), **update.mappings}
-
-        if "board" in update.mappings:
-            new_data["board"] = {**new_data.get("board", {}), **update.mappings["board"]}
-
-        current_mappings = current_data.get("mappings", {})
-        new_mappings = new_data.get("mappings", {})
-        changed_controls = [
-            key for key, value in new_mappings.items() if current_mappings.get(key) != value
-        ]
-
-        # Update metadata
-        new_data["last_modified"] = datetime.now().isoformat()
-        new_data["modified_by"] = request.headers.get('x-device-id', 'unknown')
-
-        # Validate before writing
-        validation = validate_mapping_structure(new_data)
-        if not validation.valid:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Validation failed: {', '.join(validation.errors)}"
-            )
-
-        new_content = json.dumps(new_data, indent=2)
-
-        # Check if changes exist
-        if not has_changes(current_content, new_content):
-            return {
-                "status": "no_changes",
-                "target_file": "config/mappings/controls.json",
-                "backup_path": None
-            }
-
-        # Create backup if file exists
-        backup_path = None
-        if mapping_file.exists() and request.app.state.backup_on_write:
-            backup_path = create_backup(mapping_file, drive_root)
-
-        # Write new content
-        with open(mapping_file, 'w', encoding='utf-8') as f:
-            f.write(new_content)
-
-        # File-check proof: report what actually landed on disk, not what we
-        # intended to write. Learned-capture durability has silently failed
-        # before, so the saved file itself is the only acceptable evidence.
         written_text = mapping_file.read_text(encoding="utf-8")
-        if written_text != new_content:
-            raise HTTPException(
-                status_code=500,
-                detail="controls.json write verification failed: disk content does not match the applied mapping"
-            )
-        written_mappings = json.loads(written_text).get("mappings", {})
+        written_data = json.loads(written_text)
         learned_controls = sorted(
-            key for key, value in written_mappings.items()
+            key for key, value in (written_data.get("mappings") or {}).items()
             if isinstance(value, dict) and value.get("learned") is True
         )
-
-        # Log change
-        await log_controller_change(
-            request, drive_root, "mapping_apply",
-            {
-                "keys_updated": list(update.mappings.keys()),
-                "validation": {"errors": validation.errors, "warnings": validation.warnings},
-                "emulator_reconciliation": "required",
-            },
-            backup_path
-        )
-
-        encoder_snapshot = build_encoder_snapshot(
-            new_data,
-            modified_by=request.headers.get('x-device-id', 'unknown')
-        )
-
-        try:
-            baseline_after = update_controller_baseline(
-                drive_root,
-                {"encoder": encoder_snapshot},
-                backup=request.app.state.backup_on_write,
-            )
-        except ControllerBaselineError as exc:
-            logger.error("Failed to update controller baseline: %s", exc)
-            raise HTTPException(
-                status_code=500,
-                detail=f"Baseline update failed: {exc}"
-            )
-
-        # Source mapping writes and emulator rendering are intentionally
-        # separate. A physical-map save must not fan out into other panels.
-        cascade_preference = "explicit"
-        affected_emulators = ["mame", "mame_gamepad", "model2", "supermodel"]
-        cascade_preview = {
-            "needs_cascade": False,
-            "needs_reconciliation": bool(changed_controls),
-            "changed_controls": changed_controls,
-            "affected_emulators": affected_emulators,
-            "baseline": {
-                "led": baseline_after.get("led"),
-                "emulators": baseline_after.get("emulators"),
-            },
-            "preference": cascade_preference,
-            "auto_triggered": False,
-        }
-        cascade_callout = (
-            "Mapping source saved. Run Configure All preview/apply to reconcile Chuck-owned emulator lanes."
-            if changed_controls
-            else None
-        )
-
-        response: Dict[str, Any] = {
+        backup_path = transaction.get("backups", {}).get("config/mappings/controls.json")
+        changed_controls = preview["changed_controls"]
+        return {
             "status": "applied",
+            "message": (
+                f"Saved and verified {len(changed_controls)} cabinet control change(s). "
+                "Emulator files remain unchanged until a confirmed native-lane apply."
+            ),
             "target_file": "config/mappings/controls.json",
-            "backup_path": str(backup_path) if backup_path else None,
-            "mapping": new_data,
-            "changes_count": len(update.mappings),
-            "file_exists_before_apply": file_exists,
-            "seed_source": seed_source,
-            "validation": {
-                "warnings": validation.warnings
-            },
-            "baseline": {
-                "encoder": baseline_after.get("encoder"),
-                "updated_at": baseline_after.get("updated_at"),
-            },
+            "backup_path": backup_path,
+            "mapping": written_data,
+            "changes_count": len(changed_controls),
+            "file_exists_before_apply": preview["file_exists"],
+            "seed_source": preview["seed_source"],
+            "validation": {"warnings": preview["validation_warnings"]},
             "mame_config": {
                 "success": None,
                 "status": "not_applied",
@@ -1263,28 +1203,69 @@ async def apply_controller_mapping(
                 "verified": True,
                 "learned_count": len(learned_controls),
                 "learned_controls": learned_controls,
-                "size_bytes": len(written_text.encode("utf-8")),
+                "size_bytes": len(preview["payload"]),
             },
+            "cascade_preview": {
+                "needs_cascade": False,
+                "needs_reconciliation": bool(changed_controls),
+                "changed_controls": changed_controls,
+                "affected_emulators": ["mame", "mame_gamepad", "model2", "supermodel"],
+                "preference": "explicit",
+                "auto_triggered": False,
+            },
+            "cascade_preference": "explicit",
+            "cascade_callout": (
+                "Mapping source saved. Run Configure All preview/apply to reconcile Chuck-owned emulator lanes."
+                if changed_controls else None
+            ),
+            "transaction": transaction,
         }
-        response["cascade_preview"] = cascade_preview
-        response["cascade_preference"] = cascade_preference
-        if cascade_callout:
-            response["cascade_callout"] = cascade_callout
-
-        # Slice 3 C: Make autoconfig behavior explicit
-        autoconfig_enabled = os.getenv("CONTROLLER_AUTOCONFIG_ENABLED", "false").lower() == "true"
-        if not autoconfig_enabled:
-            response["autoconfig_callout"] = (
-                "Controller autoconfig mirroring is disabled. "
-                "Set CONTROLLER_AUTOCONFIG_ENABLED=true to auto-mirror to emulators."
-            )
-
-        return response
 
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Apply failed: {str(e)}")
+
+@router.post("/mapping/reset/preview")
+async def preview_controller_mapping_reset(request: Request):
+    """Preview the exact factory-reset payload without mutating controls.json."""
+    require_scope(request, "state")
+    drive_root = _drive_root_from_request(request, "controller_mapping_reset_preview")
+    mapping_file, factory_file = _mapping_paths(drive_root)
+    if not factory_file.exists():
+        raise HTTPException(status_code=404, detail="Factory mapping is missing.")
+    try:
+        factory_data = json.loads(factory_file.read_text(encoding="utf-8"))
+        current_data = json.loads(mapping_file.read_text(encoding="utf-8")) if mapping_file.exists() else None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=409, detail=f"Factory reset preview could not read mapping data: {exc}") from exc
+    proposed, board_source, board_warning = _merge_factory_reset_board_identity(factory_data, current_data)
+    proposed["last_modified"] = datetime.now().isoformat()
+    proposed["modified_by"] = request.headers.get("x-device-id", "unknown")
+    payload = json.dumps(proposed, indent=2).encode("utf-8")
+    expected_before = mapping_file.read_bytes() if mapping_file.exists() else None
+    preview_id = "chuckreset_" + secrets.token_urlsafe(18)
+    _RESET_PREVIEWS[preview_id] = {
+        "expires_at": time.monotonic() + MAPPING_PREVIEW_TTL_SECONDS,
+        "drive_root": str(drive_root.resolve()),
+        "target_path": mapping_file,
+        "expected_before": expected_before,
+        "payload": payload,
+        "mapping": proposed,
+        "board_identity_source": board_source,
+        "board_identity_warning": board_warning,
+    }
+    return {
+        "status": "preview_ready",
+        "preview_id": preview_id,
+        "expires_in_seconds": MAPPING_PREVIEW_TTL_SECONDS,
+        "target_file": "config/mappings/controls.json",
+        "has_changes": expected_before != payload,
+        "board_identity_source": board_source,
+        "board_identity_warning": board_warning,
+        "message": "Factory reset preview ready. Type FACTORY RESET and confirm to apply it.",
+    }
+
 
 @router.post("/mapping/reset")
 async def reset_controller_mapping(request: Request):
@@ -1299,9 +1280,23 @@ async def reset_controller_mapping(request: Request):
         reject_voice_write(request, "controller mapping reset")
         _ensure_writes_allowed(request)
 
+        preview_id = request.headers.get("x-preview-id", "").strip()
+        confirmation = request.headers.get("x-confirmation", "").strip().upper()
+        if confirmation != "FACTORY RESET" or not preview_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Factory reset requires a current preview and the exact confirmation FACTORY RESET.",
+            )
+        preview = _RESET_PREVIEWS.get(preview_id)
+        if not preview or preview["expires_at"] <= time.monotonic():
+            _RESET_PREVIEWS.pop(preview_id, None)
+            raise HTTPException(status_code=409, detail="Factory reset preview is missing or expired.")
+
         drive_root = _drive_root_from_request(request, "controller_mapping_reset")
         manifest = request.app.state.manifest
-        mapping_file = drive_root / "config" / "mappings" / "controls.json"
+        if preview["drive_root"] != str(drive_root.resolve()):
+            raise HTTPException(status_code=409, detail="Factory reset preview belongs to another drive.")
+        mapping_file = Path(preview["target_path"])
         factory_file = drive_root / "config" / "mappings" / "factory-default.json"
 
         # Validate factory file exists
@@ -1315,95 +1310,34 @@ async def reset_controller_mapping(request: Request):
         if not is_allowed_file(mapping_file, drive_root, manifest["sanctioned_paths"]):
             raise HTTPException(status_code=403, detail="Mapping file not in sanctioned areas")
 
-        # Create backup of current config before reset
-        backup_path = None
-        if mapping_file.exists() and request.app.state.backup_on_write:
-            backup_path = create_backup(mapping_file, drive_root)
-
-        current_data = None
-        if mapping_file.exists():
-            try:
-                with open(mapping_file, "r", encoding="utf-8") as f:
-                    current_data = json.load(f)
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("Current controls.json unreadable before reset: %s", exc)
-
-        # Read factory defaults
-        with open(factory_file, 'r', encoding='utf-8') as f:
-            factory_data = json.load(f)
-
-        factory_data, board_identity_source, board_identity_warning = (
-            _merge_factory_reset_board_identity(factory_data, current_data)
-        )
-
-        # Update metadata
-        factory_data["last_modified"] = datetime.now().isoformat()
-        factory_data["modified_by"] = request.headers.get('x-device-id', 'unknown')
-
-        # Write factory defaults to controls.json
-        with open(mapping_file, 'w', encoding='utf-8') as f:
-            json.dump(factory_data, f, indent=2)
-
-        written_text = mapping_file.read_text(encoding="utf-8")
-        written_data = json.loads(written_text)
-        if written_data != factory_data:
-            if backup_path:
-                try:
-                    restore_from_backup(backup_path, mapping_file)
-                except (OSError, shutil.Error) as exc:
-                    logger.error("Factory reset controls rollback failed after readback mismatch: %s", exc)
-            raise HTTPException(
-                status_code=500,
-                detail="controls.json reset verification failed: disk content does not match factory reset payload",
+        _RESET_PREVIEWS.pop(preview_id, None)
+        try:
+            transaction = transactional_write_set(
+                drive_root=drive_root,
+                writes=[{
+                    "target_path": mapping_file,
+                    "expected_before": preview["expected_before"],
+                    "payload": preview["payload"],
+                }],
+                audit_entry={
+                    "scope": "controller_chuck",
+                    "action": "mapping_factory_reset",
+                    "preview_id": preview_id,
+                    "device_id": request.headers.get("x-device-id", "unknown"),
+                },
             )
-
-        # === MAME AUTO-REGENERATION ===
-        # Keep MAME default.cfg in sync with factory reset
-        mame_regen_result = _regenerate_mame_default_config(drive_root, factory_data)
-        if not mame_regen_result.get("success"):
-            if backup_path:
-                try:
-                    restore_from_backup(backup_path, mapping_file)
-                except (OSError, shutil.Error) as exc:
-                    logger.error("Factory reset controls rollback failed after MAME regeneration failure: %s", exc)
-            logger.error("Factory reset MAME regeneration failed: %s", mame_regen_result)
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "MAME config regeneration failed after controls reset: "
-                    f"{mame_regen_result.get('error') or 'unknown error'}"
-                ),
-            )
-
-        # Log reset action
-        await log_controller_change(
-            request, drive_root, "mapping_reset",
-            {
-                "action": "factory_reset",
-                "restored_from": "factory-default.json",
-                "mame_regenerated": mame_regen_result.get("success", False),
-                "board_identity_source": board_identity_source,
-                "board_identity_warning": board_identity_warning,
-            },
-            backup_path
-        )
+        except ChuckTransactionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         return {
-            "status": "reset_complete",
+            "status": "reset",
+            "message": "Factory controls were restored, read back, and audited. Emulator configs were not changed.",
             "target_file": "config/mappings/controls.json",
-            "backup_path": str(backup_path) if backup_path else None,
             "restored_from": "config/mappings/factory-default.json",
-            "board_identity_source": board_identity_source,
-            "board_identity_warning": board_identity_warning,
-            "mapping": factory_data,
-            "mame_config": mame_regen_result,
-            "file_check": {
-                "verified": True,
-                "mapping_count": len(factory_data.get("mappings", {})),
-                "size_bytes": len(written_text.encode("utf-8")),
-            },
-            "chuck_prompt": "All mappings have been reset to factory defaults. MAME config regenerated. Ready to learn new controls!",
-            "message": "Mappings reset to factory default. MAME config synced.",
+            "mapping": preview["mapping"],
+            "board_identity_source": preview["board_identity_source"],
+            "board_identity_warning": preview["board_identity_warning"],
+            "transaction": transaction,
         }
 
     except HTTPException:

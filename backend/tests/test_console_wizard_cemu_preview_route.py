@@ -621,6 +621,57 @@ def test_empty_drive_root_returns_no_candidate_with_current_hash_none_and_stable
     )
 
 
+def test_preview_forwards_active_profile_and_returns_verified_binding_contract(
+    tmp_path,
+    monkeypatch,
+):
+    _write_profile_xml(tmp_path)
+    observed = {}
+
+    def binding(_manager, *, user_profile_id, device_id=None):
+        observed["user_profile_id"] = user_profile_id
+        observed["device_id"] = device_id
+        return {
+            "safe_to_apply": True,
+            "user_profile_id": user_profile_id,
+            "controller_profile_id": "8bitdo_ultimate",
+            "controller_profile_name": "8BitDo Ultimate",
+            "controller_binding": {
+                "connected": True,
+                "product": "Xbox 360 Controller",
+                "api": "XInput",
+                "slot": 1,
+            },
+            "controller_binding_fingerprint": "binding-fingerprint",
+            "mapping_coverage": {
+                "complete": True,
+                "mapped_count": 24,
+                "required_count": 24,
+            },
+            "game_profile_overrides": [],
+            "blockers": [],
+        }
+
+    monkeypatch.setattr(console_wizard.ConsoleWizardManager, "cemu_profile_binding", binding)
+
+    response = _post_preview(
+        _client(tmp_path),
+        payload={"user_profile_id": "fergdaddy"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert observed == {"user_profile_id": "fergdaddy", "device_id": None}
+    assert body["safe_to_apply"] is True
+    assert body["controller_binding"]["slot"] == 1
+    assert body["controller_binding_fingerprint"] == "binding-fingerprint"
+    assert body["mapping_coverage"] == {
+        "complete": True,
+        "mapped_count": 24,
+        "required_count": 24,
+    }
+
+
 def test_cemu_running_or_apply_not_ready_warning_is_added_but_preview_still_allowed(
     tmp_path,
     monkeypatch,

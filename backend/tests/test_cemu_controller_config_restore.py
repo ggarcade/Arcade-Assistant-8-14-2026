@@ -529,23 +529,25 @@ def test_audit_log_failure_after_replace_reports_truth(tmp_path, monkeypatch):
 
     result = _restore(tmp_path, metadata_path)
 
-    assert result["status"] == "restored_but_audit_log_failed"
-    assert result["restore_succeeded"] is True
-    assert target_path.read_text(encoding="utf-8") == BACKUP_XML
+    assert result["status"] == "audit_log_failed_rolled_back"
+    assert result["restore_succeeded"] is False
+    assert result["rollback_succeeded"] is True
+    assert target_path.read_text(encoding="utf-8") == LIVE_XML
     assert result["audit_log_written"] is False
     assert any("audit denied" in warning["reason"] for warning in result["warnings"])
 
 
-def test_post_restore_hash_mismatch_reports_non_fatal_status(tmp_path, monkeypatch):
+def test_post_restore_hash_mismatch_rolls_back_prior_bytes(tmp_path, monkeypatch):
     target_path, metadata_path = _write_happy_path_fixture(tmp_path)
 
     monkeypatch.setattr(cemu_restore, "_sha256_for_existing_file", lambda path: "not-the-restored-hash")
 
     result = _restore(tmp_path, metadata_path)
 
-    assert result["status"] == "post_restore_hash_mismatch"
-    assert result["restore_succeeded"] is True
-    assert target_path.read_text(encoding="utf-8") == BACKUP_XML
+    assert result["status"] == "post_restore_hash_mismatch_rolled_back"
+    assert result["restore_succeeded"] is False
+    assert result["rollback_succeeded"] is True
+    assert target_path.read_text(encoding="utf-8") == LIVE_XML
     assert result["sha256_after_restore"] == "not-the-restored-hash"
 
 

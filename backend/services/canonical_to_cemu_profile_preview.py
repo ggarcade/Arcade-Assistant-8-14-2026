@@ -73,12 +73,22 @@ CEMU_EMULATED_CONTROLLER_MAPPING_IDS = {
     "ButtonZR": 8,
     "ButtonPlus": 9,
     "ButtonMinus": 10,
-    "DPadUp": 11,
-    "DPadDown": 12,
-    "DPadLeft": 13,
-    "DPadRight": 14,
-    "ButtonLStick": 15,
-    "ButtonRStick": 16,
+    # Cemu 1.26.2 reserves mapping id 11 for Home. Wizard deliberately does
+    # not bind Guide/Home because that button is also used by the shell.
+    "DPadUp": 12,
+    "DPadDown": 13,
+    "DPadLeft": 14,
+    "DPadRight": 15,
+    "ButtonLStick": 16,
+    "ButtonRStick": 17,
+    "LeftStickUp": 18,
+    "LeftStickDown": 19,
+    "LeftStickLeft": 20,
+    "LeftStickRight": 21,
+    "RightStickUp": 22,
+    "RightStickDown": 23,
+    "RightStickLeft": 24,
+    "RightStickRight": 25,
 }
 CEMU_EMULATED_CONTROLLER_ID_TO_CONTROL = {
     str(mapping_id): control_name
@@ -86,6 +96,63 @@ CEMU_EMULATED_CONTROLLER_ID_TO_CONTROL = {
 }
 SUPPORTED_CEMU_PROFILE_ROOTS = {"controllerProfile", "emulated_controller"}
 STALE_WIZARD_CONTROLLER_TAG = re.compile(r"controller\d+\Z")
+
+# Native Cemu 1.26.2 XInput input identifiers. These are the values emitted by
+# Cemu itself in the installed controller1.xml reference profile. They are not
+# browser Gamepad API indices and must not be inferred from those indices.
+CEMU_126_XINPUT_INPUT_IDS = {
+    "ButtonA": "13",
+    "ButtonB": "12",
+    "ButtonX": "15",
+    "ButtonY": "14",
+    "ButtonL": "8",
+    "ButtonR": "9",
+    "ButtonZL": "42",
+    "ButtonZR": "43",
+    "ButtonPlus": "4",
+    "ButtonMinus": "5",
+    "DPadUp": "0",
+    "DPadDown": "1",
+    "DPadLeft": "2",
+    "DPadRight": "3",
+    "ButtonLStick": "6",
+    "ButtonRStick": "7",
+    "LeftStickUp": "39",
+    "LeftStickDown": "45",
+    "LeftStickLeft": "44",
+    "LeftStickRight": "38",
+    "RightStickUp": "41",
+    "RightStickDown": "47",
+    "RightStickLeft": "46",
+    "RightStickRight": "40",
+}
+
+CEMU_NATIVE_SOURCE_CONTROLS = {
+    "ButtonA": ("east",),
+    "ButtonB": ("south",),
+    "ButtonX": ("north",),
+    "ButtonY": ("west",),
+    "ButtonL": ("left_shoulder",),
+    "ButtonR": ("right_shoulder",),
+    "ButtonZL": ("left_trigger", "left_trigger_digital"),
+    "ButtonZR": ("right_trigger", "right_trigger_digital"),
+    "ButtonPlus": ("start",),
+    "ButtonMinus": ("select",),
+    "DPadUp": ("dpad_up",),
+    "DPadDown": ("dpad_down",),
+    "DPadLeft": ("dpad_left",),
+    "DPadRight": ("dpad_right",),
+    "ButtonLStick": ("left_stick_press",),
+    "ButtonRStick": ("right_stick_press",),
+    "LeftStickUp": ("left_stick_y",),
+    "LeftStickDown": ("left_stick_y",),
+    "LeftStickLeft": ("left_stick_x",),
+    "LeftStickRight": ("left_stick_x",),
+    "RightStickUp": ("right_stick_y",),
+    "RightStickDown": ("right_stick_y",),
+    "RightStickLeft": ("right_stick_x",),
+    "RightStickRight": ("right_stick_x",),
+}
 
 ABSOLUTE_PATH_PATTERN = re.compile(
     r"(?i)(?:[a-z]:[\\/][^\s\"'<>]+|(?:\\\\|//)[^\s\"'<>]+)"
@@ -151,18 +218,45 @@ def render_canonical_to_cemu_profile_preview(
     if root_tag == "emulated_controller":
         removed_unknown_path_prefixes = _remove_stale_wizard_snapshot_nodes(current_root, warnings)
 
-    desired_values = _desired_cemu_values(mapping_intent, warnings)
+    uses_direct_cemu_values = _has_direct_cemu_values(mapping_intent)
+    native_schema_changes: List[Dict[str, str]] = []
+    if root_tag == "emulated_controller" and not uses_direct_cemu_values:
+        native_schema_changes = _migrate_reserved_home_mapping_entry(current_root)
+    desired_values = _desired_cemu_values(
+        mapping_intent,
+        warnings,
+        native_xinput=(root_tag == "emulated_controller" and not uses_direct_cemu_values),
+    )
     selected_profile = _selected_profile_id(mapping_intent, selected_profile_id)
     existing_controls = (
         _existing_emulated_controller_controls(current_root, warnings)
         if root_tag == "emulated_controller"
         else _existing_cemu_controls(current_root)
     )
-    changed_controls = _apply_existing_mapping_values(
+    mapping_coverage = _native_mapping_coverage(desired_values, existing_controls)
+    if (
+        root_tag == "emulated_controller"
+        and not uses_direct_cemu_values
+        and mapping_coverage["complete"] is not True
+        and not any(warning.get("code") == "incomplete_required_mapping" for warning in warnings)
+    ):
+        warnings.append(
+            _warning(
+                "xml_edit",
+                "incomplete_required_mapping",
+                "Cemu's native controller profile does not expose every required mapping entry; Apply was refused.",
+            )
+        )
+    changed_controls = list(native_schema_changes)
+    changed_controls.extend(_apply_existing_mapping_values(
         existing_controls=existing_controls,
         desired_values=desired_values,
         warnings=warnings,
-    )
+    ))
+    if root_tag == "emulated_controller":
+        changed_controls.extend(
+            _apply_native_controller_binding(current_root, mapping_intent, warnings)
+        )
     _warn_for_desired_values_without_existing_nodes(desired_values, existing_controls, warnings)
 
     proposed_xml_text = _serialize_xml(current_root)
@@ -183,6 +277,17 @@ def render_canonical_to_cemu_profile_preview(
         status = "no_changes"
     if parse_validation["valid"] is not True:
         status = "safety_validation_failed"
+    if (
+        root_tag == "emulated_controller"
+        and not uses_direct_cemu_values
+        and any(warning.get("code") == "incomplete_required_mapping" for warning in warnings)
+    ):
+        status = "incomplete_mapping"
+    if any(
+        str(warning.get("code") or "").startswith("controller_binding_")
+        for warning in warnings
+    ):
+        status = "controller_binding_invalid"
 
     return _result(
         status=status,
@@ -191,16 +296,44 @@ def render_canonical_to_cemu_profile_preview(
         changed_controls=changed_controls,
         warnings=warnings,
         parse_validation=parse_validation,
+        mapping_coverage=mapping_coverage if root_tag == "emulated_controller" else None,
     )
+
+
+def _native_mapping_coverage(
+    desired_values: Mapping[str, Mapping[str, str]],
+    existing_controls: Mapping[str, List[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    required = set(CEMU_126_XINPUT_INPUT_IDS)
+    desired = set(desired_values)
+    existing = set(existing_controls)
+    mapped = required & desired & existing
+    missing_from_intent = sorted(required - desired)
+    missing_from_profile_xml = sorted(required - existing)
+    return {
+        "required_count": len(required),
+        "mapped_count": len(mapped),
+        "required_controls": sorted(required),
+        "mapped_controls": sorted(mapped),
+        "missing_from_intent": missing_from_intent,
+        "missing_from_profile_xml": missing_from_profile_xml,
+        "guide_home_policy": "reserved_for_arcade_assistant_shell",
+        "complete": not missing_from_intent and not missing_from_profile_xml,
+    }
 
 
 def _desired_cemu_values(
     mapping_intent: Mapping[str, Any],
     warnings: List[Dict[str, str]],
+    *,
+    native_xinput: bool = False,
 ) -> Dict[str, Dict[str, str]]:
     direct_values = _direct_cemu_values(mapping_intent, warnings)
     if direct_values:
         return direct_values
+
+    if native_xinput:
+        return _native_xinput_cemu_values(mapping_intent, warnings)
 
     _validate_canonical_mapping(mapping_intent)
     player = _player_one(mapping_intent)
@@ -252,6 +385,88 @@ def _desired_cemu_values(
         )
 
     return desired
+
+
+def _has_direct_cemu_values(mapping_intent: Mapping[str, Any]) -> bool:
+    controls = mapping_intent.get("cemu_controls")
+    if not isinstance(controls, Mapping):
+        controls = mapping_intent.get("controls")
+    return isinstance(controls, Mapping) and bool(controls)
+
+
+def _native_xinput_cemu_values(
+    mapping_intent: Mapping[str, Any],
+    warnings: List[Dict[str, str]],
+) -> Dict[str, Dict[str, str]]:
+    """Build the complete native Cemu 1.26.2 XInput mapping.
+
+    The canonical mapping is the authority for whether every physical control
+    was actually captured. Cemu's own fixed XInput identifiers are the
+    authority for serialization.
+    """
+
+    _validate_canonical_mapping(mapping_intent)
+    player = _player_one(mapping_intent)
+    if player is None or player.get("mapping_status") == "missing_mappings":
+        warnings.append(
+            _warning(
+                "canonical_mapping",
+                "incomplete_required_mapping",
+                "Player 1 has no complete saved mapping; Cemu configuration was refused.",
+            )
+        )
+        return {}
+
+    desired: Dict[str, Dict[str, str]] = {}
+    missing_sources: List[str] = []
+    for cemu_control, canonical_keys in CEMU_NATIVE_SOURCE_CONTROLS.items():
+        canonical_key = next(
+            (key for key in canonical_keys if _usable_canonical_control(_canonical_control(player, key))),
+            None,
+        )
+        if canonical_key is None:
+            missing_sources.append("/".join(canonical_keys))
+            continue
+        desired[cemu_control] = {
+            "canonical_key": canonical_key,
+            "cemu_control": cemu_control,
+            "proposed_value": CEMU_126_XINPUT_INPUT_IDS[cemu_control],
+        }
+
+    if missing_sources:
+        warnings.append(
+            _warning(
+                "canonical_mapping",
+                "incomplete_required_mapping",
+                "Cemu requires a complete 24-control XInput map; missing saved inputs: "
+                + ", ".join(sorted(set(missing_sources))),
+            )
+        )
+
+    if _canonical_control(player, "guide"):
+        warnings.append(
+            _warning(
+                "canonical_mapping",
+                "guide_omitted",
+                "Guide/Home remains reserved for the Arcade Assistant shell and is not written to Cemu.",
+            )
+        )
+    return desired
+
+
+def _usable_canonical_control(control: Mapping[str, Any]) -> bool:
+    input_kind = control.get("input_kind")
+    if input_kind in {"button", "digital_button"}:
+        return _index_text(control.get("button_index")) is not None
+    if input_kind == "axis":
+        return _index_text(control.get("axis_index")) is not None
+    if input_kind == "hat":
+        return _index_text(control.get("hat_index")) is not None and bool(
+            control.get("hat_direction") or control.get("direction")
+        )
+    if input_kind == "derived_from_axis":
+        return bool(control.get("source_trigger"))
+    return False
 
 
 def _direct_cemu_values(
@@ -508,6 +723,127 @@ def _emulated_controller_with_mappings(root: ET.Element) -> Optional[ET.Element]
         if any(_local_tag(child) == "entry" for child in list(mappings)):
             return controller
     return None
+
+
+def _migrate_reserved_home_mapping_entry(root: ET.Element) -> List[Dict[str, str]]:
+    """Convert the obsolete id-11 slot to Cemu 1.26.2's missing id 25.
+
+    The installed controller0.xml was created with the old contiguous 1..24
+    interpretation. Cemu 1.26.2 reserves id 11 for Home and uses id 25 for
+    RightStickRight, as proven by Cemu's own controller1.xml. Reusing that one
+    existing entry preserves the XML shape while completing the native schema.
+    """
+
+    controller = _emulated_controller_with_mappings(root)
+    if controller is None:
+        return []
+    mappings = _first_child(controller, "mappings")
+    if mappings is None:
+        return []
+    entries = [child for child in list(mappings) if _local_tag(child) == "entry"]
+    ids = {
+        _clean_text(mapping.text)
+        for entry in entries
+        if (mapping := _first_child(entry, "mapping")) is not None
+    }
+    if "25" in ids or "11" not in ids:
+        return []
+    path_by_id = {id(element): path for element, path in _walk_elements(root)}
+    for entry in entries:
+        mapping_node = _first_child(entry, "mapping")
+        if mapping_node is None or _clean_text(mapping_node.text) != "11":
+            continue
+        mapping_node.text = "25"
+        return [
+            {
+                "canonical_key": "right_stick_x",
+                "cemu_control": "RightStickRightMappingId",
+                "path": path_by_id.get(id(mapping_node), "emulated_controller/controller/mappings/entry/mapping"),
+                "current_value": "11",
+                "proposed_value": "25",
+            }
+        ]
+    return []
+
+
+def _apply_native_controller_binding(
+    root: ET.Element,
+    mapping_intent: Mapping[str, Any],
+    warnings: List[Dict[str, str]],
+) -> List[Dict[str, str]]:
+    binding = mapping_intent.get("controller_binding")
+    if binding is None:
+        return []
+    if not isinstance(binding, Mapping):
+        warnings.append(
+            _warning(
+                "controller_binding",
+                "controller_binding_invalid",
+                "Cemu controller binding must be a structured backend mapping.",
+            )
+        )
+        return []
+
+    api = str(binding.get("api") or "").strip()
+    raw_slot = binding.get("slot")
+    try:
+        slot = int(raw_slot)
+    except (TypeError, ValueError):
+        slot = -1
+    if api != "XInput" or slot not in range(4):
+        warnings.append(
+            _warning(
+                "controller_binding",
+                "controller_binding_unverified",
+                "Cemu requires a verified XInput controller slot from the live device scan.",
+            )
+        )
+        return []
+
+    controller = _emulated_controller_with_mappings(root)
+    if controller is None:
+        warnings.append(
+            _warning(
+                "controller_binding",
+                "controller_binding_target_missing",
+                "Cemu's native controller node is missing, so its physical binding cannot be updated safely.",
+            )
+        )
+        return []
+    api_node = _first_child(controller, "api")
+    uuid_node = _first_child(controller, "uuid")
+    display_name_node = _first_child(controller, "display_name")
+    if api_node is None or _clean_text(api_node.text) != "XInput" or uuid_node is None or display_name_node is None:
+        warnings.append(
+            _warning(
+                "controller_binding",
+                "controller_binding_target_unsupported",
+                "Cemu's native controller node is not an editable XInput binding with uuid and display_name fields.",
+            )
+        )
+        return []
+
+    path_by_id = {id(element): path for element, path in _walk_elements(root)}
+    changes: List[Dict[str, str]] = []
+    desired = (
+        (uuid_node, "ControllerUuid", str(slot)),
+        (display_name_node, "ControllerDisplayName", f"Controller {slot + 1}"),
+    )
+    for element, control_name, proposed_value in desired:
+        current_value = _clean_text(element.text) or ""
+        if current_value == proposed_value:
+            continue
+        element.text = proposed_value
+        changes.append(
+            {
+                "canonical_key": "controller_binding",
+                "cemu_control": control_name,
+                "path": path_by_id.get(id(element), f"emulated_controller/controller/{control_name}"),
+                "current_value": current_value,
+                "proposed_value": proposed_value,
+            }
+        )
+    return changes
 
 
 def _remove_stale_wizard_snapshot_nodes(
@@ -943,6 +1279,7 @@ def _result(
     changed_controls: List[Dict[str, str]],
     warnings: List[Dict[str, str]],
     parse_validation: Mapping[str, Any],
+    mapping_coverage: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     proposed_hash = hashlib.sha256(proposed_xml_text.encode("utf-8")).hexdigest()
     return {
@@ -962,6 +1299,7 @@ def _result(
         "changed_controls": changed_controls,
         "warnings": warnings,
         "parse_validation": dict(parse_validation),
+        "mapping_coverage": dict(mapping_coverage) if mapping_coverage is not None else None,
         "safety": _safety_metadata(),
         "provenance": _provenance_metadata(),
     }

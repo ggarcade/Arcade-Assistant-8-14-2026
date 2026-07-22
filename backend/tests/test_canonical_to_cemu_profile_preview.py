@@ -51,10 +51,10 @@ EMULATED_CONTROLLER_XML = """<?xml version="1.0" encoding="utf-8"?>
       <entry><mapping>8</mapping><button>43</button></entry>
       <entry><mapping>9</mapping><button>4</button></entry>
       <entry><mapping>10</mapping><button>5</button></entry>
-      <entry><mapping>11</mapping><button>0</button></entry>
-      <entry><mapping>12</mapping><button>1</button></entry>
-      <entry><mapping>13</mapping><button>2</button></entry>
-      <entry><mapping>14</mapping><button>3</button></entry>
+      <entry><mapping>12</mapping><button>0</button></entry>
+      <entry><mapping>13</mapping><button>1</button></entry>
+      <entry><mapping>14</mapping><button>2</button></entry>
+      <entry><mapping>15</mapping><button>3</button></entry>
     </mappings>
   </controller>
   <controller>
@@ -110,6 +110,68 @@ def _canonical_mapping(**overrides):
 
 def _root(xml_text):
     return ET.fromstring(xml_text)
+
+
+def _complete_native_canonical_mapping():
+    button_controls = {
+        "south": 0,
+        "east": 1,
+        "west": 2,
+        "north": 3,
+        "left_shoulder": 4,
+        "right_shoulder": 5,
+        "select": 8,
+        "start": 9,
+        "left_stick_press": 10,
+        "right_stick_press": 11,
+    }
+    return {
+        "schema_version": "1.0.0",
+        "mapping_kind": "wizard_gamepad",
+        "players": [{
+            "player_index": 1,
+            "digital_controls": {
+                key: {"input_kind": "button", "button_index": value}
+                for key, value in button_controls.items()
+            },
+            "dpad": {
+                f"dpad_{direction}": {
+                    "input_kind": "hat",
+                    "hat_index": 0,
+                    "hat_direction": direction,
+                }
+                for direction in ("up", "down", "left", "right")
+            },
+            "analog_controls": {
+                "left_stick_x": {"input_kind": "axis", "axis_index": 0},
+                "left_stick_y": {"input_kind": "axis", "axis_index": 1},
+                "right_stick_x": {"input_kind": "axis", "axis_index": 3},
+                "right_stick_y": {"input_kind": "axis", "axis_index": 4},
+            },
+            "triggers": {
+                "left_trigger": {"input_kind": "axis", "axis_index": 2},
+                "right_trigger": {"input_kind": "axis", "axis_index": 5},
+            },
+        }],
+    }
+
+
+def _complete_native_emulated_xml():
+    entries = "\n".join(
+        f"      <entry><mapping>{mapping_id}</mapping><button>99</button></entry>"
+        for mapping_id in list(range(1, 11)) + list(range(12, 26))
+    )
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<emulated_controller>
+  <type>Wii U GamePad</type>
+  <controller>
+    <api>XInput</api><uuid>0</uuid><display_name>Controller 1</display_name>
+    <mappings>
+{entries}
+    </mappings>
+  </controller>
+</emulated_controller>
+"""
 
 
 def _mapping_values(xml_text):
@@ -309,7 +371,7 @@ def test_emulated_controller_root_updates_native_mapping_entries():
     assert mapping_values["1"] == "5"
     assert mapping_values["2"] == "6"
     assert mapping_values["9"] == "9"
-    assert mapping_values["11"] == "10"
+    assert mapping_values["12"] == "10"
 
 
 def test_emulated_controller_removes_stale_wizard_snapshot_nodes_only():
@@ -325,3 +387,85 @@ def test_emulated_controller_removes_stale_wizard_snapshot_nodes_only():
     assert root.find("./controller[2]/display_name").text == "Xbox 360 Controller"
     assert any(warning["code"] == "stale_wizard_snapshot_removed" for warning in result["warnings"])
     assert result["parse_validation"]["unknown_nodes_preserved"] is True
+
+
+def test_complete_native_xinput_mapping_uses_cemu_126_ids_with_24_of_24_coverage():
+    result = render_canonical_to_cemu_profile_preview(
+        _complete_native_emulated_xml(),
+        _complete_native_canonical_mapping(),
+    )
+
+    assert result["status"] == "preview_ready"
+    assert result["mapping_coverage"]["complete"] is True
+    assert result["mapping_coverage"]["mapped_count"] == 24
+    assert result["mapping_coverage"]["required_count"] == 24
+    assert _emulated_mapping_values(result["proposed_xml_text"]) == {
+        "1": "13", "2": "12", "3": "15", "4": "14",
+        "5": "8", "6": "9", "7": "42", "8": "43",
+        "9": "4", "10": "5", "12": "0", "13": "1",
+        "14": "2", "15": "3", "16": "6", "17": "7",
+        "18": "39", "19": "45", "20": "44", "21": "38",
+        "22": "41", "23": "47", "24": "46", "25": "40",
+    }
+
+
+def test_native_mapping_updates_the_verified_live_xinput_slot():
+    intent = _complete_native_canonical_mapping()
+    intent["controller_binding"] = {
+        "api": "XInput",
+        "slot": 1,
+        "uuid": "1",
+        "display_name": "Controller 2",
+    }
+
+    result = render_canonical_to_cemu_profile_preview(
+        _complete_native_emulated_xml(),
+        intent,
+    )
+    root = _root(result["proposed_xml_text"])
+
+    assert result["status"] == "preview_ready"
+    assert root.find("./controller/uuid").text == "1"
+    assert root.find("./controller/display_name").text == "Controller 2"
+    assert {change["cemu_control"] for change in result["changed_controls"]} >= {
+        "ControllerUuid",
+        "ControllerDisplayName",
+    }
+
+
+def test_old_contiguous_mapping_schema_is_completed_without_skipping_a_control():
+    entries = "\n".join(
+        f"<entry><mapping>{mapping_id}</mapping><button>99</button></entry>"
+        for mapping_id in range(1, 25)
+    )
+    old_xml = (
+        "<emulated_controller><type>Wii U GamePad</type><controller>"
+        "<api>XInput</api><uuid>0</uuid><display_name>Controller 1</display_name>"
+        f"<mappings>{entries}</mappings></controller></emulated_controller>"
+    )
+
+    result = render_canonical_to_cemu_profile_preview(
+        old_xml,
+        _complete_native_canonical_mapping(),
+    )
+    values = _emulated_mapping_values(result["proposed_xml_text"])
+
+    assert result["status"] == "preview_ready"
+    assert result["mapping_coverage"]["complete"] is True
+    assert "11" not in values
+    assert values["25"] == "40"
+    assert any(
+        change["cemu_control"] == "RightStickRightMappingId"
+        for change in result["changed_controls"]
+    )
+
+
+def test_native_xinput_mapping_fails_loudly_when_required_controls_are_missing():
+    result = render_canonical_to_cemu_profile_preview(
+        _complete_native_emulated_xml(),
+        _canonical_mapping(),
+    )
+
+    assert result["status"] == "incomplete_mapping"
+    assert result["mapping_coverage"]["complete"] is False
+    assert any(warning["code"] == "incomplete_required_mapping" for warning in result["warnings"])

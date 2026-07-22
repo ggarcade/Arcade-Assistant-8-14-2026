@@ -266,8 +266,8 @@ const ENDPOINTS = {
   health: '/api/local/console_wizard/health',
   devices: '/api/local/console_wizard/devices',
   controllers: '/api/local/console_wizard/controllers/all',
-  wizardCabinetExclusions: '/api/local/console/gamepad/cabinet-exclusions',
   profiles: '/api/local/console/profiles',
+  wizardCabinetExclusions: '/api/local/console/gamepad/cabinet-exclusions',
 };
 
 const STATUS_LABELS = {
@@ -1014,6 +1014,7 @@ export default function ConsoleWizardPanel() {
   const [previewError, setPreviewError] = useState(null);
   const previewRequestRef = useRef(/** @type {Record<string, unknown> | null} */(null));
   const previewContextRef = useRef('configs');
+  const wizardGenericPreviewTokensRef = useRef({});
   const [applyInFlight, setApplyInFlight] = useState(false);
   const [pendingExecution, setPendingExecution] = useState(null);
   const [quirkResults, setQuirkResults] =
@@ -1033,8 +1034,8 @@ export default function ConsoleWizardPanel() {
   const [activityLogs, setActivityLogs] = useState([]);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInitialMessages, setChatInitialMessages] = useState([]);
+  const [handoffReady, setHandoffReady] = useState(false);
   const handoffProcessedRef = useRef(null); // Track last processed handoff context
-  const initialGreetingRef = useRef(false);
   const [speakReplies, setSpeakReplies] = useState(true);
   const [backendDisconnected, setBackendDisconnected] = useState(false);
   const [backendDisconnectMessage, setBackendDisconnectMessage] = useState('');
@@ -1164,6 +1165,35 @@ export default function ConsoleWizardPanel() {
   });
   const [autoConfigSummary, setAutoConfigSummary] = useState(null);
 
+  useEffect(() => {
+    const previews = {
+      yuzu: yuzuPreviewState.result,
+      citra: citraPreviewState.result,
+      xenia: xeniaPreviewState.result,
+      vita3k: vita3kPreviewState.result,
+      flycast_dreamcast: flycastPreviewState.result,
+      rpcs3: rpcs3PreviewState.result,
+      ppsspp: ppssppPreviewState.result,
+      duckstation: duckstationPreviewState.result,
+      redream: redreamPreviewState.result,
+    };
+    Object.entries(previews).forEach(([emulator, preview]) => {
+      if (preview?.preview_id) {
+        wizardGenericPreviewTokensRef.current[emulator] = preview.preview_id;
+      }
+    });
+  }, [
+    citraPreviewState.result,
+    duckstationPreviewState.result,
+    flycastPreviewState.result,
+    ppssppPreviewState.result,
+    redreamPreviewState.result,
+    rpcs3PreviewState.result,
+    vita3kPreviewState.result,
+    xeniaPreviewState.result,
+    yuzuPreviewState.result,
+  ]);
+
   // Bridge to EngineeringBaySidebar.sendMessage so mic transcripts land in the
   // same visible Wizard sidebar conversation as typed chat.
   const wizSendRef = useRef(null);
@@ -1234,6 +1264,24 @@ export default function ConsoleWizardPanel() {
     [formatDevError, showDevErrorDetails],
   );
 
+  const assembleWizardChatContext = useCallback(async (options) => {
+    const context = await assembleWizContext({
+      ...options,
+      activeUserProfile: {
+        id: activeUserProfileId,
+        name: activeUserDisplayName,
+      },
+    });
+    const errors = context?.contextStatus?.errors || [];
+    if (errors.length) {
+      const failedSources = errors.map((entry) => entry.source).join(', ');
+      const message = `Wizard context is incomplete (${failedSources}). Hardware/configuration claims may be unavailable until those reads recover.`;
+      setPanelError(message);
+      setToast({ type: 'error', text: message });
+    }
+    return context;
+  }, [activeUserDisplayName, activeUserProfileId]);
+
 
   const {
     cemuPreviewLoading,
@@ -1265,6 +1313,7 @@ export default function ConsoleWizardPanel() {
     handleCemuControllerProfileApply,
     handleCemuControllerProfileRestore,
   } = useCemuControllerProfile({
+    userProfileId: activeUserProfileId,
     wizDiagnosticModeActive,
     setPanelError,
     setToast,
@@ -1284,7 +1333,6 @@ export default function ConsoleWizardPanel() {
     phase: wizardVoicePhase,
     warning: wizardVoiceWarning,
     toggleMic,
-    seedSidebarMessage,
   } = useWizardVoice({
     speakReplies, wizSendRef, setChatOpen, setChatInitialMessages, showVoiceToast,
   });
@@ -1924,6 +1972,9 @@ export default function ConsoleWizardPanel() {
         }
 
         const result = data && typeof data === 'object' ? data : {};
+        if (result.preview_id) {
+          wizardGenericPreviewTokensRef.current[normalizedEmulator] = result.preview_id;
+        }
         setToast({ type: 'success', text: `${label} controller config preview refreshed.` });
         logEvent('Wizard generic capability preview received', {
           emulator: normalizedEmulator,
@@ -1949,11 +2000,19 @@ export default function ConsoleWizardPanel() {
 
   const handleWizardGenericApply = useCallback(
     async (emulator, patch) => {
+      const normalizedEmulator = String(emulator || '').trim().toLowerCase();
       if (wizDiagnosticModeActive) {
         const error = 'Switch to regular chat before applying Wizard emulator config changes.';
         setWizardLastApplyResult({ status: 'blocked', reason: error });
         setPanelError(error);
         return { status: 'blocked', reason: error };
+      }
+      const previewId = wizardGenericPreviewTokensRef.current[normalizedEmulator];
+      if (!previewId) {
+        const reason = 'Refresh and review this emulator preview before applying changes.';
+        setWizardLastApplyResult({ status: 'preview_required', reason });
+        setPanelError(reason);
+        return { status: 'preview_required', reason };
       }
       setWizardApplyLoading(true);
       setWizardLastApplyResult(null);
@@ -1961,7 +2020,7 @@ export default function ConsoleWizardPanel() {
 
       try {
         const response = await fetch(
-          `${API_BASE}${ENDPOINTS.wizardGenericApply}/${emulator}`,
+          `${API_BASE}${ENDPOINTS.wizardGenericApply}/${normalizedEmulator}`,
           {
             method: 'POST',
             headers: buildStandardHeaders({
@@ -1972,7 +2031,7 @@ export default function ConsoleWizardPanel() {
                 'x-wiz-mode': 'chat',
               },
             }),
-            body: JSON.stringify({ patch }),
+            body: JSON.stringify({ patch, preview_id: previewId, confirmed: true }),
           }
         );
 
@@ -1990,10 +2049,15 @@ export default function ConsoleWizardPanel() {
           throw new Error(detail);
         }
         data = data && typeof data === 'object' ? data : {};
+        delete wizardGenericPreviewTokensRef.current[normalizedEmulator];
+        if (data.restore_preview_id) {
+          wizardGenericPreviewTokensRef.current[normalizedEmulator] = data.restore_preview_id;
+        }
         setWizardLastApplyResult(data);
         logEvent('Wizard generic apply result', { emulator, status: data.status });
         return data;
       } catch (err) {
+        delete wizardGenericPreviewTokensRef.current[normalizedEmulator];
         const reason = safeControllerWizardDisplayText(err.message || String(err), 'Wizard generic apply failed.');
         const result = { status: 'error', reason };
         setWizardLastApplyResult(result);
@@ -2009,25 +2073,37 @@ export default function ConsoleWizardPanel() {
 
   const handleWizardGenericRestore = useCallback(
     async (emulator) => {
+      const normalizedEmulator = String(emulator || '').trim().toLowerCase();
       if (wizDiagnosticModeActive) {
         const error = 'Switch to regular chat before restoring Wizard emulator config changes.';
         setWizardLastApplyResult({ status: 'blocked', reason: error });
         setPanelError(error);
         return { status: 'blocked', reason: error };
       }
+      const previewId = wizardGenericPreviewTokensRef.current[normalizedEmulator];
+      if (!previewId) {
+        const reason = 'Refresh and review this emulator preview before restoring a backup.';
+        setWizardLastApplyResult({ status: 'preview_required', reason });
+        setPanelError(reason);
+        return { status: 'preview_required', reason };
+      }
       setWizardRestoreLoading(true);
       logEvent('Wizard generic restore requested', { emulator });
 
       try {
         const response = await fetch(
-          `${API_BASE}${ENDPOINTS.wizardGenericRestore}/${emulator}`,
+          `${API_BASE}${ENDPOINTS.wizardGenericRestore}/${normalizedEmulator}`,
           {
             method: 'POST',
             headers: buildStandardHeaders({
               panel: 'console-wizard',
               scope: MUTATION_SCOPE,
-              extraHeaders: { 'x-wiz-mode': 'chat' },
+              extraHeaders: {
+                'Content-Type': 'application/json',
+                'x-wiz-mode': 'chat',
+              },
             }),
+            body: JSON.stringify({ preview_id: previewId, confirmed: true }),
           }
         );
 
@@ -2045,10 +2121,12 @@ export default function ConsoleWizardPanel() {
           throw new Error(detail);
         }
         data = data && typeof data === 'object' ? data : {};
+        delete wizardGenericPreviewTokensRef.current[normalizedEmulator];
         setWizardLastApplyResult(data);
         logEvent('Wizard generic restore result', { emulator, status: data.status });
         return data;
       } catch (err) {
+        delete wizardGenericPreviewTokensRef.current[normalizedEmulator];
         const reason = safeControllerWizardDisplayText(err.message || String(err), 'Wizard generic restore failed.');
         const result = { status: 'error', reason };
         setWizardLastApplyResult(result);
@@ -3370,80 +3448,6 @@ export default function ConsoleWizardPanel() {
       }
     }
 
-    // Chuck capability action dispatch.
-    // The Console Wizard panel surfaces Chuck (the persona swap landed in CW-1).
-    // Chuck-style capability actions are dispatched to EXISTING endpoints under
-    // /api/local/console and /api/local/console_wizard. No new endpoints are
-    // created here; detect routes to the encoder-board endpoint added in CW-3.
-    // Voice writes are rejected at the backend (CW-4); the client just forwards
-    // turn mode so the guard stays authoritative.
-    if (capabilityId.startsWith('chuck.') || capabilityId.startsWith('controls.')) {
-      const turnMode = mode === 'voice' ? 'voice' : 'chat';
-      const headers = buildStandardHeaders({
-        panel: 'console-wizard',
-        scope: actionName === 'restore' ? MUTATION_SCOPE : PREVIEW_SCOPE,
-        extraHeaders: { 'Content-Type': 'application/json', 'x-turn-mode': turnMode },
-      });
-
-      if (actionName === 'status' || capabilityId === 'chuck.status') {
-        const response = await fetch(`${API_BASE}/api/local/console/health`, {
-          method: 'GET',
-          headers,
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          return { message: `Chuck status check failed (${response.status}).` };
-        }
-        const status = data?.status || data?.state || 'reported';
-        return { message: `Chuck status: ${status}.` };
-      }
-
-      if (actionName === 'detect' || capabilityId === 'chuck.encoder.detect') {
-        const response = await fetch(`${API_BASE}/api/local/console/encoder-boards`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(action?.payload || {}),
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          return { message: `Encoder board detection failed (${response.status}).` };
-        }
-        const count = Array.isArray(data?.boards) ? data.boards.length : 0;
-        return { message: `Encoder detection ran. ${count} board(s) reported.` };
-      }
-
-      if (actionName === 'preview' || capabilityId === 'chuck.config.preview') {
-        const emulator = String(action?.payload?.emulator || action?.payload?.emulatorId || '').trim();
-        if (!emulator) {
-          return { message: 'Chuck config preview needs an emulator id in the payload.' };
-        }
-        const response = await fetch(
-          `${API_BASE}/api/local/console_wizard/controller-config-preview/${encodeURIComponent(emulator)}`,
-          { method: 'GET', headers },
-        );
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          return { message: `Chuck preview for ${emulator} failed (${response.status}).` };
-        }
-        return { message: `Chuck preview for ${emulator} is ready for review.` };
-      }
-
-      if (actionName === 'restore' || capabilityId === 'chuck.config.restore') {
-        const emulator = String(action?.payload?.emulator || action?.payload?.emulatorId || '').trim();
-        if (!emulator) {
-          return { message: 'Chuck config restore needs an emulator id in the payload.' };
-        }
-        const response = await fetch(
-          `${API_BASE}/api/local/console_wizard/controller-config-restore/${encodeURIComponent(emulator)}`,
-          { method: 'POST', headers, body: JSON.stringify(action?.payload || {}) },
-        );
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          return { message: `Chuck restore for ${emulator} failed (${response.status}).` };
-        }
-        return { message: `Chuck restore for ${emulator} request was handed off. Review the lane result.` };
-      }
-    }
 
     return { message: 'That Wiz capability action is not supported yet.' };
   }, [
@@ -3802,6 +3806,7 @@ export default function ConsoleWizardPanel() {
           summary: `Preview for ${transformedEmulators.length} Console Wizard snapshot file(s) with changes`,
           mappingSource,
           sourceContext: context,
+          previewFingerprint: response?.preview_fingerprint || null,
           ...getPreviewReadOnlyState({ mappingSource, sourceContext: context }),
         };
 
@@ -3879,8 +3884,10 @@ export default function ConsoleWizardPanel() {
         emulator_ids:
           previewRequestRef.current.emulatorIds && previewRequestRef.current.emulatorIds.length > 0
             ? previewRequestRef.current.emulatorIds
-            : previewResult.emulators.map((entry) => entry.id),
+            : null,
         preview_summary: previewResult.summary || display,
+        preview_fingerprint: previewResult.previewFingerprint,
+        confirmed: true,
       },
     });
     setToast({
@@ -3983,23 +3990,34 @@ export default function ConsoleWizardPanel() {
     async (emulatorId) => {
       const emulator = emulators.find((entry) => entry.id === emulatorId);
       const label = emulator?.displayName ?? emulatorId;
-      if (
-        !window.confirm(
-          `Repair ${label} config from default snapshot? This overwrites the current Wizard snapshot for that emulator.`,
-        )
-      ) {
-        return;
-      }
       logEvent('Restore started', { emulatorId });
       setRestoringEmulatorId(emulatorId);
       setPanelError(null);
       try {
+        const preview = await fetchJSON(
+          `/api/local/console_wizard/restore/${encodeURIComponent(emulatorId)}`,
+          {
+            method: 'POST',
+            scope: PREVIEW_SCOPE,
+            body: { dry_run: true },
+          },
+        );
+        if (!window.confirm(
+          `Restore ${label} from its default snapshot? Backend preview: ${preview?.reason || preview?.status || 'ready'}.`,
+        )) {
+          logEvent('Restore cancelled after preview', { emulatorId });
+          return;
+        }
         const response = await fetchJSON(
           `/api/local/console_wizard/restore/${encodeURIComponent(emulatorId)}`,
           {
             method: 'POST',
             scope: MUTATION_SCOPE,
-            body: { dry_run: false },
+            body: {
+              dry_run: false,
+              preview_fingerprint: preview?.preview_fingerprint,
+              confirmed: true,
+            },
           },
         );
 
@@ -4031,21 +4049,29 @@ export default function ConsoleWizardPanel() {
 
   const handleRestoreAll = useCallback(async () => {
     if (!emulators.length) return;
-    if (
-      !window.confirm(
-        'Repair all emulator configs from default snapshots? This overwrites current Wizard snapshots.',
-      )
-    ) {
-      return;
-    }
     logEvent('Restore all started', { count: emulators.length });
     setRestoringAll(true);
     setPanelError(null);
     try {
+      const preview = await fetchJSON(ENDPOINTS.restoreAll, {
+        method: 'POST',
+        scope: PREVIEW_SCOPE,
+        body: { dry_run: true },
+      });
+      if (!window.confirm(
+        `Restore all Wizard configs from defaults? Backend preview checked ${preview?.results?.length ?? 0} emulator lanes.`,
+      )) {
+        logEvent('Restore all cancelled after preview');
+        return;
+      }
       const response = await fetchJSON(ENDPOINTS.restoreAll, {
         method: 'POST',
         scope: MUTATION_SCOPE,
-        body: { dry_run: false },
+        body: {
+          dry_run: false,
+          preview_fingerprint: preview?.preview_fingerprint,
+          confirmed: true,
+        },
       });
 
       // Transform backend response
@@ -4079,6 +4105,7 @@ export default function ConsoleWizardPanel() {
 
   const handleSetDefaults = useCallback(async () => {
     if (!emulators.length) return;
+    if (!window.confirm('Replace the saved Wizard default snapshots with the current configs?')) return;
     logEvent('Defaults snapshot started', { count: emulators.length });
     setSettingDefaults(true);
     setPanelError(null);
@@ -4086,7 +4113,7 @@ export default function ConsoleWizardPanel() {
       const result = await fetchJSON(ENDPOINTS.setDefaults, {
         method: 'POST',
         scope: MUTATION_SCOPE,
-        body: { emulators: null },
+        body: { emulators: null, confirmed: true },
       });
       const resultsArray = (result?.results ?? []).filter(isWizardHandheldEmulator);
       setToast({
@@ -4148,56 +4175,87 @@ export default function ConsoleWizardPanel() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     logEvent('Panel loaded');
     refreshAll();
-    // Check for handoff context from Dewey
+
     const urlParams = new URLSearchParams(window.location.search);
-    const handoffContext = urlParams.get('context');
-    const hasHandoff = Boolean((handoffContext || '').trim());
-    const noHandoff = urlParams.has('nohandoff');
-    const shouldHandoff = hasHandoff && !noHandoff;
+    const handoffContext = (urlParams.get('context') || '').trim();
+    const navigationIndicatesHandoff = Boolean(handoffContext) && !urlParams.has('nohandoff');
 
-    // Only process if we have context AND it's different from last processed context
-    if (shouldHandoff && handoffContext !== handoffProcessedRef.current) {
-      const welcomeMsg = `Hi! Dewey told me you said: "${handoffContext}"\n\nI'm Console Wizard, and I can help with handheld/gamepad emulator configuration. Controller Chuck owns arcade cabinet/control-panel mappings. What would you like me to do?`;
-      handoffProcessedRef.current = handoffContext; // Store the processed context
-      initialGreetingRef.current = true;
-      seedSidebarMessage(welcomeMsg, { role: 'assistant', open: true, speak: true });
-    } else if (!hasHandoff && !initialGreetingRef.current) {
-      // Default greeting if no handoff
-      const defaultMsg = "Hi, I'm Wiz. I can help with handheld/gamepad emulator configuration. Controller Chuck owns arcade cabinet/control-panel mappings.";
-      seedSidebarMessage(defaultMsg, { role: 'assistant', speak: true });
-      initialGreetingRef.current = true;
-      // Default greeting speaks without forcing the drawer open.
-    }
+    const visibleHandoffMessage = (record, sourceWarning = '') => {
+      const summary = String(record?.summary || handoffContext || '').trim();
+      const structured = record?.handoff && typeof record.handoff === 'object'
+        ? record.handoff
+        : {};
+      const context = {
+        ...(record?.topic ? { topic: record.topic } : {}),
+        ...(record?.active_subject ? { active_subject: record.active_subject } : {}),
+        ...structured,
+      };
+      return [
+        'DEWEY HANDOFF',
+        `Summary: ${summary}`,
+        `Context: ${JSON.stringify(context)}`,
+        sourceWarning,
+        'Wizard received this handoff and is ready to continue the console-controller work.',
+      ].filter(Boolean).join('\n');
+    };
 
-    // Check for JSON handoff from Dewey (only when arriving via Dewey URL context)
-    if (shouldHandoff) (async () => {
+    const loadHandoff = async () => {
+      let persistedHandoff = null;
+      let sourceWarning = '';
       try {
         const result = await fetchJSON('/api/local/dewey/handoff/console_wizard');
-        if (result && result.handoff) {
-          const rawSummary = typeof result.handoff.summary === 'string'
-            ? result.handoff.summary
-            : JSON.stringify(result.handoff);
-
-          const summaryText = (rawSummary || '').trim();
-          if (summaryText && summaryText !== handoffProcessedRef.current) {
-            handoffProcessedRef.current = summaryText;
-            const welcomeMsg = `Dewey briefed me that you're dealing with: "${summaryText}". Let's tackle it together.`;
-            initialGreetingRef.current = true;
-            seedSidebarMessage(welcomeMsg, { role: 'assistant', open: true, speak: true });
-          }
+        persistedHandoff = result?.handoff || null;
+        if (persistedHandoff && !String(persistedHandoff.summary || '').trim()) {
+          throw new Error('Dewey handoff record did not contain a summary.');
         }
       } catch (err) {
-        console.warn('[ConsoleWizard] Handoff fetch failed:', err);
+        console.error('[ConsoleWizard] Dewey handoff load failed:', err);
+        sourceWarning = `Status: ${err?.message || 'Server handoff unavailable.'}`;
       }
-    })();
 
-    // Stop any ongoing TTS when this panel unmounts
+      if (cancelled) return;
+
+      const fallbackRecord = navigationIndicatesHandoff
+        ? { summary: handoffContext, topic: handoffContext, handoff: {} }
+        : null;
+      const handoffRecord = persistedHandoff || fallbackRecord;
+      if (handoffRecord) {
+        const fingerprint = JSON.stringify({
+          timestamp: handoffRecord.timestamp || null,
+          summary: handoffRecord.summary || handoffContext,
+          handoff: handoffRecord.handoff || {},
+        });
+        if (handoffProcessedRef.current !== fingerprint) {
+          handoffProcessedRef.current = fingerprint;
+          setChatInitialMessages([{
+            id: 'wizard-dewey-handoff',
+            role: 'system',
+            content: visibleHandoffMessage(handoffRecord, sourceWarning),
+            timestamp: handoffRecord.timestamp || new Date().toISOString(),
+          }]);
+          setChatOpen(true);
+        }
+      } else if (navigationIndicatesHandoff) {
+        setChatInitialMessages([{
+          id: 'wizard-dewey-handoff-error',
+          role: 'system',
+          content: `DEWEY HANDOFF ERROR\n${sourceWarning || 'No handoff summary or context was available.'}`,
+          timestamp: new Date().toISOString(),
+        }]);
+        setChatOpen(true);
+      }
+      setHandoffReady(true);
+    };
+
+    loadHandoff();
     return () => {
+      cancelled = true;
       try { stopTTS() } catch { }
-    }
-  }, [logEvent, refreshAll, seedSidebarMessage]);
+    };
+  }, [fetchJSON, logEvent, refreshAll]);
 
   useEffect(() => {
     let cancelled = false;
@@ -4636,17 +4694,19 @@ export default function ConsoleWizardPanel() {
       <div className={`eb-chat-backdrop ${chatOpen ? 'eb-chat-backdrop--visible' : ''}`} onClick={() => setChatOpen(false)} />
       <div className={`eb-chat-drawer ${chatOpen ? 'eb-chat-drawer--open' : ''}`}>
         <button type='button' className='eb-chat-drawer__close' onClick={() => setChatOpen(false)} aria-label='Close sidebar'>X</button>
-        <EngineeringBaySidebar
-          persona={WIZ_PERSONA}
-          contextAssembler={assembleWizContext}
-          micHandlers={wizardMicHandlers}
-          onSendRef={wizSendRef}
-          initialMessages={chatInitialMessages}
-          actionFilter={filterWizardEngineeringBayAction}
-          onCapabilityAction={handleWizardCapabilityAction}
-          autoExecuteCapabilityAction={shouldAutoExecuteWizardCapability}
-          onDiagnosticModeChange={setWizDiagnosticModeActive}
-        />
+        {handoffReady && (
+          <EngineeringBaySidebar
+            persona={WIZ_PERSONA}
+            contextAssembler={assembleWizardChatContext}
+            micHandlers={wizardMicHandlers}
+            onSendRef={wizSendRef}
+            initialMessages={chatInitialMessages}
+            actionFilter={filterWizardEngineeringBayAction}
+            onCapabilityAction={handleWizardCapabilityAction}
+            autoExecuteCapabilityAction={shouldAutoExecuteWizardCapability}
+            onDiagnosticModeChange={setWizDiagnosticModeActive}
+          />
+        )}
       </div>
     </div>
   );

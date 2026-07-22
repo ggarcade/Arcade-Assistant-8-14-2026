@@ -86,6 +86,7 @@ from ..services.controller_shared import (
     serialize_input_event,
 )
 from ..services.chuck_safety import reject_chuck_voice_write
+from ..services.chuck_cabinet_snapshot import build_chuck_cabinet_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -2083,6 +2084,19 @@ async def cabinet_control_status(request: Request) -> Dict[str, Any]:
             ),
         })
     scanner_capabilities = get_scanner_capabilities()
+    cabinet_snapshot = build_chuck_cabinet_snapshot(drive_root)
+    existing_warning_codes = {warning.get("code") for warning in warnings}
+    for blocker in cabinet_snapshot.get("blockers", []):
+        code = blocker.get("code")
+        if code in existing_warning_codes:
+            continue
+        warnings.append({
+            "severity": "warning",
+            "code": code or "cabinet_snapshot_blocked",
+            "title": str(code or "cabinet snapshot blocked").replace("_", " ").title(),
+            "detail": blocker.get("detail") or "Chuck cabinet evidence is not ready.",
+        })
+        existing_warning_codes.add(code)
     warnings.extend(_scanner_warning_entries(scanner_capabilities))
     if declaration_result.get("warning"):
         warnings.append({
@@ -2103,6 +2117,7 @@ async def cabinet_control_status(request: Request) -> Dict[str, Any]:
         "chuck_encoder_declarations": declaration_entries,
         "chuck_encoder_declaration_source": declaration_result.get("source"),
         "scanner_capabilities": scanner_capabilities,
+        "cabinet_snapshot": cabinet_snapshot,
         "warnings": warnings,
     }
 

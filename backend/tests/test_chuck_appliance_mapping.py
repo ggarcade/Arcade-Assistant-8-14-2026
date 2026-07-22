@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -10,6 +11,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from backend.routers import chuck  # noqa: E402
 from backend.services import chuck_appliance_mapping as appliance_mapping  # noqa: E402
+from backend.services import chuck_transaction  # noqa: E402
+from backend.services.mame_config_generator import (  # noqa: E402
+    MAMEConfigError,
+    generate_mame_config,
+)
 
 
 def _headers(scope: str = "state", mode: str = "chat") -> dict:
@@ -86,6 +92,18 @@ def _prepare_drive(tmp_path: Path, monkeypatch) -> Path:
         'InputStart1 = "OLD"\n',
     )
     monkeypatch.setenv("AA_DRIVE_ROOT", str(drive_root))
+    monkeypatch.setattr(
+        appliance_mapping,
+        "build_chuck_cabinet_snapshot",
+        lambda _root: {
+            "ready": True,
+            "board": {"fingerprint": "fixture-pacto"},
+            "mapping": {"sha256": "fixture-controls"},
+            "topology": {"player_mode": "2p", "player_capacity": 2},
+            "input_proof": {"status": "ready"},
+            "blockers": [],
+        },
+    )
     return drive_root
 
 
@@ -104,6 +122,39 @@ def _client(drive_root: Path) -> TestClient:
     return TestClient(app)
 
 
+def test_strict_mame_renderer_uses_real_xinput_trigger_and_device_tokens():
+    controls = {
+        "encoder_mode": "xinput",
+        "mappings": {
+            "p1.button1": _control("XINPUT_0_A", "P1 Button 1"),
+            "p1.button7": _control("XINPUT_0_LEFT_TRIGGER", "P1 Button 7"),
+            "p1.button8": _control("XINPUT_0_RIGHT_TRIGGER", "P1 Button 8"),
+        },
+    }
+
+    xml = generate_mame_config(
+        controls,
+        strict_captures=True,
+        device_bindings=[{"device": "XInput Player 1", "controller": "JOYCODE_1"}],
+    )
+
+    assert 'device="XInput Player 1" controller="JOYCODE_1"' in xml
+    assert "JOYCODE_1_BUTTON1" in xml
+    assert "JOYCODE_1_SLIDER1_POS_SWITCH" in xml
+    assert "JOYCODE_1_SLIDER2_POS_SWITCH" in xml
+
+
+def test_strict_mame_renderer_refuses_unknown_capture_instead_of_guessing():
+    with pytest.raises(MAMEConfigError, match="Unsupported captured input"):
+        generate_mame_config(
+            {
+                "encoder_mode": "xinput",
+                "mappings": {"p1.button1": _control("MYSTERY_INPUT", "P1 Button 1")},
+            },
+            strict_captures=True,
+        )
+
+
 def test_configure_all_preview_and_apply_render_installed_chuck_lanes(tmp_path, monkeypatch):
     drive_root = _prepare_drive(tmp_path, monkeypatch)
     client = _client(drive_root)
@@ -118,7 +169,9 @@ def test_configure_all_preview_and_apply_render_installed_chuck_lanes(tmp_path, 
     assert preview_body["user_profile_id"] == "dad"
     assert preview_body["mapping_source"] == "controls_json"
     assert preview_body["summary"]["targets"] == 4
-    assert preview_body["summary"]["ready"] == 4
+    assert preview_body["summary"]["ready"] == 3
+    assert preview_body["summary"]["blocked"] == 1
+    assert preview_body["can_apply"] is False
     assert preview_body["summary"]["not_installed"] == 0
     assert {lane["emulator"] for lane in preview_body["lanes"]} == {
         "mame",
@@ -140,21 +193,15 @@ def test_configure_all_preview_and_apply_render_installed_chuck_lanes(tmp_path, 
         headers=_headers("config"),
         json={"user_profile_id": "dad", "preview_id": preview_body["preview_id"]},
     )
-    assert applied.status_code == 200
-    apply_body = applied.json()
-    assert apply_body["summary"]["applied"] == 4
-    assert apply_body["summary"]["skipped"] == 0
-    assert apply_body["summary"]["failed"] == 0
+    assert applied.status_code == 409
+    assert "blocked" in applied.json()["detail"]
 
     mame_text = (drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(encoding="utf-8")
     model2_text = (drive_root / "Emulators" / "Sega Model 2" / "EMULATOR.INI").read_text(encoding="utf-8")
     supermodel_text = (drive_root / "Emulators" / "Super Model" / "Config" / "Supermodel.ini").read_text(encoding="utf-8")
-    assert "P1_BUTTON1" in mame_text
-    assert "BEGIN CONTROLLER CHUCK GENERATED" in model2_text
-    assert 'InputP1Button1 = "JOY1_BUTTON1"' in model2_text
-    assert "BEGIN CONTROLLER CHUCK GENERATED" in supermodel_text
-    assert 'InputGuard = "JOY1_BUTTON1"' in supermodel_text
-    assert list((drive_root / ".aa" / "backups").glob("*/*default.cfg"))
+    assert "P1_BUTTON1" not in mame_text
+    assert "BEGIN CONTROLLER CHUCK GENERATED" not in model2_text
+    assert "BEGIN CONTROLLER CHUCK GENERATED" not in supermodel_text
 
 
 def test_configure_all_targets_none_uses_default_four_targets(tmp_path, monkeypatch):
@@ -171,18 +218,8 @@ def test_configure_all_targets_none_uses_default_four_targets(tmp_path, monkeypa
     assert preview["summary"]["targets"] == 4
     assert [lane["emulator"] for lane in preview["lanes"]] == expected_targets
 
-    applied = appliance_mapping.apply_configure_all(
-        drive_root,
-        manifest={"sanctioned_paths": ["config", "Emulators", "Arcade Assistant", ".aa"]},
-        user_profile_id="dad",
-        preview_id=preview["preview_id"],
-        targets=None,
-    )
-
-    assert applied["status"] == "applied"
-    assert applied["target_ids"] == expected_targets
-    assert applied["summary"]["applied"] == 4
-    assert applied["summary"]["failed"] == 0
+    assert preview["can_apply"] is False
+    assert next(lane for lane in preview["lanes"] if lane["emulator"] == "model2")["status"] == "blocked"
 
 
 def test_configure_all_route_targets_none_end_to_end(tmp_path, monkeypatch):
@@ -204,11 +241,8 @@ def test_configure_all_route_targets_none_end_to_end(tmp_path, monkeypatch):
         headers=_headers("config"),
         json={"user_profile_id": "dad", "preview_id": preview_body["preview_id"]},
     )
-    assert applied.status_code == 200
-    applied_body = applied.json()
-    assert applied_body["target_ids"] == expected_targets
-    assert applied_body["summary"]["applied"] == 4
-    assert applied_body["summary"]["failed"] == 0
+    assert applied.status_code == 409
+    assert "blocked" in applied.json()["detail"]
 
 
 def test_configure_all_rejects_wiz_owned_cemu_target(tmp_path, monkeypatch):
@@ -288,114 +322,31 @@ def test_drive_root_not_set_blocks_controller_config_routes(tmp_path, monkeypatc
         assert "AA_DRIVE_ROOT" in response.json()["detail"]
 
 
-def test_configure_all_readback_failure_restores_original_and_reports_backup(tmp_path, monkeypatch):
-    drive_root = _prepare_drive(tmp_path, monkeypatch)
-    target_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
-    original = target_path.read_text(encoding="utf-8")
-    preview = appliance_mapping.preview_configure_all(drive_root, user_profile_id="dad", targets=["mame"])
-
-    def write_corrupt_readback(path: Path, text: str) -> None:
-        path.write_text("corrupt readback", encoding="utf-8")
-
-    monkeypatch.setattr(appliance_mapping, "_atomic_write_text", write_corrupt_readback)
-
-    result = appliance_mapping.apply_configure_all(
-        drive_root,
-        manifest={"sanctioned_paths": ["config", "Emulators", "Arcade Assistant", ".aa"]},
-        user_profile_id="dad",
-        preview_id=preview["preview_id"],
-        targets=["mame"],
-    )
-
-    lane = result["lanes"][0]
-    assert result["status"] == "partial"
-    assert result["summary"]["failed"] == 1
-    assert result["summary"]["rolled_back"] == 1
-    assert lane["status"] == "failed"
-    assert lane["backup_path"]
-    assert lane["rollback_status"] == "restored"
-    assert target_path.read_text(encoding="utf-8") == original
-
-
-def test_configure_all_rollback_continues_when_one_restore_fails(tmp_path, monkeypatch):
-    drive_root = _prepare_drive(tmp_path, monkeypatch)
-    mame_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
-    model2_path = drive_root / "Emulators" / "Sega Model 2" / "EMULATOR.INI"
-    mame_original = mame_path.read_text(encoding="utf-8")
-    model2_original = model2_path.read_text(encoding="utf-8")
-    preview = appliance_mapping.preview_configure_all(
-        drive_root,
-        user_profile_id="dad",
-        targets=["mame", "model2"],
-    )
-
-    def fail_audit(entry: dict) -> None:
-        raise RuntimeError("audit offline")
-
-    original_restore = appliance_mapping.restore_from_backup
-    restored_targets = []
-
-    def fail_mame_restore_once(backup_path: Path, target_path: Path) -> bool:
-        restored_targets.append(target_path.name)
-        if target_path.name == "default.cfg":
-            raise OSError("simulated restore failure")
-        return original_restore(backup_path, target_path)
-
-    monkeypatch.setattr(appliance_mapping.audit_log, "append_strict", fail_audit)
-    monkeypatch.setattr(appliance_mapping, "restore_from_backup", fail_mame_restore_once)
-
-    result = appliance_mapping.apply_configure_all(
-        drive_root,
-        manifest={"sanctioned_paths": ["config", "Emulators", "Arcade Assistant", ".aa"]},
-        user_profile_id="dad",
-        preview_id=preview["preview_id"],
-        targets=["mame", "model2"],
-    )
-
-    assert result["status"] == "failed"
-    assert result["summary"]["rollback_failed"] == 1
-    assert result["summary"]["rollback_complete"] is False
-    assert "default.cfg" in restored_targets
-    assert "EMULATOR.INI" in restored_targets
-    assert mame_path.read_text(encoding="utf-8") != mame_original
-    assert model2_path.read_text(encoding="utf-8") == model2_original
-
-
 def test_configure_all_audit_failure_rolls_back_and_blocks_success_state(tmp_path, monkeypatch):
     drive_root = _prepare_drive(tmp_path, monkeypatch)
-    target_path = drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg"
-    original = target_path.read_text(encoding="utf-8")
+    ctrlr_path = drive_root / "Emulators" / "MAME" / "ctrlr" / "arcadeassistant_chuck.cfg"
+    ini_path = drive_root / "Emulators" / "MAME" / "mame.ini"
     preview = appliance_mapping.preview_configure_all(drive_root, user_profile_id="dad", targets=["mame"])
 
-    def fail_audit(entry: dict) -> None:
+    def fail_audit(entry: dict, **_kwargs) -> None:
         raise RuntimeError("audit offline")
 
-    monkeypatch.setattr(appliance_mapping.audit_log, "append_strict", fail_audit)
+    monkeypatch.setattr(chuck_transaction.audit_log, "append_strict", fail_audit)
 
-    result = appliance_mapping.apply_configure_all(
-        drive_root,
-        manifest={"sanctioned_paths": ["config", "Emulators", "Arcade Assistant", ".aa"]},
-        user_profile_id="dad",
-        preview_id=preview["preview_id"],
-        targets=["mame"],
-    )
+    try:
+        appliance_mapping.apply_configure_all(
+            drive_root,
+            manifest={"sanctioned_paths": ["config", "Emulators", "Arcade Assistant", ".aa"]},
+            user_profile_id="dad",
+            preview_id=preview["preview_id"],
+            targets=["mame"],
+        )
+        raise AssertionError("audit failure should fail the transaction")
+    except appliance_mapping.ChuckApplianceError as exc:
+        assert "rolled back" in str(exc)
 
-    lane = result["lanes"][0]
-    assert result["status"] == "failed"
-    assert result["audit_log_written"] is False
-    assert "audit offline" in result["audit_error"]
-    assert result["summary"]["audit_failed"] == 1
-    assert result["summary"]["rolled_back"] == 1
-    assert lane["status"] == "rolled_back"
-    assert lane["backup_path"]
-    assert lane["rollback_status"] == "restored"
-    assert target_path.read_text(encoding="utf-8") == original
-
-    tendency_path = drive_root / "Arcade Assistant" / "profiles" / "dad" / "tendencies.json"
-    if tendency_path.exists():
-        tendency = json.loads(tendency_path.read_text(encoding="utf-8"))
-        panel = tendency.get("panels", {}).get("controller_chuck", {})
-        assert "last_configure_all" not in panel
+    assert not ctrlr_path.exists()
+    assert not ini_path.exists()
 
 
 def test_configure_all_can_preview_and_apply_mame_first(tmp_path, monkeypatch):
@@ -426,7 +377,7 @@ def test_configure_all_can_preview_and_apply_mame_first(tmp_path, monkeypatch):
         json={"user_profile_id": "dad", "preview_id": preview_body["preview_id"]},
     )
     assert wrong_scope.status_code == 409
-    assert "Preview confirmation is required" in wrong_scope.json()["detail"]
+    assert "does not match" in wrong_scope.json()["detail"]
 
     applied = client.post(
         "/api/local/chuck/configure-all/apply",
@@ -439,9 +390,12 @@ def test_configure_all_can_preview_and_apply_mame_first(tmp_path, monkeypatch):
     assert apply_body["summary"]["targets"] == 1
     assert apply_body["summary"]["applied"] == 1
 
-    mame_text = (drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(encoding="utf-8")
+    mame_text = (drive_root / "Emulators" / "MAME" / "ctrlr" / "arcadeassistant_chuck.cfg").read_text(encoding="utf-8")
+    mame_ini = (drive_root / "Emulators" / "MAME" / "mame.ini").read_text(encoding="utf-8")
     model2_text = (drive_root / "Emulators" / "Sega Model 2" / "EMULATOR.INI").read_text(encoding="utf-8")
     assert "P1_BUTTON1" in mame_text
+    assert 'device="XInput Player 1" controller="JOYCODE_1"' in mame_text
+    assert "ctrlr arcadeassistant_chuck" in mame_ini
     assert "BEGIN CONTROLLER CHUCK GENERATED" not in model2_text
 
 
@@ -492,14 +446,33 @@ def test_profile_game_override_is_saved_to_tendency_and_leaves_controls_json_unc
     ]
 
     model2_text = (drive_root / "Emulators" / "Sega Model 2" / "EMULATOR.INI").read_text(encoding="utf-8")
-    assert 'InputP1Button1 = "JOY1_BUTTON2"' in model2_text
+    assert "BEGIN CONTROLLER CHUCK GENERATED" not in model2_text
+    mame_text = (drive_root / "Emulators" / "MAME" / "ctrlr" / "arcadeassistant_chuck.cfg").read_text(encoding="utf-8")
+    assert "JOYCODE_1_BUTTON2" in mame_text
+
+    override_id = body["override"]["override_id"]
+    missing_delete_preview = client.delete(
+        f"/api/local/chuck/overrides/{override_id}?user_profile_id=dad",
+        headers=_headers("config"),
+    )
+    assert missing_delete_preview.status_code == 409
+    assert "preview confirmation" in missing_delete_preview.json()["detail"]
+
+    delete_preview = client.post(
+        f"/api/local/chuck/overrides/{override_id}/delete-preview?user_profile_id=dad",
+        headers=_headers("state"),
+    )
+    assert delete_preview.status_code == 200
+    assert delete_preview.json()["status"] == "preview_ready"
 
     removed = client.delete(
-        f"/api/local/chuck/overrides/{body['override']['override_id']}?user_profile_id=dad",
+        f"/api/local/chuck/overrides/{override_id}?user_profile_id=dad"
+        f"&preview_id={delete_preview.json()['preview_id']}",
         headers=_headers("config"),
     )
     assert removed.status_code == 200
     assert removed.json()["status"] == "removed"
+    assert removed.json()["apply_result"]["transaction"]["readback_verified"] is True
 
     next_preview = client.post(
         "/api/local/chuck/configure-all/preview",
@@ -508,6 +481,38 @@ def test_profile_game_override_is_saved_to_tendency_and_leaves_controls_json_unc
     )
     assert next_preview.status_code == 200
     assert next_preview.json()["mapping_source"] == "controls_json"
+
+
+def test_supermodel_maps_supported_digital_game_families_and_preserves_specialty_inputs(tmp_path, monkeypatch):
+    drive_root = _prepare_drive(tmp_path, monkeypatch)
+    path = drive_root / "Emulators" / "Super Model" / "Config" / "Supermodel.ini"
+    path.write_text(
+        'InputSteering = "JOY9_XAXIS"\nInputTrigger = "MOUSE1_LEFT_BUTTON"\n',
+        encoding="utf-8",
+    )
+
+    preview = appliance_mapping.preview_configure_all(
+        drive_root,
+        user_profile_id="dad",
+        targets=["supermodel"],
+    )
+    result = appliance_mapping.apply_configure_all(
+        drive_root,
+        manifest={"sanctioned_paths": ["config", "Emulators", "Arcade Assistant", ".aa"]},
+        user_profile_id="dad",
+        preview_id=preview["preview_id"],
+        targets=["supermodel"],
+    )
+
+    assert result["status"] == "applied"
+    written = path.read_text(encoding="utf-8")
+    assert 'InputGuard = "JOY1_BUTTON1"' in written
+    assert 'InputShift = "JOY1_BUTTON1"' in written
+    assert 'InputShortPass = "JOY1_BUTTON1"' in written
+    assert 'InputJump = "JOY1_BUTTON4"' in written
+    assert 'InputShoot2 = "JOY2_BUTTON3"' in written
+    assert 'InputSteering = "JOY9_XAXIS"' in written
+    assert 'InputTrigger = "MOUSE1_LEFT_BUTTON"' in written
 
 
 def test_override_preview_requires_fresh_or_explicit_game_context(tmp_path, monkeypatch):

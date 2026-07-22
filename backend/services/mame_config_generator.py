@@ -240,7 +240,12 @@ def _get_joycode_for_control(control_key: str, xinput_map: Dict[str, str]) -> st
         return f"JOYCODE_{player_num}_BUTTON1"
 
 
-def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> str:
+def _convert_captured_to_mame_joycode(
+    captured_code: str,
+    control_key: str,
+    *,
+    strict: bool = False,
+) -> str:
     """Convert a captured XInput/gamepad code to MAME JOYCODE format.
     
     The Learn Wizard captures codes like:
@@ -277,6 +282,36 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
         js_num = int(xinput_match.group(1)) + 1
     elif winmm_match:
         js_num = int(winmm_match.group(1)) + 1
+
+    # MAME 0.256's XInput provider exposes gamepad face/shoulder/thumb buttons
+    # as buttons 1-8 and the two triggers as slider switch inputs.  Do not
+    # pretend triggers are buttons: that was the source of working previews
+    # which did not work on the cabinet.
+    xinput_suffix = re.sub(r"^XINPUT_\d+_", "", code_upper)
+    xinput_buttons = {
+        "A": 1,
+        "BUTTON_A": 1,
+        "B": 2,
+        "BUTTON_B": 2,
+        "X": 3,
+        "BUTTON_X": 3,
+        "Y": 4,
+        "BUTTON_Y": 4,
+        "LEFT_SHOULDER": 5,
+        "LB": 5,
+        "RIGHT_SHOULDER": 6,
+        "RB": 6,
+        "LEFT_THUMB": 7,
+        "LEFT_STICK_BUTTON": 7,
+        "RIGHT_THUMB": 8,
+        "RIGHT_STICK_BUTTON": 8,
+    }
+    if xinput_match and xinput_suffix in xinput_buttons:
+        return f"JOYCODE_{js_num}_BUTTON{xinput_buttons[xinput_suffix]}"
+    if xinput_match and xinput_suffix in {"LEFT_TRIGGER", "LT"}:
+        return f"JOYCODE_{js_num}_SLIDER1_POS_SWITCH"
+    if xinput_match and xinput_suffix in {"RIGHT_TRIGGER", "RT"}:
+        return f"JOYCODE_{js_num}_SLIDER2_POS_SWITCH"
 
     # Select/back is the cabinet coin action for MAME. Do this before generic
     # button math so BTN_6_JS0 cannot turn coin into BUTTON7.
@@ -367,7 +402,14 @@ def _convert_captured_to_mame_joycode(captured_code: str, control_key: str) -> s
     if "SELECT" in code_upper or "BACK" in code_upper:
         return f"JOYCODE_{js_num}_SELECT"
     
-    # Fallback: try to guess from control_key
+    if strict:
+        raise MAMEConfigError(
+            f"Unsupported captured input '{captured_code}' for {control_key}; "
+            "rerun Chuck's guided setup instead of guessing a MAME binding."
+        )
+
+    # Compatibility fallback for legacy callers. Chuck's appliance renderer
+    # always opts into strict mode.
     logger.warning(f"Couldn't parse captured code '{captured_code}', falling back to control_key")
     player_num = control_key[1] if control_key.startswith("p") else str(js_num)
     
@@ -388,7 +430,12 @@ def _mame_port_tag(port_name: str, control_type: str) -> str:
         return control_type
     return f"{port_name}_{control_type}"
 
-def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
+def generate_mame_config(
+    mapping_dict: Dict[str, Any],
+    *,
+    strict_captures: bool = False,
+    device_bindings: Optional[List[Dict[str, str]]] = None,
+) -> str:
     """Generate MAME default.cfg XML from Mapping Dictionary.
     
     Supports adaptive mode detection:
@@ -423,6 +470,13 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
 
         # Add input section
         input_elem = ET.SubElement(system, "input")
+
+        for binding in device_bindings or []:
+            device = str(binding.get("device") or "").strip()
+            controller = str(binding.get("controller") or "").strip().upper()
+            if not device or not re.fullmatch(r"JOYCODE_[1-4]", controller):
+                raise MAMEConfigError("Invalid MAME mapdevice binding.")
+            ET.SubElement(input_elem, "mapdevice", device=device, controller=controller)
 
         # Generate port entries for each mapped control
         ports_added = set()
@@ -540,12 +594,21 @@ def generate_mame_config(mapping_dict: Dict[str, Any]) -> str:
                     mame_code = _get_keycode_for_control(control_key, control_data)
                 else:
                     # XInput mode: use captured keycode if available, else fallback
-                    captured_keycode = control_data.get("keycode", "")
+                    raw_input = control_data.get("raw_input") if isinstance(control_data.get("raw_input"), dict) else {}
+                    captured_keycode = control_data.get("keycode") or raw_input.get("keycode") or raw_input.get("code") or ""
                     if captured_keycode:
                         # Convert captured XInput code to MAME JOYCODE format
-                        mame_code = _convert_captured_to_mame_joycode(captured_keycode, control_key)
+                        mame_code = _convert_captured_to_mame_joycode(
+                            captured_keycode,
+                            control_key,
+                            strict=strict_captures,
+                        )
                     else:
-                        # Fallback to hardcoded mapping if no capture
+                        if strict_captures:
+                            raise MAMEConfigError(
+                                f"No physical input was captured for {control_key}; rerun Chuck's guided setup."
+                            )
+                        # Compatibility fallback for legacy callers.
                         mame_code = _get_joycode_for_control(control_key, XINPUT_BUTTON_MAP)
 
                 # Add newseq element with our binding

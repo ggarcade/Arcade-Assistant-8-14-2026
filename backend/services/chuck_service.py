@@ -23,6 +23,7 @@ from backend.services.chuck_constitution import (
     route_for_text,
 )
 from backend.services.chuck_readiness_service import build_chuck_readiness
+from backend.services.chuck_cabinet_snapshot import build_chuck_cabinet_snapshot
 from backend.services.drive_a_ai_client import SecureAIClient
 from backend.services.usb_detector import detect_arcade_boards
 
@@ -97,11 +98,24 @@ def _build_live_hardware_context() -> Dict[str, Any]:
             boards[0] if boards else None,
         )
 
+    try:
+        cabinet_snapshot = build_chuck_cabinet_snapshot(
+            _CANONICAL_DRIVE_ROOT,
+            live_boards=boards,
+        )
+    except Exception as exc:
+        logger.warning("panel=chuck cabinet_snapshot_unavailable error=%s", type(exc).__name__)
+        cabinet_snapshot = {
+            "ready": False,
+            "blockers": [{"code": "snapshot_unavailable", "detail": str(exc)}],
+        }
+
     return {
         "status": "connected" if primary else "not_detected",
         "connected_board": _compact_live_board(primary) if primary else None,
         "detected_boards": [_compact_live_board(board) for board in boards],
         "source": "canonical_board_lane",
+        "cabinet_snapshot": cabinet_snapshot,
         "truth_note": (
             "Live canonical detection is authoritative for what is physically connected; "
             "saved controls.json board identity is configuration history, not live proof."

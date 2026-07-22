@@ -78,10 +78,6 @@ def test_d7_demul_flycast_and_gun_config_asks_route_to_gunner(text, mode, sessio
         "configure mame gamepad controls",
         "configure model2 buttons",
         "configure supermodel inputs",
-        "preview RetroArch-Arcade controls",
-        "configure Sega Naomi joystick",
-        "Sammy Atomiswave controller status",
-        "map SNK Neo Geo MVS inputs",
     ],
 )
 def test_chuck_owned_arcade_lane_asks_do_not_handoff(text):
@@ -102,6 +98,17 @@ def test_console_retroarch_asks_still_route_to_wiz(text):
     assert routed["targetGem"] == "Wiz"
 
 
+def test_retroarch_arcade_is_not_claimed_as_a_fifth_chuck_lane():
+    routed = route_for_text(
+        "preview RetroArch-Arcade controls",
+        mode="chat",
+        session_audience="customer",
+    )
+
+    assert routed is not None
+    assert routed["targetGem"] == "Wiz"
+
+
 def test_direct_capability_discovery_uses_template_without_ai():
     direct = detect_direct_template(
         "what can you do?",
@@ -117,13 +124,13 @@ def test_direct_capability_discovery_uses_template_without_ai():
     assert "flycast_arcade" not in direct["message"]
 
 
-def test_registry_keeps_four_native_configure_all_targets_and_separate_retroarch_arcade_lane():
+def test_registry_keeps_exactly_four_native_arcade_lanes():
     assert CHUCK_CAPABILITY_REGISTRY["controls.configure_all"]["targetHint"] == (
         "mame, mame_gamepad, model2, supermodel"
     )
     for lane_id in ["mame", "mame_gamepad", "model2", "supermodel"]:
         assert lane_id in CHUCK_CAPABILITY_REGISTRY
-    assert CHUCK_CAPABILITY_REGISTRY["retroarch_arcade"]["access"] == "readable"
+    assert "retroarch_arcade" not in CHUCK_CAPABILITY_REGISTRY
     assert "demul" not in CHUCK_CAPABILITY_REGISTRY
     assert "flycast_arcade" not in CHUCK_CAPABILITY_REGISTRY
 
