@@ -5,6 +5,18 @@ from backend.services.chuck_cabinet_snapshot import (
     build_chuck_cabinet_snapshot,
     required_controls,
 )
+from backend.services.pacto_identity import detect_pacto_model, same_encoder_family
+
+
+def _native_face(name="USB Input Device"):
+    """The Pacto board's raw HID face: generic Windows name, no Pacto token."""
+    return {
+        "detected": True,
+        "name": name,
+        "vid": "0xd209",
+        "pid": "0x15a1",
+        "vid_pid": "d209:15a1",
+    }
 
 
 def _board(model="2000T", players=2):
@@ -131,3 +143,111 @@ def test_explicit_non_cabinet_input_blocks_readiness(tmp_path):
     assert snapshot["mapping"]["foreign_source_controls"] == ["p1.button1"]
     assert "foreign_input_source" in {item["code"] for item in snapshot["blockers"]}
     assert snapshot["ready"] is False
+
+
+def test_native_face_flip_still_matches_saved_pacto_mapping(tmp_path):
+    """Mapping taught on the XInput face must survive the board re-enumerating
+    on its native d209:15a1 HID face — same physical encoder, different face."""
+    _write_mapping(tmp_path, _board())
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[_native_face()],
+        accepted_proof={"expected_source": {"vid_pid": "d209:15a1"}},
+    )
+
+    codes = {item["code"] for item in snapshot["blockers"]}
+    assert snapshot["mapping"]["board_matches"] is True
+    assert "saved_board_mismatch" not in codes
+    assert snapshot["ready"] is True
+
+
+def test_spoofed_face_flip_matches_when_saved_carries_pacto_identity(tmp_path):
+    """Reverse flip: mapping taught on the promoted native face must survive
+    the board coming back as the topology XInput board."""
+    saved_native = {**_native_face(name="Pacto Tech Encoder"), "board_type": "Pacto_Native"}
+    _write_mapping(tmp_path, saved_native)
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[_board()],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+    )
+
+    codes = {item["code"] for item in snapshot["blockers"]}
+    assert snapshot["mapping"]["board_matches"] is True
+    assert "saved_board_mismatch" not in codes
+
+
+def test_proof_survives_face_flip_when_both_records_carry_pacto_evidence(tmp_path):
+    """A proof accepted on the native face stays valid on the XInput face —
+    the physical wiring the proof verified did not change."""
+    _write_mapping(tmp_path, _board())
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[_board()],
+        accepted_proof={
+            "board_fingerprint": "old-face-fingerprint",
+            "expected_source": {"name": "Pacto Tech Encoder", "vid": "0xd209", "pid": "0x15a1"},
+        },
+    )
+
+    assert snapshot["input_proof"]["matches_live_board"] is True
+    assert "input_proof_mismatch" not in {item["code"] for item in snapshot["blockers"]}
+
+
+def test_authoritative_pick_prefers_topology_board_over_raw_face(tmp_path):
+    """When both faces are present, the hub-parented logical board wins the
+    verdict regardless of OS enumeration order."""
+    topology = _board()
+    for volatile in ("authority_status", "board_class", "confidence"):
+        topology.pop(volatile)
+    _write_mapping(tmp_path, _board())
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[_native_face(), topology],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+    )
+
+    assert snapshot["board"]["name"] == "PactoTech 2000T"
+
+
+def test_mismatch_detail_names_both_boards(tmp_path):
+    """Operator-facing mismatch text names the boards, not just hex pairs."""
+    _write_mapping(tmp_path, {"name": "Brook UFB", "vid": "0x0c12", "pid": "0x0ef8"})
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[_board()],
+        accepted_proof=None,
+    )
+
+    detail = next(
+        item["detail"] for item in snapshot["blockers"] if item["code"] == "saved_board_mismatch"
+    )
+    assert "Brook UFB" in detail
+    assert "0c12:0ef8" in detail
+    assert "PactoTech 2000T" in detail
+
+
+def test_brook_never_family_matches_pacto():
+    """Fail-safe direction: only positive Pacto evidence on BOTH sides
+    collapses faces. A Brook or a bare Xbox pad stays a different board."""
+    pacto = _board()
+    brook = {"name": "Brook UFB", "vid": "0x0c12", "pid": "0x0ef8"}
+    bare_xbox_pad = {"name": "Xbox 360 Controller", "vid": "0x045e", "pid": "0x028e"}
+    native = _native_face()
+
+    assert same_encoder_family(pacto, native) is True
+    assert same_encoder_family(brook, pacto) is False
+    assert same_encoder_family(bare_xbox_pad, native) is False
+
+
+def test_detect_pacto_model_promotes_native_face():
+    """The generic-named native face is promoted to a Pacto identity, but NOT
+    into the XInput board_type set (its capture path is keyboard-mode)."""
+    promoted = detect_pacto_model({"vid": "0xd209", "pid": "0x15a1", "product_string": "USB Input Device"})
+
+    assert promoted is not None
+    assert promoted["vendor"] == "Pacto Tech"
+    assert promoted["board_type"] == "Pacto_Native"
+
+    untouched = detect_pacto_model({"vid": "0xd209", "pid": "0x0511", "product_string": "Ultimarc J-PAC"})
+    assert untouched is None

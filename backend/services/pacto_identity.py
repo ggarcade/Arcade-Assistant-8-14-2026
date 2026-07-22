@@ -9,7 +9,7 @@ rounded differently). This module is the only place those rules live now.
 Adding a new Pacto SKU
 ----------------------
 1. Add its VID/PID to ``SPOOFED_XINPUT_VID_PIDS`` if it spoofs XInput, or
-   ignore this step if it has its own native USB descriptor.
+   to ``PACTO_NATIVE_VID_PIDS`` if it is the board's own native descriptor.
 2. Add the lowercase identity token prefix to ``PACTO_TOKEN_PREFIXES`` if
    the new SKU's product string introduces a new family token.
 3. Add the model code to ``PACTO_XINPUT_BOARD_TYPES`` if the input detection
@@ -57,6 +57,18 @@ PACTO_XINPUT_BOARD_TYPES: FrozenSet[str] = frozenset({
     "pacto_2000t",
     "pacto_4000t",
     "standalone_xinput",
+})
+
+# Native (non-spoofed) USB faces of Pacto encoder boards. The same physical
+# board that spoofs 045e:028e in XInput mode enumerates as this pair on its
+# raw HID/keyboard face, with a generic Windows product string ("USB Input
+# Device") that carries no Pacto token — so identity must key off the exact
+# VID/PID pair. Evidence (golden cabinet, 2026-07-22): the operator
+# declaration binding ``pacto_paxco_2000t`` was saved against d209:15a1.
+# Exact pairs only — d209 is Ultimarc's VID and other d209 products are
+# genuine Ultimarc boards, never Pacto faces.
+PACTO_NATIVE_VID_PIDS: FrozenSet[str] = frozenset({
+    "d209:15a1",  # PactoTech 2000T raw HID/keyboard-mode face
 })
 
 # Fields scanned when building a board's identity haystack for token search.
@@ -159,6 +171,46 @@ def is_pacto_xinput_board_type(board_type: Optional[str]) -> bool:
     return str(board_type).lower() in PACTO_XINPUT_BOARD_TYPES
 
 
+def is_pacto_native_vid_pid(vid: Any, pid: Any) -> bool:
+    """True if the raw VID/PID is a known native Pacto board face."""
+    return normalize_vid_pid(vid, pid) in PACTO_NATIVE_VID_PIDS
+
+
+def has_pacto_evidence(board: Dict[str, Any]) -> bool:
+    """True when a board dict carries POSITIVE Pacto-family evidence.
+
+    Positive means a Pacto identity token in any identity field or a known
+    native Pacto VID/PID. A spoofed-XInput VID/PID alone is deliberately NOT
+    evidence — 045e:028e could be any customer's Xbox pad, and treating it
+    as family would let a random gamepad impersonate the cabinet encoder.
+    """
+    if not isinstance(board, dict):
+        return False
+    if looks_like_pacto(board):
+        return True
+    return is_pacto_native_vid_pid(board.get("vid"), board.get("pid"))
+
+
+def same_encoder_family(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when two board records describe the same physical encoder family.
+
+    Face-invariance primitive for saved-vs-live reconciliation: one physical
+    Pacto board legitimately enumerates under different identities per boot
+    or mode (native d209:15a1 HID face, spoofed 045e:028e XInput face, the
+    topology-promoted logical board). Matching requires BOTH sides to carry
+    positive Pacto evidence (see :func:`has_pacto_evidence`), so a Brook
+    board, a bare Xbox pad, or any unknown device still mismatches and the
+    operator is asked to re-teach — mismatch stays the fail-safe direction.
+    """
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    a_pair = normalize_vid_pid(a.get("vid"), a.get("pid"))
+    b_pair = normalize_vid_pid(b.get("vid"), b.get("pid"))
+    if a_pair and b_pair and a_pair == b_pair:
+        return True
+    return has_pacto_evidence(a) and has_pacto_evidence(b)
+
+
 def detect_pacto_model(board: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Identify the Pacto board model from product string tokens.
 
@@ -172,7 +224,8 @@ def detect_pacto_model(board: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     haystack = build_identity_haystack(board)
     has_pacto_token = looks_like_pacto(board)
     has_spoofed_vid = is_spoofed_xinput_vid_pid(board.get("vid"), board.get("pid"))
-    if not (has_pacto_token or has_spoofed_vid):
+    has_native_vid = is_pacto_native_vid_pid(board.get("vid"), board.get("pid"))
+    if not (has_pacto_token or has_spoofed_vid or has_native_vid):
         return None
 
     if "4000t" in haystack:
@@ -188,6 +241,14 @@ def detect_pacto_model(board: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "vendor": "Pacto Tech",
             "board_type": "Pacto_2000T",
             "players": 2,
+        }
+    if has_native_vid:
+        # Native HID/keyboard-mode face: promote the identity but NOT into the
+        # XInput board_type set — capture on this face is keyboard-path.
+        return {
+            "name": "Pacto Tech Encoder",
+            "vendor": "Pacto Tech",
+            "board_type": "Pacto_Native",
         }
     if has_pacto_token:
         return {

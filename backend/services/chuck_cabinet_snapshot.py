@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .chuck.input_proof import load_accepted_input_proof
+from .pacto_identity import same_encoder_family
 from .usb_detector import detect_arcade_boards
 
 
@@ -61,6 +62,11 @@ def _authoritative_board(boards: Iterable[Dict[str, Any]]) -> Optional[Dict[str,
         key=lambda board: (
             str(board.get("authority_status") or "") == "cabinet_authoritative",
             str(board.get("board_class") or "") == "cabinet_encoder",
+            # Topology-promoted logical boards (hub-parented, typed) outrank a
+            # raw enumerated face of the same hardware; without this the pick
+            # depends on OS enumeration order and the operator sees a generic
+            # "USB Input Device" verdict on a recognized board.
+            bool(board.get("parent_hub") and board.get("board_type")),
             float(board.get("confidence") or 0),
         ),
         reverse=True,
@@ -122,6 +128,12 @@ def _saved_mapping(drive_root: Path) -> Dict[str, Any]:
     return result
 
 
+def _board_label(board: Dict[str, Any], vid_pid: str) -> str:
+    name = str((board or {}).get("name") or "").strip()
+    ident = vid_pid or "unknown"
+    return f"'{name}' ({ident})" if name else ident
+
+
 def _proof_matches(proof: Optional[Dict[str, Any]], live_fingerprint: Optional[str], live_board: Optional[Dict[str, Any]]) -> bool:
     if not proof or not live_board:
         return False
@@ -129,7 +141,12 @@ def _proof_matches(proof: Optional[Dict[str, Any]], live_fingerprint: Optional[s
     if live_fingerprint and proof_fingerprint == live_fingerprint:
         return True
     expected = proof.get("expected_source") if isinstance(proof.get("expected_source"), dict) else {}
-    return bool(_vid_pid(expected) and _vid_pid(expected) == _vid_pid(live_board))
+    if _vid_pid(expected) and _vid_pid(expected) == _vid_pid(live_board):
+        return True
+    # Same face-invariance as the saved-board check: a proof captured on one
+    # face of the encoder stays valid when the board re-enumerates on another
+    # face, but only when BOTH records carry positive family evidence.
+    return same_encoder_family(expected, live_board)
 
 
 def build_chuck_cabinet_snapshot(
@@ -156,7 +173,18 @@ def build_chuck_cabinet_snapshot(
     saved_board = payload.get("board") if isinstance(payload.get("board"), dict) else {}
     saved_vid_pid = _vid_pid(saved_board)
     live_vid_pid = _vid_pid(live_board or {})
-    board_matches = bool(live_board and saved_board and live_vid_pid and live_vid_pid == saved_vid_pid)
+    # Face-invariant match: one physical encoder can enumerate under
+    # different VID/PID faces per boot or mode. Exact pair equality OR
+    # positive family evidence on BOTH sides counts as the same board;
+    # anything else stays a mismatch (fail-safe: re-teach).
+    board_matches = bool(
+        live_board
+        and saved_board
+        and (
+            (live_vid_pid and live_vid_pid == saved_vid_pid)
+            or same_encoder_family(saved_board, live_board)
+        )
+    )
 
     saved_mode = str(payload.get("player_mode") or payload.get("topology") or "").lower()
     if capacity == 2:
@@ -209,7 +237,10 @@ def build_chuck_cabinet_snapshot(
     elif not board_matches:
         blockers.append({
             "code": "saved_board_mismatch",
-            "detail": f"Saved board {saved_vid_pid or 'unknown'} does not match live board {live_vid_pid or 'unknown'}.",
+            "detail": (
+                f"Saved board {_board_label(saved_board, saved_vid_pid)} does not match "
+                f"live board {_board_label(live_board or {}, live_vid_pid)}."
+            ),
         })
     if missing or empty:
         blockers.append({
