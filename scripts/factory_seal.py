@@ -34,6 +34,12 @@ TARGET_MARKER = Path(".aa/factory-seal-target.json")
 QUARANTINE_NAME = ".factory-seal-quarantine"
 UNPROVISIONED_DEVICE_ID = "generate-a-uuid-on-first-boot"
 SCOREKEEPER_CONFIRMATION = "DELETE SCOREKEEPER"
+DRIVE_RESIDUE_DIR_NAMES = ("backups", "handoff", "AA-Recovery-Backups", "basement-overlays-backup")
+AGENT_SCRATCH_DIR_NAMES = (".agent", ".claude", ".codex", ".kiro", ".vscode", "codex-tasks", "claude", "cloud_code", "agent-tools", "agents", "plan")
+LEGACY_AA_GLOB = ".aa.legacy*"
+PROMPT_TRAIL_DIR_NAMES = ("handoffs",)
+PROMPT_DATED_COMMENT_RE = re.compile(r"^\s*#{1,6}\s*Last updated:\s*\d{4}-\d{2}-\d{2}.*$", re.IGNORECASE)
+PROMPT_DATED_HEADING_RE = re.compile(r"^(#{1,6}\s.*\S)\s*\(\d{4}-\d{2}-\d{2}\)\s*$")
 SERVICE_KEY_NAMES = {"SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_ROLE_KEY"}
 TOKEN_KEY_NAMES = {
     "AA_DEVICE_TOKEN",
@@ -440,6 +446,144 @@ def _generate_mame_defaults(target: Path, factory_bytes: bytes) -> dict[Path, by
     }
 
 
+def _path_size(path: Path) -> int:
+    try:
+        if path.is_file():
+            return path.stat().st_size
+    except OSError:
+        return 0
+    total = 0
+    for current, _dirs, files in os.walk(path, topdown=True, followlinks=False):
+        current_path = Path(current)
+        for name in files:
+            try:
+                total += (current_path / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _sanitize_prompt_knowledge(text: str) -> tuple[str, list[str]]:
+    lines: list[str] = []
+    changes: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            lines.append(line)
+            continue
+        if not in_fence:
+            if PROMPT_DATED_COMMENT_RE.match(line):
+                changes.append(f"dropped dated line: {line.strip()}")
+                continue
+            heading = PROMPT_DATED_HEADING_RE.match(line)
+            if heading:
+                lines.append(heading.group(1))
+                changes.append(f"stripped dated suffix: {line.strip()}")
+                continue
+        lines.append(line)
+    if not changes:
+        return text, changes
+    return "\n".join(lines).rstrip("\n") + "\n", changes
+
+
+def _seal_prompts(target: Path, journal: MutationJournal) -> tuple[list[tuple[str, int]], dict[str, list[str]]]:
+    """Stage prompt trail-note removal and dated-override sanitization."""
+    prompts = target / REPO_DIR_NAME / "prompts"
+    removed: list[tuple[str, int]] = []
+    sanitized: dict[str, list[str]] = {}
+    if not prompts.is_dir():
+        return removed, sanitized
+    for dirname in PROMPT_TRAIL_DIR_NAMES:
+        trail = prompts / dirname
+        if trail.exists():
+            size = _path_size(trail)
+            if journal.stage_remove(trail):
+                removed.append((trail.relative_to(target).as_posix(), size))
+    for knowledge in sorted(prompts.glob("*_knowledge.md")):
+        original = knowledge.read_text(encoding="utf-8")
+        cleaned, changes = _sanitize_prompt_knowledge(original)
+        if changes:
+            journal.replace_bytes(knowledge, cleaned.encode("utf-8"))
+            sanitized[knowledge.relative_to(target).as_posix()] = changes
+    return removed, sanitized
+
+
+def _find_residual_logs(target: Path) -> list[str]:
+    repo = target / REPO_DIR_NAME
+    pruned = {"node_modules", "dist", ".git", ".venv", QUARANTINE_NAME}
+    hits: list[str] = []
+    for base in (target / ".aa", repo):
+        if not base.is_dir():
+            continue
+        for current, dirs, files in os.walk(base, topdown=True, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in pruned]
+            current_path = Path(current)
+            inside_logs = "logs" in {part.lower() for part in current_path.relative_to(target).parts}
+            for name in files:
+                if name.lower().endswith(".log") or name.lower() == "changes.jsonl" or inside_logs:
+                    hits.append((current_path / name).relative_to(target).as_posix())
+    return sorted(hits)
+
+
+def _surviving_residue(target: Path) -> list[str]:
+    repo = target / REPO_DIR_NAME
+    candidates: list[Path] = [target / name for name in DRIVE_RESIDUE_DIR_NAMES]
+    candidates.extend([target / "logs", target / "state", target / "prompts", repo / "handoff"])
+    for scratch_root in (repo, target):
+        candidates.extend(scratch_root / name for name in AGENT_SCRATCH_DIR_NAMES)
+    candidates.extend(target.glob(LEGACY_AA_GLOB))
+    candidates.extend(repo.glob(LEGACY_AA_GLOB))
+    return sorted({path.relative_to(target).as_posix() for path in candidates if path.exists()})
+
+
+def _render_seal_report_md(report: dict) -> str:
+    removed_bytes: dict[str, int] = report.get("removed_bytes", {})
+    lines = [
+        "# Factory Seal Report",
+        "",
+        f"- Status: {report['status']}",
+        f"- Sealed at: {report['sealed_at']}",
+        f"- Source commit: {report.get('source_commit', 'unknown')}",
+        f"- Target root: {report['target_root']}",
+        f"- Bytes reclaimed: {report.get('bytes_reclaimed', 0):,}",
+        "",
+        "## Wiped",
+        "",
+        "| Path | Bytes |",
+        "| --- | ---: |",
+    ]
+    for rel in sorted(removed_bytes, key=lambda item: (-removed_bytes[item], item)):
+        lines.append(f"| {rel} | {removed_bytes[rel]:,} |")
+    lines.extend(["", "## Reset to factory", ""])
+    for key, action in sorted(report.get("env_audit", {}).items()):
+        if action in {"reset", "blanked", "added-reset", "added-blank"}:
+            lines.append(f"- .env {key}: {action}")
+    lines.append("- config/mappings/controls.json: restored from factory-default.json")
+    lines.append("- Emulators MAME/MAME Gamepad cfg/default.cfg: regenerated from factory defaults")
+    prompt_sanitization = report.get("prompt_sanitization", {})
+    lines.extend(["", "## Prompt sanitization", ""])
+    if prompt_sanitization:
+        for rel, changes in sorted(prompt_sanitization.items()):
+            for change in changes:
+                lines.append(f"- {rel}: {change}")
+    else:
+        lines.append("- none required")
+    residual = report.get("residual", {})
+    lines.extend(["", "## Residual", ""])
+    for label, size in sorted(residual.get("sizes_bytes", {}).items()):
+        lines.append(f"- {label}: {size:,} bytes")
+    lines.extend(
+        [
+            f"- Pre-existing log files remaining: {residual.get('log_files', 'unverified')}",
+            f"- Prompt trail notes remaining: {residual.get('prompt_trail_notes', 'unverified')}",
+            f"- Named residue dirs remaining: {residual.get('named_residue_dirs', 'unverified')}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _collect_removals(target: Path) -> list[Path]:
     repo = target / REPO_DIR_NAME
     paths: list[Path] = []
@@ -483,8 +627,13 @@ def _collect_removals(target: Path) -> list[Path]:
             repo / "state" / "teknoparrot_valid_games.json",
         ]
     )
-    for dirname in (".agent", ".claude", ".codex", ".kiro", ".vscode", "codex-tasks", "claude", "cloud_code", "agent-tools", "agents", "plan"):
-        paths.append(repo / dirname)
+    paths.extend(target / name for name in DRIVE_RESIDUE_DIR_NAMES)
+    paths.append(repo / "handoff")
+    paths.extend(target.glob(LEGACY_AA_GLOB))
+    paths.extend(repo.glob(LEGACY_AA_GLOB))
+    for scratch_root in (repo, target):
+        for dirname in AGENT_SCRATCH_DIR_NAMES:
+            paths.append(scratch_root / dirname)
     paths.extend(repo.glob("*.md"))
     paths.extend(path for path in (repo / "frontend").glob("dist-backup*") if path.exists())
     docs = repo / "docs"
@@ -532,7 +681,6 @@ def seal_target(
     marker = _load_and_validate_marker(source=source, target=target)
     validate_no_service_keys_or_backups(target)
     verify_runtime(target_repo)
-    preserved_before = snapshot_preserved(target)
 
     env_path = target_repo / ".env"
     if not env_path.is_file():
@@ -553,12 +701,24 @@ def seal_target(
     removals = _collect_removals(target)
     journal = MutationJournal(target)
     removed: list[str] = []
+    removed_bytes: dict[str, int] = {}
     mutation_count = 0
     topology_normalized = False
     try:
+        # Prompt residue is staged first so the preserved runtime_prompts hash
+        # captures the sanitized tree; any later drift still fails the seal.
+        prompt_removed, prompt_sanitized = _seal_prompts(target, journal)
+        for relative, size in prompt_removed:
+            removed.append(relative)
+            removed_bytes[relative] = size
+        preserved_before = snapshot_preserved(target)
+
         for path in removals:
+            relative = path.relative_to(target).as_posix()
+            size = _path_size(path)
             if journal.stage_remove(path):
-                removed.append(path.relative_to(target).as_posix())
+                removed.append(relative)
+                removed_bytes[relative] = size
                 mutation_count += 1
                 if fail_after_mutations is not None and mutation_count >= fail_after_mutations:
                     raise RuntimeError("injected factory-seal failure")
@@ -569,8 +729,10 @@ def seal_target(
             journal.replace_bytes(path, data)
 
         # Marker proves permission to seal but is identity-bearing factory residue.
+        marker_size = _path_size(target / TARGET_MARKER)
         journal.stage_remove(target / TARGET_MARKER)
         removed.append(TARGET_MARKER.as_posix())
+        removed_bytes[TARGET_MARKER.as_posix()] = marker_size
 
         topology_normalized = normalize_seal_topology(aa_topology)
 
@@ -586,6 +748,20 @@ def seal_target(
         if (target / ".aa" / "credentials.dat").exists() or (target_repo / ".aa" / "credentials.dat").exists():
             raise RuntimeError("gateway vault survived seal")
 
+        residual_logs = _find_residual_logs(target)
+        if residual_logs:
+            raise RuntimeError("pre-existing logs survived seal: " + "; ".join(residual_logs[:8]))
+        if (target_repo / "prompts" / "handoffs").exists():
+            raise RuntimeError("prompt trail notes survived seal")
+        surviving = _surviving_residue(target)
+        if surviving:
+            raise RuntimeError("named residue survived seal: " + "; ".join(surviving))
+
+        residual_sizes = {
+            ".aa": _path_size(target / ".aa"),
+            REPO_DIR_NAME: _path_size(target_repo),
+        }
+
         report_root.mkdir(parents=True, exist_ok=True)
         report_path = report_root / f"factory-seal-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
         report = {
@@ -595,14 +771,26 @@ def seal_target(
             "target_root": str(target),
             "sealed_at": datetime.now(timezone.utc).isoformat(),
             "removed": sorted(set(removed)),
+            "removed_bytes": {relative: removed_bytes.get(relative, 0) for relative in sorted(set(removed))},
+            "bytes_reclaimed": sum(removed_bytes.values()),
             "preserved": preserved_after,
             "env_audit": env_audit,
             "removed_license_sha256": license_hashes,
+            "prompt_sanitization": prompt_sanitized,
+            "residual": {
+                "sizes_bytes": residual_sizes,
+                "log_files": len(residual_logs),
+                "prompt_trail_notes": 0,
+                "named_residue_dirs": len(surviving),
+            },
             "aa_topology": {
                 "input": aa_topology.kind,
                 "sealed": "canonical-root",
             },
         }
+        markdown_path = report_root / "SEAL_REPORT.md"
+        report["markdown_report"] = str(markdown_path)
+        _atomic_write(markdown_path, _render_seal_report_md(report).encode("utf-8"))
         _atomic_write(report_path, json.dumps(report, indent=2).encode("utf-8"))
         journal.commit()
         return report_path

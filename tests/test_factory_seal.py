@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -109,6 +110,21 @@ def make_target(tmp_path: Path) -> tuple[Path, Path]:
     factory_controls = {"mappings": {"p1.button1": {"keycode": "A"}}}
     _write(root / "config" / "mappings" / "factory-default.json", json.dumps(factory_controls))
     _write(root / "config" / "mappings" / "controls.json", '{"donor":true}\n')
+
+    # Drive-root residue the seal must own (mirrors the live-drive inventory).
+    _write(root / "logs" / "changes.jsonl", '{"change":1}\n')
+    _write(root / ".aa" / "logs" / "audit" / "changes.jsonl", '{"audit":1}\n')
+    _write(root / ".aa" / "backups" / "led" / "controls.bak", "donor\n")
+    _write(root / "handoff" / "controller_chuck" / "handoff.json", "{}\n")
+    _write(root / "handoff" / "DUPLICATION_READINESS_PLAN.md", "internal\n")
+    _write(repo / "handoff" / "SEAL-01_chuck_lane.md", "internal\n")
+    _write(root / "AA-Recovery-Backups" / "chuck-factory-reset-20260702" / "controls.json", "{}\n")
+    _write(root / "basement-overlays-backup" / "overlay.cfg", "donor\n")
+    _write(root / ".aa.legacy-20260716-144326" / "device_id.txt", "second-donor-identity\n")
+    _write(root / ".claude" / "settings.json", "{}\n")
+    _write(root / "codex-tasks" / "task.md", "internal\n")
+    _write(repo / ".claude" / "settings.local.json", "{}\n")
+    _write(repo / "cloud_code" / "notes.md", "internal\n")
     return root, repo
 
 
@@ -325,6 +341,101 @@ def test_license_hash_is_non_secret_evidence(tmp_path):
     report = json.loads(seal(root, tmp_path / "reports").read_text(encoding="utf-8"))
     assert report["removed_license_sha256"]["LaunchBox/License.xml"] == expected
     assert "donor-launchbox-license" not in json.dumps(report)
+
+
+def test_seal_owns_drive_residue_scratch_dirs_and_reports_markdown(tmp_path):
+    root, repo = make_target(tmp_path)
+    mark(root)
+
+    report_path = seal(root, tmp_path / "reports")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    for residue in [
+        root / "logs",
+        root / "handoff",
+        root / "AA-Recovery-Backups",
+        root / "basement-overlays-backup",
+        root / ".aa.legacy-20260716-144326",
+        root / ".claude",
+        root / "codex-tasks",
+        repo / "handoff",
+        repo / ".claude",
+        repo / "cloud_code",
+    ]:
+        assert not residue.exists(), residue
+    assert not (root / ".aa" / "logs").exists()
+    assert not (root / ".aa" / "backups").exists()
+
+    markdown_path = Path(report["markdown_report"])
+    assert markdown_path == tmp_path / "reports" / "SEAL_REPORT.md"
+    markdown = markdown_path.read_text(encoding="utf-8")
+    assert "## Wiped" in markdown
+    assert "AA-Recovery-Backups" in markdown
+    assert "## Residual" in markdown
+    assert report["bytes_reclaimed"] > 0
+    assert report["removed_bytes"]["handoff"] >= 1
+    assert report["residual"]["log_files"] == 0
+    assert report["residual"]["prompt_trail_notes"] == 0
+    assert report["residual"]["named_residue_dirs"] == 0
+
+
+def test_seal_strips_prompt_trail_notes_and_dated_overrides(tmp_path):
+    root, repo = make_target(tmp_path)
+    _write(repo / "prompts" / "handoffs" / "phase1-codex-quick-wins.md", "trail note\n")
+    _write(
+        repo / "prompts" / "wiz_knowledge.md",
+        "\n".join(
+            [
+                "# Console Wizard (Wiz) - Deep Knowledge Base",
+                "# Last updated: 2026-03-05",
+                "",
+                "## 0. CURRENT BACKEND TRUTH OVERRIDE (2026-05-27)",
+                "",
+                "This section supersedes older examples below when there is a conflict.",
+                "```json",
+                '{"timestamp": "2026-03-15T14:30:00Z"}',
+                "```",
+                "",
+            ]
+        ),
+    )
+    mark(root)
+
+    report = json.loads(seal(root, tmp_path / "reports").read_text(encoding="utf-8"))
+
+    assert not (repo / "prompts" / "handoffs").exists()
+    knowledge = (repo / "prompts" / "wiz_knowledge.md").read_text(encoding="utf-8")
+    assert "2026-03-05" not in knowledge
+    assert "## 0. CURRENT BACKEND TRUTH OVERRIDE\n" in knowledge
+    assert "(2026-05-27)" not in knowledge
+    assert '{"timestamp": "2026-03-15T14:30:00Z"}' in knowledge
+    assert (repo / "prompts" / "dewey.prompt").exists()
+    assert "Arcade Assistant Local/prompts/wiz_knowledge.md" in report["prompt_sanitization"]
+    assert any(entry.endswith("prompts/handoffs") for entry in report["removed"])
+
+
+def test_sealed_tree_first_boot_mints_offline_identity(tmp_path):
+    root, repo = make_target(tmp_path)
+    mark(root)
+    seal(root, tmp_path / "reports")
+
+    env = dict(os.environ)
+    env["AA_ENV_FILE"] = str(repo / ".env")
+    env.pop("AA_DEVICE_ID", None)
+    completed = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "bootstrap_local_cabinet.py"), "--drive-root", str(root)],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "BOOTSTRAP_AUTO_GENERATED=true" in completed.stdout
+    minted = (root / ".aa" / "device_id.txt").read_text(encoding="utf-8").strip()
+    assert uuid.UUID(minted).version == 4
+    sealed_env = (repo / ".env").read_text(encoding="utf-8")
+    assert f"AA_DEVICE_ID={minted}" in sealed_env
 
 
 def test_sealed_fixture_passes_read_only_preflight(tmp_path):
