@@ -191,9 +191,16 @@ class RetroArchArcadeLane:
         # chuck-owned arcade platforms game buttons must never fire frontend
         # functions; the admin cluster's keyboard keys (A1 sends F1 = menu
         # toggle, Escape = exit) remain the sanctioned operator path.
+        # WHY(CHUCK-RA-3): the cabinet ships hand-tuned per-game remap files
+        # (config/remaps/Flycast/*.rmp — including the DC.rmp axis-swap that
+        # cures this encoder's inverted Y) but retroarch.cfg has
+        # auto_remaps_enable=false, leaving them all inert. Re-enable for
+        # chuck-owned arcade launches only; the global setting stays the
+        # architect's call.
         return [
             f'input_player1_joypad_index = "{p1_index}"',
             f'input_player2_joypad_index = "{p2_index}"',
+            'auto_remaps_enable = "true"',
             'input_enable_hotkey_btn = "nul"',
             'input_menu_toggle_btn = "nul"',
             'input_exit_emulator_btn = "nul"',

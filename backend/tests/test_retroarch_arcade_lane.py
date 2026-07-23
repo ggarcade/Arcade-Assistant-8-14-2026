@@ -64,6 +64,7 @@ def test_clean_capture_yields_ready_pad_pinning_plan(tmp_path):
     assert preview["plan"]["lines"] == [
         'input_player1_joypad_index = "0"',
         'input_player2_joypad_index = "1"',
+        'auto_remaps_enable = "true"',
         'input_enable_hotkey_btn = "nul"',
         'input_menu_toggle_btn = "nul"',
         'input_exit_emulator_btn = "nul"',
@@ -138,6 +139,7 @@ def test_apply_and_revert_roundtrip_with_stale_preview_refusal(tmp_path):
     assert applied_override_lines(tmp_path) == [
         'input_player1_joypad_index = "0"',
         'input_player2_joypad_index = "1"',
+        'auto_remaps_enable = "true"',
         'input_enable_hotkey_btn = "nul"',
         'input_menu_toggle_btn = "nul"',
         'input_exit_emulator_btn = "nul"',
