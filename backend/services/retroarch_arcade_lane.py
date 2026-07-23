@@ -183,9 +183,23 @@ class RetroArchArcadeLane:
         # XInput; RetroArch autoconfigures the RetroPad layout itself, and
         # per-core arcade button arrangements stay deferred until marry-proven
         # capture data exists to derive them from.
+        #
+        # WHY(CHUCK-RA-2): the cabinet retroarch.cfg arms gamepad hotkeys
+        # (menu btn0, pause btn1, save/load state btn3/4, hotkey-enable btn6,
+        # exit btn7) directly on top of the buttons a fighter holds during
+        # play — 2026-07-23 hands test summoned the menu mid-game. On
+        # chuck-owned arcade platforms game buttons must never fire frontend
+        # functions; the admin cluster's keyboard keys (A1 sends F1 = menu
+        # toggle, Escape = exit) remain the sanctioned operator path.
         return [
             f'input_player1_joypad_index = "{p1_index}"',
             f'input_player2_joypad_index = "{p2_index}"',
+            'input_enable_hotkey_btn = "nul"',
+            'input_menu_toggle_btn = "nul"',
+            'input_exit_emulator_btn = "nul"',
+            'input_save_state_btn = "nul"',
+            'input_load_state_btn = "nul"',
+            'input_pause_toggle_btn = "nul"',
         ]
 
     def _read_store(self) -> Dict[str, Any]:
