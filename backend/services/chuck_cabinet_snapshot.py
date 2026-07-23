@@ -149,11 +149,43 @@ def _proof_matches(proof: Optional[Dict[str, Any]], live_fingerprint: Optional[s
     return same_encoder_family(expected, live_board)
 
 
+def scan_emulator_shadow_configs(cfg_files: Iterable[Path]) -> List[Dict[str, str]]:
+    """Detect emulator config layers that override Chuck's deployed profile.
+
+    MAME merges ``cfg/default.cfg`` ABOVE the ctrlr profile, so any ``<port>``
+    entries left there (legacy tools, in-game remaps) silently replace every
+    binding Chuck applies while all of Chuck's own files still look correct.
+    Read-only, best effort: missing or unreadable files produce no issue.
+    """
+
+    issues: List[Dict[str, str]] = []
+    for entry in cfg_files or []:
+        try:
+            candidate = Path(entry)
+            if not candidate.is_file():
+                continue
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ports = len(re.findall(r"<port\b", text))
+        if ports:
+            issues.append({
+                "file": str(candidate),
+                "detail": (
+                    f"{candidate} carries {ports} input override(s) that outrank "
+                    "Chuck's controller profile; cabinet controls will not match "
+                    "the taught mapping until it is cleared."
+                ),
+            })
+    return issues
+
+
 def build_chuck_cabinet_snapshot(
     drive_root: Path,
     *,
     live_boards: Optional[List[Dict[str, Any]]] = None,
     accepted_proof: Optional[Dict[str, Any]] = None,
+    emulator_cfg_files: Optional[Iterable[Path]] = None,
 ) -> Dict[str, Any]:
     """Reconcile live hardware, saved mapping, topology, and proof."""
 
@@ -261,6 +293,12 @@ def build_chuck_cabinet_snapshot(
     mapping_status = "ready" if not blockers else (
         "stale" if any(item["code"] in {"saved_board_mismatch", "input_proof_mismatch"} for item in blockers) else "incomplete"
     )
+    # Appended after mapping_status on purpose: a shadowing emulator config
+    # does not make the taught mapping stale or incomplete — it blocks the
+    # cabinet from honoring it, so it fails readiness without smearing the
+    # mapping verdict.
+    for issue in scan_emulator_shadow_configs(emulator_cfg_files or []):
+        blockers.append({"code": "emulator_config_shadowed", "detail": issue["detail"]})
     compact_board = None if not live_board else {
         key: live_board.get(key)
         for key in (

@@ -240,6 +240,69 @@ def test_brook_never_family_matches_pacto():
     assert same_encoder_family(bare_xbox_pad, native) is False
 
 
+def _default_cfg(tmp_path, body, name="emu"):
+    path = tmp_path / name / "cfg" / "default.cfg"
+    path.parent.mkdir(parents=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_shadowing_default_cfg_blocks_readiness(tmp_path):
+    """A cfg/default.cfg carrying <port> overrides outranks the deployed
+    ctrlr profile, so Chuck must name it and refuse to report ready."""
+    board = _board()
+    _write_mapping(tmp_path, board)
+    shadow = _default_cfg(
+        tmp_path,
+        '<mameconfig version="10"><system name="default"><input>'
+        '<port type="P1_JOYSTICK_UP"><newseq type="standard">JOYCODE_1_HAT1UP</newseq></port>'
+        '<port type="P1_BUTTON1"><newseq type="standard">JOYCODE_1_BUTTON1</newseq></port>'
+        "</input></system></mameconfig>",
+    )
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[board],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+        emulator_cfg_files=[shadow],
+    )
+
+    blocker = next(item for item in snapshot["blockers"] if item["code"] == "emulator_config_shadowed")
+    assert "default.cfg" in blocker["detail"]
+    assert "2 input override" in blocker["detail"]
+    assert snapshot["ready"] is False
+    # The taught mapping itself is intact; only the emulator layer is at fault.
+    assert snapshot["mapping"]["status"] == "ready"
+
+
+def test_clean_and_missing_default_cfg_keep_ready(tmp_path):
+    board = _board()
+    _write_mapping(tmp_path, board)
+    clean = _default_cfg(tmp_path, '<mameconfig version="10"><system name="default" /></mameconfig>')
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[board],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+        emulator_cfg_files=[clean, tmp_path / "never-installed" / "cfg" / "default.cfg"],
+    )
+
+    assert all(item["code"] != "emulator_config_shadowed" for item in snapshot["blockers"])
+    assert snapshot["ready"] is True
+
+
+def test_snapshot_without_cfg_files_skips_shadow_scan(tmp_path):
+    """Callers that do not opt in (hermetic tests, non-cabinet tools) see no
+    filesystem probing outside the drive root."""
+    board = _board()
+    _write_mapping(tmp_path, board)
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[board],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+    )
+
+    assert all(item["code"] != "emulator_config_shadowed" for item in snapshot["blockers"])
+
+
 def test_detect_pacto_model_promotes_native_face():
     """The generic-named native face is promoted to a Pacto identity, but NOT
     into the XInput board_type set (its capture path is keyboard-mode)."""
