@@ -84,6 +84,16 @@ def load_map(path: Optional[Path] = None) -> Dict[str, Any]:
         players = game.get("num_players")
         if not isinstance(players, int) or not 1 <= players <= 4:
             raise AtomiswaveLaneError(f"{rom}: num_players must be an integer 1-4.")
+    excluded = payload.get("excluded") or []
+    if not isinstance(excluded, list):
+        raise AtomiswaveLaneError("Lighting map 'excluded' must be a list.")
+    for entry in excluded:
+        rom = str((entry or {}).get("rom") or "").strip()
+        reason = str((entry or {}).get("reason") or "").strip()
+        if not rom or not reason:
+            raise AtomiswaveLaneError("Every excluded entry needs a rom and a reason.")
+        if rom in seen:
+            raise AtomiswaveLaneError(f"'{rom}' is both mapped and excluded; pick one.")
     return payload
 
 
@@ -100,9 +110,13 @@ def roster_diff(map_payload: Dict[str, Any], platform_xml_path: Path) -> Dict[st
         if app_path:
             roster.add(Path(app_path.replace("\\", "/")).stem)
     mapped = {str(game["rom"]) for game in map_payload["games"]}
+    excluded = {str(entry["rom"]) for entry in map_payload.get("excluded") or []}
     return {
-        "missing_from_map": sorted(roster - mapped),
+        # Excluded roms are accounted-for coverage: deliberately unlit by
+        # operator decision, so they never read as drift.
+        "missing_from_map": sorted(roster - mapped - excluded),
         "not_in_roster": sorted(mapped - roster),
+        "excluded_in_roster": sorted(excluded & roster),
     }
 
 

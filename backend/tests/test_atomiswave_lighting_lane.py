@@ -126,7 +126,7 @@ def test_operator_owned_atomiswave_section_is_refused(tmp_path):
     assert preview(controls, _map_payload())["action"] == "blocked_operator_owned"
 
 
-def test_roster_diff_flags_both_directions(tmp_path):
+def test_roster_diff_flags_both_directions_and_honors_exclusions(tmp_path):
     platform_xml = tmp_path / "Sammy Atomiswave.xml"
     platform_xml.write_text(
         "<LaunchBox>\n"
@@ -134,13 +134,28 @@ def test_roster_diff_flags_both_directions(tmp_path):
         "<ApplicationPath>..\\Roms\\Atomiswave\\kofxi.zip</ApplicationPath></Game>\n"
         "  <Game><Title>Metal Slug 6</Title>"
         "<ApplicationPath>..\\Roms\\Atomiswave\\mslug6.zip</ApplicationPath></Game>\n"
+        "  <Game><Title>Faster Than Speed</Title>"
+        "<ApplicationPath>..\\Roms\\Atomiswave\\ftspeed.zip</ApplicationPath></Game>\n"
         "</LaunchBox>\n",
         encoding="utf-8",
     )
-    diff = roster_diff(_map_payload(), platform_xml)
+    payload = _map_payload()
+    payload["excluded"] = [{"rom": "ftspeed", "reason": "driving title excluded by operator"}]
+    diff = roster_diff(payload, platform_xml)
 
     assert diff["missing_from_map"] == ["mslug6"]
     assert diff["not_in_roster"] == ["aw-force_five_proto-AW00"]
+    assert diff["excluded_in_roster"] == ["ftspeed"]
+
+
+def test_load_map_rejects_rom_both_mapped_and_excluded(tmp_path):
+    payload = _map_payload()
+    payload["excluded"] = [{"rom": "kofxi", "reason": "conflict"}]
+    bad = tmp_path / "map.json"
+    bad.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(AtomiswaveLaneError, match="both mapped and excluded"):
+        load_map(bad)
 
 
 def test_preview_surfaces_provisional_slate(tmp_path):
@@ -183,7 +198,11 @@ def test_shipped_map_is_valid_and_covers_the_live_roster_shape():
 
     assert payload["schema_version"] == MAP_SCHEMA
     roms = [game["rom"] for game in payload["games"]]
-    assert len(roms) == len(set(roms)) == 18
+    assert len(roms) == len(set(roms)) == 16
     assert "mslug6" in roms and "kofxi" in roms and "aw-force_five_proto-AW00" in roms
+    # Driving titles are excluded by Greg's 2026-07-23 decision, not forgotten.
+    assert "ftspeed" not in roms and "maxspeed" not in roms
+    excluded = {entry["rom"] for entry in payload["excluded"]}
+    assert excluded == {"ftspeed", "maxspeed"}
     provisional = [g["rom"] for g in payload["games"] if g["confidence"] == "provisional"]
     assert provisional, "slate review list must not be empty until Greg confirms layouts"

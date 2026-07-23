@@ -2,7 +2,11 @@
   "schema_version": "atomiswave_lighting_map.v1",
   "platform": "Sammy Atomiswave",
   "roster_source": "LaunchBox/Data/Platforms/Sammy Atomiswave.xml",
-  "notes": "Authored 2026-07-22 (Greg's Prong 1). Authentic arcade panel layouts per title; 'provisional' entries need Greg's slate review before they are treated as period-truth. Racing titles are panel-adapted: the authentic cabinets used wheels/pedals, so lighting marks the functional stick-and-button mapping instead.",
+  "notes": "Authored 2026-07-22 (Greg's Prong 1). Authentic arcade panel layouts per title; 'provisional' entries need Greg's slate review before they are treated as period-truth. Driving titles are EXCLUDED by Greg's 2026-07-23 decision: their authentic cabinets used wheels/pedals, and per-game analog reconfiguration is a road he explicitly declined.",
+  "excluded": [
+    {"rom": "ftspeed", "reason": "Driving title excluded by Greg 2026-07-23: wheel/pedal cabinet, no analog-mode configuration lane."},
+    {"rom": "maxspeed", "reason": "Driving title excluded by Greg 2026-07-23: wheel/pedal cabinet, no analog-mode configuration lane."}
+  ],
   "games": [
     {
       "rom": "kofxi",
@@ -243,36 +247,6 @@
       ],
       "confidence": "provisional",
       "notes": "Sports layout; needs review."
-    },
-    {
-      "rom": "ftspeed",
-      "title": "Faster Than Speed",
-      "voice": "Faster Than Speed",
-      "num_players": 1,
-      "alternating": false,
-      "joystick": {"voice": "Steering (Joystick)", "color": ""},
-      "buttons": [
-        {"button": 1, "voice": "Accelerate", "color": "Green"},
-        {"button": 2, "voice": "Brake", "color": "Red"},
-        {"button": 3, "voice": "Shift", "color": "Yellow"}
-      ],
-      "confidence": "provisional",
-      "notes": "Panel-adapted: authentic cabinet used wheel and pedals; this lights the functional stick mapping."
-    },
-    {
-      "rom": "maxspeed",
-      "title": "Maximum Speed",
-      "voice": "Maximum Speed",
-      "num_players": 1,
-      "alternating": false,
-      "joystick": {"voice": "Steering (Joystick)", "color": ""},
-      "buttons": [
-        {"button": 1, "voice": "Accelerate", "color": "Green"},
-        {"button": 2, "voice": "Brake", "color": "Red"},
-        {"button": 3, "voice": "Shift", "color": "Yellow"}
-      ],
-      "confidence": "provisional",
-      "notes": "Panel-adapted: authentic cabinet used wheel and pedals; this lights the functional stick mapping."
     },
     {
       "rom": "aw-force_five_proto-AW00",
