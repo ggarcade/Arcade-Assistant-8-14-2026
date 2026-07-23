@@ -29,7 +29,11 @@ rem Original: if not defined AA_MARQUEE_ENABLED ( set "AA_MARQUEE_ENABLED=1" )
 set "AA_MARQUEE_ENABLED=0"
 set AA_UPDATES_ENABLED=0
 set "AA_BACKEND_AGENT_AUTOSTART=0"
-set "AA_REQUIRE_PROVISIONED_IDENTITY=1"
+rem WHY(FIRST-BOOT-MINT): 0 lets a sealed clone mint its own offline identity
+rem via ensure_local_identity instead of hard-failing. Bench/fleet flows that
+rem demand a pre-provisioned cabinet set AA_REQUIRE_PROVISIONED_IDENTITY=1 in
+rem their own environment; the strict code paths are unchanged.
+set "AA_REQUIRE_PROVISIONED_IDENTITY=0"
 
 echo ============================================================
 echo  Arcade Assistant - Starting...
@@ -84,10 +88,10 @@ for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":8787.*LISTENING"') d
 
 timeout /t 1 >nul
 
-echo [INFO] Verifying factory-bench cabinet identity...
-"!PYTHON_EXE!" "%REPOROOT%scripts\bootstrap_local_cabinet.py" --drive-root "%DRIVE%\\" --require-provisioned
+echo [INFO] Ensuring cabinet identity - mints offline on first boot...
+"!PYTHON_EXE!" "%REPOROOT%scripts\bootstrap_local_cabinet.py" --drive-root "%DRIVE%\\"
 if errorlevel 1 (
-    echo [ERROR] Cabinet provisioning verification failed. Run scripts\provision_and_verify.ps1 on this cabinet. Aborting launch.
+    echo [ERROR] Cabinet identity bootstrap failed. Check that %DRIVE%\.aa is writable. Aborting launch.
     exit /b 1
 )
 
