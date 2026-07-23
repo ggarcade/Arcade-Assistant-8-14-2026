@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from backend.services.retroarch_arcade_lane import (
+    HOTKEY_BTN_KEYS,
     RetroArchArcadeLane,
     RetroArchArcadeLaneError,
     applied_override_lines,
@@ -61,17 +62,17 @@ def test_clean_capture_yields_ready_pad_pinning_plan(tmp_path):
 
     preview = lane.preview()
     assert preview["ready"] is True
-    assert preview["plan"]["lines"] == [
+    lines = preview["plan"]["lines"]
+    assert lines[:3] == [
         'input_player1_joypad_index = "0"',
         'input_player2_joypad_index = "1"',
         'auto_remaps_enable = "true"',
-        'input_enable_hotkey_btn = "nul"',
-        'input_menu_toggle_btn = "nul"',
-        'input_exit_emulator_btn = "nul"',
-        'input_save_state_btn = "nul"',
-        'input_load_state_btn = "nul"',
-        'input_pause_toggle_btn = "nul"',
     ]
+    # The complete hotkey vocabulary is nulled — curated subsets lose
+    # (2026-07-23: shader_next and a speed toggle slipped a curated list).
+    assert lines[3:] == [f'input_{key}_btn = "nul"' for key in HOTKEY_BTN_KEYS]
+    for required in ("shader_next", "toggle_fast_forward", "menu_toggle", "exit_emulator"):
+        assert f'input_{required}_btn = "nul"' in lines
 
 
 def test_duplicate_physical_input_blocks(tmp_path):
@@ -136,17 +137,13 @@ def test_apply_and_revert_roundtrip_with_stale_preview_refusal(tmp_path):
     assert result["status"] == "applied"
     assert result["readback_verified"] is True
 
-    assert applied_override_lines(tmp_path) == [
+    applied = applied_override_lines(tmp_path)
+    assert applied[:3] == [
         'input_player1_joypad_index = "0"',
         'input_player2_joypad_index = "1"',
         'auto_remaps_enable = "true"',
-        'input_enable_hotkey_btn = "nul"',
-        'input_menu_toggle_btn = "nul"',
-        'input_exit_emulator_btn = "nul"',
-        'input_save_state_btn = "nul"',
-        'input_load_state_btn = "nul"',
-        'input_pause_toggle_btn = "nul"',
     ]
+    assert applied[3:] == [f'input_{key}_btn = "nul"' for key in HOTKEY_BTN_KEYS]
     status = lane.status()
     assert status["enabled"] is True
 

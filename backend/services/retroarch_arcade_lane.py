@@ -43,6 +43,26 @@ CONTROLS_RELATIVE = Path("config") / "mappings" / "controls.json"
 _PLAYER_CONTROL_RE = re.compile(r"^p([12])\.(button[1-8]|start|coin|up|down|left|right)$")
 _REQUIRED_PER_PLAYER = ("up", "down", "left", "right", "button1", "start", "coin")
 
+# WHY(CHUCK-RA-4): the 2026-07-23 round-2 hands test proved curated hotkey
+# lists lose — the nulled binds (menu/pause/save/load) stopped firing but
+# shader_next (raw RB) and a speed toggle slipped through because they were
+# not on the list. Null RetroArch's entire gamepad-hotkey vocabulary instead;
+# unknown keys in an appendconfig are inert on older builds, so the superset
+# is safe across RA versions and clones.
+HOTKEY_BTN_KEYS = (
+    "enable_hotkey", "menu_toggle", "exit_emulator", "close_content", "reset",
+    "toggle_fast_forward", "hold_fast_forward", "toggle_slowmotion",
+    "hold_slowmotion", "rewind", "pause_toggle", "frame_advance",
+    "save_state", "load_state", "state_slot_increase", "state_slot_decrease",
+    "shader_next", "shader_prev", "shader_toggle", "screenshot", "mute",
+    "volume_up", "volume_down", "osk_toggle", "fps_toggle",
+    "disk_eject_toggle", "disk_next", "disk_prev", "grab_mouse_toggle",
+    "game_focus_toggle", "toggle_fullscreen", "desktop_menu_toggle",
+    "recording_toggle", "streaming_toggle", "runahead_toggle", "ai_service",
+    "cheat_index_plus", "cheat_index_minus", "cheat_toggle",
+    "overlay_next", "turbo_fire_toggle",
+)
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -193,21 +213,17 @@ class RetroArchArcadeLane:
         # toggle, Escape = exit) remain the sanctioned operator path.
         # WHY(CHUCK-RA-3): the cabinet ships hand-tuned per-game remap files
         # (config/remaps/Flycast/*.rmp — including the DC.rmp axis-swap that
-        # cures this encoder's inverted Y) but retroarch.cfg has
+        # cures this encoder's inverted Y) but the effective config has
         # auto_remaps_enable=false, leaving them all inert. Re-enable for
         # chuck-owned arcade launches only; the global setting stays the
         # architect's call.
-        return [
+        lines = [
             f'input_player1_joypad_index = "{p1_index}"',
             f'input_player2_joypad_index = "{p2_index}"',
             'auto_remaps_enable = "true"',
-            'input_enable_hotkey_btn = "nul"',
-            'input_menu_toggle_btn = "nul"',
-            'input_exit_emulator_btn = "nul"',
-            'input_save_state_btn = "nul"',
-            'input_load_state_btn = "nul"',
-            'input_pause_toggle_btn = "nul"',
         ]
+        lines.extend(f'input_{key}_btn = "nul"' for key in HOTKEY_BTN_KEYS)
+        return lines
 
     def _read_store(self) -> Dict[str, Any]:
         if not self.store_path.exists():
