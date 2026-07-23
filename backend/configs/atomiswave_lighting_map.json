@@ -1,0 +1,294 @@
+{
+  "schema_version": "atomiswave_lighting_map.v1",
+  "platform": "Sammy Atomiswave",
+  "roster_source": "LaunchBox/Data/Platforms/Sammy Atomiswave.xml",
+  "notes": "Authored 2026-07-22 (Greg's Prong 1). Authentic arcade panel layouts per title; 'provisional' entries need Greg's slate review before they are treated as period-truth. Racing titles are panel-adapted: the authentic cabinets used wheels/pedals, so lighting marks the functional stick-and-button mapping instead.",
+  "games": [
+    {
+      "rom": "kofxi",
+      "title": "The King of Fighters XI",
+      "voice": "King of Fighters Eleven",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Light Punch", "color": "Red"},
+        {"button": 2, "voice": "Light Kick", "color": "Yellow"},
+        {"button": 3, "voice": "Strong Punch", "color": "Green"},
+        {"button": 4, "voice": "Strong Kick", "color": "Blue"}
+      ],
+      "confidence": "confirmed",
+      "notes": "Neo-Geo canonical four-button layout and colors (A red, B yellow, C green, D blue)."
+    },
+    {
+      "rom": "kofnw",
+      "title": "The King of Fighters Neowave",
+      "voice": "King of Fighters Neowave",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Light Punch", "color": "Red"},
+        {"button": 2, "voice": "Light Kick", "color": "Yellow"},
+        {"button": 3, "voice": "Strong Punch", "color": "Green"},
+        {"button": 4, "voice": "Strong Kick", "color": "Blue"}
+      ],
+      "confidence": "confirmed",
+      "notes": "Neo-Geo canonical four-button layout and colors."
+    },
+    {
+      "rom": "ngbc",
+      "title": "NeoGeo Battle Coliseum",
+      "voice": "Neo Geo Battle Coliseum",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Light Punch", "color": "Red"},
+        {"button": 2, "voice": "Light Kick", "color": "Yellow"},
+        {"button": 3, "voice": "Strong Punch", "color": "Green"},
+        {"button": 4, "voice": "Strong Kick", "color": "Blue"}
+      ],
+      "confidence": "confirmed",
+      "notes": "Neo-Geo canonical four buttons; tag actions use button pairs, no extra button."
+    },
+    {
+      "rom": "samsptk",
+      "title": "Samurai Spirits Tenkaichi Kenkakuden",
+      "voice": "Samurai Shodown Six",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Light Slash", "color": "Red"},
+        {"button": 2, "voice": "Medium Slash", "color": "Yellow"},
+        {"button": 3, "voice": "Strong Slash", "color": "Green"},
+        {"button": 4, "voice": "Kick", "color": "Blue"}
+      ],
+      "confidence": "provisional",
+      "notes": "Neo four-button certain; slash/kick label order needs Greg confirmation."
+    },
+    {
+      "rom": "fotns",
+      "title": "Fist Of The North Star",
+      "voice": "Fist of the North Star",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Attack A", "color": "Red"},
+        {"button": 2, "voice": "Attack B", "color": "Yellow"},
+        {"button": 3, "voice": "Attack C", "color": "Green"},
+        {"button": 4, "voice": "Attack D", "color": "Blue"},
+        {"button": 5, "voice": "Boost", "color": "Orange"}
+      ],
+      "confidence": "provisional",
+      "notes": "Arc System Works fighter: four attacks plus Boost; label wording needs review."
+    },
+    {
+      "rom": "ggx15",
+      "title": "Guilty Gear XX",
+      "voice": "Guilty Gear X X",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Punch", "color": "Pink"},
+        {"button": 2, "voice": "Kick", "color": "Blue"},
+        {"button": 3, "voice": "Slash", "color": "Green"},
+        {"button": 4, "voice": "Heavy Slash", "color": "Red"},
+        {"button": 5, "voice": "Dust", "color": "Orange"}
+      ],
+      "confidence": "provisional",
+      "notes": "P/K/S/HS/Dust labels are series-canonical; button colors are period-typical, not verified."
+    },
+    {
+      "rom": "ggisuka",
+      "title": "Guilty Gear Isuka",
+      "voice": "Guilty Gear Isuka",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Punch", "color": "Pink"},
+        {"button": 2, "voice": "Kick", "color": "Blue"},
+        {"button": 3, "voice": "Slash", "color": "Green"},
+        {"button": 4, "voice": "Heavy Slash", "color": "Red"},
+        {"button": 5, "voice": "Dust", "color": "Orange"}
+      ],
+      "confidence": "provisional",
+      "notes": "Isuka may add a sixth Turn button on some panels; shipped as five pending Greg review."
+    },
+    {
+      "rom": "rumblef",
+      "title": "The Rumble Fish",
+      "voice": "The Rumble Fish",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Light Punch", "color": "Red"},
+        {"button": 2, "voice": "Strong Punch", "color": "Green"},
+        {"button": 3, "voice": "Light Kick", "color": "Yellow"},
+        {"button": 4, "voice": "Strong Kick", "color": "Blue"},
+        {"button": 5, "voice": "Dodge", "color": "White"}
+      ],
+      "confidence": "provisional",
+      "notes": "Five-button layout with Dodge; order needs review."
+    },
+    {
+      "rom": "rumblef2",
+      "title": "The Rumble Fish 2",
+      "voice": "The Rumble Fish Two",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Light Punch", "color": "Red"},
+        {"button": 2, "voice": "Strong Punch", "color": "Green"},
+        {"button": 3, "voice": "Light Kick", "color": "Yellow"},
+        {"button": 4, "voice": "Strong Kick", "color": "Blue"},
+        {"button": 5, "voice": "Dodge", "color": "White"}
+      ],
+      "confidence": "provisional",
+      "notes": "Same panel as The Rumble Fish; order needs review."
+    },
+    {
+      "rom": "mslug6",
+      "title": "Metal Slug 6",
+      "voice": "Metal Slug Six",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Shot", "color": "Red"},
+        {"button": 2, "voice": "Jump", "color": "Blue"},
+        {"button": 3, "voice": "Bomb", "color": "Green"},
+        {"button": 4, "voice": "Weapon Switch", "color": "Yellow"}
+      ],
+      "confidence": "provisional",
+      "notes": "Metal Slug 6 introduced the weapon-stock switch; confirm four buttons versus three."
+    },
+    {
+      "rom": "dolphin",
+      "title": "Dolphin Blue",
+      "voice": "Dolphin Blue",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Shot", "color": "Red"},
+        {"button": 2, "voice": "Jump", "color": "Blue"},
+        {"button": 3, "voice": "Special", "color": "Green"}
+      ],
+      "confidence": "provisional",
+      "notes": "Run-and-gun three-button layout; needs review."
+    },
+    {
+      "rom": "demofist",
+      "title": "Demolish Fist",
+      "voice": "Demolish Fist",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Attack", "color": "Red"},
+        {"button": 2, "voice": "Jump", "color": "Blue"},
+        {"button": 3, "voice": "Special", "color": "Green"}
+      ],
+      "confidence": "provisional",
+      "notes": "Beat-em-up three-button layout; needs review."
+    },
+    {
+      "rom": "kov7sprt",
+      "title": "Knights of Valour: The Seven Spirits",
+      "voice": "Knights of Valour Seven Spirits",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Attack", "color": "Red"},
+        {"button": 2, "voice": "Jump", "color": "Blue"},
+        {"button": 3, "voice": "Magic", "color": "Green"}
+      ],
+      "confidence": "provisional",
+      "notes": "IGS beat-em-up three-button layout; needs review."
+    },
+    {
+      "rom": "anmlbskt",
+      "title": "Animal Basket",
+      "voice": "Animal Basket",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Throw", "color": "Red"},
+        {"button": 2, "voice": "Action", "color": "Blue"}
+      ],
+      "confidence": "provisional",
+      "notes": "Quirky sports title; exact button count unverified."
+    },
+    {
+      "rom": "dirtypig",
+      "title": "Dirty Pigskin Football",
+      "voice": "Dirty Pigskin Football",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Pass", "color": "Red"},
+        {"button": 2, "voice": "Tackle", "color": "Blue"},
+        {"button": 3, "voice": "Turbo", "color": "Green"},
+        {"button": 4, "voice": "Switch", "color": "Yellow"}
+      ],
+      "confidence": "provisional",
+      "notes": "Sports layout; needs review."
+    },
+    {
+      "rom": "ftspeed",
+      "title": "Faster Than Speed",
+      "voice": "Faster Than Speed",
+      "num_players": 1,
+      "alternating": false,
+      "joystick": {"voice": "Steering (Joystick)", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Accelerate", "color": "Green"},
+        {"button": 2, "voice": "Brake", "color": "Red"},
+        {"button": 3, "voice": "Shift", "color": "Yellow"}
+      ],
+      "confidence": "provisional",
+      "notes": "Panel-adapted: authentic cabinet used wheel and pedals; this lights the functional stick mapping."
+    },
+    {
+      "rom": "maxspeed",
+      "title": "Maximum Speed",
+      "voice": "Maximum Speed",
+      "num_players": 1,
+      "alternating": false,
+      "joystick": {"voice": "Steering (Joystick)", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Accelerate", "color": "Green"},
+        {"button": 2, "voice": "Brake", "color": "Red"},
+        {"button": 3, "voice": "Shift", "color": "Yellow"}
+      ],
+      "confidence": "provisional",
+      "notes": "Panel-adapted: authentic cabinet used wheel and pedals; this lights the functional stick mapping."
+    },
+    {
+      "rom": "aw-force_five_proto-AW00",
+      "title": "Force Five",
+      "voice": "Force Five",
+      "num_players": 2,
+      "alternating": false,
+      "joystick": {"voice": "8-Way Joystick", "color": ""},
+      "buttons": [
+        {"button": 1, "voice": "Attack A", "color": "Red"},
+        {"button": 2, "voice": "Attack B", "color": "Yellow"},
+        {"button": 3, "voice": "Attack C", "color": "Green"},
+        {"button": 4, "voice": "Attack D", "color": "Blue"}
+      ],
+      "confidence": "provisional",
+      "notes": "Prototype dump with scarce documentation; generic fighter four-button default."
+    }
+  ]
+}
