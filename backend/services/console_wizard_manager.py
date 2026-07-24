@@ -3635,17 +3635,22 @@ class ConsoleWizardManager:
                 "reason": "Cemu needs the saved 8BitDo profile connected in a verified live XInput slot.",
             }
 
+        # The stored intent below must be byte-identical to what this render
+        # consumed: batch apply re-renders from entry["cemu_renderer_intent"],
+        # so a binding-less copy would write the buttons but never move
+        # ControllerUuid/DisplayName, and the lane could never converge.
+        renderer_intent = (
+            {
+                **dict(binding.get("canonical_mapping") or {}),
+                "controller_binding": dict(binding.get("controller_binding") or {}),
+            }
+            if user_profile_id
+            else None
+        )
         render = self._render_cemu_auto_configure_preview(
             target_path=target_path,
             mapping=mapping,
-            renderer_intent=(
-                {
-                    **dict(binding.get("canonical_mapping") or {}),
-                    "controller_binding": dict(binding.get("controller_binding") or {}),
-                }
-                if user_profile_id
-                else None
-            ),
+            renderer_intent=renderer_intent,
             selected_profile_id=Path(target_file).name,
         )
         render_status = str(render.get("status") or "")
@@ -3671,7 +3676,7 @@ class ConsoleWizardManager:
             "expected_proposed_hash": render.get("proposed_hash"),
             "changed_controls": render.get("changed_controls") or [],
             "mapping_coverage": render.get("mapping_coverage"),
-            "cemu_renderer_intent": binding.get("canonical_mapping"),
+            "cemu_renderer_intent": renderer_intent,
             "controller_binding": binding.get("controller_binding"),
             "controller_binding_fingerprint": binding.get("controller_binding_fingerprint"),
             "game_profile_overrides": binding.get("game_profile_overrides") or [],

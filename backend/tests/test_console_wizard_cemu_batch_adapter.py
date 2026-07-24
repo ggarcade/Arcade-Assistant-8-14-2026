@@ -360,6 +360,127 @@ def test_cemu_configure_all_route_reports_unchanged_when_profile_matches(
     assert result["has_changes"] is False
 
 
+def _native_profile_xml() -> str:
+    """Field-truth stale controller0.xml: full XInput mapping set bound to slot 0."""
+    entries = "".join(
+        "\t\t\t<entry>\n"
+        f"\t\t\t\t<mapping>{mapping_id}</mapping>\n"
+        f"\t\t\t\t<button>{button}</button>\n"
+        "\t\t\t</entry>\n"
+        for mapping_id, button in (
+            (1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6), (8, 7),
+            (9, 9), (10, 8), (15, 6), (17, 39), (18, 45), (19, 44), (20, 38),
+            (16, 7), (21, 41), (22, 47), (23, 46), (24, 40), (11, 0), (12, 1),
+            (13, 2), (14, 3),
+        )
+    )
+    return (
+        "<emulated_controller>\n"
+        "\t<type>Wii U GamePad</type>\n"
+        "\t<controller>\n"
+        "\t\t<api>XInput</api>\n"
+        "\t\t<uuid>0</uuid>\n"
+        "\t\t<display_name>Controller 1</display_name>\n"
+        "\t\t<rumble>0.4</rumble>\n"
+        "\t\t<mappings>\n"
+        f"{entries}"
+        "\t\t</mappings>\n"
+        "\t</controller>\n"
+        "</emulated_controller>\n"
+    )
+
+
+def _write_native_gamepad_preferences(root: Path) -> Path:
+    """Full saved-mapping schema (incl. l3/r3) mirroring the live cabinet file."""
+    path = root / ".aa" / "state" / "controller" / "gamepad_preferences.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "profile_id": "8bitdo_ultimate",
+                "user_profile_id": "guest",
+                "gamepad_name": "Ultimate Wireless Controller",
+                "mappings": {
+                    "up": 12,
+                    "down": 13,
+                    "left": 14,
+                    "right": 15,
+                    "a": 1,
+                    "b": 0,
+                    "x": 3,
+                    "y": 2,
+                    "l": 4,
+                    "r": 5,
+                    "zl": 6,
+                    "zr": 7,
+                    "select": 8,
+                    "start": 9,
+                    "l3": 10,
+                    "r3": 11,
+                },
+                "deadzone": 0.15,
+                "calibration": {
+                    "lx_range": [-1, 1],
+                    "ly_range": [-1, 1],
+                    "rx_range": [-1, 1],
+                    "ry_range": [-1, 1],
+                },
+                "version": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_cemu_batch_entry_pins_binding_into_renderer_intent_and_apply_converges(
+    tmp_path, monkeypatch
+):
+    """The stored renderer intent must carry the controller binding.
+
+    Regression: preview rendered its proposal with ControllerUuid/DisplayName
+    folded in, but stored a binding-less intent; batch apply re-rendered from
+    that stored intent, wrote only the button mappings, self-validated, and the
+    next preview flagged the binding again forever (uuid 0 vs live slot 1).
+    """
+    profile = _write_profile(tmp_path, _native_profile_xml())
+    _write_native_gamepad_preferences(tmp_path)
+    device = {**_device(), "joystick_index": 1}
+    monkeypatch.setattr(
+        "backend.services.device_scanner.scan_devices", lambda: [device]
+    )
+    manager = _manager(tmp_path)
+    mapping = _cemu_mapping(manager, _complete_controls())
+
+    entry = manager._build_auto_configure_cemu_entry(
+        _cemu_base(manager, mapping),
+        mapping,
+        user_profile_id="guest",
+        device_id=device["device_id"],
+    )
+
+    assert entry["status"] == "ready"
+    intent = entry["cemu_renderer_intent"]
+    assert intent["controller_binding"]["uuid"] == "1"
+    assert intent["controller_binding"]["display_name"] == "Controller 2"
+
+    result = manager._apply_auto_configure_cemu_entry(entry, mapping)
+
+    assert result["status"] == "applied"
+    written = profile.read_text(encoding="utf-8")
+    assert "<uuid>1</uuid>" in written
+    assert "<display_name>Controller 2</display_name>" in written
+
+    converged = manager._build_auto_configure_cemu_entry(
+        _cemu_base(manager, mapping),
+        mapping,
+        user_profile_id="guest",
+        device_id=device["device_id"],
+    )
+    assert converged["status"] == "unchanged"
+    assert converged["has_changes"] is False
+
+
 def test_cemu_configure_all_route_surfaces_readback_failure_and_rolls_back(
     tmp_path, monkeypatch
 ):
