@@ -93,7 +93,17 @@ def make_target(tmp_path: Path) -> tuple[Path, Path]:
     _write(root / ".aa" / "cabinet_manifest.json", '{"device_id":"donor-device"}\n')
     _write(
         root / ".aa" / "credentials.dat",
-        json.dumps({"version": 1, "machine_bound": True, "secrets": {"AA_DEVICE_TOKEN": "00"}}),
+        json.dumps(
+            {
+                "version": 2,
+                "machine_bound": True,
+                "secrets": {
+                    "AA_DEVICE_TOKEN": "00",
+                    "SUPABASE_PUBLISHABLE_KEY": "0a",
+                    "SUPABASE_URL": "0b",
+                },
+            }
+        ),
     )
     _write(root / ".aa" / "proofs" / "input-proof.json", "{}\n")
     _write(root / ".aa" / "state" / "profile" / "active_actor.json", "{}\n")
@@ -306,6 +316,20 @@ def test_unreadable_vault_blocks_before_mutation(tmp_path):
         seal(root, tmp_path / "reports")
 
     assert (repo / ".git").exists()
+
+
+def test_legacy_v1_vault_still_accepted_and_wiped(tmp_path):
+    root, repo = make_target(tmp_path)
+    _write(
+        root / ".aa" / "credentials.dat",
+        json.dumps({"version": 1, "machine_bound": True, "secrets": {"AA_DEVICE_TOKEN": "00"}}),
+    )
+    mark(root)
+
+    seal(root, tmp_path / "reports")
+
+    assert not (root / ".aa" / "credentials.dat").exists()
+    assert not (repo / ".aa" / "credentials.dat").exists()
 
 
 def test_injected_failure_rolls_everything_back(tmp_path):

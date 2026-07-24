@@ -331,7 +331,9 @@ def validate_no_service_keys_or_backups(target: Path) -> list[str]:
         try:
             payload = json.loads(vault.read_text(encoding="utf-8"))
             secrets_map = payload["secrets"]
-            if payload.get("version") != 1 or not isinstance(secrets_map, dict):
+            # v1 = original machine vault; v2 = scoped credential set from the
+            # golden-drive unbrick (AA_DEVICE_TOKEN + publishable key only).
+            if payload.get("version") not in {1, 2} or not isinstance(secrets_map, dict):
                 raise ValueError("invalid vault schema")
             for key, value in secrets_map.items():
                 bytes.fromhex(value)
