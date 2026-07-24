@@ -171,8 +171,9 @@ def test_configure_all_preview_and_apply_render_installed_chuck_lanes(tmp_path, 
     assert preview_body["mapping_source"] == "controls_json"
     assert preview_body["summary"]["targets"] == 4
     assert preview_body["summary"]["ready"] == 3
-    assert preview_body["summary"]["blocked"] == 1
-    assert preview_body["can_apply"] is False
+    assert preview_body["summary"]["blocked"] == 0
+    assert preview_body["summary"]["deferred_blocked"] == 1
+    assert preview_body["can_apply"] is True
     assert preview_body["summary"]["not_installed"] == 0
     assert {lane["emulator"] for lane in preview_body["lanes"]} == {
         "mame",
@@ -194,15 +195,20 @@ def test_configure_all_preview_and_apply_render_installed_chuck_lanes(tmp_path, 
         headers=_headers("config"),
         json={"user_profile_id": "dad", "preview_id": preview_body["preview_id"]},
     )
-    assert applied.status_code == 409
-    assert "blocked" in applied.json()["detail"]
+    assert applied.status_code == 200
+    applied_body = applied.json()
+    assert applied_body["status"] == "applied"
+    lane_status = {lane["emulator"]: lane["status"] for lane in applied_body["lanes"]}
+    assert lane_status["model2"] == "no_changes"
+    assert lane_status["supermodel"] == "applied"
 
     mame_text = (drive_root / "Emulators" / "MAME" / "cfg" / "default.cfg").read_text(encoding="utf-8")
     model2_text = (drive_root / "Emulators" / "Sega Model 2" / "EMULATOR.INI").read_text(encoding="utf-8")
     supermodel_text = (drive_root / "Emulators" / "Super Model" / "Config" / "Supermodel.ini").read_text(encoding="utf-8")
     assert "P1_BUTTON1" not in mame_text
     assert "BEGIN CONTROLLER CHUCK GENERATED" not in model2_text
-    assert "BEGIN CONTROLLER CHUCK GENERATED" not in supermodel_text
+    assert "BEGIN CONTROLLER CHUCK GENERATED" in supermodel_text
+    assert (drive_root / "Emulators" / "MAME" / "ctrlr" / "arcadeassistant_chuck.cfg").exists()
 
 
 def test_configure_all_targets_none_uses_default_four_targets(tmp_path, monkeypatch):
@@ -219,8 +225,12 @@ def test_configure_all_targets_none_uses_default_four_targets(tmp_path, monkeypa
     assert preview["summary"]["targets"] == 4
     assert [lane["emulator"] for lane in preview["lanes"]] == expected_targets
 
-    assert preview["can_apply"] is False
-    assert next(lane for lane in preview["lanes"] if lane["emulator"] == "model2")["status"] == "blocked"
+    assert preview["can_apply"] is True
+    model2_lane = next(lane for lane in preview["lanes"] if lane["emulator"] == "model2")
+    assert model2_lane["status"] == "blocked"
+    assert model2_lane["deferred"] is True
+    assert preview["summary"]["blocked"] == 0
+    assert preview["summary"]["deferred_blocked"] == 1
 
 
 def test_configure_all_route_targets_none_end_to_end(tmp_path, monkeypatch):
@@ -242,8 +252,40 @@ def test_configure_all_route_targets_none_end_to_end(tmp_path, monkeypatch):
         headers=_headers("config"),
         json={"user_profile_id": "dad", "preview_id": preview_body["preview_id"]},
     )
-    assert applied.status_code == 409
-    assert "blocked" in applied.json()["detail"]
+    assert applied.status_code == 200
+    applied_body = applied.json()
+    assert applied_body["status"] == "applied"
+    assert {lane["emulator"] for lane in applied_body["lanes"]} == set(expected_targets)
+    model2_result = next(lane for lane in applied_body["lanes"] if lane["emulator"] == "model2")
+    assert model2_result["status"] == "no_changes"
+    model2_text = (drive_root / "Emulators" / "Sega Model 2" / "EMULATOR.INI").read_text(encoding="utf-8")
+    assert "BEGIN CONTROLLER CHUCK GENERATED" not in model2_text
+
+
+def test_joy_binding_translates_winmm_dialect_for_native_lanes():
+    cases = {
+        "WINMM_0_BTN_7": ("p1.start", "JOY1_BUTTON8"),
+        "WINMM_1_BTN_6": ("p2.coin", "JOY2_BUTTON7"),
+        "WINMM_0_Z_POSITIVE": ("p1.button7", "JOY1_ZAXIS_POS"),
+        "WINMM_0_Z_NEGATIVE": ("p1.button3", "JOY1_RZAXIS_POS"),
+        "WINMM_0_X_NEGATIVE": ("p1.left", "JOY1_XAXIS_NEG"),
+        "WINMM_0_X_POSITIVE": ("p1.right", "JOY1_XAXIS_POS"),
+        "WINMM_1_Y_NEGATIVE": ("p2.up", "JOY2_YAXIS_NEG"),
+        "WINMM_1_Y_POSITIVE": ("p2.down", "JOY2_YAXIS_POS"),
+    }
+    for keycode, (control_key, expected) in cases.items():
+        assert appliance_mapping._joy_binding(control_key, {"keycode": keycode}) == expected
+
+
+def test_joy_binding_translates_xinput_stick_directions():
+    assert appliance_mapping._joy_binding("p1.up", {"keycode": "XINPUT_0_LEFT_STICK_UP"}) == "JOY1_YAXIS_NEG"
+    assert appliance_mapping._joy_binding("p2.right", {"keycode": "XINPUT_1_LEFT_STICK_RIGHT"}) == "JOY2_XAXIS_POS"
+    assert appliance_mapping._joy_binding("p1.button2", {"keycode": "XINPUT_0_RIGHT_STICK_DOWN"}) == "JOY1_RYAXIS_POS"
+
+
+def test_joy_binding_still_refuses_unknown_winmm_capture():
+    with pytest.raises(appliance_mapping.ChuckApplianceError, match="Unsupported captured input"):
+        appliance_mapping._joy_binding("p1.button1", {"keycode": "WINMM_0_R_POSITIVE"})
 
 
 def test_configure_all_rejects_wiz_owned_cemu_target(tmp_path, monkeypatch):

@@ -400,6 +400,35 @@ def _joy_binding(control_key: str, control_data: Dict[str, Any]) -> str:
         return f"JOY{player}_ZAXIS_POS"
     if re.match(r"^XINPUT_\d+_(RIGHT_TRIGGER|RT)$", keycode):
         return f"JOY{player}_RZAXIS_POS"
+    xinput_stick = re.match(r"^XINPUT_\d+_(LEFT|RIGHT)_STICK_(UP|DOWN|LEFT|RIGHT)$", keycode)
+    if xinput_stick:
+        stick_prefix = "" if xinput_stick.group(1) == "LEFT" else "R"
+        axis, sign = {
+            "UP": ("YAXIS", "NEG"),
+            "DOWN": ("YAXIS", "POS"),
+            "LEFT": ("XAXIS", "NEG"),
+            "RIGHT": ("XAXIS", "POS"),
+        }[xinput_stick.group(2)]
+        return f"JOY{player}_{stick_prefix}{axis}_{sign}"
+    winmm_match = re.match(r"^WINMM_(\d+)_", keycode)
+    if winmm_match:
+        winmm_player = int(winmm_match.group(1)) + 1
+        winmm_button = re.match(r"^WINMM_\d+_BTN_(\d+)$", keycode)
+        if winmm_button:
+            return f"JOY{winmm_player}_BUTTON{int(winmm_button.group(1)) + 1}"
+        # The 360-family WinMM driver folds both triggers into one shared Z
+        # axis: LT pulls Z positive, RT negative — same physical buttons the
+        # XINPUT_* trigger branches above map (mame_config_generator's WinMM
+        # table, golden-cabinet teach 2026-07-22).
+        if keycode.endswith("_Z_POSITIVE"):
+            return f"JOY{winmm_player}_ZAXIS_POS"
+        if keycode.endswith("_Z_NEGATIVE"):
+            return f"JOY{winmm_player}_RZAXIS_POS"
+        winmm_axis = re.match(r"^WINMM_\d+_(X|Y)_(POSITIVE|NEGATIVE)$", keycode)
+        if winmm_axis:
+            axis = "XAXIS" if winmm_axis.group(1) == "X" else "YAXIS"
+            sign = "POS" if winmm_axis.group(2) == "POSITIVE" else "NEG"
+            return f"JOY{winmm_player}_{axis}_{sign}"
     if "DPAD_UP" in keycode:
         return f"JOY{player}_POV1_UP"
     if "DPAD_DOWN" in keycode:
@@ -752,6 +781,7 @@ def preview_configure_all(
     lanes: List[Dict[str, Any]] = []
     transaction_writes: List[Dict[str, Any]] = []
     ready = changed = missing = not_installed = failed = blocked = 0
+    deferred_blocked = 0
     for emulator in selected_targets:
         domain = get_chuck_domain(emulator)
         lane: Dict[str, Any] = {
@@ -794,7 +824,14 @@ def preview_configure_all(
         except ChuckApplianceError as exc:
             reason = str(exc)
             lane["reason"] = reason
-            if emulator == "model2" or "operator-owned" in reason:
+            if emulator == "model2":
+                # Deferred-by-design lane (native binary schema unproven).
+                # Stays visibly blocked but must not veto applying the other
+                # writable lanes.
+                lane["status"] = "blocked"
+                lane["deferred"] = True
+                deferred_blocked += 1
+            elif "operator-owned" in reason:
                 lane["status"] = "blocked"
                 blocked += 1
             elif "not installed" in reason:
@@ -836,6 +873,7 @@ def preview_configure_all(
             "not_installed": not_installed,
             "failed": failed,
             "blocked": blocked,
+            "deferred_blocked": deferred_blocked,
         },
     }
     _PREVIEWS[preview_id] = {

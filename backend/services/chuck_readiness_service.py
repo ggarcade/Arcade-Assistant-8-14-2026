@@ -201,20 +201,28 @@ def _detect_live_boards() -> Dict[str, Any]:
 
 def _lane_previews(drive_root: Path) -> Dict[str, Any]:
     lanes: Dict[str, Dict[str, Any]] = {}
-    counts = {"ready": 0, "missing": 0, "blocked": 0, "other": 0}
+    counts = {"ready": 0, "missing": 0, "blocked": 0, "deferred": 0, "other": 0}
     for lane in CHUCK_TARGETS:
         preview = get_chuck_config_preview(drive_root, lane)
         status = str(preview.get("status") or "unknown")
+        deferred = lane == "model2" and status == "blocked"
         if status == "ready":
             counts["ready"] += 1
         elif status in {"missing", "unresolved"}:
             counts["missing"] += 1
         elif status == "blocked":
-            counts["blocked"] += 1
+            if deferred:
+                # model2 is blocked by design (native binary schema unproven,
+                # never written); it must not read as a readiness blocker for
+                # the writable lanes.
+                counts["deferred"] += 1
+            else:
+                counts["blocked"] += 1
         else:
             counts["other"] += 1
         lanes[lane] = {
             "status": status,
+            "deferred": deferred,
             "display_name": preview.get("display_name"),
             "path": preview.get("path"),
             "entry_count": preview.get("entry_count", 0),
@@ -222,7 +230,7 @@ def _lane_previews(drive_root: Path) -> Dict[str, Any]:
             "write_support": preview.get("write_support"),
         }
     return {
-        "status": "ready" if counts["ready"] == len(CHUCK_TARGETS) else "degraded",
+        "status": "ready" if counts["ready"] + counts["deferred"] == len(CHUCK_TARGETS) else "degraded",
         "counts": counts,
         "lanes": lanes,
     }
