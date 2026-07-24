@@ -3,6 +3,7 @@ import json
 from backend.services.chuck_cabinet_snapshot import (
     MAPPING_SCHEMA,
     build_chuck_cabinet_snapshot,
+    emulator_shadow_scan_targets,
     required_controls,
 )
 from backend.services.pacto_identity import detect_pacto_model, same_encoder_family
@@ -287,6 +288,82 @@ def test_clean_and_missing_default_cfg_keep_ready(tmp_path):
 
     assert all(item["code"] != "emulator_config_shadowed" for item in snapshot["blockers"])
     assert snapshot["ready"] is True
+
+
+def _game_cfg(tmp_path, name, body, emu="emu"):
+    path = tmp_path / emu / "cfg" / f"{name}.cfg"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_shadowing_game_cfg_blocks_readiness(tmp_path):
+    """Per-game cfgs merge ABOVE default.cfg and the ctrlr profile, so stale
+    per-title overrides kill controls for that game (mspacman lesion,
+    2026-07-23: HAT joystick + KEYCODE_A coin from a pre-Chuck era)."""
+    board = _board()
+    _write_mapping(tmp_path, board)
+    game = _game_cfg(
+        tmp_path,
+        "mspacman",
+        '<mameconfig version="10"><system name="mspacman"><input>'
+        '<port tag=":IN0" type="P1_JOYSTICK_UP" mask="1" defvalue="1">'
+        '<newseq type="standard">JOYCODE_1_HAT1UP</newseq></port>'
+        '<port tag=":IN0" type="COIN1" mask="32" defvalue="32">'
+        '<newseq type="standard">KEYCODE_A</newseq></port>'
+        "</input></system></mameconfig>",
+    )
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[board],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+        emulator_cfg_files=[game],
+    )
+
+    blocker = next(item for item in snapshot["blockers"] if item["code"] == "emulator_config_shadowed")
+    assert "mspacman.cfg" in blocker["detail"]
+    assert "2 input override" in blocker["detail"]
+    assert snapshot["ready"] is False
+    assert snapshot["mapping"]["status"] == "ready"
+
+
+def test_dip_value_only_game_cfg_is_not_a_shadow(tmp_path):
+    """Ports without <newseq> are per-game DIP/value settings the operator
+    legitimately owns; they must not read as control shadows."""
+    board = _board()
+    _write_mapping(tmp_path, board)
+    dips = _game_cfg(
+        tmp_path,
+        "polystar",
+        '<mameconfig version="10"><system name="polystar"><input>'
+        '<port tag=":P1" type="DIPSWITCH" mask="16" defvalue="16" value="0" />'
+        "</input></system></mameconfig>",
+    )
+    snapshot = build_chuck_cabinet_snapshot(
+        tmp_path,
+        live_boards=[board],
+        accepted_proof={"expected_source": {"vid_pid": "045e:028e"}},
+        emulator_cfg_files=[dips],
+    )
+
+    assert all(item["code"] != "emulator_config_shadowed" for item in snapshot["blockers"])
+    assert snapshot["ready"] is True
+
+
+def test_shadow_scan_targets_cover_default_and_game_cfgs(tmp_path):
+    _game_cfg(tmp_path, "default", "<mameconfig />", emu="emuA")
+    _game_cfg(tmp_path, "mspacman", "<mameconfig />", emu="emuA")
+    _game_cfg(tmp_path, "sf2", "<mameconfig />", emu="emuA")
+
+    targets = emulator_shadow_scan_targets([tmp_path / "emuA", tmp_path / "emuB"])
+
+    rel = [str(path.relative_to(tmp_path)).replace("\\", "/") for path in targets]
+    assert rel == [
+        "emuA/cfg/default.cfg",
+        "emuA/cfg/mspacman.cfg",
+        "emuA/cfg/sf2.cfg",
+        "emuB/cfg/default.cfg",
+    ]
 
 
 def test_snapshot_without_cfg_files_skips_shadow_scan(tmp_path):

@@ -87,7 +87,10 @@ from ..services.controller_shared import (
 )
 from ..services.chuck_safety import reject_chuck_voice_write
 from ..constants.a_drive_paths import EmulatorPaths
-from ..services.chuck_cabinet_snapshot import build_chuck_cabinet_snapshot
+from ..services.chuck_cabinet_snapshot import (
+    build_chuck_cabinet_snapshot,
+    emulator_shadow_scan_targets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2087,10 +2090,10 @@ async def cabinet_control_status(request: Request) -> Dict[str, Any]:
     scanner_capabilities = get_scanner_capabilities()
     cabinet_snapshot = build_chuck_cabinet_snapshot(
         drive_root,
-        emulator_cfg_files=[
-            EmulatorPaths.mame().parent / "cfg" / "default.cfg",
-            EmulatorPaths.mame_gamepad().parent / "cfg" / "default.cfg",
-        ],
+        emulator_cfg_files=emulator_shadow_scan_targets([
+            EmulatorPaths.mame().parent,
+            EmulatorPaths.mame_gamepad().parent,
+        ]),
     )
     existing_warning_codes = {warning.get("code") for warning in warnings}
     for blocker in cabinet_snapshot.get("blockers", []):

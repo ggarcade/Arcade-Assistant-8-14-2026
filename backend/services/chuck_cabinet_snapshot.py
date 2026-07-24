@@ -152,9 +152,11 @@ def _proof_matches(proof: Optional[Dict[str, Any]], live_fingerprint: Optional[s
 def scan_emulator_shadow_configs(cfg_files: Iterable[Path]) -> List[Dict[str, str]]:
     """Detect emulator config layers that override Chuck's deployed profile.
 
-    MAME merges ``cfg/default.cfg`` ABOVE the ctrlr profile, so any ``<port>``
-    entries left there (legacy tools, in-game remaps) silently replace every
-    binding Chuck applies while all of Chuck's own files still look correct.
+    MAME merges ``<game>.cfg`` above ``cfg/default.cfg``, and both above the
+    ctrlr profile, so ``<newseq>`` bindings left in either layer (legacy
+    tools, in-game remaps) silently replace what Chuck applies while all of
+    Chuck's own files still look correct (mspacman lesion, 2026-07-23).
+    Ports without ``<newseq>`` are per-game DIP/value settings, not shadows.
     Read-only, best effort: missing or unreadable files produce no issue.
     """
 
@@ -167,17 +169,37 @@ def scan_emulator_shadow_configs(cfg_files: Iterable[Path]) -> List[Dict[str, st
             text = candidate.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        ports = len(re.findall(r"<port\b", text))
-        if ports:
+        overrides = len(re.findall(r"<newseq\b", text))
+        if overrides:
             issues.append({
                 "file": str(candidate),
                 "detail": (
-                    f"{candidate} carries {ports} input override(s) that outrank "
+                    f"{candidate} carries {overrides} input override(s) that outrank "
                     "Chuck's controller profile; cabinet controls will not match "
                     "the taught mapping until it is cleared."
                 ),
             })
     return issues
+
+
+def emulator_shadow_scan_targets(mame_roots: Iterable[Path]) -> List[Path]:
+    """Return default.cfg plus every per-game cfg for shadow scanning.
+
+    Per-game cfgs shadow controls per title even when default.cfg is clean,
+    so callers that opt into the shadow scan get the whole cfg layer.
+    """
+    targets: List[Path] = []
+    for root in mame_roots or []:
+        cfg_dir = Path(root) / "cfg"
+        targets.append(cfg_dir / "default.cfg")
+        try:
+            targets.extend(sorted(
+                path for path in cfg_dir.glob("*.cfg")
+                if path.name.lower() != "default.cfg"
+            ))
+        except OSError:
+            continue
+    return targets
 
 
 def build_chuck_cabinet_snapshot(
