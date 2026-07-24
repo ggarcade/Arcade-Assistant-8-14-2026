@@ -136,6 +136,9 @@ def make_target(tmp_path: Path) -> tuple[Path, Path]:
     _write(repo / ".claude" / "settings.local.json", "{}\n")
     _write(repo / "cloud_code" / "notes.md", "internal\n")
     _write(root / "tmp" / ".aa" / "device_id.txt", "stray-donor-store\n")
+    _write(repo / "backend" / "uvicorn.err.log", "stray uvicorn log\n")
+    _write(repo / "frontend-vite-chuck.out.log", "stray vite log\n")
+    _write(repo / "gateway" / "codex-gateway.err.log", "stray codex log\n")
     _write(root / "pt" / "test_auto_configure_all_rolls_0" / "x.txt", "pytest tmp\n")
     _write(repo / "tmp" / "chuck_fix_backend_stderr.log", "boom\n")
     _write(repo / "scratch" / "fix_hosts.ps1", "# scratch\n")
@@ -399,8 +402,12 @@ def test_seal_owns_drive_residue_scratch_dirs_and_reports_markdown(tmp_path):
         repo / "patent",
         repo / "bench",
         repo / "AA_DRIVE_ROOT_NOT_SET",
+        repo / "backend" / "uvicorn.err.log",
+        repo / "frontend-vite-chuck.out.log",
+        repo / "gateway" / "codex-gateway.err.log",
     ]:
         assert not residue.exists(), residue
+    assert (repo / "backend").is_dir(), "stray-log removal must not take the product dir with it"
     assert not (root / ".aa" / "logs").exists()
     assert not (root / ".aa" / "backups").exists()
 

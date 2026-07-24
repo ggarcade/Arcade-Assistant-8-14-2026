@@ -456,8 +456,16 @@ def _iter_repo_cache_paths(repo: Path) -> Iterable[Path]:
 def _generate_mame_defaults(target: Path, factory_bytes: bytes) -> dict[Path, bytes]:
     try:
         from backend.services.mame_config_generator import generate_mame_config, validate_mame_config
-    except ImportError as exc:
-        raise SealBlocked("MAME factory renderer is unavailable") from exc
+    except ImportError:
+        # Direct ``python scripts/factory_seal.py`` execution (clean_for_clone.bat)
+        # puts scripts/ on sys.path, not the repo root that owns ``backend``.
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        try:
+            from backend.services.mame_config_generator import generate_mame_config, validate_mame_config
+        except ImportError as exc:
+            raise SealBlocked("MAME factory renderer is unavailable") from exc
     controls = json.loads(factory_bytes.decode("utf-8"))
     rendered = generate_mame_config(controls)
     errors = validate_mame_config(rendered)
@@ -533,10 +541,16 @@ def _seal_prompts(target: Path, journal: MutationJournal) -> tuple[list[tuple[st
     return removed, sanitized
 
 
-def _find_residual_logs(target: Path) -> list[str]:
+def _iter_stray_log_paths(target: Path) -> list[Path]:
+    """Every log-class file the residual gate would flag, as absolute paths.
+
+    _collect_removals stages this exact set so the removal pass and the
+    post-seal hard gate can never drift apart again (stray uvicorn/vite logs
+    outside owned logs/ dirs blocked the first live sandbox seal).
+    """
     repo = target / REPO_DIR_NAME
     pruned = {"node_modules", "dist", ".git", ".venv", QUARANTINE_NAME}
-    hits: list[str] = []
+    hits: list[Path] = []
     for base in (target / ".aa", repo):
         if not base.is_dir():
             continue
@@ -546,8 +560,12 @@ def _find_residual_logs(target: Path) -> list[str]:
             inside_logs = "logs" in {part.lower() for part in current_path.relative_to(target).parts}
             for name in files:
                 if name.lower().endswith(".log") or name.lower() == "changes.jsonl" or inside_logs:
-                    hits.append((current_path / name).relative_to(target).as_posix())
+                    hits.append(current_path / name)
     return sorted(hits)
+
+
+def _find_residual_logs(target: Path) -> list[str]:
+    return [path.relative_to(target).as_posix() for path in _iter_stray_log_paths(target)]
 
 
 def _surviving_residue(target: Path) -> list[str]:
@@ -665,6 +683,7 @@ def _collect_removals(target: Path) -> list[Path]:
         paths.extend(path for path in docs.rglob("*") if path.is_file() and path.suffix.lower() == ".md")
     paths.extend(_iter_repo_cache_paths(repo))
     paths.extend(_license_paths(target))
+    paths.extend(_iter_stray_log_paths(target))
 
     for cfg_dir in (target / "Emulators" / "MAME" / "cfg", target / "Emulators" / "MAME Gamepad" / "cfg"):
         if cfg_dir.is_dir():
