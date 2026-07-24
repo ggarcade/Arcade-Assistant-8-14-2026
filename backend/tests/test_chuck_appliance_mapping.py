@@ -602,21 +602,23 @@ def test_voice_mode_rejects_chuck_appliance_writes(tmp_path, monkeypatch):
 
 def test_winmm_trigger_axis_translates_to_mame_sliders():
     """The 360-family driver exposes both triggers as one shared Z axis via
-    WinMM (LT positive, RT negative). Same physical controls as the XINPUT_*
-    trigger names, so they must land on the same MAME sliders — golden-cabinet
-    capture 2026-07-22 (p1.button3 = WINMM_0_Z_NEGATIVE etc.)."""
-    assert _convert_captured_to_mame_joycode(
-        "WINMM_0_Z_POSITIVE", "p1.button7", strict=True
-    ) == "JOYCODE_1_SLIDER1_POS_SWITCH"
+    WinMM (LT positive, RT negative). Field truth from the golden cabinet,
+    2026-07-24: MAME 0.256's own Tab > Input capture (persisted to
+    cfg/missile.cfg) resolved the Z_NEGATIVE face as SLIDER1_NEG_SWITCH, so
+    the pair maps SLIDER1/SLIDER2 with pressed direction NEG — not the
+    SLIDER*_POS guesses that shipped first and left p1.button3 dead."""
     assert _convert_captured_to_mame_joycode(
         "WINMM_0_Z_NEGATIVE", "p1.button3", strict=True
-    ) == "JOYCODE_1_SLIDER2_POS_SWITCH"
+    ) == "JOYCODE_1_SLIDER1_NEG_SWITCH"
+    assert _convert_captured_to_mame_joycode(
+        "WINMM_0_Z_POSITIVE", "p1.button7", strict=True
+    ) == "JOYCODE_1_SLIDER2_NEG_SWITCH"
     assert _convert_captured_to_mame_joycode(
         "WINMM_1_Z_NEGATIVE", "p2.button8", strict=True
-    ) == "JOYCODE_2_SLIDER2_POS_SWITCH"
+    ) == "JOYCODE_2_SLIDER1_NEG_SWITCH"
     assert _convert_captured_to_mame_joycode(
         "WINMM_1_Z_POSITIVE", "p2.button6", strict=True
-    ) == "JOYCODE_2_SLIDER1_POS_SWITCH"
+    ) == "JOYCODE_2_SLIDER2_NEG_SWITCH"
 
 
 def test_unknown_winmm_axis_still_fails_strict():
