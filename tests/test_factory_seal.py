@@ -125,6 +125,13 @@ def make_target(tmp_path: Path) -> tuple[Path, Path]:
     _write(root / "codex-tasks" / "task.md", "internal\n")
     _write(repo / ".claude" / "settings.local.json", "{}\n")
     _write(repo / "cloud_code" / "notes.md", "internal\n")
+    _write(root / "tmp" / ".aa" / "device_id.txt", "stray-donor-store\n")
+    _write(root / "pt" / "test_auto_configure_all_rolls_0" / "x.txt", "pytest tmp\n")
+    _write(repo / "tmp" / "chuck_fix_backend_stderr.log", "boom\n")
+    _write(repo / "scratch" / "fix_hosts.ps1", "# scratch\n")
+    _write(repo / "patent" / "Provisional_Draft.docx", "filing\n")
+    _write(repo / "bench" / "2026-07-02_smoke_status.md", "bench note\n")
+    _write(repo / "AA_DRIVE_ROOT_NOT_SET" / ".aa" / "marker", "env-bug artifact\n")
     return root, repo
 
 
@@ -358,9 +365,16 @@ def test_seal_owns_drive_residue_scratch_dirs_and_reports_markdown(tmp_path):
         root / ".aa.legacy-20260716-144326",
         root / ".claude",
         root / "codex-tasks",
+        root / "tmp",
+        root / "pt",
         repo / "handoff",
         repo / ".claude",
         repo / "cloud_code",
+        repo / "tmp",
+        repo / "scratch",
+        repo / "patent",
+        repo / "bench",
+        repo / "AA_DRIVE_ROOT_NOT_SET",
     ]:
         assert not residue.exists(), residue
     assert not (root / ".aa" / "logs").exists()

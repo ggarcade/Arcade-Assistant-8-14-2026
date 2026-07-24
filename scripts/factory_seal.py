@@ -35,7 +35,29 @@ QUARANTINE_NAME = ".factory-seal-quarantine"
 UNPROVISIONED_DEVICE_ID = "generate-a-uuid-on-first-boot"
 SCOREKEEPER_CONFIRMATION = "DELETE SCOREKEEPER"
 DRIVE_RESIDUE_DIR_NAMES = ("backups", "handoff", "AA-Recovery-Backups", "basement-overlays-backup")
-AGENT_SCRATCH_DIR_NAMES = (".agent", ".claude", ".codex", ".kiro", ".vscode", "codex-tasks", "claude", "cloud_code", "agent-tools", "agents", "plan")
+AGENT_SCRATCH_DIR_NAMES = (
+    ".agent",
+    ".claude",
+    ".codex",
+    ".kiro",
+    ".playwright-mcp",
+    ".vscode",
+    "AA_DRIVE_ROOT_NOT_SET",
+    "agent-tools",
+    "agents",
+    "bench",
+    "claude",
+    "cloud_code",
+    "codex-tasks",
+    "patent",
+    "plan",
+    "projects",
+    "pt",
+    "scratch",
+    "tasks",
+    "tmp",
+    "__screenshots",
+)
 LEGACY_AA_GLOB = ".aa.legacy*"
 PROMPT_TRAIL_DIR_NAMES = ("handoffs",)
 PROMPT_DATED_COMMENT_RE = re.compile(r"^\s*#{1,6}\s*Last updated:\s*\d{4}-\d{2}-\d{2}.*$", re.IGNORECASE)
