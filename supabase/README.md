@@ -86,7 +86,8 @@ The backend connects to Supabase using env vars:
 ```
 SUPABASE_URL=https://zlkhsxacfyxsctqpvbsh.supabase.co
 SUPABASE_ANON_KEY=<public anon key>
-SUPABASE_SERVICE_ROLE_KEY=<service role key>
+SUPABASE_SERVICE_ROLE_KEY=
+# set the service role key at provisioning time only - never commit a value
 ```
 
 Test connection:
