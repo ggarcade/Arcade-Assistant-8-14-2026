@@ -1177,19 +1177,35 @@ export default function LEDBlinkyPanel() {
   const handleDesignToggle = useCallback(() => {
     if (panel.mode !== 'design') {
       const saved = normalizeDesignProposal(serverSavedDesignProposal)
-      if (saved) {
+      // Unsaved paint outranks the saved design. Loading the server copy over
+      // it silently is how a stale saved effect kept resurrecting into the
+      // editor and destroying work in progress; the editor now only starts
+      // from the saved design when there is nothing to lose, and says which
+      // of the two it did.
+      const hasUnsavedWork = panel.design.hasChanges || designEffectAssignments.length > 0
+      if (saved && !hasUnsavedWork) {
         const savedColors = Object.fromEntries(
           saved.draft.controls.map(control => [control.control_id, control.color])
         )
         panel.design.replaceCustomColors(savedColors, null, { silent: true })
         setDesignEffectAssignments(saved.draft.effect_assignments)
         setPlayerCount(saved.draft.player_count)
+        showToast('Editor loaded from the saved cabinet design.', 'info')
+      } else if (saved && hasUnsavedWork) {
+        showToast('Keeping your unsaved paint; the saved cabinet design was not loaded over it.', 'info')
       }
     }
     setPreviewDesignDraft(null)
     setPreviewDesignRevision(null)
     panel.toggleDesign()
-  }, [panel.design, panel.mode, panel.toggleDesign, serverSavedDesignProposal])
+  }, [
+    designEffectAssignments,
+    panel.design,
+    panel.mode,
+    panel.toggleDesign,
+    serverSavedDesignProposal,
+    showToast,
+  ])
 
   useEffect(() => {
     setDesignEffectAssignments((current) => (

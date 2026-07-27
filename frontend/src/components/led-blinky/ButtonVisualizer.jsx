@@ -473,15 +473,18 @@ export default function ButtonVisualizer({
         return null
     }, [designDraft, designProposal, mode])
 
-    // A draft is intent, so it animates to show what you are building. A
-    // published design is a claim about the cabinet, so it only animates while
-    // the commercial engine is really running that compiled animation, and it
-    // runs at the compiled animation's own period rather than a guess.
+    // Motion on screen means motion on the boards, in every mode. Draft modes
+    // used to animate their assigned effects unconditionally, which held the
+    // whole panel dim for most of every cycle and buried the paint being
+    // edited; a draft now names its effects (banner and per-button
+    // description) and stays still. Only a published design animates, only
+    // while the commercial engine is really running its compiled animation,
+    // and at that animation's own period rather than a guess.
     const designEffects = useMemo(() => {
         const effects = designIndex?.effects
         if (!effects) return undefined
         const isDraft = mode === 'design' || mode === 'preview-design'
-        const animate = isDraft || Boolean(designAnimation?.live)
+        const animate = !isDraft && Boolean(designAnimation?.live)
         if (!animate) return effects
         const durationMs = Number(designAnimation?.durationMs)
         return Object.fromEntries(

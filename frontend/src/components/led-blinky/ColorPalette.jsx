@@ -149,7 +149,11 @@ const ColorPalette = ({
                     </>
                 )}
 
-                {!previewMode && onApplyEffect && (
+                {/* Stays reachable during Try on purpose: Static is the only
+                    control that removes an assigned effect, and hiding it in
+                    the one mode where the effect is being reviewed left no way
+                    to clear it from where it was seen. */}
+                {onApplyEffect && (
                     <div className="color-palette__effect-menu">
                         <button
                             type="button"
