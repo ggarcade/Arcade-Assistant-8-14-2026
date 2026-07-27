@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -39,10 +40,15 @@ from ..services.led_lighting_assignments import (
     LEDLightingAssignmentError,
     LEDLightingAssignmentService,
 )
+from ..services.led_commercial_preferences import (
+    CommercialPreferenceCoordinator,
+    CommercialPreferenceError,
+)
 from ..services.led_vendor_control_groups import LEDVendorControlGroupError
 from ..services.led_mapping_service import LEDMappingService
 from ..services.led_native_integration import LEDNativeIntegrationService
 from ..services.launchbox_emulator_resolver import LaunchBoxEmulatorResolver
+from ..services.natural_fit import NaturalFitService
 from ..services.policies import require_scope
 from ..services.supabase_client import send_telemetry as sb_send_telemetry
 
@@ -115,6 +121,7 @@ class LEDProfilePayload(BaseModel):
 
 
 class LEDProfileApplyRequest(LEDProfilePayload):
+    preview_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     dry_run: Optional[bool] = Field(
         default=None,
         description="Override dry-run default from server configuration",
@@ -138,6 +145,7 @@ class LEDResolvedButton(BaseModel):
 
 
 class LEDPreviewResponse(BaseModel):
+    preview_id: Optional[str] = None
     profile_name: str
     scope: str
     game: Optional[str]
@@ -175,6 +183,7 @@ class LEDChannelMappingPayload(BaseModel):
 
 
 class LEDChannelMappingApplyPayload(LEDChannelMappingPayload):
+    preview_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
     dry_run: Optional[bool] = Field(
         default=None,
         description="Override dry-run default for channel writes",
@@ -182,6 +191,7 @@ class LEDChannelMappingApplyPayload(LEDChannelMappingPayload):
 
 
 class LEDChannelPreviewResponse(BaseModel):
+    preview_id: Optional[str] = None
     target_file: str
     diff: str
     has_changes: bool
@@ -372,6 +382,97 @@ class LEDMarryFinishPayload(BaseModel):
     confirm: bool
 
 
+class LEDSharedLegendApplyPayload(BaseModel):
+    preview_id: str = Field(..., min_length=64, max_length=64)
+    confirmed: bool = False
+
+
+class BlinkyCommercialPreviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(..., min_length=1, max_length=200)
+    proposal: Dict[str, Any]
+
+
+class BlinkyCommercialApplyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preview_id: str = Field(..., min_length=1, max_length=200)
+    preview_token: str = Field(..., min_length=1, max_length=512)
+    preview_digest: str = Field(..., min_length=64, max_length=64)
+    confirmation_token: str = Field(..., min_length=1, max_length=512)
+    idempotency_key: str = Field(..., min_length=1, max_length=200)
+
+
+CONTENT_PREVIEW_TTL_SECONDS = 10 * 60
+
+
+def _content_preview_fingerprint(preview_result: Any) -> str:
+    """Fingerprint the exact before/after bytes shown in preview."""
+    digest = hashlib.sha256()
+    for value in (
+        str(preview_result.target_path),
+        preview_result.current_text,
+        preview_result.document_text,
+    ):
+        digest.update(str(value).encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _issue_content_preview_id(request: Request, preview_result: Any) -> str:
+    now = datetime.now().timestamp()
+    registry = getattr(request.app.state, "led_content_preview_registry", None)
+    if not isinstance(registry, dict):
+        registry = {}
+        request.app.state.led_content_preview_registry = registry
+    for token, entry in list(registry.items()):
+        if float(entry.get("expires_at") or 0) <= now:
+            registry.pop(token, None)
+    token = uuid4().hex
+    registry[token] = {
+        "fingerprint": _content_preview_fingerprint(preview_result),
+        "expires_at": now + CONTENT_PREVIEW_TTL_SECONDS,
+    }
+    return token
+
+
+def _require_matching_preview(
+    request: Request,
+    *,
+    provided_preview_id: Optional[str],
+    actual_preview_id: str,
+) -> None:
+    preview_required = (
+        str(request.headers.get("x-aa-preview-required") or "").strip().lower()
+        == "true"
+    )
+    if not provided_preview_id:
+        if preview_required:
+            raise HTTPException(
+                status_code=409,
+                detail="A matching reviewed preview is required before this apply.",
+            )
+        return
+    registry = getattr(request.app.state, "led_content_preview_registry", None)
+    entry = registry.get(provided_preview_id) if isinstance(registry, dict) else None
+    if (
+        not isinstance(entry, dict)
+        or float(entry.get("expires_at") or 0) <= datetime.now().timestamp()
+        or entry.get("fingerprint") != actual_preview_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The reviewed preview is stale or expired. Refresh it before applying.",
+        )
+
+
+def _consume_content_preview(request: Request, preview_id: Optional[str]) -> None:
+    registry = getattr(request.app.state, "led_content_preview_registry", None)
+    if preview_id and isinstance(registry, dict):
+        registry.pop(preview_id, None)
+
+
 def _service_from_request(request: Request) -> LEDMappingService:
     return LEDMappingService(request.app.state.drive_root, request.app.state.manifest)
 
@@ -386,6 +487,29 @@ def _assignment_service_from_request(request: Request) -> LEDLightingAssignmentS
 
 def _channel_mapping_service_from_request(request: Request) -> LEDChannelMappingService:
     return LEDChannelMappingService(request.app.state.drive_root, request.app.state.manifest)
+
+
+def _mapped_controller_ids(request: Request) -> List[int]:
+    """
+    Every LED-Wiz board the channel map can light.
+
+    An all-off has to name the same boards a paint does, or it clears the
+    default board and reports success while the rest of the cabinet stays lit.
+    """
+    try:
+        channels = _channel_mapping_service_from_request(request).load_channels()
+    except Exception:
+        logger.warning("[Blinky] Channel map unreadable; all-off cannot name boards", exc_info=True)
+        return []
+    return _controller_ids_from_channels(channels)
+
+
+def _controller_ids_from_channels(channels: Optional[Dict[str, Any]]) -> List[int]:
+    return sorted({
+        BlinkyProcessManager.normalize_controller_id(entry.get("device_id"))
+        for entry in (channels or {}).values()
+        if isinstance(entry, dict)
+    })
 
 
 def _diagnostic_proof_service_from_request(request: Request) -> LEDDiagnosticProofService:
@@ -443,7 +567,7 @@ async def _flash_marry_control(request: Request, logical_control: str) -> List[D
             int(entry["channel"]),
             intensity=48,
             duration_ms=900,
-            controller_id=manager._normalize_controller_id(entry["device_id"]),
+            controller_id=manager.normalize_controller_id(entry["device_id"]),
         )
         for entry in outputs.values()
     ])
@@ -586,9 +710,16 @@ async def marry_preview(request: Request) -> Dict[str, Any]:
     if not _marry_state:
         raise HTTPException(status_code=409, detail="Marry pass has not been started")
     try:
+        boards = await LEDDeviceDoctorService(
+            Path(request.app.state.drive_root)
+        ).detect_boards()
+        calibration_proof = _calibration_proof_service_from_request(request).status(
+            [board.as_dict() for board in boards]
+        )
         document = _cabinet_binding_store(request).build_document(
             _marry_state.get("captures") or {},
             cabinet_id=_marry_state.get("cabinet_id"),
+            calibration_proof=calibration_proof,
         )
     except CabinetBindingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -885,8 +1016,10 @@ async def preview_led_channel_mapping(
     mapping_service = _service_from_request(request)
     document = _build_channel_document(channel_service, payload)
     preview = channel_service.preview(document)
+    preview_id = _issue_content_preview_id(request, preview)
     channels = dict(preview.response["channels"])
     response = dict(preview.response)
+    response["preview_id"] = preview_id
     response["channels"] = channels
     response.update(_channel_mapping_metadata(mapping_service, channels))
     return response
@@ -904,15 +1037,23 @@ async def apply_led_channel_mapping(
     mapping_service = _service_from_request(request)
     document = _build_channel_document(channel_service, payload)
     preview_result = channel_service.preview(document)
+    preview_id = payload.preview_id
+    _require_matching_preview(
+        request,
+        provided_preview_id=payload.preview_id,
+        actual_preview_id=_content_preview_fingerprint(preview_result),
+    )
     dry_default = getattr(request.app.state, "dry_run_default", True)
     dry_run = payload.dry_run if payload.dry_run is not None else dry_default
 
     channels = dict(preview_result.response["channels"])
     preview_payload = dict(preview_result.response)
+    preview_payload["preview_id"] = preview_id
     preview_payload["channels"] = channels
     preview_payload.update(_channel_mapping_metadata(mapping_service, channels))
 
     apply_result = channel_service.apply(document, dry_run=dry_run, request=request, preview=preview_result)
+    _consume_content_preview(request, payload.preview_id)
     apply_result["preview"] = preview_payload
     return apply_result
 
@@ -1117,6 +1258,7 @@ async def preview_led_profile(request: Request, payload: LEDProfilePayload) -> D
     service = _service_from_request(request)
     preview_result = service.preview(payload.dict())
     preview = preview_result.response
+    preview["preview_id"] = _issue_content_preview_id(request, preview_result)
 
     await _log_profile_event(
         request,
@@ -1138,9 +1280,16 @@ async def apply_led_profile(request: Request, payload: LEDProfileApplyRequest) -
     _reject_blinky_voice_write(request, "led.profile.apply")
 
     service = _service_from_request(request)
-    preview_payload = payload.dict(exclude={"dry_run"})
+    preview_payload = payload.dict(exclude={"dry_run", "preview_id"})
     preview_result = service.preview(preview_payload)
     preview = preview_result.response
+    preview_id = payload.preview_id
+    _require_matching_preview(
+        request,
+        provided_preview_id=payload.preview_id,
+        actual_preview_id=_content_preview_fingerprint(preview_result),
+    )
+    preview["preview_id"] = preview_id
 
     if preview["missing_buttons"]:
         raise HTTPException(
@@ -1158,6 +1307,7 @@ async def apply_led_profile(request: Request, payload: LEDProfileApplyRequest) -
         backup_on_write=backup_on_write,
         preview=preview_result,
     )
+    _consume_content_preview(request, payload.preview_id)
 
     status = write_result["status"]
     await _log_profile_event(
@@ -1260,7 +1410,10 @@ async def trigger_led_test(request: Request, payload: LEDTestPayload) -> Dict[st
     manager = BlinkyProcessManager.get_instance()
     if effect == "solid":
         channels = _channel_mapping_service_from_request(request).load_channels()
-        await manager.stop_effects()
+        # Painting takes the boards. Without releasing the record the panel kept
+        # animating a published effect that this write had just stopped.
+        await manager.stop_effects(_controller_ids_from_channels(channels))
+        await _release_managed_animation(request)
         result = await manager.set_mapped_solid_color(payload.color or "#00E5FF", channels)
         if not result.get("success"):
             raise HTTPException(status_code=502, detail=result.get("message"))
@@ -1340,7 +1493,9 @@ async def run_led_pattern(request: Request, payload: LEDPatternRequest) -> Dict[
 @router.post("/pattern/clear")
 async def clear_led_pattern(request: Request) -> Dict[str, Any]:
     require_scope(request, "state")
-    result = await BlinkyProcessManager.get_instance().stop_effects()
+    result = await BlinkyProcessManager.get_instance().stop_effects(
+        _mapped_controller_ids(request)
+    )
     if not result.get("success"):
         raise HTTPException(status_code=502, detail=result.get("message"))
     return {"status": "cleared", "authority": "commercial_ledblinky", **result}
@@ -1596,7 +1751,7 @@ async def run_led_roll_call(request: Request, payload: LEDRollCallPayload) -> Di
                 "message": result.get("message"),
             }
         )
-    await BlinkyService.all_off()
+    await BlinkyService.all_off(_mapped_controller_ids(request))
     return {
         "status": "complete",
         "channels_tested": payload.max_channels,
@@ -2675,7 +2830,7 @@ async def blinky_all_off(request: Request) -> Dict[str, Any]:
     """Turn all LEDs off using LEDBlinky.exe Command 5."""
     require_scope(request, "config")
     
-    result = await BlinkyService.all_off()
+    result = await BlinkyService.all_off(_mapped_controller_ids(request))
     logger.info(f"[Blinky] All off -> {result.get('success')}")
     return result
 
@@ -2797,6 +2952,389 @@ def _rom_alias_from_game(game: Any) -> str:
     return ""
 
 
+def _commercial_scope_slug(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value or "").casefold()).strip("_")
+
+
+def _commercial_game_target(game: Any, drive_root: Path) -> Dict[str, str]:
+    rom = _rom_alias_from_game(game)
+    platform = _clean_blinky_text(getattr(game, "platform", None))
+    emulator = LaunchBoxEmulatorResolver(drive_root).resolve(
+        emulator_id=getattr(game, "emulator_id", None),
+        platform=platform,
+    )
+    title = _clean_blinky_text(getattr(game, "title", None))
+    if not rom or not platform or not emulator or not title:
+        raise CommercialPreferenceError(
+            "LaunchBox metadata did not resolve to a complete commercial target"
+        )
+    return {
+        "lane": "MAME" if emulator.casefold() == "mame" else "OTHER",
+        "rom": rom,
+        "title": title,
+        "emulator": emulator,
+    }
+
+
+def _resolve_commercial_publication_targets(
+    drive_root: Path,
+    scope: Dict[str, str],
+) -> List[Dict[str, str]]:
+    kind = str(scope.get("kind") or "").strip().casefold()
+    scope_id = str(scope.get("id") or "").strip()
+    if kind == "game":
+        if not _looks_like_launchbox_guid(scope_id):
+            raise CommercialPreferenceError(
+                "Game-scoped commercial preferences require an exact LaunchBox game id"
+            )
+        game = parser.get_game_by_id(scope_id)
+        if game is None:
+            raise CommercialPreferenceError(
+                "The LaunchBox game target is not installed on this cabinet"
+            )
+        return [_commercial_game_target(game, drive_root)]
+
+    if kind == "family" and _commercial_scope_slug(scope_id) == "neo_geo":
+        catalog = NaturalFitService(drive_root)._neo_geo_catalog()
+        if not catalog:
+            raise CommercialPreferenceError(
+                "The installed Neo Geo catalog is unavailable on this cabinet"
+            )
+        targets = [
+            {
+                "lane": "MAME",
+                "rom": str(game.get("rom") or "").strip(),
+                "title": str(game.get("title") or "").strip(),
+                "emulator": "MAME",
+            }
+            for game in catalog
+        ]
+    elif kind in {"family", "platform"}:
+        requested_slug = _commercial_scope_slug(scope_id)
+        platforms = {
+            str(platform).strip()
+            for platform in parser.get_platforms()
+            if _commercial_scope_slug(platform) == requested_slug
+        }
+        if len(platforms) != 1:
+            raise CommercialPreferenceError(
+                "The commercial platform target is missing or ambiguous"
+            )
+        platform = next(iter(platforms))
+        games = [
+            game
+            for game in parser.get_all_games()
+            if str(getattr(game, "platform", "") or "").strip().casefold()
+            == platform.casefold()
+        ]
+        if not games or len(games) > 2000:
+            raise CommercialPreferenceError(
+                "The commercial platform target has no safe bounded game catalog"
+            )
+        targets = [_commercial_game_target(game, drive_root) for game in games]
+    else:
+        raise CommercialPreferenceError(
+            "Commercial publication targets require game, family, or platform scope"
+        )
+
+    deduped: Dict[tuple[str, str], Dict[str, str]] = {}
+    for target in targets:
+        if not target["rom"] or not target["title"]:
+            raise CommercialPreferenceError(
+                "Commercial target resolution returned incomplete LaunchBox metadata"
+            )
+        key = (target["lane"], target["rom"].casefold())
+        existing = deduped.get(key)
+        if existing is not None and existing != target:
+            raise CommercialPreferenceError(
+                "Commercial target resolution found conflicting ROM metadata"
+            )
+        deduped[key] = target
+    return [deduped[key] for key in sorted(deduped)]
+
+
+def _commercial_preference_id(kind: str, scope_id: str) -> str:
+    safe_id = _commercial_scope_slug(scope_id)
+    return f"design_{kind}_{safe_id}"[:200].rstrip("_")
+
+
+def _ground_commercial_proposal(
+    drive_root: Path,
+    proposal: Dict[str, Any],
+) -> Dict[str, Any]:
+    grounded = json.loads(json.dumps(proposal))
+    scope = grounded.get("scope")
+    if not isinstance(scope, dict):
+        raise CommercialPreferenceError("Commercial proposal scope is invalid")
+    kind = str(scope.get("kind") or "").strip().casefold()
+    scope_id = str(scope.get("id") or "").strip()
+    if kind == "global":
+        expected_id = _commercial_preference_id("global", "cabinet_default")
+        expected_label = "Cabinet default"
+    elif kind == "game":
+        if not _looks_like_launchbox_guid(scope_id):
+            raise CommercialPreferenceError(
+                "Game-scoped commercial preferences require an exact LaunchBox game id"
+            )
+        game = parser.get_game_by_id(scope_id)
+        if game is None:
+            raise CommercialPreferenceError(
+                "The LaunchBox game target is not installed on this cabinet"
+            )
+        expected_id = _commercial_preference_id(kind, scope_id)
+        expected_label = _clean_blinky_text(getattr(game, "title", None))
+    elif kind == "family" and _commercial_scope_slug(scope_id) == "neo_geo":
+        expected_id = _commercial_preference_id(kind, "neo_geo")
+        expected_label = "Neo Geo games"
+    elif kind in {"family", "platform"}:
+        requested_slug = _commercial_scope_slug(scope_id)
+        platforms = {
+            str(platform).strip()
+            for platform in parser.get_platforms()
+            if _commercial_scope_slug(platform) == requested_slug
+        }
+        if len(platforms) != 1:
+            raise CommercialPreferenceError(
+                "The commercial platform target is missing or ambiguous"
+            )
+        platform = next(iter(platforms))
+        expected_id = _commercial_preference_id(kind, requested_slug)
+        expected_label = f"{platform} games"
+    else:
+        raise CommercialPreferenceError("Commercial proposal scope is unsupported")
+    if grounded.get("preference_id") != expected_id:
+        raise CommercialPreferenceError(
+            "Commercial proposal preference_id is not derived from its trusted scope"
+        )
+    scope["label"] = expected_label
+    return grounded
+
+
+def _commercial_coordinator(request: Request) -> CommercialPreferenceCoordinator:
+    drive_root = Path(request.app.state.drive_root).resolve()
+    current = getattr(request.app.state, "blinky_commercial_coordinator", None)
+    if (
+        isinstance(current, CommercialPreferenceCoordinator)
+        and current.drive_root == drive_root
+    ):
+        return current
+    run_commands = {
+        "UseRunExternalApps": "1",
+        "RunGameStartCommand": (
+            "http://127.0.0.1:8787/api/local/blinky/runtime/game-start"
+            "?token={runtime_token}&game=~game~&system=~system~"
+        ),
+        "RunGameQuitCommand": (
+            "http://127.0.0.1:8787/api/local/blinky/runtime/game-quit"
+            "?token={runtime_token}"
+        ),
+    }
+    coordinator = CommercialPreferenceCoordinator(
+        drive_root,
+        publication_target_resolver=lambda scope: (
+            _resolve_commercial_publication_targets(drive_root, dict(scope))
+        ),
+        managed_run_commands=run_commands,
+    )
+    request.app.state.blinky_commercial_coordinator = coordinator
+    return coordinator
+
+
+def _commercial_activation_target(
+    activation: Any,
+    manager_status: Dict[str, Any],
+) -> Dict[str, str]:
+    if not isinstance(activation, dict):
+        raise CommercialPreferenceError(
+            "Durable commercial activation record is missing"
+        )
+    scope = activation.get("scope")
+    raw_targets = activation.get("publication_targets")
+    if not isinstance(scope, dict) or not isinstance(raw_targets, list):
+        raise CommercialPreferenceError(
+            "Durable commercial activation record is invalid"
+        )
+    targets: List[Dict[str, str]] = []
+    for value in raw_targets:
+        if not isinstance(value, dict):
+            raise CommercialPreferenceError(
+                "Durable commercial activation target is invalid"
+            )
+        target = {
+            "lane": str(value.get("lane") or "").strip().upper(),
+            "rom": str(value.get("rom") or "").strip(),
+            "title": str(value.get("title") or "").strip(),
+            "emulator": str(
+                value.get("emulator") or value.get("lane") or ""
+            ).strip(),
+        }
+        if (
+            target["lane"] not in {"MAME", "OTHER"}
+            or not target["rom"]
+            or not target["title"]
+            or not target["emulator"]
+        ):
+            raise CommercialPreferenceError(
+                "Durable commercial activation target is invalid"
+            )
+        targets.append(target)
+    if not targets:
+        raise CommercialPreferenceError(
+            "Durable commercial activation has no publication target"
+        )
+    ordered = sorted(
+        targets,
+        key=lambda target: (
+            target["lane"],
+            target["rom"].casefold(),
+            target["emulator"].casefold(),
+            target["title"].casefold(),
+        ),
+    )
+    kind = str(scope.get("kind") or "").strip().casefold()
+    if kind == "global":
+        target = next(
+            (
+                item
+                for item in ordered
+                if item["lane"] == "MAME"
+                and item["rom"].casefold() == "default"
+            ),
+            None,
+        )
+        if target is None:
+            raise CommercialPreferenceError(
+                "Global commercial activation requires MAME/DEFAULT"
+            )
+        return target
+    if kind == "game":
+        if len(ordered) != 1:
+            raise CommercialPreferenceError(
+                "Game commercial activation requires one exact target"
+            )
+        return ordered[0]
+    if kind not in {"family", "platform"}:
+        raise CommercialPreferenceError(
+            "Durable commercial activation scope is unsupported"
+        )
+
+    current_selections: List[tuple[str, str]] = []
+    for field in (
+        "current_selection",
+        "pending_selection_record",
+        "last_selection",
+    ):
+        selection = manager_status.get(field)
+        if isinstance(selection, dict):
+            current_selections.append(
+                (
+                    str(selection.get("rom") or "").strip(),
+                    str(selection.get("emulator") or "").strip(),
+                )
+            )
+    for field in ("current_game", "pending_selection"):
+        rom = str(manager_status.get(field) or "").strip()
+        if rom:
+            current_selections.append((rom, ""))
+    for rom, emulator in current_selections:
+        if not rom:
+            continue
+        matches = [
+            target
+            for target in ordered
+            if target["rom"].casefold() == rom.casefold()
+        ]
+        if emulator:
+            exact = [
+                target
+                for target in matches
+                if target["emulator"].casefold() == emulator.casefold()
+                or (
+                    target["lane"] == "MAME"
+                    and "mame" in emulator.casefold()
+                )
+            ]
+            if exact:
+                return exact[0]
+        if matches:
+            return matches[0]
+    return ordered[0]
+
+
+def _commercial_apply_degraded(
+    result: Dict[str, Any],
+    *,
+    failed_stage: str,
+    next_action: str,
+    message: str,
+    **details: Any,
+) -> Dict[str, Any]:
+    return {
+        **result,
+        **details,
+        "status": "applied_degraded",
+        "durable_status": result.get("status"),
+        "physical_verified": False,
+        "failed_stage": failed_stage,
+        "next_action": next_action,
+        "message": message,
+    }
+
+
+def _commercial_canonical_process_ids(status: Any) -> list[int]:
+    if not isinstance(status, dict):
+        return []
+    records = status.get("canonical_processes")
+    if not isinstance(records, list):
+        records = status.get("processes")
+    if not isinstance(records, list):
+        return []
+    return sorted(
+        {
+            int(record["pid"])
+            for record in records
+            if isinstance(record, dict)
+            and isinstance(record.get("pid"), int)
+            and not isinstance(record.get("pid"), bool)
+            and record["pid"] > 0
+        }
+    )
+
+
+def _commercial_receipt_matches_process(
+    receipt: Any,
+    manager_status: Any,
+) -> bool:
+    if not isinstance(receipt, dict):
+        return False
+    receipt_process_ids = receipt.get("canonical_process_ids")
+    return (
+        isinstance(receipt_process_ids, list)
+        and bool(receipt_process_ids)
+        and receipt_process_ids
+        == _commercial_canonical_process_ids(manager_status)
+    )
+
+
+def _commercial_activation_lock(
+    request: Request,
+    application_id: str,
+) -> asyncio.Lock:
+    locks = getattr(
+        request.app.state,
+        "blinky_commercial_activation_locks",
+        None,
+    )
+    if not isinstance(locks, dict):
+        locks = {}
+        request.app.state.blinky_commercial_activation_locks = locks
+    lock = locks.get(application_id)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        locks[application_id] = lock
+    return lock
+
+
 async def _resolve_blinky_game_payload(payload: GameSelectionPayload, drive_root: Path) -> Dict[str, Any]:
     """Resolve LaunchBox identifiers and paths to the ROM alias LEDBlinky expects."""
     raw_rom = _rom_alias_from_value(payload.rom)
@@ -2859,6 +3397,877 @@ async def _resolve_blinky_game_payload(payload: GameSelectionPayload, drive_root
         status_code=422,
         detail="Blinky game payload did not include a resolvable ROM alias or LaunchBox game id.",
     )
+
+
+async def _release_managed_animation(request: Request) -> None:
+    """Stop claiming a managed animation owns the boards.
+
+    Only the LEDBlinky game-quit callback used to clear this, so every operator
+    stop from the panel left both the in-process handle and the durable runtime
+    record asserting an effect that was no longer running. Status read as a lie
+    and the visualizer kept animating something the boards had stopped.
+    """
+    request.app.state.blinky_managed_runtime_animation = None
+    try:
+        await run_in_threadpool(
+            _commercial_coordinator(request).release_runtime_animation
+        )
+    except CommercialPreferenceError:
+        logger.exception(
+            "Could not release the durable commercial runtime animation record"
+        )
+
+
+def _require_commercial_runtime_loopback(request: Request) -> None:
+    host = str(getattr(request.client, "host", "") or "").strip().casefold()
+    if host not in {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Commercial LEDBlinky runtime callbacks are loopback-only.",
+        )
+
+
+@router.get("/blinky/effects/catalog")
+async def blinky_commercial_effect_catalog(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    try:
+        return await run_in_threadpool(_commercial_coordinator(request).catalog)
+    except CommercialPreferenceError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/blinky/design/preferences")
+async def blinky_commercial_design_preferences(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    try:
+        return await run_in_threadpool(
+            _commercial_coordinator(request).list_preferences
+        )
+    except CommercialPreferenceError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/blinky/design/publication/preview")
+async def preview_blinky_commercial_design(
+    request: Request,
+    payload: BlinkyCommercialPreviewPayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    cabinet_id = _cabinet_device_id(request)
+    if not cabinet_id:
+        raise HTTPException(status_code=400, detail="Cabinet identity is required.")
+    try:
+        proposal = await run_in_threadpool(
+            _ground_commercial_proposal,
+            Path(request.app.state.drive_root),
+            payload.proposal,
+        )
+        return await run_in_threadpool(
+            _commercial_coordinator(request).preview,
+            proposal,
+            payload.request_id,
+            cabinet_id,
+        )
+    except CommercialPreferenceError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+async def _activate_blinky_commercial_design(
+    request: Request,
+    coordinator: CommercialPreferenceCoordinator,
+    manager: BlinkyProcessManager,
+    manager_status: Dict[str, Any],
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    durable_status = result.get("status")
+    if durable_status not in {"applied", "already_applied"}:
+        return result
+
+    activation = result.get("activation")
+    try:
+        target = _commercial_activation_target(activation, manager_status)
+    except Exception as exc:
+        logger.exception(
+            "Committed commercial LEDBlinky activation target resolution failed"
+        )
+        return _commercial_apply_degraded(
+            result,
+            failed_stage="static",
+            next_action=(
+                "Inspect the durable activation record, then retry this same "
+                "apply request with the same idempotency key; the saved "
+                "preference will not be written again."
+            ),
+            message=(
+                "The commercial preference remains saved durably, but its "
+                "trusted Command 15 activation target could not be resolved."
+            ),
+            activation_error=str(exc),
+        )
+
+    compiled_animation = (
+        activation.get("compiled_animation")
+        if isinstance(activation, dict)
+        else None
+    )
+    receipt = result.get("activation_receipt")
+    receipt_matches_process = _commercial_receipt_matches_process(
+        receipt,
+        manager_status,
+    )
+    completed_stages = (
+        set(receipt.get("completed_stages") or [])
+        if receipt_matches_process and isinstance(receipt, dict)
+        else set()
+    )
+    process_ids = (
+        _commercial_canonical_process_ids(manager_status)
+        if receipt_matches_process
+        else []
+    )
+
+    if (
+        receipt_matches_process
+        and isinstance(receipt, dict)
+        and receipt.get("complete") is True
+    ):
+        return {
+            **result,
+            "activation_target": target,
+            "activation_cached": True,
+            "physical_verified": False,
+            "next_action": (
+                "Visually verify the activated controls and effects on the cabinet."
+            ),
+            "message": (
+                "The commercial LEDBlinky preference was already saved and "
+                "activated for the current LEDBlinky process."
+            ),
+        }
+
+    if "restart" in completed_stages:
+        restart: Dict[str, Any] = {
+            "success": True,
+            "cached": True,
+            "canonical_process_ids": process_ids,
+        }
+    else:
+        try:
+            restart = await manager.restart_configuration()
+        except Exception as exc:
+            logger.exception("Commercial LEDBlinky configuration restart failed")
+            restart = {
+                "success": False,
+                "message": str(exc),
+                "error_type": type(exc).__name__,
+            }
+        if not isinstance(restart, dict) or not restart.get("success"):
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="restart",
+                next_action=(
+                    "Resolve the commercial LEDBlinky restart failure, then retry "
+                    "this same apply request with the same idempotency key; the "
+                    "saved preference will not be written again."
+                ),
+                message=(
+                    "The commercial preference remains saved durably, but "
+                    "LEDBlinky did not reload the committed configuration."
+                ),
+                activation_target=target,
+                configuration_restart=restart,
+            )
+        try:
+            refreshed_status = manager.get_status()
+        except Exception:
+            logger.exception(
+                "Commercial LEDBlinky process identity refresh failed"
+            )
+            refreshed_status = {}
+        process_ids = _commercial_canonical_process_ids(refreshed_status)
+        if not process_ids:
+            process_ids = sorted(
+                {
+                    pid
+                    for pid in (
+                        restart.get("new_pids")
+                        or restart.get("replacement_pids")
+                        or []
+                    )
+                    if isinstance(pid, int)
+                    and not isinstance(pid, bool)
+                    and pid > 0
+                }
+            )
+        if not process_ids:
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="restart",
+                next_action=(
+                    "Verify the canonical W:\\LEDBlinky process is stable, then "
+                    "retry this same apply request with the same idempotency key."
+                ),
+                message=(
+                    "The commercial preference remains saved durably, but "
+                    "Arcade Assistant could not bind activation to a live "
+                    "canonical LEDBlinky process."
+                ),
+                activation_target=target,
+                configuration_restart=restart,
+            )
+        try:
+            receipt = await run_in_threadpool(
+                coordinator.record_activation_stage,
+                application_id=result["application_id"],
+                activation=activation,
+                stage="restart",
+                canonical_process_ids=process_ids,
+                complete=False,
+                reset=True,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Commercial LEDBlinky restart receipt persistence failed"
+            )
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="receipt",
+                next_action=(
+                    "Repair commercial activation receipt persistence, then "
+                    "retry this same apply request with the same idempotency key."
+                ),
+                message=(
+                    "The commercial preference remains saved and LEDBlinky "
+                    "reloaded, but Arcade Assistant could not record the "
+                    "activation stage safely."
+                ),
+                activation_target=target,
+                configuration_restart=restart,
+                activation_receipt_error=str(exc),
+            )
+        completed_stages = set(receipt["completed_stages"])
+
+    if "static" in completed_stages:
+        static_activation: Dict[str, Any] = {
+            "success": True,
+            "cached": True,
+        }
+    else:
+        try:
+            static_activation = await manager.show_game_controls(
+                target["rom"],
+                target["emulator"],
+                selection=None,
+            )
+        except Exception as exc:
+            logger.exception("Commercial LEDBlinky Command 15 activation failed")
+            static_activation = {
+                "success": False,
+                "message": str(exc),
+                "error_type": type(exc).__name__,
+            }
+        if (
+            not isinstance(static_activation, dict)
+            or not static_activation.get("success")
+        ):
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="static",
+                next_action=(
+                    "Resolve the Command 15 lighting failure, then retry this "
+                    "same apply request with the same idempotency key; the "
+                    "saved preference will not be written again."
+                ),
+                message=(
+                    "The commercial preference remains saved durably and the "
+                    "configuration reloaded, but Command 15 did not activate "
+                    "the reviewed controls."
+                ),
+                activation_target=target,
+                configuration_restart=restart,
+                static_activation=static_activation,
+                activation_receipt=receipt,
+            )
+        try:
+            receipt = await run_in_threadpool(
+                coordinator.record_activation_stage,
+                application_id=result["application_id"],
+                activation=activation,
+                stage="static",
+                canonical_process_ids=process_ids,
+                complete=compiled_animation is None,
+                reset=False,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Commercial LEDBlinky static receipt persistence failed"
+            )
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="receipt",
+                next_action=(
+                    "Repair commercial activation receipt persistence, then "
+                    "retry this same apply request with the same idempotency key."
+                ),
+                message=(
+                    "The commercial preference and static controls are active, "
+                    "but Arcade Assistant could not record the activation "
+                    "stage safely."
+                ),
+                activation_target=target,
+                configuration_restart=restart,
+                static_activation=static_activation,
+                activation_receipt_error=str(exc),
+            )
+        completed_stages = set(receipt["completed_stages"])
+    if compiled_animation is None and not bool(receipt and receipt.get("complete")):
+        try:
+            receipt = await run_in_threadpool(
+                coordinator.record_activation_stage,
+                application_id=result["application_id"],
+                activation=activation,
+                stage="static",
+                canonical_process_ids=process_ids,
+                complete=True,
+                reset=False,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Commercial LEDBlinky completion receipt persistence failed"
+            )
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="receipt",
+                next_action=(
+                    "Repair commercial activation receipt persistence, then "
+                    "retry this same apply request with the same idempotency key."
+                ),
+                message=(
+                    "The commercial preference and static controls are active, "
+                    "but Arcade Assistant could not mark activation complete."
+                ),
+                activation_target=target,
+                configuration_restart=restart,
+                static_activation=static_activation,
+                activation_receipt_error=str(exc),
+            )
+
+    response: Dict[str, Any] = {
+        **result,
+        "activation_target": target,
+        "configuration_restart": restart,
+        "static_activation": static_activation,
+        "activation_receipt": receipt,
+        "physical_verified": False,
+        "next_action": (
+            "Visually verify the activated controls and effects on the cabinet."
+        ),
+        "message": (
+            "Reconciled the already-saved commercial LEDBlinky preference."
+            if durable_status == "already_applied"
+            else "Saved and activated the commercial LEDBlinky preference."
+        ),
+    }
+    if compiled_animation is None:
+        return response
+
+    try:
+        resolved_animation = await run_in_threadpool(
+            coordinator.resolve_activation_animation,
+            activation,
+        )
+    except Exception as exc:
+        logger.exception(
+            "Committed commercial LEDBlinky effect verification failed"
+        )
+        return _commercial_apply_degraded(
+            result,
+            failed_stage="effect",
+            next_action=(
+                "Restore or regenerate the committed managed animation, then "
+                "retry this same apply request with the same idempotency key; "
+                "the saved preference will not be written again."
+            ),
+            message=(
+                "The commercial preference and static controls are active, "
+                "but the committed managed effect failed path/hash verification."
+            ),
+            activation_target=target,
+            configuration_restart=restart,
+            static_activation=static_activation,
+            activation_receipt=receipt,
+            animation_verification={"success": False, "message": str(exc)},
+        )
+    if not isinstance(resolved_animation, dict) or (
+        re.fullmatch(
+            r"lwa/ArcadeAssistant/aa_[0-9a-f]{24}\.lwax",
+            str(resolved_animation.get("relative_path") or "").replace(
+                "\\",
+                "/",
+            ),
+        )
+        is None
+        or re.fullmatch(
+            r"[0-9a-f]{64}",
+            str(resolved_animation.get("sha256") or ""),
+        )
+        is None
+        or Path(
+            str(resolved_animation.get("relative_path") or "")
+        ).name
+        != f"aa_{str(resolved_animation.get('sha256') or '')[:24]}.lwax"
+    ):
+        return _commercial_apply_degraded(
+            result,
+            failed_stage="effect",
+            next_action=(
+                "Regenerate the committed managed animation, then retry this "
+                "same apply request with the same idempotency key; the saved "
+                "preference will not be written again."
+            ),
+            message=(
+                "The commercial preference and static controls are active, "
+                "but no committed managed effect could be resolved."
+            ),
+            activation_target=target,
+            configuration_restart=restart,
+            static_activation=static_activation,
+            activation_receipt=receipt,
+            animation_verification={"success": False},
+        )
+
+    try:
+        animation = await manager.play_animation(
+            resolved_animation["relative_path"],
+            no_clear=True,
+        )
+    except Exception as exc:
+        logger.exception("Commercial LEDBlinky managed effect playback failed")
+        animation = {
+            "success": False,
+            "message": str(exc),
+            "error_type": type(exc).__name__,
+        }
+    if not isinstance(animation, dict) or not animation.get("success"):
+        return _commercial_apply_degraded(
+            result,
+            failed_stage="effect",
+            next_action=(
+                "Resolve the managed effect playback failure, then retry this "
+                "same apply request with the same idempotency key; the saved "
+                "preference will not be written again."
+            ),
+            message=(
+                "The commercial preference and static controls are active, "
+                "but LEDBlinky did not start the reviewed managed effect."
+            ),
+            activation_target=target,
+            configuration_restart=restart,
+            static_activation=static_activation,
+            activation_receipt=receipt,
+            animation_verification={
+                "success": True,
+                **resolved_animation,
+            },
+            animation=animation,
+        )
+
+    try:
+        runtime_ownership = await run_in_threadpool(
+            coordinator.mark_runtime_animation_owned,
+            resolved_animation["relative_path"],
+            resolved_animation["sha256"],
+        )
+    except Exception as exc:
+        logger.exception(
+            "Commercial LEDBlinky runtime ownership persistence failed"
+        )
+        try:
+            effect_cleanup = await manager.stop_animation(no_clear=True)
+        except Exception as cleanup_exc:
+            logger.exception(
+                "Commercial LEDBlinky unowned effect cleanup failed"
+            )
+            effect_cleanup = {
+                "success": False,
+                "message": str(cleanup_exc),
+                "error_type": type(cleanup_exc).__name__,
+            }
+        return _commercial_apply_degraded(
+            result,
+            failed_stage="effect",
+            next_action=(
+                (
+                    "Repair runtime ownership persistence, then retry this same "
+                    "apply request with the same idempotency key; the saved "
+                    "preference will not be written again."
+                )
+                if isinstance(effect_cleanup, dict)
+                and effect_cleanup.get("success")
+                else (
+                    "Stop the managed effect with NoClear, repair runtime "
+                    "ownership persistence, then retry this same apply request "
+                    "with the same idempotency key; the saved preference will "
+                    "not be written again."
+                )
+            ),
+            message=(
+                "The commercial preference and managed effect started, but "
+                "Arcade Assistant could not record safe runtime ownership."
+            ),
+            activation_target=target,
+            configuration_restart=restart,
+            static_activation=static_activation,
+            activation_receipt=receipt,
+            animation_verification={"success": True, **resolved_animation},
+            animation=animation,
+            runtime_ownership={"success": False, "message": str(exc)},
+            effect_cleanup=effect_cleanup,
+        )
+
+    try:
+        receipt = await run_in_threadpool(
+            coordinator.record_activation_stage,
+            application_id=result["application_id"],
+            activation=activation,
+            stage="effect",
+            canonical_process_ids=process_ids,
+            complete=True,
+            reset=False,
+        )
+    except Exception as exc:
+        logger.exception(
+            "Commercial LEDBlinky effect receipt persistence failed"
+        )
+        try:
+            effect_cleanup = await manager.stop_animation(no_clear=True)
+        except Exception as cleanup_exc:
+            logger.exception(
+                "Commercial LEDBlinky unreceipted effect cleanup failed"
+            )
+            effect_cleanup = {
+                "success": False,
+                "message": str(cleanup_exc),
+                "error_type": type(cleanup_exc).__name__,
+            }
+        return _commercial_apply_degraded(
+            result,
+            failed_stage="receipt",
+            next_action=(
+                "Repair commercial activation receipt persistence, then retry "
+                "this same apply request with the same idempotency key."
+            ),
+            message=(
+                "The commercial preference and managed effect started, but "
+                "Arcade Assistant could not record completed activation."
+            ),
+            activation_target=target,
+            configuration_restart=restart,
+            static_activation=static_activation,
+            activation_receipt=receipt,
+            animation_verification={"success": True, **resolved_animation},
+            animation=animation,
+            runtime_ownership={"success": True, **runtime_ownership},
+            effect_cleanup=effect_cleanup,
+            activation_receipt_error=str(exc),
+        )
+
+    request.app.state.blinky_managed_runtime_animation = {
+        "relative_path": resolved_animation["relative_path"],
+        "sha256": resolved_animation["sha256"],
+        "preference_id": result.get("preference_id"),
+    }
+    return {
+        **response,
+        "activation_receipt": receipt,
+        "animation_verification": {"success": True, **resolved_animation},
+        "animation": animation,
+        "runtime_ownership": {"success": True, **runtime_ownership},
+    }
+
+
+async def _reconcile_blinky_commercial_activation(
+    request: Request,
+    payload: BlinkyCommercialApplyPayload,
+    cabinet_id: str,
+    coordinator: CommercialPreferenceCoordinator,
+    manager: BlinkyProcessManager,
+    manager_status: Dict[str, Any],
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    application_id = str(result.get("application_id") or "").strip()
+    activation_lock = _commercial_activation_lock(request, application_id)
+    async with activation_lock:
+        original_durable_status = result.get("status")
+        try:
+            refreshed_result = await run_in_threadpool(
+                coordinator.apply,
+                payload.preview_id,
+                payload.preview_token,
+                payload.preview_digest,
+                payload.confirmation_token,
+                payload.idempotency_key,
+                cabinet_id,
+            )
+            result = {
+                **refreshed_result,
+                "status": original_durable_status,
+            }
+        except CommercialPreferenceError as exc:
+            logger.exception(
+                "Commercial LEDBlinky activation receipt refresh failed"
+            )
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="receipt",
+                next_action=(
+                    "Repair commercial activation receipt access, then retry "
+                    "this same apply request with the same idempotency key."
+                ),
+                message=(
+                    "The commercial preference remains saved durably, but "
+                    "Arcade Assistant could not safely reconcile activation."
+                ),
+                activation_receipt_error=str(exc),
+            )
+        try:
+            current_manager_status = manager.get_status()
+        except Exception:
+            logger.exception(
+                "Commercial LEDBlinky status refresh failed before activation"
+            )
+            current_manager_status = manager_status
+        if current_manager_status.get("foreign_process_running"):
+            return _commercial_apply_degraded(
+                result,
+                failed_stage="preflight",
+                next_action=(
+                    "Stop the foreign LEDBlinky process, then retry this same "
+                    "apply request with the same idempotency key."
+                ),
+                message=(
+                    "The commercial preference remains saved durably, but "
+                    "activation is blocked by a foreign LEDBlinky process."
+                ),
+                manager_status=current_manager_status,
+            )
+        return await _activate_blinky_commercial_design(
+            request,
+            coordinator,
+            manager,
+            current_manager_status,
+            result,
+        )
+
+
+@router.post("/blinky/design/publication/apply")
+async def apply_blinky_commercial_design(
+    request: Request,
+    payload: BlinkyCommercialApplyPayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.design.commercial.publish")
+    if not getattr(request.app.state, "writes_allowed", True):
+        raise HTTPException(
+            status_code=503,
+            detail="Commercial LEDBlinky writes are disabled on this appliance.",
+        )
+    if (
+        str(request.headers.get("x-aa-preview-required") or "").strip().lower()
+        != "true"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="A reviewed commercial preview is required before apply.",
+        )
+    cabinet_id = _cabinet_device_id(request)
+    if not cabinet_id:
+        raise HTTPException(status_code=400, detail="Cabinet identity is required.")
+    coordinator = _commercial_coordinator(request)
+    manager = BlinkyProcessManager.get_instance()
+    manager_status: Dict[str, Any] = {}
+    try:
+        status_result = manager.get_status()
+        if isinstance(status_result, dict):
+            manager_status = status_result
+    except Exception:
+        logger.exception(
+            "Unable to read commercial LEDBlinky status before publication"
+        )
+    if manager_status.get("foreign_process_running"):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A foreign LEDBlinky process is running. Stop that process "
+                "before publishing the reviewed commercial preference."
+            ),
+        )
+    try:
+        result = await run_in_threadpool(
+            coordinator.apply,
+            payload.preview_id,
+            payload.preview_token,
+            payload.preview_digest,
+            payload.confirmation_token,
+            payload.idempotency_key,
+            cabinet_id,
+        )
+    except CommercialPreferenceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return await _reconcile_blinky_commercial_activation(
+        request,
+        payload,
+        cabinet_id,
+        coordinator,
+        manager,
+        manager_status,
+        result,
+    )
+
+@router.get("/blinky/runtime/game-start")
+async def blinky_commercial_runtime_game_start(
+    request: Request,
+    token: str = Query(..., min_length=20, max_length=512),
+    game: str = Query(..., min_length=1, max_length=200),
+    system: str = Query(..., min_length=1, max_length=200),
+) -> Dict[str, Any]:
+    _require_commercial_runtime_loopback(request)
+    coordinator = _commercial_coordinator(request)
+    try:
+        result = await run_in_threadpool(
+            coordinator.runtime_game_start,
+            game,
+            system,
+            token,
+        )
+    except CommercialPreferenceError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Commercial runtime callback was not authorized.",
+        ) from exc
+    if result.get("hardware_action") != "play_managed_preference":
+        return result
+
+    relative_path = str(result.get("animation_relative_path") or "").replace(
+        "\\",
+        "/",
+    )
+    animation_sha256 = str(result.get("animation_sha256") or "")
+    if not re.fullmatch(
+        r"lwa/ArcadeAssistant/aa_[0-9a-f]{24}\.lwax",
+        relative_path,
+    ) or not re.fullmatch(
+        r"[0-9a-f]{64}",
+        animation_sha256,
+    ) or Path(relative_path).name != f"aa_{animation_sha256[:24]}.lwax":
+        raise HTTPException(
+            status_code=409,
+            detail="The managed commercial animation path/hash is invalid.",
+        )
+    manager = BlinkyProcessManager.get_instance()
+    animation_result = await manager.play_animation(
+        relative_path,
+        no_clear=True,
+    )
+    if not animation_result.get("success"):
+        raise HTTPException(
+            status_code=503,
+            detail="Commercial LEDBlinky could not start the managed animation.",
+        )
+    try:
+        runtime_ownership = await run_in_threadpool(
+            coordinator.mark_runtime_animation_owned,
+            relative_path,
+            animation_sha256,
+        )
+    except Exception as exc:
+        logger.exception(
+            "Commercial runtime animation ownership persistence failed"
+        )
+        try:
+            effect_cleanup = await manager.stop_animation(no_clear=True)
+        except Exception as cleanup_exc:
+            logger.exception(
+                "Commercial runtime unowned effect cleanup failed"
+            )
+            effect_cleanup = {
+                "success": False,
+                "message": str(cleanup_exc),
+                "error_type": type(cleanup_exc).__name__,
+            }
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": (
+                    "Commercial LEDBlinky started the managed animation, but "
+                    "runtime ownership could not be recorded."
+                ),
+                "cleanup": effect_cleanup,
+            },
+        ) from exc
+    request.app.state.blinky_managed_runtime_animation = {
+        "relative_path": relative_path,
+        "sha256": result.get("animation_sha256"),
+        "preference_id": result.get("preference_id"),
+    }
+    return {
+        **result,
+        "animation": animation_result,
+        "runtime_ownership": runtime_ownership,
+    }
+
+
+@router.get("/blinky/runtime/game-quit")
+async def blinky_commercial_runtime_game_quit(
+    request: Request,
+    token: str = Query(..., min_length=20, max_length=512),
+) -> Dict[str, Any]:
+    _require_commercial_runtime_loopback(request)
+    try:
+        result = await run_in_threadpool(
+            _commercial_coordinator(request).runtime_game_quit,
+            token,
+        )
+    except CommercialPreferenceError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Commercial runtime callback was not authorized.",
+        ) from exc
+    owned = getattr(
+        request.app.state,
+        "blinky_managed_runtime_animation",
+        None,
+    )
+    relative_path = str(result.get("animation_relative_path") or "").replace(
+        "\\",
+        "/",
+    )
+    service_owned = (
+        result.get("hardware_action") == "stop_managed_preference"
+        and re.fullmatch(
+            r"lwa/ArcadeAssistant/aa_[0-9a-f]{24}\.lwax",
+            relative_path,
+        )
+        is not None
+        and re.fullmatch(
+            r"[0-9a-f]{64}",
+            str(result.get("animation_sha256") or ""),
+        )
+        is not None
+    )
+    if not service_owned and not isinstance(owned, dict):
+        return {**result, "status": "no_managed_animation", "hardware_action": None}
+    stop_result = await BlinkyProcessManager.get_instance().stop_animation(
+        no_clear=True,
+    )
+    if not stop_result.get("success"):
+        raise HTTPException(
+            status_code=503,
+            detail="Commercial LEDBlinky could not stop the managed animation.",
+        )
+    request.app.state.blinky_managed_runtime_animation = None
+    return {**result, "animation": stop_result}
 
 
 class AnimationPayload(BaseModel):
@@ -2960,13 +4369,21 @@ async def blinky_animation_stop(request: Request) -> Dict[str, Any]:
     """
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
-    return await manager.stop_animation()
+    result = await manager.stop_animation()
+    if result.get("success"):
+        await _release_managed_animation(request)
+    return result
 
 
 @router.post("/blinky/effects/stop")
 async def blinky_effects_stop(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
-    return await BlinkyProcessManager.get_instance().stop_effects()
+    result = await BlinkyProcessManager.get_instance().stop_effects(
+        _mapped_controller_ids(request)
+    )
+    if result.get("success"):
+        await _release_managed_animation(request)
+    return result
 
 
 @router.get("/blinky/manager-status")
@@ -2985,7 +4402,8 @@ async def blinky_manager_status(request: Request) -> Dict[str, Any]:
 # These endpoints handle the translation from our wizard JSON output
 # to LEDBlinky's LEDBlinkyInputMap.xml format.
 
-from ..services.led_blinky_translator import LEDBlinkyTranslator
+from ..services.led_blinky_translator import LEDBlinkyTranslator, SharedLegendError
+from ..services.led_transaction import LEDTransactionError
 
 
 @router.post("/blinky/translate")
@@ -3010,6 +4428,66 @@ async def blinky_translate_mapping(request: Request) -> Dict[str, Any]:
     else:
         logger.error(f"[Translator] Translation failed: {result.get('error')}")
     
+    return result
+
+
+@router.get("/blinky/shared-legend/status")
+async def blinky_shared_legend_status(request: Request) -> Dict[str, Any]:
+    """Report whether LEDBlinky and Chuck currently describe the same controls."""
+
+    require_scope(request, "state")
+    return await run_in_threadpool(
+        LEDBlinkyTranslator.shared_legend_status,
+        Path(request.app.state.drive_root),
+    )
+
+
+@router.post("/blinky/shared-legend/preview")
+async def blinky_shared_legend_preview(request: Request) -> Dict[str, Any]:
+    """Preview the exact InputMap and Settings changes without touching the cabinet."""
+
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.shared_legend.preview")
+    return await run_in_threadpool(
+        LEDBlinkyTranslator.preview_shared_legend,
+        Path(request.app.state.drive_root),
+    )
+
+
+@router.post("/blinky/shared-legend/apply")
+async def blinky_shared_legend_apply(
+    request: Request,
+    payload: LEDSharedLegendApplyPayload,
+) -> Dict[str, Any]:
+    """Apply a reviewed shared-legend transaction, then reload the vendor resident."""
+
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.shared_legend.apply")
+    if not getattr(request.app.state, "writes_allowed", True):
+        raise HTTPException(status_code=403, detail="Cabinet configuration writes are disabled")
+    if not payload.confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail="Shared legend apply requires explicit confirmation",
+        )
+    try:
+        result = await run_in_threadpool(
+            LEDBlinkyTranslator.apply_shared_legend,
+            payload.preview_id,
+            drive_root=Path(request.app.state.drive_root),
+            updated_by=request.headers.get("x-device-id", "unknown"),
+        )
+    except (LEDTransactionError, SharedLegendError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if result.get("status") == "applied":
+        restart = await BlinkyProcessManager.get_instance().restart_configuration()
+        result["ledblinky_restart"] = restart
+        if not restart.get("success"):
+            result["warning"] = (
+                "The shared legend was applied and read back, but commercial "
+                "LEDBlinky did not restart cleanly. Physical output is not verified."
+            )
     return result
 
 

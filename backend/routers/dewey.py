@@ -308,7 +308,7 @@ async def create_profile(
     payload: ProfileCreate,
     service: DeweyService = Depends(get_dewey_service),
 ):
-    reject_voice_write(request)
+    reject_voice_write(request, "dewey.profile.create")
     CREATE_LIMITER.hit(payload.user_id)
     return await asyncio.to_thread(service.create_profile, payload)
 
@@ -320,7 +320,7 @@ async def update_profile(
     payload: ProfileUpdate,
     service: DeweyService = Depends(get_dewey_service),
 ):
-    reject_voice_write(request)
+    reject_voice_write(request, "dewey.profile.update")
     UPDATE_LIMITER.hit(user_id)
     return await asyncio.to_thread(service.update_profile, user_id, payload)
 
@@ -665,7 +665,7 @@ async def save_trivia_stats(
     # Trivia save-stats persists to the tendency file (a write), so voice
     # turns are rejected here. The Pydantic body is named `request`, so the
     # FastAPI Request is `http_request`.
-    reject_voice_write(http_request)
+    reject_voice_write(http_request, "dewey.trivia.save_stats")
     tendencies = load_tendencies(request.profile_id)
 
     # Ensure dewey namespace exists

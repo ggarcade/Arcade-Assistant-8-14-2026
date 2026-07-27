@@ -23,6 +23,7 @@ let lastSpokenText = ''
 let lastSpokenAtMs = 0
 let speechRequestSeq = 0
 let activeSpeechToken = 0
+let speakingModeRequested = false
 let lastTtsOutcome = {
   status: 'idle',
   code: null,
@@ -244,6 +245,10 @@ function nowMs() {
  * @param {boolean} enabled - true when speaking starts, false when done
  */
 function signalSpeakingMode(enabled) {
+  const requested = Boolean(enabled)
+  if (requested === speakingModeRequested) return
+  speakingModeRequested = requested
+
   fetch(gatewayEndpoint(SPEAKING_LIGHT_ENDPOINT), {
     method: 'POST',
     headers: buildStandardHeaders({
@@ -251,10 +256,30 @@ function signalSpeakingMode(enabled) {
       scope: 'state',
       extraHeaders: { 'Content-Type': 'application/json' }
     }),
-    body: JSON.stringify({ enabled })
-  }).catch(err => {
-    console.warn('[TTS] Speaking mode signal failed (non-fatal):', err)
+    body: JSON.stringify({ enabled: requested })
   })
+    .then(async response => {
+      const payload = await response.json().catch(() => ({}))
+      if (response.ok && payload?.success !== false) return
+      const detail = typeof payload?.detail === 'string'
+        ? payload.detail
+        : payload?.detail?.message || payload?.error || payload?.message
+      throw new Error(detail || `Commercial LEDBlinky speaking effect failed (${response.status})`)
+    })
+    .catch(err => {
+      // An ON timeout is ambiguous, so keep cleanup armed. If OFF fails,
+      // re-arm it so a later cleanup can retry instead of leaving LEDs active.
+      if (!requested && !speakingModeRequested) {
+        speakingModeRequested = true
+      }
+      const message = err?.message || 'Commercial LEDBlinky speaking effect is unavailable'
+      console.warn('[TTS] Speaking light unavailable (speech continues):', message)
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('aa:blinky-effect-error', {
+          detail: { message, enabled: requested, authority: 'commercial_ledblinky' }
+        }))
+      }
+    })
 }
 
 function dedupeLeadingSentence(text) {

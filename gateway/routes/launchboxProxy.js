@@ -13,8 +13,14 @@ function buildForwardHeaders(req, defaults = {}) {
     'x-user-profile': req.headers['x-user-profile'],
     'x-user-name': req.headers['x-user-name'],
     'x-session-owner': req.headers['x-session-owner'],
+    'x-turn-mode': req.headers['x-turn-mode'],
   };
 
+  Object.keys(forwarded).forEach((key) => {
+    if (forwarded[key] === undefined || forwarded[key] === null || forwarded[key] === '') {
+      delete forwarded[key];
+    }
+  });
   const headers = { ...defaults, ...forwarded };
   Object.keys(headers).forEach((key) => {
     if (headers[key] === undefined || headers[key] === null || headers[key] === '') {

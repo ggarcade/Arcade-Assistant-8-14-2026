@@ -170,16 +170,13 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
     }, [blinkyBaseUrl, ensureFrontendSession])
 
     useEffect(() => {
-        ensureFrontendSession().catch((error) => {
-            console.warn('[Blinky] Frontend lighting session failed to start', error)
-        })
         return () => {
             if (debounceTimerRef.current) {
                 clearTimeout(debounceTimerRef.current)
                 debounceTimerRef.current = null
             }
         }
-    }, [ensureFrontendSession])
+    }, [])
 
     const gameSelected = useCallback((gameOrRom, emulator = 'MAME') => {
         const payload = toGamePayload(gameOrRom, emulator)

@@ -12,7 +12,6 @@ import time
 import json
 import logging as _logging
 from datetime import datetime
-import threading
 from glob import glob as _glob
 from typing import Any, Dict, Optional
 
@@ -70,7 +69,94 @@ class _StructuredStartupLogger:
 
 
 structured_startup_logger = _StructuredStartupLogger()
+
+
+class _HealthProbeAccessFilter(_logging.Filter):
+    _HEALTH_REQUESTS = ("/health HTTP", "/healthz HTTP")
+    _SUCCESS_CODES = ("200", "204", "304")
+
+    def filter(self, record: "_logging.LogRecord") -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        if not any(request in message for request in self._HEALTH_REQUESTS):
+            return True
+        status_fragment = message.rsplit('"', 1)[-1].lstrip()
+        return not any(
+            status_fragment.startswith(code)
+            for code in self._SUCCESS_CODES
+        )
+
+
+_HEALTH_PROBE_ACCESS_FILTER = _HealthProbeAccessFilter()
+
+
+def _install_health_probe_access_filter() -> None:
+    access_logger = _logging.getLogger("uvicorn.access")
+    if not any(
+        isinstance(item, _HealthProbeAccessFilter)
+        for item in access_logger.filters
+    ):
+        access_logger.addFilter(_HEALTH_PROBE_ACCESS_FILTER)
+    for handler in tuple(access_logger.handlers):
+        if not any(
+            isinstance(item, _HealthProbeAccessFilter)
+            for item in handler.filters
+        ):
+            handler.addFilter(_HEALTH_PROBE_ACCESS_FILTER)
+
+
+_install_health_probe_access_filter()
 CABINET_REGISTRATION_TIMEOUT_SECONDS = 15
+
+
+def _default_startup_library_status() -> Dict[str, Any]:
+    return {
+        "loaded": False,
+        "game_count": 0,
+        "platform_count": 0,
+        "source": "unknown",
+        "cache_source": "unknown",
+        "mock_data": False,
+    }
+
+
+def _default_startup_services() -> Dict[str, str]:
+    return {
+        "core": "pending",
+        "scorekeeper": "pending",
+        "launchbox_parser": "pending",
+        "blinky": "pending",
+        "hotkey": "pending",
+        "launchbox_auto_revalidate": "pending",
+        "launchbox_plugin": "pending",
+        "cabinet_registration": "pending",
+        "dewey": "background_pending",
+        "panel_config": "disabled",
+        "trivia": "disabled",
+    }
+
+
+def _set_startup_progress(app: FastAPI, status: str, message: str) -> None:
+    app.state.startup_status = status
+    app.state.warmup_progress = message
+
+
+def _set_startup_service_status(app: FastAPI, service: str, status: str) -> None:
+    services = getattr(app.state, "startup_services", None)
+    if not isinstance(services, dict):
+        services = _default_startup_services()
+        app.state.startup_services = services
+    services[service] = status
+
+
+def _set_startup_library_status(app: FastAPI, status: Dict[str, Any]) -> None:
+    app.state.startup_library = {**_default_startup_library_status(), **status}
+
+
+def _reset_startup_warnings(app: FastAPI) -> None:
+    app.state.startup_warnings = []
 
 
 def _append_startup_warning(app: FastAPI, component: str, message: str) -> None:
@@ -212,6 +298,7 @@ print("DEBUG: Importing startup_manager...")
 from backend.startup_manager import validate_environment, initialize_app_state
 print("DEBUG: Importing policies...")
 from backend.policies.manifest_validator import validate_on_startup
+from backend.services.dewey_image_index_maintenance import start_dewey_image_index_maintenance
 print("DEBUG: Importing shutdown_manager...")
 from backend.shutdown_manager import cleanup_resources
 print("DEBUG: Importing routers...")
@@ -397,327 +484,437 @@ def handle_match_result_detected(result: dict):
         asyncio.run(_async_submit())
 
 
+async def _initialize_scorekeeper_services(app: FastAPI) -> None:
+    """Initialize the existing ScoreKeeper services without changing policy."""
+    try:
+        from backend.services.session_manager import initialize_session_manager
+        from backend.services.leaderboard import initialize_leaderboard_service
+
+        drive_root = getattr(app.state, "drive_root", None)
+        if not drive_root:
+            print("WARNING: Session/Leaderboard services not initialized (no drive root)")
+            return
+
+        state_dir = drive_root / ".aa" / "state" / "scorekeeper"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        launches_file = state_dir / "launches.jsonl"
+        initialize_session_manager(state_dir)
+        initialize_leaderboard_service(launches_file)
+        print(f"Session manager initialized at {state_dir}")
+        print(f"Leaderboard service initialized with {launches_file}")
+
+        try:
+            from backend.services.hiscore_watcher import initialize_hiscore_watcher
+
+            scores_file = state_dir / "scores.jsonl"
+            high_scores_index = state_dir / "high_scores_index.json"
+            await initialize_hiscore_watcher(None, scores_file, high_scores_index)
+            print(f"Hiscore watcher initialized at {scores_file}")
+        except Exception as exc:
+            print(f"WARNING: Hiscore watcher initialization failed: {exc}")
+        print("INFO: Hiscore watcher ACTIVE")
+
+        try:
+            from backend.services.vision_score_service import initialize_vision_score_service
+
+            await initialize_vision_score_service(
+                scores_dir=state_dir,
+                screenshots_dir=state_dir / "screenshots",
+            )
+            print(f"Vision score service initialized at {state_dir}")
+        except Exception as exc:
+            print(f"WARNING: Vision score service initialization failed: {exc}")
+
+        try:
+            from backend.services.hiscore_watcher import initialize_lua_score_watcher
+
+            lua_scores_json = state_dir / "mame_scores.json"
+            await initialize_lua_score_watcher(lua_scores_json)
+            print(f"Lua score watcher initialized for {lua_scores_json}")
+        except Exception as exc:
+            print(f"WARNING: Lua score watcher initialization failed: {exc}")
+        print("INFO: Lua score watcher ACTIVE")
+
+        try:
+            from backend.services.game_lifecycle import initialize_game_lifecycle
+
+            await initialize_game_lifecycle()
+            print("Game lifecycle service initialized")
+        except Exception as exc:
+            print(f"WARNING: Game lifecycle service initialization failed: {exc}")
+
+        try:
+            from backend.services.match_watcher import start_match_watcher
+
+            match_watcher = start_match_watcher(str(drive_root))
+            match_watcher.register_callback(handle_match_result_detected)
+            app.state.match_watcher = match_watcher
+            print(
+                "Match watcher started and callback registered, "
+                f"watching: {match_watcher.results_path}"
+            )
+        except Exception as exc:
+            print(f"WARNING: Match watcher initialization failed: {exc}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(f"WARNING: Session/Leaderboard initialization failed: {exc}")
+
+
+def _library_status_from_stats(stats: Dict[str, Any]) -> Dict[str, Any]:
+    game_count = int(stats.get("total_games") or 0)
+    platform_count = int(stats.get("platforms_count") or 0)
+    mock_data = bool(stats.get("is_mock_data", False))
+    source = str(stats.get("cache_source") or "unknown")
+    return {
+        "loaded": game_count > 0 and platform_count > 0 and not mock_data,
+        "game_count": game_count,
+        "platform_count": platform_count,
+        "source": source,
+        "cache_source": source,
+        "mock_data": mock_data,
+    }
+
+
+async def _try_load_plugin_library_snapshot(_app: FastAPI) -> Optional[Dict[str, Any]]:
+    """Compatibility seam; this branch lacks the parser API for bridge snapshots."""
+    return None
+
+
+async def _try_load_cached_plugin_library_snapshot(_app: FastAPI) -> Optional[Dict[str, Any]]:
+    """Compatibility seam; startup uses the authoritative local XML/cache parser."""
+    return None
+
+
+async def _load_launchbox_library_for_startup(app: FastAPI) -> None:
+    _set_startup_progress(
+        app,
+        "loading_library",
+        "Loading game library. This may take a few minutes on first boot.",
+    )
+    _set_startup_service_status(app, "launchbox_parser", "loading")
+    try:
+        stats = await asyncio.to_thread(launchbox.parser.get_cache_stats)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _set_startup_service_status(app, "launchbox_parser", "error")
+        raise RuntimeError("LaunchBox game library failed to load during startup.") from exc
+
+    try:
+        library_status = _library_status_from_stats(stats)
+    except (AttributeError, TypeError, ValueError) as exc:
+        _set_startup_service_status(app, "launchbox_parser", "error")
+        raise RuntimeError("LaunchBox game library returned invalid startup stats.") from exc
+
+    _set_startup_library_status(app, library_status)
+    if not library_status["loaded"]:
+        _set_startup_service_status(app, "launchbox_parser", "error")
+        raise RuntimeError("LaunchBox game library did not load real game data.")
+
+    _set_startup_service_status(app, "launchbox_parser", "ready")
+    _set_startup_progress(
+        app,
+        "library_loaded",
+        f"Game library loaded: {library_status['game_count']} games "
+        f"across {library_status['platform_count']} platforms.",
+    )
+
+
+def _start_blinky_resolver_task() -> None:
+    try:
+        from backend.services.blinky.resolver import PatternResolver
+
+        async def _initialize() -> None:
+            try:
+                await PatternResolver.initialize()
+                led_priority_arbiter.set_fire_callback(led_write_port)
+                logger.info("Blinky: fire callback registered -> led_hardware.write_port")
+                print("LED Blinky resolver ready (background)")
+            except Exception as exc:
+                print(f"WARNING: LED Blinky resolver background init failed: {exc}")
+
+        asyncio.create_task(_initialize())
+    except Exception as exc:
+        print(f"WARNING: LED Blinky resolver initialization failed: {exc}")
+
+
+async def _start_hotkey_service() -> None:
+    enabled = os.getenv("V2_HOTKEY_LAUNCHER", "false").lower() == "true"
+    print(
+        f"DEBUG: V2_HOTKEY_LAUNCHER = {os.getenv('V2_HOTKEY_LAUNCHER', 'NOT SET')}",
+        flush=True,
+    )
+    if not enabled:
+        print("[Hotkey] Service disabled (V2_HOTKEY_LAUNCHER not enabled)", flush=True)
+        return
+
+    try:
+        from backend.services.hotkey_manager import get_hotkey_manager
+        from backend.routers.hotkey import broadcast_hotkey_event
+
+        manager = get_hotkey_manager()
+        manager.register_callback(broadcast_hotkey_event)
+        await manager.start()
+        print("[Hotkey] Service started successfully!", flush=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        print(f"[Hotkey] FAILED to start service: {exc}", flush=True)
+
+
+def _start_launchbox_auto_revalidate() -> None:
+    try:
+        from backend.services.launchbox_cache import start_auto_revalidate_if_enabled
+
+        start_auto_revalidate_if_enabled()
+    except Exception as exc:
+        print(f"WARNING: Failed to start LaunchBox auto-revalidate: {exc}")
+
+
+async def _run_plugin_preflight(app: FastAPI) -> None:
+    plugin_info: Dict[str, Any] = {"available": False}
+
+    def _get_health() -> Optional[Dict[str, Any]]:
+        return get_plugin_client().get_health()
+
+    try:
+        info = await asyncio.to_thread(_get_health)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Plugin preflight failed; continuing without plugin: %s", exc)
+    else:
+        if info:
+            plugin_info = {**info, "available": True}
+            print(f"Plugin detected: {info.get('plugin')} v{info.get('version')}")
+        else:
+            print("Plugin not detected during startup preflight")
+    app.state.plugin_info = plugin_info
+
+
+def _start_panel_config_sync(app: FastAPI) -> None:
+    """Preserve current policy: panel-config cloud sync is not started."""
+    app.state.panel_config_sync = None
+
+
+def _start_dewey_trivia_scheduler() -> None:
+    """Callable compatibility helper; normal startup intentionally leaves it paused."""
+    try:
+        from backend.services.dewey.trivia_scheduler import get_trivia_scheduler
+
+        scheduler = get_trivia_scheduler()
+        scheduler.start()
+        status = scheduler.get_status()
+        if not status.get("enabled"):
+            print("INFO: Trivia auto-update scheduler disabled by env")
+        elif status.get("running"):
+            print("Trivia auto-update scheduler started")
+        else:
+            print("WARNING: Trivia scheduler did not report running after start")
+    except Exception as exc:
+        logger.warning(
+            "Trivia scheduler not started; continuing backend startup: %s",
+            exc,
+            exc_info=True,
+        )
+        print(f"WARNING: Trivia scheduler not started: {exc}")
+
+
+async def _run_dewey_maintenance_background(app: FastAPI) -> None:
+    try:
+        await asyncio.to_thread(start_dewey_image_index_maintenance, app)
+    except Exception as exc:
+        logger.warning("Dewey image index maintenance failed (non-fatal): %s", exc)
+
+
+async def _run_deferred_startup(app: FastAPI) -> None:
+    delay_raw = os.getenv("AA_DEFERRED_STARTUP_DELAY_SECONDS", "1")
+    try:
+        delay_seconds = max(0.0, float(delay_raw))
+    except ValueError:
+        delay_seconds = 1.0
+    if delay_seconds:
+        await asyncio.sleep(delay_seconds)
+
+    _set_startup_progress(app, "initializing_scorekeeper", "Initializing ScoreKeeper services.")
+    _set_startup_service_status(app, "scorekeeper", "starting")
+    await _initialize_scorekeeper_services(app)
+    _set_startup_service_status(app, "scorekeeper", "ready")
+
+    await _load_launchbox_library_for_startup(app)
+
+    _set_startup_progress(app, "warming_services", "Warming up local assistant services.")
+    _set_startup_service_status(app, "blinky", "background_starting")
+    _start_blinky_resolver_task()
+    _set_startup_service_status(app, "blinky", "background")
+
+    _set_startup_service_status(app, "hotkey", "starting")
+    await _start_hotkey_service()
+    _set_startup_service_status(app, "hotkey", "ready")
+
+    _set_startup_service_status(app, "launchbox_auto_revalidate", "starting")
+    _start_launchbox_auto_revalidate()
+    _set_startup_service_status(app, "launchbox_auto_revalidate", "ready")
+
+    _set_startup_service_status(app, "launchbox_plugin", "checking")
+    await _run_plugin_preflight(app)
+    plugin_info = getattr(app.state, "plugin_info", {}) or {}
+    _set_startup_service_status(
+        app,
+        "launchbox_plugin",
+        "ready" if plugin_info.get("available") else "unavailable",
+    )
+
+    _set_startup_service_status(app, "cabinet_registration", "starting")
+    await _start_cabinet_registration_and_heartbeat(app)
+    registration_degraded = any(
+        warning.get("component") == "cabinet_registration"
+        for warning in getattr(app.state, "startup_warnings", []) or []
+        if isinstance(warning, dict)
+    )
+    _set_startup_service_status(
+        app,
+        "cabinet_registration",
+        "degraded" if registration_degraded else "ready",
+    )
+
+    asyncio.create_task(_run_dewey_maintenance_background(app))
+    _set_startup_service_status(app, "dewey", "background")
+    print("INFO: Trivia auto-update scheduler PAUSED (no customers yet)")
+
+
+def _initialize_readiness_state(app: FastAPI) -> None:
+    app.state.ready = False
+    app.state.startup_status = "warming_up"
+    app.state.startup_error = None
+    app.state.warmup_progress = "Starting local services."
+    app.state.startup_library = _default_startup_library_status()
+    app.state.startup_services = _default_startup_services()
+    _reset_startup_warnings(app)
+    app.state.startup_started_at = time.time()
+    app.state.startup_completed_at = None
+    app.state.plugin_info = {"available": False}
+    app.state.panel_config_sync = None
+    app.state._hb_task = None
+    if not hasattr(app.state, "_deferred_startup_task"):
+        app.state._deferred_startup_task = None
+
+
+def _write_startup_timing(
+    app: FastAPI,
+    t0: float,
+    dur_validate: float,
+    dur_init_state: float,
+) -> None:
+    try:
+        drive_root = getattr(app.state, "drive_root", None)
+        if not drive_root:
+            return
+        logs_dir = drive_root / ".aa" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        record = {
+            "ts": datetime.now().isoformat(),
+            "durations_s": {
+                "validate_environment": round(dur_validate, 6),
+                "initialize_app_state": round(dur_init_state, 6),
+                "initialize_cache": 0.0,
+                "initialize_blinky": 0.0,
+            },
+            "total_s": round(time.perf_counter() - t0, 6),
+        }
+        with open(logs_dir / "startup-times.jsonl", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except Exception as exc:
+        print(f"WARNING: Failed to write startup timing: {exc}")
+
+
+async def _run_startup_warmup(app: FastAPI) -> None:
+    t0 = time.perf_counter()
+    _initialize_readiness_state(app)
+    try:
+        _set_startup_service_status(app, "core", "starting")
+        delay_raw = os.getenv("AA_STARTUP_WARMUP_DELAY_SECONDS", "0.25")
+        try:
+            delay_seconds = max(0.0, float(delay_raw))
+        except ValueError:
+            delay_seconds = 0.25
+        if delay_seconds:
+            await asyncio.sleep(delay_seconds)
+
+        _set_startup_progress(
+            app,
+            "validating_environment",
+            "Validating local cabinet environment.",
+        )
+        validate_on_startup(app)
+        started = time.perf_counter()
+        await validate_environment()
+        dur_validate = time.perf_counter() - started
+
+        _set_startup_progress(app, "initializing_core", "Initializing backend state.")
+        started = time.perf_counter()
+        await initialize_app_state(app)
+        dur_init_state = time.perf_counter() - started
+
+        _set_startup_service_status(app, "core", "ready")
+        _warn_if_wsl_usb_constraints()
+        _write_startup_timing(app, t0, dur_validate, dur_init_state)
+        await _run_deferred_startup(app)
+
+        app.state.ready = True
+        app.state.startup_status = "ready"
+        app.state.warmup_progress = "All systems operational."
+        app.state.startup_completed_at = time.time()
+        print(f"Backend fully ready in {time.perf_counter() - t0:.1f}s", flush=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        app.state.ready = False
+        app.state.startup_status = "error"
+        app.state.startup_error = str(exc)
+        app.state.warmup_progress = "Backend startup needs attention."
+        logger.exception("Backend startup warmup failed")
+
+
+async def _stop_deferred_startup(app: FastAPI) -> None:
+    task = getattr(app.state, "_deferred_startup_task", None)
+    if not task:
+        return
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.warning("Startup warmup ended with an error during shutdown: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     print("=" * 50, flush=True)
     print("LIFESPAN STARTUP BEGINNING", flush=True)
     print("=" * 50, flush=True)
-    sys.stdout.flush()
+    _install_health_probe_access_filter()
+    _initialize_readiness_state(app)
+    app.state._deferred_startup_task = asyncio.create_task(_run_startup_warmup(app))
     try:
-        t0 = time.perf_counter()
-
-        # Readiness tracking: health endpoint reads these to report warmup status
-        app.state.ready = False
-        app.state.startup_started_at = time.time()
-        app.state.startup_error = None
-
-        validate_on_startup(app)
-
-        t = time.perf_counter()
-        await validate_environment()
-        dur_validate = time.perf_counter() - t
-
-        t = time.perf_counter()
-        await initialize_app_state(app)
-        dur_init_state = time.perf_counter() - t
-
-        # Initialize Session Manager for ScoreKeeper Sam
-        t = time.perf_counter()
-        try:
-            from backend.services.session_manager import initialize_session_manager
-            from backend.services.leaderboard import initialize_leaderboard_service
-            drive_root = getattr(app.state, "drive_root", None)
-            if drive_root:
-                state_dir = drive_root / ".aa" / "state" / "scorekeeper"
-                state_dir.mkdir(parents=True, exist_ok=True)
-                launches_file = state_dir / "launches.jsonl"
-                initialize_session_manager(state_dir)
-                initialize_leaderboard_service(launches_file)
-                print(f"Session manager initialized at {state_dir}")
-                print(f"Leaderboard service initialized with {launches_file}")
-                
-                try:
-                    from backend.services.hiscore_watcher import initialize_hiscore_watcher
-                    scores_file = state_dir / "scores.jsonl"
-                    high_scores_index = state_dir / "high_scores_index.json"
-                    await initialize_hiscore_watcher(None, scores_file, high_scores_index)
-                    print(f"Hiscore watcher initialized at {scores_file}")
-                except Exception as e:
-                    print(f"WARNING: Hiscore watcher initialization failed: {e}")
-
-                # PAUSED: Hiscore Watcher disabled until first customer
-                # To re-enable, uncomment the block below
-                # try:
-                #     from backend.services.hiscore_watcher import initialize_hiscore_watcher
-                #     from backend.constants.a_drive_paths import LaunchBoxPaths
-                #     scores_file = state_dir / "scores.jsonl"
-                #     high_scores_index = state_dir / "high_scores_index.json"
-                #     mame_dirs = [
-                #         LaunchBoxPaths.EMULATORS_ROOT / "MAME Gamepad",
-                #         LaunchBoxPaths.EMULATORS_ROOT / "MAME",
-                #     ]
-                #     watchers_started = 0
-                #     for mame_root in mame_dirs:
-                #         if (mame_root / "hiscore").exists() or (mame_root / "hi").exists():
-                #             try:
-                #                 await initialize_hiscore_watcher(mame_root, scores_file, high_scores_index)
-                #                 print(f"Hiscore watcher initialized for {mame_root}")
-                #                 watchers_started += 1
-                #             except Exception as we:
-                #                 print(f"WARNING: Hiscore watcher for {mame_root} failed: {we}")
-                #     if watchers_started == 0:
-                #         print("WARNING: No MAME hiscore directories found")
-                # except Exception as e:
-                #     print(f"WARNING: Hiscore watcher initialization failed: {e}")
-                print("INFO: Hiscore watcher ACTIVE")
-                
-                # Initialize AI Vision Score Service
-                try:
-                    from backend.services.vision_score_service import initialize_vision_score_service
-                    screenshots_dir = state_dir / "screenshots"
-                    await initialize_vision_score_service(
-                        scores_dir=state_dir,
-                        screenshots_dir=screenshots_dir
-                    )
-                    print(f"Vision score service initialized at {state_dir}")
-                except Exception as e:
-                    print(f"WARNING: Vision score service initialization failed: {e}")
-                
-                # PAUSED: Lua Score Watcher disabled until first customer
-                # To re-enable, uncomment the block below
-                # try:
-                #     from backend.services.hiscore_watcher import initialize_lua_score_watcher
-                #     lua_scores_json = state_dir / "mame_scores.json"
-                #     await initialize_lua_score_watcher(lua_scores_json)
-                #     print(f"Lua score watcher initialized for {lua_scores_json}")
-                # except Exception as e:
-                #     print(f"WARNING: Lua score watcher initialization failed: {e}")
-                try:
-                    from backend.services.hiscore_watcher import initialize_lua_score_watcher
-                    lua_scores_json = state_dir / "mame_scores.json"
-                    await initialize_lua_score_watcher(lua_scores_json)
-                    print(f"Lua score watcher initialized for {lua_scores_json}")
-                except Exception as e:
-                    print(f"WARNING: Lua score watcher initialization failed: {e}")
-                print("INFO: Lua score watcher ACTIVE")
-                
-                # Initialize Game Lifecycle Service (tracks game processes for Vision fallback)
-                try:
-                    from backend.services.game_lifecycle import initialize_game_lifecycle
-                    await initialize_game_lifecycle()
-                    print("Game lifecycle service initialized")
-                except Exception as e:
-                    print(f"WARNING: Game lifecycle service initialization failed: {e}")
-                
-                # Enable Match Watcher with real-time tournament submission callback
-                try:
-                    from backend.services.match_watcher import start_match_watcher
-                    match_watcher = start_match_watcher(str(drive_root))
-                    match_watcher.register_callback(handle_match_result_detected)
-                    app.state.match_watcher = match_watcher
-                    print(f"Match watcher started and callback registered, watching: {match_watcher.results_path}")
-                except Exception as e:
-                    print(f"WARNING: Match watcher initialization failed: {e}")
-            else:
-                print("WARNING: Session/Leaderboard services not initialized (no drive root)")
-        except Exception as e:
-            print(f"WARNING: Session/Leaderboard initialization failed: {e}")
-        dur_init_sessions = time.perf_counter() - t
-
-        # Initialize LaunchBox cache
-        t = time.perf_counter()
-        # Always skip blocking initialization during startup
-        # Cache will initialize lazily on first API request
-        print("LaunchBox cache: deferred to lazy load on first request")
-        dur_init_cache = 0
-
-        # Optional: Start background thread to pre-warm cache
-        if os.getenv("AA_PRELOAD_LB_CACHE", "false").lower() in {"1", "true", "yes"}:
-            print("Starting LaunchBox cache preload in background thread...")
-            def _preload():
-                try:
-                    launchbox.initialize_cache()
-                    print("LaunchBox cache preload complete")
-                except Exception as e:
-                    print(f"LaunchBox cache preload failed: {e}")
-
-            preload_thread = threading.Thread(target=_preload, daemon=True)
-            preload_thread.start()
-
-        # Initialize LED Blinky pattern resolver
-        try:
-            from backend.services.blinky.resolver import PatternResolver
-
-            async def _init_blinky_resolver():
-                try:
-                    await PatternResolver.initialize()
-                    led_priority_arbiter.set_fire_callback(led_write_port)
-                    logger.info("Blinky: fire callback registered → led_hardware.write_port")
-                    print("LED Blinky resolver ready (background)")
-                except Exception as e:
-                    print(f"WARNING: LED Blinky resolver background init failed: {e}")
-
-            asyncio.create_task(_init_blinky_resolver())
-        except Exception as e:
-            print(f"WARNING: LED Blinky resolver initialization failed: {e}")
-
-        # Initialize V2 Hotkey Service
-        print(f"DEBUG: V2_HOTKEY_LAUNCHER = {os.getenv('V2_HOTKEY_LAUNCHER', 'NOT SET')}", flush=True)
-        sys.stdout.flush()
-        if os.getenv("V2_HOTKEY_LAUNCHER", "false").lower() == "true":
-            print("[Hotkey] Starting hotkey service...", flush=True)
-            try:
-                from backend.services.hotkey_manager import get_hotkey_manager
-                from backend.routers.hotkey import broadcast_hotkey_event
-                print("[Hotkey] Imports successful, getting manager...", flush=True)
-                manager = get_hotkey_manager()
-                print("[Hotkey] Registering callback...", flush=True)
-                manager.register_callback(broadcast_hotkey_event)
-                print("[Hotkey] Starting keyboard listener...", flush=True)
-                await manager.start()
-                print("[Hotkey] Service started successfully!", flush=True)
-                sys.stdout.flush()
-            except Exception as e:
-                print(f"[Hotkey] FAILED to start service: {e}", flush=True)
-                print("[Hotkey] Make sure backend is running as Administrator", flush=True)
-                import traceback
-                traceback.print_exc()
-                sys.stdout.flush()
-        else:
-            print("[Hotkey] Service disabled (V2_HOTKEY_LAUNCHER not enabled)", flush=True)
-            sys.stdout.flush()
-
-        # Optional: pre-warm heavy caches asynchronously to avoid first-request penalty
-        if os.getenv("AA_PRELOAD_LB_CACHE", "false").lower() in {"1", "true", "yes"}:
-            try:
-                from backend.services.image_scanner import preload_images_async
-                from backend.services.launchbox_parser import parser as lb_parser
-
-                # Ensure thread tracking list exists
-                if not hasattr(app.state, 'threads'):
-                    app.state.threads = []
-
-                # Start image cache preload (has its own thread)
-                t = preload_images_async()
-                if t:
-                    getattr(app.state, "threads", []).append(t)
-
-                # Start parser initialization in a background thread
-                t = threading.Thread(target=lb_parser.initialize, daemon=True)
-                t.start()
-                getattr(app.state, "threads", []).append(t)
-            except Exception as e:
-                print(f"WARNING: Failed to start pre-warm tasks: {e}")
-
-        print("FastAPI backend started successfully")
-        _warn_if_wsl_usb_constraints()
-
-        # Optional: start lightweight file watcher to auto-revalidate
-        try:
-            from backend.services.launchbox_cache import start_auto_revalidate_if_enabled
-            start_auto_revalidate_if_enabled()
-        except Exception as e:
-            print(f"WARNING: Failed to start LaunchBox auto-revalidate: {e}")
-
-        # Plugin preflight: read plugin health and cache basic info for diagnostics
-        plugin_attempts = 3
-        plugin_info: Dict[str, Any] = {"available": False}
-        last_error: Optional[Exception] = None
-        for attempt in range(1, plugin_attempts + 1):
-            try:
-                client = get_plugin_client()
-                info = client.get_health()
-                if info:
-                    plugin_info = info
-                    plugin_info["available"] = True
-                    print(f"Plugin detected: {info.get('plugin')} v{info.get('version')}")
-                else:
-                    print("Plugin not detected during startup preflight")
-                break
-            except Exception as e:
-                last_error = e
-                print(f"WARNING: Plugin preflight attempt {attempt} failed: {e}")
-                if attempt < plugin_attempts:
-                    time.sleep(min(2 ** attempt, 5))
-        else:
-            if last_error:
-                print(f"WARNING: Plugin preflight exhausted retries: {last_error}")
-        app.state.plugin_info = plugin_info
-
-        # Record startup timing to logs/startup-times.jsonl
-        try:
-            total = time.perf_counter() - t0
-            drive_root = getattr(app.state, "drive_root", None)
-            if drive_root:
-                logs_dir = drive_root / ".aa" / "logs"
-                logs_dir.mkdir(parents=True, exist_ok=True)
-                log_path = logs_dir / "startup-times.jsonl"
-                dur_init_blinky = 0.0
-                record = {
-                    "ts": datetime.now().isoformat(),
-                    "durations_s": {
-                        "validate_environment": round(dur_validate, 6),
-                        "initialize_app_state": round(dur_init_state, 6),
-                        "initialize_cache": round(dur_init_cache, 6),
-                        "initialize_blinky": round(dur_init_blinky, 6),
-                    },
-                    "total_s": round(total, 6),
-                }
-                with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record) + "\n")
-        except Exception as e:
-            print(f"WARNING: Failed to write startup timing: {e}")
-        # Scoped status verification is bounded so a cloud outage cannot stall local startup.
-        try:
-            await _start_cabinet_registration_and_heartbeat(app)
-            print("Heartbeat loop started (30s interval)")
-        except Exception as he_init:
-            print(f"WARNING: Cabinet registration/heartbeat not started: {he_init}")
-
-        # PAUSED: Dewey's auto-trivia scheduler disabled until first customer
-        # To re-enable, uncomment the block below
-        # try:
-        #     from backend.services.dewey.trivia_scheduler import start_trivia_scheduler
-        #     start_trivia_scheduler()
-        #     print("Trivia auto-update scheduler started")
-        # except Exception as trivia_err:
-        #     print(f"WARNING: Trivia scheduler not started: {trivia_err}")
-        print("INFO: Trivia auto-update scheduler PAUSED (no customers yet)")
-
-    except Exception as e:
-        print(f"Failed to start FastAPI backend: {e}")
-        app.state.startup_error = str(e)
-        raise
-
-    # Mark backend as fully ready — health endpoint will now return ready: true
-    app.state.ready = True
-    total_startup = time.perf_counter() - t0
-    print(f"Backend READY in {total_startup:.1f}s", flush=True)
-
-    yield
-
-    # Shutdown
-    # Stop trivia scheduler
-    try:
-        from backend.services.dewey.trivia_scheduler import stop_trivia_scheduler
-        stop_trivia_scheduler()
-    except Exception:
-        pass
-
-    # Stop heartbeat task if running
-    try:
-        hb = getattr(app.state, '_hb_task', None)
+        yield
+    finally:
+        await _stop_deferred_startup(app)
+        hb = getattr(app.state, "_hb_task", None)
         if hb:
             hb.cancel()
             try:
                 await hb
+            except asyncio.CancelledError:
+                pass
             except Exception:
                 pass
-    except Exception:
-        pass
-    await cleanup_resources(app)
-    print("FastAPI backend shut down cleanly")
+        await cleanup_resources(app)
+        print("FastAPI backend shut down cleanly")
+
 
 app = FastAPI(
     title="Arcade Assistant - Local Operations API",
@@ -854,8 +1051,3 @@ if __name__ == "__main__":
         port=8000,
         reload=True if os.getenv("DEBUG") else False
     )
-
-
-
-
-

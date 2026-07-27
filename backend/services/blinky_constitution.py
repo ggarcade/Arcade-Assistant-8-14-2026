@@ -467,6 +467,50 @@ BLINKY_CAPABILITY_REGISTRY: Dict[str, Dict[str, Any]] = {
         "safetyStatus": "preview_then_chat_confirm",
         "actions": _writable_actions(),
     },
+    "led.design.preference.apply": {
+        "capabilityId": "led.design.preference.apply",
+        "name": "Save the frozen LED designer draft for a game or platform",
+        "access": "writable",
+        "ownerGem": "Blinky",
+        "routeOwner": "blinky_panel",
+        "safetyStatus": "preview_then_chat_confirm",
+        "actions": {
+            "preview": {
+                "write": False,
+                "ephemeral": False,
+                "modeAllowed": ["chat", "voice"],
+                "requiresConfirmation": False,
+            },
+            "apply": {
+                "write": True,
+                "ephemeral": False,
+                "modeAllowed": ["chat", "voice"],
+                "requiresConfirmation": True,
+            },
+        },
+    },
+    "led.design.commercial.publish": {
+        "capabilityId": "led.design.commercial.publish",
+        "name": "Publish a reviewed LED design to commercial LEDBlinky",
+        "access": "writable",
+        "ownerGem": "Blinky",
+        "routeOwner": "led_router",
+        "targetHint": (
+            "POST /api/local/blinky/design/publication/preview then /apply"
+        ),
+        "safetyStatus": "durable_preview_then_explicit_confirm",
+        "actions": _writable_actions(),
+    },
+    "led.natural_fit.collection.apply": {
+        "capabilityId": "led.natural_fit.collection.apply",
+        "name": "Apply a server-owned Natural Fit collection preset to controls and lighting",
+        "access": "writable",
+        "ownerGem": "Blinky",
+        "routeOwner": "controller_router",
+        "targetHint": "POST /api/local/controller/natural-fit/preview then /apply",
+        "safetyStatus": "preview_then_chat_confirm",
+        "actions": _writable_actions(),
+    },
 }
 
 # Route-only capabilities (Blinky never owns these, but recognizes the lane for handoff)
@@ -754,6 +798,18 @@ def route_for_text(
     session_audience: str = "customer",
 ) -> Optional[Dict[str, str]]:
     haystack = str(text or "")
+    if (
+        re.search(r"\bneo[\s_-]*geo\b", haystack, flags=re.IGNORECASE)
+        and re.search(
+            r"\b(?:all|change|collection|every|map|mapping|remap|replace|set|use)\b",
+            haystack,
+            flags=re.IGNORECASE,
+        )
+        and re.search(r"\b(?:button|buttons|layout|mapping|mappings)\b", haystack, flags=re.IGNORECASE)
+    ):
+        # The explicit Neo Geo collection preset is Blinky-owned because one
+        # reviewed Natural Fit transaction couples controls and LEDBlinky.
+        return None
     for trigger in ROUTING_TRIGGERS:
         if any(re.search(pattern, haystack, flags=re.IGNORECASE) for pattern in trigger["patterns"]):
             return {

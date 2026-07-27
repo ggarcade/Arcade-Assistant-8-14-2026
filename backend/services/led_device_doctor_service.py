@@ -81,6 +81,7 @@ class LEDDeviceDoctorService:
         commercial = self._commercial_snapshot()
         settings = self._settings_snapshot()
         process = self._process_snapshot()
+        install_discovery = self._discover_installations(process["all_processes"])
         manager = self._manager_snapshot()
         layers = self._diagnosis_layers(
             boards=merged_boards,
@@ -89,6 +90,7 @@ class LEDDeviceDoctorService:
             shim=shim,
             commercial=commercial,
             settings=settings,
+            install_discovery=install_discovery,
         )
         active_game = bool(manager.get("game_lighting_active") or manager.get("current_game") or manager.get("pending_selection"))
         repair_available, repair_reasons = self._repair_gate(
@@ -96,6 +98,7 @@ class LEDDeviceDoctorService:
             settings=settings,
             commercial=commercial,
             active_game=active_game,
+            foreign_process_running=process["foreign_running"],
         )
         summary = self._summary(layers, repair_available, repair_reasons)
         return {
@@ -120,6 +123,9 @@ class LEDDeviceDoctorService:
             },
             "shim": shim,
             "commercial_ledblinky": commercial,
+            "install_discovery": install_discovery,
+            "alternate_installations": install_discovery["alternates"],
+            "install_warnings": install_discovery["warnings"],
             "settings": settings,
             "process": process,
             "manager": manager,
@@ -355,18 +361,177 @@ class LEDDeviceDoctorService:
         }
 
     def _process_snapshot(self) -> Dict[str, Any]:
-        processes = self._find_ledblinky_processes()
+        from backend.services.blinky_service import partition_ledblinky_processes
+
+        all_processes = self._find_ledblinky_processes()
+        canonical, foreign = partition_ledblinky_processes(
+            all_processes,
+            self._exe_path(),
+        )
         return {
-            "running": bool(processes),
-            "processes": processes,
+            "running": bool(canonical),
+            "processes": canonical,
+            "canonical_processes": canonical,
+            "foreign_processes": foreign,
+            "foreign_running": bool(foreign),
+            "all_processes": all_processes,
+            "expected_path": str(self._exe_path()),
         }
+
+    def _discover_installations(
+        self,
+        running_processes: Sequence[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Inspect only bounded, read-only LEDBlinky install candidates."""
+        canonical_path = self._exe_path()
+        candidates: list[tuple[Path, str]] = [(canonical_path, "canonical")]
+
+        system_drive = str(os.environ.get("SystemDrive") or "").strip()
+        if system_drive:
+            system_root = (
+                Path(system_drive + "\\")
+                if re.fullmatch(r"[A-Za-z]:", system_drive)
+                else Path(system_drive)
+            )
+            candidates.append(
+                (system_root / "LEDBlinky" / "LEDBlinky.exe", "system_drive")
+            )
+        for location in self._registry_install_locations():
+            root = Path(os.path.expandvars(str(location).strip().strip('"')))
+            executable = root if root.name.lower() == "ledblinky.exe" else root / "LEDBlinky.exe"
+            candidates.append((executable, "registry_install_location"))
+        for entry in running_processes:
+            raw_path = str(entry.get("path") or "").strip()
+            if raw_path:
+                candidates.append((Path(raw_path), "running_process"))
+
+        merged: Dict[str, Dict[str, Any]] = {}
+        running_by_path: Dict[str, list[Dict[str, Any]]] = {}
+        for entry in running_processes:
+            raw_path = str(entry.get("path") or "").strip()
+            if raw_path:
+                normalized = os.path.normcase(os.path.abspath(raw_path))
+                running_by_path.setdefault(normalized, []).append(entry)
+
+        canonical_normalized = os.path.normcase(os.path.abspath(str(canonical_path)))
+        for executable, source in candidates:
+            normalized = os.path.normcase(os.path.abspath(str(executable)))
+            record = merged.setdefault(
+                normalized,
+                {
+                    "path": str(executable),
+                    "root": str(executable.parent),
+                    "sources": [],
+                    "exists": executable.is_file(),
+                    "running": bool(running_by_path.get(normalized)),
+                    "processes": running_by_path.get(normalized, []),
+                    "canonical": normalized == canonical_normalized,
+                },
+            )
+            if source not in record["sources"]:
+                record["sources"].append(source)
+            record["exists"] = bool(record["exists"] or executable.is_file())
+            record["running"] = bool(record["running"] or running_by_path.get(normalized))
+
+        canonical = merged[canonical_normalized]
+        alternates = [
+            record
+            for normalized, record in merged.items()
+            if normalized != canonical_normalized
+            and (record["exists"] or record["running"])
+        ]
+        warnings = [
+            (
+                f"Alternate LEDBlinky installation detected at {record['path']}. "
+                "W:\\LEDBlinky remains canonical; Device Doctor will not adopt, "
+                "rewrite, move, or delete the alternate."
+            )
+            for record in alternates
+        ]
+        foreign_running = any(record["running"] for record in alternates) or any(
+            not str(entry.get("path") or "").strip()
+            for entry in running_processes
+        )
+        if foreign_running:
+            warnings.insert(
+                0,
+                (
+                    "A foreign LEDBlinky.exe process is running. Stop it manually "
+                    "before using or repairing the canonical W:\\LEDBlinky install."
+                ),
+            )
+        return {
+            "canonical": canonical,
+            "candidates": list(merged.values()),
+            "alternates": alternates,
+            "warnings": warnings,
+            "foreign_running": foreign_running,
+        }
+
+    def _registry_install_locations(self) -> List[str]:
+        if os.name != "nt":
+            return []
+        try:
+            import winreg
+        except ImportError:
+            return []
+
+        locations: List[str] = []
+        uninstall_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        views = [
+            getattr(winreg, "KEY_WOW64_64KEY", 0),
+            getattr(winreg, "KEY_WOW64_32KEY", 0),
+        ]
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for view in dict.fromkeys(views):
+                try:
+                    parent = winreg.OpenKey(
+                        hive,
+                        uninstall_key,
+                        0,
+                        winreg.KEY_READ | view,
+                    )
+                except OSError:
+                    continue
+                with parent:
+                    for index in range(512):
+                        try:
+                            child_name = winreg.EnumKey(parent, index)
+                        except OSError:
+                            break
+                        try:
+                            child = winreg.OpenKey(parent, child_name)
+                        except OSError:
+                            continue
+                        with child:
+                            try:
+                                display_name = str(winreg.QueryValueEx(child, "DisplayName")[0])
+                            except OSError:
+                                continue
+                            if "ledblinky" not in display_name.lower():
+                                continue
+                            try:
+                                location = str(winreg.QueryValueEx(child, "InstallLocation")[0]).strip()
+                            except OSError:
+                                continue
+                            if location and location not in locations:
+                                locations.append(location)
+        return locations
 
     def _manager_snapshot(self) -> Dict[str, Any]:
         try:
-            from backend.services.blinky_service import BlinkyProcessManager, find_ledblinky_processes
+            from backend.services.blinky_service import (
+                BlinkyProcessManager,
+                find_ledblinky_processes,
+                partition_ledblinky_processes,
+            )
 
             manager = BlinkyProcessManager.get_existing_instance()
-            processes = find_ledblinky_processes()
+            all_processes = find_ledblinky_processes()
+            processes, foreign = partition_ledblinky_processes(
+                all_processes,
+                self._exe_path(),
+            )
             if manager is None:
                 return {
                     "initialized": False,
@@ -375,6 +540,8 @@ class LEDDeviceDoctorService:
                     "game_lighting_active": False,
                     "current_game": None,
                     "pending_selection": None,
+                    "foreign_process_running": bool(foreign),
+                    "foreign_processes": foreign,
                 }
             status = manager.get_status()
             return {
@@ -382,7 +549,12 @@ class LEDDeviceDoctorService:
                 "is_running": status.get("is_running"),
                 "managed_is_running": status.get("managed_is_running"),
                 "process_running": status.get("process_running"),
-                "processes": status.get("processes") or processes,
+                "processes": status.get("processes", processes),
+                "foreign_process_running": status.get(
+                    "foreign_process_running",
+                    bool(foreign),
+                ),
+                "foreign_processes": status.get("foreign_processes", foreign),
                 "game_lighting_active": bool(status.get("game_lighting_active")),
                 "current_game": status.get("current_game"),
                 "pending_selection": status.get("pending_selection"),
@@ -408,6 +580,7 @@ class LEDDeviceDoctorService:
         settings: Dict[str, Any],
         commercial: Dict[str, Any],
         active_game: bool,
+        foreign_process_running: bool,
     ) -> tuple[bool, List[str]]:
         blockers: List[str] = []
         if not boards:
@@ -418,6 +591,10 @@ class LEDDeviceDoctorService:
             blockers.append(f"Settings.ini was not found at {settings.get('path')}.")
         if active_game:
             blockers.append("A game lighting session is active; stop the game before repairing LEDBlinky.")
+        if foreign_process_running:
+            blockers.append(
+                "A foreign LEDBlinky.exe process is running; stop it manually before repair."
+            )
         if not self._is_under_drive_root(self.ledblinky_root):
             blockers.append("LEDBlinky path is outside AA_DRIVE_ROOT.")
         if not (
@@ -555,6 +732,7 @@ class LEDDeviceDoctorService:
         shim: Dict[str, Any],
         commercial: Dict[str, Any],
         settings: Dict[str, Any],
+        install_discovery: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
         return [
             {
@@ -574,6 +752,27 @@ class LEDDeviceDoctorService:
                 "label": "Arcade Assistant LED-Wiz shim",
                 "status": "info",
                 "message": "Custom shim output is disabled; commercial LEDBlinky owns physical output.",
+            },
+            {
+                "id": "ledblinky_install_ownership",
+                "label": "LEDBlinky install ownership",
+                "status": (
+                    "error"
+                    if install_discovery.get("foreign_running")
+                    else "warning"
+                    if install_discovery.get("alternates")
+                    else "ok"
+                ),
+                "message": (
+                    "A foreign LEDBlinky.exe process is running outside W:\\LEDBlinky."
+                    if install_discovery.get("foreign_running")
+                    else (
+                        f"Found {len(install_discovery.get('alternates') or [])} alternate "
+                        "LEDBlinky installation(s); W:\\LEDBlinky remains canonical."
+                    )
+                    if install_discovery.get("alternates")
+                    else "Only the canonical W:\\LEDBlinky installation was detected."
+                ),
             },
             {
                 "id": "commercial_ledblinky",

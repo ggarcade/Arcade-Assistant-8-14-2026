@@ -283,6 +283,14 @@ def test_capability_tier_summary_has_four_classes():
 
 
 def test_blinky_target_hints_use_mounted_local_gateway_routes():
+    natural_fit_target = (
+        BLINKY_CAPABILITY_REGISTRY["led.natural_fit.collection.apply"]["targetHint"]
+    )
+    assert (
+        natural_fit_target
+        == "POST /api/local/controller/natural-fit/preview then /apply"
+    )
+
     for capability_id, capability in BLINKY_CAPABILITY_REGISTRY.items():
         target_hint = capability.get("targetHint")
         if not target_hint:
@@ -291,6 +299,7 @@ def test_blinky_target_hints_use_mounted_local_gateway_routes():
         assert (
             "/api/local/led/" in target_hint
             or "/api/local/blinky/" in target_hint
+            or target_hint == natural_fit_target
         ), capability_id
 
 

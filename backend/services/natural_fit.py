@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterable, Optional
 from . import audit_log
 from .backup import create_backup
 from .cabinet_bindings import CabinetBindingStore
-from .led_blinky_translator import normalize_genre
+from .led_blinky_translator import LEDBlinkyTranslator, SharedLegendError, normalize_genre
 from .mame_config_generator import _convert_captured_to_mame_joycode, _get_keycode_for_control
 
 
@@ -29,9 +29,46 @@ class NaturalFitError(RuntimeError):
 
 STORE_RELATIVE = Path("config") / "mappings" / "natural_fit.json"
 PREVIEW_TTL_SECONDS = 600
+NEO_GEO_MVS_4568_PRESET_ID = "neo_geo_mvs_4568"
+NEO_GEO_MVS_4568_TARGETS = {1: 4, 2: 5, 3: 6, 4: 8}
+NEO_GEO_MVS_4568_COLORS = {1: "Red", 2: "Yellow", 3: "Green", 4: "Blue"}
+MISSILE_COMMAND_568_PRESET_ID = "missile_command_568"
+MISSILE_COMMAND_568_TARGETS = {1: 5, 2: 6, 3: 8}
+NATURAL_FIT_SUPPORTED_PLAYERS = (1, 2)
 _PREVIEWS: Dict[str, Dict[str, Any]] = {}
 
 _INPUT_RE = re.compile(r"<input\b[^>]*>.*?</input>", re.IGNORECASE | re.DOTALL)
+
+
+def _blocker_code(message: str) -> str:
+    normalized = str(message or "").lower()
+    if "cabinet binding record is missing" in normalized:
+        return "cabinet_binding_missing"
+    if (
+        "cabinet marry" in normalized
+        or "married input capture" in normalized
+        or "belongs to another cabinet" in normalized
+    ):
+        return "cabinet_binding_not_ready"
+    if "operator-owned" in normalized:
+        return "operator_owned_conflict"
+    if "four-button metadata" in normalized:
+        return "unsupported_game_metadata"
+    if "three-button trackball metadata" in normalized:
+        return "unsupported_game_metadata"
+    if "shared legend" in normalized:
+        return "shared_legend_not_ready"
+    if "calibration proof" in normalized:
+        return "led_calibration_proof_required"
+    if "no installed arcade mame games matched" in normalized:
+        return "no_matching_games"
+    if "metadata is missing" in normalized or "metadata is invalid" in normalized:
+        return "source_metadata_unavailable"
+    return "preview_generation_failed"
+
+
+def _blocker_codes(blockers: Iterable[str]) -> list[str]:
+    return sorted({_blocker_code(blocker) for blocker in blockers})
 
 
 def _now_iso() -> str:
@@ -138,6 +175,70 @@ class NaturalFitService:
         store = self._read_store()
         binding_store = CabinetBindingStore(self.drive_root)
         binding = binding_store.status(cabinet_id=cabinet_id)
+        machines: Optional[Dict[str, Dict[str, Any]]] = None
+        installed_games: Optional[list[Dict[str, Any]]] = None
+        catalog_error: Optional[Exception] = None
+        try:
+            machines = self._machine_index()
+            installed_games = self._installed_games()
+        except (NaturalFitError, OSError, ET.ParseError) as exc:
+            catalog_error = exc
+
+        def load_catalog(loader) -> list[Dict[str, Any]]:
+            if catalog_error is not None:
+                raise NaturalFitError(str(catalog_error))
+            return loader(machines, installed_games)
+
+        def preset_status(
+            preset_id: str,
+            catalog_loader,
+            empty_message: str,
+        ) -> Dict[str, Any]:
+            blockers: list[str] = []
+            blocker_codes: list[str] = []
+            try:
+                matching_count = len(catalog_loader())
+            except (NaturalFitError, SharedLegendError, OSError, ET.ParseError) as exc:
+                matching_count = 0
+                blockers.append(str(exc))
+                blocker_codes.append("source_metadata_unavailable")
+            if not matching_count and not blockers:
+                blockers.append(empty_message)
+                blocker_codes.append("no_matching_games")
+            if not binding.get("exists"):
+                blockers.append("Cabinet binding record is missing")
+                blocker_codes.append("cabinet_binding_missing")
+            elif not binding.get("ready"):
+                blockers.extend(binding.get("blockers") or [
+                    "Cabinet marry proof is stale, incomplete, or unreconciled"
+                ])
+                blocker_codes.extend(binding.get("blocker_codes") or [
+                    "cabinet_binding_not_ready"
+                ])
+            return {
+                "preset_id": preset_id,
+                "available": bool(matching_count),
+                "matching_count": matching_count,
+                "matching_game_count": matching_count,
+                "cabinet_binding_ready": bool(binding.get("ready")),
+                "shared_legend_ready": bool(
+                    (binding.get("shared_legend") or {}).get("ready")
+                ),
+                "ready": bool(matching_count) and not blockers,
+                "blockers": sorted(set(blockers)),
+                "blocker_codes": sorted(set(blocker_codes)),
+            }
+
+        neo_geo_status = preset_status(
+            NEO_GEO_MVS_4568_PRESET_ID,
+            lambda: load_catalog(self._neo_geo_catalog),
+            "No installed Arcade MAME games matched Neo Geo metadata",
+        )
+        missile_status = preset_status(
+            MISSILE_COMMAND_568_PRESET_ID,
+            lambda: load_catalog(self._missile_catalog),
+            "Installed missile ROM does not report the required three-button trackball metadata",
+        )
         return {
             "enabled": bool(store.get("enabled")),
             "target_file": STORE_RELATIVE.as_posix(),
@@ -145,8 +246,28 @@ class NaturalFitService:
             "applied_count": len(store.get("applied") or {}),
             "cabinet_bindings": binding,
             "commercial_authority": "LEDBlinky",
-            "phase": "mame_sparse_1_2_button",
-            "neo_geo_enabled": False,
+            "phase": store.get("phase") or "mame_sparse_1_2_button",
+            "neo_geo_enabled": any(
+                isinstance(record, dict)
+                and record.get("preset_id") == NEO_GEO_MVS_4568_PRESET_ID
+                for record in (store.get("applied") or {}).values()
+            ),
+            "missile_command_568_enabled": any(
+                isinstance(record, dict)
+                and record.get("preset_id") == MISSILE_COMMAND_568_PRESET_ID
+                for record in (store.get("applied") or {}).values()
+            ),
+            "shared_legend": binding.get("shared_legend") or {"ready": False},
+            "blocker_codes": sorted(
+                set(
+                    neo_geo_status["blocker_codes"]
+                    + missile_status["blocker_codes"]
+                )
+            ),
+            "presets": {
+                NEO_GEO_MVS_4568_PRESET_ID: neo_geo_status,
+                MISSILE_COMMAND_568_PRESET_ID: missile_status,
+            },
         }
 
     def _load_ini(self, path: Path) -> configparser.ConfigParser:
@@ -170,7 +291,9 @@ class NaturalFitService:
                 continue
             controls = []
             input_node = machine.find("input")
+            declared_players = 0
             if input_node is not None:
+                declared_players = int(input_node.get("players") or 0)
                 for control in input_node.findall("control"):
                     controls.append({
                         "player": int(control.get("player") or 1),
@@ -184,6 +307,9 @@ class NaturalFitService:
                 "romof": str(machine.get("romof") or "").lower(),
                 "sourcefile": str(machine.get("sourcefile") or "").lower(),
                 "controls": controls,
+                "players": declared_players or max(
+                    [int(control.get("player") or 1) for control in controls] or [0]
+                ),
             }
         return index
 
@@ -198,6 +324,29 @@ class NaturalFitService:
             visited.add(key)
             current = index.get(key)
         return current
+
+    @staticmethod
+    def _is_neo_geo_machine(index: Dict[str, Dict[str, Any]], rom: str) -> bool:
+        pending = [rom.lower()]
+        visited: set[str] = set()
+        while pending:
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            if key == "neogeo":
+                return True
+            machine = index.get(key)
+            if not machine:
+                continue
+            if "neogeo" in str(machine.get("sourcefile") or ""):
+                return True
+            pending.extend(
+                parent
+                for parent in (machine.get("cloneof"), machine.get("romof"))
+                if parent and parent not in visited
+            )
+        return False
 
     def _emulator_inventory(self) -> tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
         path = self.launchbox_root / "Data" / "Emulators.xml"
@@ -270,6 +419,148 @@ class NaturalFitService:
             deduped.setdefault(game["rom"], game)
         return list(deduped.values())
 
+    def _neo_geo_catalog(
+        self,
+        machines: Optional[Dict[str, Dict[str, Any]]] = None,
+        installed_games: Optional[list[Dict[str, Any]]] = None,
+    ) -> list[Dict[str, Any]]:
+        machines = self._machine_index() if machines is None else machines
+        matches: list[Dict[str, Any]] = []
+        games = self._installed_games() if installed_games is None else installed_games
+        for game in games:
+            rom = game["rom"]
+            if not self._is_neo_geo_machine(machines, rom):
+                continue
+            machine = self._resolved_machine(machines, rom)
+            controls = machine.get("controls") if machine else []
+            players = {
+                int(control.get("player") or 1)
+                for control in controls or []
+                if int(control.get("buttons") or 0) >= 4
+                and int(control.get("player") or 1) in NATURAL_FIT_SUPPORTED_PLAYERS
+            }
+            if max([int(control.get("buttons") or 0) for control in controls or []] or [0]) >= 4:
+                players.update(
+                    player
+                    for player in NATURAL_FIT_SUPPORTED_PLAYERS
+                    if player <= int((machine or {}).get("players") or 0)
+                )
+            # The Neo Geo family includes a few special-control titles (for
+            # example trackball games) that cannot honor the MVS four-button
+            # contract. Leave them untouched instead of blocking the 4/5/6/8
+            # collection preset.
+            if not players:
+                continue
+            matches.append({
+                **game,
+                "metadata_rom": str((machine or {}).get("rom") or ""),
+                "metadata_source": str((machine or {}).get("sourcefile") or ""),
+                "supported_players": sorted(players),
+            })
+        return sorted(matches, key=lambda game: game["rom"])
+
+    def _missile_catalog(
+        self,
+        machines: Optional[Dict[str, Dict[str, Any]]] = None,
+        installed_games: Optional[list[Dict[str, Any]]] = None,
+    ) -> list[Dict[str, Any]]:
+        """Resolve only the installed, canonical three-button Missile Command ROM."""
+
+        machines = self._machine_index() if machines is None else machines
+        games = self._installed_games() if installed_games is None else installed_games
+        installed = [game for game in games if game.get("rom") == "missile"]
+        if len(installed) != 1:
+            return []
+        machine = self._resolved_machine(machines, "missile")
+        controls = machine.get("controls") if machine else []
+        supported_players = sorted(
+            {
+                int(control.get("player") or 1)
+                for control in controls or []
+                if str(control.get("type") or "").strip().lower() == "trackball"
+                and int(control.get("buttons") or 0) == 3
+                and int(control.get("player") or 1) in NATURAL_FIT_SUPPORTED_PLAYERS
+            }
+        )
+        if supported_players != list(NATURAL_FIT_SUPPORTED_PLAYERS):
+            return []
+        return [{
+            **installed[0],
+            "metadata_rom": str((machine or {}).get("rom") or ""),
+            "metadata_source": str((machine or {}).get("sourcefile") or ""),
+            "supported_players": supported_players,
+        }]
+
+    def _preset_snapshot(
+        self,
+        preset_id: str,
+        catalog: list[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        controller = LEDBlinkyTranslator.resolve_active_mame_controller_profile(
+            self.drive_root
+        )
+        source_paths = [
+            self.drive_root / "config" / "mappings" / "cabinet_bindings.json",
+            self.drive_root / "config" / "mappings" / "controls.json",
+            self.drive_root / "configs" / "ledblinky" / "led_channels.json",
+            self.drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml",
+            self.drive_root / "LEDBlinky" / "Settings.ini",
+            Path(controller["profile_path"]),
+            Path(controller["mame_ini_path"]),
+            self.store_path,
+            self.vendor_controls,
+            self.vendor_mame,
+            self.controls_ini,
+            self.colors_ini,
+            self.launchbox_root / "Data" / "Emulators.xml",
+            *sorted((self.launchbox_root / "Data" / "Platforms").glob("*.xml")),
+            *(self._cfg_path(game) for game in catalog),
+        ]
+        source_hashes = {
+            path.relative_to(self.drive_root).as_posix(): (
+                _sha(path.read_bytes()) if path.exists() else None
+            )
+            for path in source_paths
+        }
+        membership = [
+            {
+                key: game.get(key)
+                for key in (
+                    "game_id",
+                    "title",
+                    "platform",
+                    "rom",
+                    "lane",
+                    "metadata_rom",
+                    "metadata_source",
+                    "supported_players",
+                )
+            }
+            for game in catalog
+        ]
+        return {
+            "preset_id": preset_id,
+            "catalog_hash": _sha(
+                json.dumps(membership, sort_keys=True).encode("utf-8")
+            ),
+            "catalog_membership": membership,
+            "source_hashes": source_hashes,
+        }
+
+    def _neo_geo_preset_snapshot(
+        self,
+        catalog: Optional[list[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        catalog = self._neo_geo_catalog() if catalog is None else catalog
+        return self._preset_snapshot(NEO_GEO_MVS_4568_PRESET_ID, catalog)
+
+    def _missile_preset_snapshot(
+        self,
+        catalog: Optional[list[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        catalog = self._missile_catalog() if catalog is None else catalog
+        return self._preset_snapshot(MISSILE_COMMAND_568_PRESET_ID, catalog)
+
     @staticmethod
     def _action_metadata(
         parser: configparser.ConfigParser,
@@ -293,7 +584,18 @@ class NaturalFitService:
         *,
         roms: Optional[Iterable[str]] = None,
         overrides: Optional[Dict[str, Dict[str, str]]] = None,
+        preset_id: Optional[str] = None,
     ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        if preset_id and preset_id not in {
+            NEO_GEO_MVS_4568_PRESET_ID,
+            MISSILE_COMMAND_568_PRESET_ID,
+        }:
+            raise NaturalFitError(f"Unsupported Natural Fit preset: {preset_id}")
+        if preset_id and (
+            any(str(rom).strip() for rom in (roms or []))
+            or bool(overrides)
+        ):
+            raise NaturalFitError("Natural Fit presets select ROMs server-side; roms and overrides are not accepted")
         requested = {str(rom).strip().lower() for rom in (roms or []) if str(rom).strip()}
         overrides = {str(key).lower(): value for key, value in (overrides or {}).items()}
         machines = self._machine_index()
@@ -302,15 +604,79 @@ class NaturalFitService:
         plans: list[Dict[str, Any]] = []
         locked: list[Dict[str, Any]] = []
 
-        for game in self._installed_games():
+        if preset_id == NEO_GEO_MVS_4568_PRESET_ID:
+            games = self._neo_geo_catalog(machines)
+        elif preset_id == MISSILE_COMMAND_568_PRESET_ID:
+            games = self._missile_catalog(machines)
+        else:
+            games = self._installed_games()
+        for game in games:
             rom = game["rom"]
             if requested and rom not in requested:
                 continue
             machine = self._resolved_machine(machines, rom)
             if not machine:
                 continue
+            if preset_id == NEO_GEO_MVS_4568_PRESET_ID:
+                players = list(game.get("supported_players") or [])
+                if not players:
+                    locked.append({**game, "reason": "preset_requires_four_button_metadata"})
+                    continue
+                moves: Dict[str, str] = {}
+                metadata: Dict[str, Dict[str, str]] = {}
+                for player in players:
+                    for button, physical_button in NEO_GEO_MVS_4568_TARGETS.items():
+                        logical = f"P{player}_BUTTON{button}"
+                        moves[logical] = f"p{player}.button{physical_button}"
+                        action = self._action_metadata(actions, colors, rom, player, button)
+                        metadata[logical] = {
+                            "voice": action["voice"],
+                            "color": NEO_GEO_MVS_4568_COLORS[button],
+                        }
+                plans.append({
+                    **game,
+                    "button_count": 4,
+                    "moves": moves,
+                    "actions": metadata,
+                    "source": NEO_GEO_MVS_4568_PRESET_ID,
+                    "preset_id": NEO_GEO_MVS_4568_PRESET_ID,
+                    "locked": False,
+                })
+                continue
+            if preset_id == MISSILE_COMMAND_568_PRESET_ID:
+                players = list(game.get("supported_players") or [])
+                if players != list(NATURAL_FIT_SUPPORTED_PLAYERS):
+                    locked.append({
+                        **game,
+                        "reason": "preset_requires_three_button_trackball_metadata",
+                    })
+                    continue
+                moves: Dict[str, str] = {}
+                metadata: Dict[str, Dict[str, str]] = {}
+                for player in players:
+                    for button, physical_button in MISSILE_COMMAND_568_TARGETS.items():
+                        logical = f"P{player}_BUTTON{button}"
+                        moves[logical] = f"p{player}.button{physical_button}"
+                        metadata[logical] = self._action_metadata(
+                            actions,
+                            colors,
+                            "missile",
+                            player,
+                            button,
+                        )
+                plans.append({
+                    **game,
+                    "button_count": 3,
+                    "moves": moves,
+                    "actions": metadata,
+                    "source": MISSILE_COMMAND_568_PRESET_ID,
+                    "preset_id": MISSILE_COMMAND_568_PRESET_ID,
+                    "locked": False,
+                    "trackball_unchanged": True,
+                })
+                continue
             genre = normalize_genre(game.get("genre"))
-            is_neo_geo = "neogeo" in machine.get("sourcefile", "") or machine.get("romof") == "neogeo"
+            is_neo_geo = self._is_neo_geo_machine(machines, rom)
             if genre == "fighting":
                 locked.append({**game, "reason": "canonical_fighting_layout"})
                 continue
@@ -466,19 +832,99 @@ class NaturalFitService:
         roms: Optional[Iterable[str]] = None,
         overrides: Optional[Dict[str, Dict[str, str]]] = None,
         cabinet_id: Optional[str] = None,
+        preset_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         binding_store = CabinetBindingStore(self.drive_root)
-        binding_doc = binding_store.load()
+        binding_doc = None if preset_id else binding_store.load()
+        plans, locked = self._build_plans(roms=roms, overrides=overrides, preset_id=preset_id)
         current_cabinet_id = binding_store.cabinet_id(cabinet_id)
         binding_status = binding_store.status(cabinet_id=current_cabinet_id)
         blockers = []
-        if not binding_status.get("cabinet_match") or not binding_status.get("led_hash_match"):
+        if not binding_status.get("exists"):
+            blockers.append("Cabinet binding record is missing")
+        elif not binding_status.get("cabinet_match") or not binding_status.get("led_hash_match"):
             blockers.append("Cabinet marry-pass evidence is stale or belongs to another cabinet")
         if binding_status.get("missing_controls"):
             blockers.append("Cabinet marry pass is incomplete")
         if binding_status.get("unreconciled_controls"):
             blockers.append("Cabinet marry pass must be reconciled through Chuck before Natural Fit can apply")
-        plans, locked = self._build_plans(roms=roms, overrides=overrides)
+        if binding_status.get("exists") and not (
+            binding_status.get("calibration_proof") or {}
+        ).get("ready"):
+            blockers.append("Operator-confirmed LED calibration proof is not current")
+        if binding_status.get("exists") and not (
+            binding_status.get("shared_legend") or {}
+        ).get("ready"):
+            blockers.append("Shared legend is not synchronized with the cabinet binding")
+        if preset_id and locked:
+            if preset_id == NEO_GEO_MVS_4568_PRESET_ID:
+                blockers.extend(
+                    f"{entry['rom']}: Neo Geo preset requires four-button metadata for a supported player"
+                    for entry in locked
+                )
+            else:
+                blockers.extend(
+                    f"{entry['rom']}: Missile preset requires three-button trackball metadata for both players"
+                    for entry in locked
+                )
+        if preset_id and not plans:
+            blockers.append(
+                "No installed Arcade MAME games matched usable Neo Geo four-button metadata"
+                if preset_id == NEO_GEO_MVS_4568_PRESET_ID
+                else "Installed missile ROM does not report usable three-button trackball metadata"
+            )
+        preset_catalog = sorted([*plans, *locked], key=lambda game: game["rom"]) if preset_id else None
+        if preset_catalog is None:
+            preset_snapshot = None
+        elif preset_id == NEO_GEO_MVS_4568_PRESET_ID:
+            preset_snapshot = self._neo_geo_preset_snapshot(preset_catalog)
+        else:
+            preset_snapshot = self._missile_preset_snapshot(preset_catalog)
+
+        if preset_id and not binding_status.get("exists"):
+            fingerprint = json.dumps(
+                {
+                    "preset_snapshot": preset_snapshot,
+                    "blockers": sorted(set(blockers)),
+                    "cabinet_id": current_cabinet_id,
+                },
+                sort_keys=True,
+            )
+            preview_id = _sha(fingerprint.encode("utf-8"))
+            preview = {
+                "preview_id": preview_id,
+                "created_at": time.time(),
+                "preset_id": preset_id,
+                "preset_snapshot": preset_snapshot,
+                "plans": plans,
+                "locked": locked,
+                "blockers": sorted(set(blockers)),
+                "blocker_codes": _blocker_codes(blockers),
+                "writes": [],
+                "summary": {
+                    "planned": len(plans),
+                    "matching_count": len(preset_snapshot["catalog_membership"]),
+                    "locked": len(locked),
+                    "files": 0,
+                },
+                "cabinet_id": current_cabinet_id,
+            }
+            _PREVIEWS[preview_id] = preview
+            return {
+                "preview_id": preview_id,
+                "preset_id": preset_id,
+                "matching_game_count": len(preset_snapshot["catalog_membership"]),
+                "plans": plans,
+                "locked": locked,
+                "blockers": preview["blockers"],
+                "blocker_codes": preview["blocker_codes"],
+                "summary": preview["summary"],
+                "targets": [],
+                "ready": False,
+            }
+
+        if binding_doc is None:
+            binding_doc = binding_store.load()
         store = self._read_store()
         applied = store.get("applied") or {}
         controls = json.loads(_read_text_exact(self.drive_root / "config" / "mappings" / "controls.json"))
@@ -515,6 +961,7 @@ class NaturalFitService:
                     raise NaturalFitError(f"{rom}: generated LED group was not present after merge")
                 applied_records[rom] = {
                     "lane": plan["lane"],
+                    **({"preset_id": preset_id} if preset_id else {}),
                     "mame_file": str(cfg_path.relative_to(self.drive_root)).replace("\\", "/"),
                     "mame_input": applied_input.group(0),
                     "led_group": applied_group.group(0),
@@ -532,7 +979,7 @@ class NaturalFitService:
             "enabled": bool(plans),
             "updated_at": _now_iso(),
             "cabinet_id": binding_doc.get("cabinet_id"),
-            "phase": "mame_sparse_1_2_button",
+            "phase": preset_id or "mame_sparse_1_2_button",
         })
         next_store["plans"] = {**(store.get("plans") or {}), **{plan["rom"]: plan for plan in plans}}
         next_store["applied"] = {**applied, **applied_records}
@@ -547,16 +994,21 @@ class NaturalFitService:
             f"{write['path']}:{_sha(write['before'].encode('utf-8'))}:{_sha(write['after'].encode('utf-8'))}"
             for write in writes
         )
+        if preset_snapshot:
+            fingerprint += json.dumps(preset_snapshot, sort_keys=True)
         preview_id = _sha(fingerprint.encode("utf-8"))
         preview = {
             "preview_id": preview_id,
             "created_at": time.time(),
+            **({"preset_id": preset_id, "preset_snapshot": preset_snapshot} if preset_id else {}),
             "plans": plans,
             "locked": locked,
             "blockers": sorted(set(blockers)),
+            "blocker_codes": _blocker_codes(blockers),
             "writes": writes,
             "summary": {
                 "planned": len(plans),
+                **({"matching_count": len(preset_snapshot["catalog_membership"])} if preset_snapshot else {}),
                 "locked": len(locked),
                 "files": len(writes),
             },
@@ -565,9 +1017,16 @@ class NaturalFitService:
         _PREVIEWS[preview_id] = preview
         return {
             "preview_id": preview_id,
+            **({"preset_id": preset_id} if preset_id else {}),
+            **(
+                {"matching_game_count": len(preset_snapshot["catalog_membership"])}
+                if preset_snapshot
+                else {}
+            ),
             "plans": plans,
             "locked": locked,
             "blockers": preview["blockers"],
+            "blocker_codes": preview["blocker_codes"],
             "summary": preview["summary"],
             "targets": [str(write["path"].relative_to(self.drive_root)).replace("\\", "/") for write in writes],
             "ready": not preview["blockers"] and bool(plans),
@@ -645,6 +1104,24 @@ class NaturalFitService:
         current_cabinet_id = binding_store.cabinet_id(cabinet_id)
         if preview.get("cabinet_id") != current_cabinet_id:
             raise NaturalFitError("Natural Fit preview belongs to another cabinet")
+        if preview.get("preset_id") in {
+            NEO_GEO_MVS_4568_PRESET_ID,
+            MISSILE_COMMAND_568_PRESET_ID,
+        }:
+            try:
+                current_snapshot = (
+                    self._neo_geo_preset_snapshot()
+                    if preview.get("preset_id") == NEO_GEO_MVS_4568_PRESET_ID
+                    else self._missile_preset_snapshot()
+                )
+            except (NaturalFitError, SharedLegendError, OSError, ET.ParseError) as exc:
+                raise NaturalFitError(
+                    f"Natural Fit preset sources changed or became unreadable: {exc}"
+                ) from exc
+            if current_snapshot != preview.get("preset_snapshot"):
+                raise NaturalFitError(
+                    "Natural Fit preset preview is stale because catalog, input, LED, or source data changed"
+                )
         if not binding_store.status(cabinet_id=current_cabinet_id).get("ready"):
             raise NaturalFitError("Cabinet marry proof is stale or unreconciled")
         process_names = _process_names()

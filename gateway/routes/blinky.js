@@ -5,6 +5,11 @@ const router = express.Router()
 
 const BLINKY_PANEL_ID = 'led-blinky'
 const VALID_SCOPES = ['config', 'state', 'backup', 'local']
+const LOOPBACK_ADDRESSES = new Set([
+  '127.0.0.1',
+  '::1',
+  '::ffff:127.0.0.1'
+])
 
 const ensureCorrelationId = (req, _res, next) => {
   if (!req.headers['x-corr-id']) {
@@ -50,6 +55,19 @@ const enforceDeviceHeaders = (req, res, next) => {
   next()
 }
 
+const enforceRuntimeLoopback = (req, res, next) => {
+  const remoteAddress = String(req.socket?.remoteAddress || '')
+    .trim()
+    .toLowerCase()
+  if (!LOOPBACK_ADDRESSES.has(remoteAddress)) {
+    return res.status(403).json({
+      error: 'runtime_callback_forbidden',
+      message: 'Commercial LEDBlinky runtime callbacks are loopback-only'
+    })
+  }
+  next()
+}
+
 const buildForwardHeaders = (req) => {
   const headers = {
     'Content-Type': req.headers['content-type'],
@@ -59,6 +77,7 @@ const buildForwardHeaders = (req) => {
     'x-corr-id': req.headers['x-corr-id'] || randomUUID(),
     'x-turn-mode': req.headers['x-turn-mode'],
     'x-aa-voice-confirmed': req.headers['x-aa-voice-confirmed'],
+    'x-aa-preview-required': req.headers['x-aa-preview-required'],
     Authorization: req.headers['authorization']
   }
 
@@ -120,6 +139,11 @@ const proxyToFastAPI = async (req, res) => {
 
 router.use(ensureCorrelationId)
 router.use('/chat', (_req, _res, next) => next('router'))
+// Commercial LEDBlinky can issue only loopback GET callbacks and cannot add
+// Arcade Assistant headers. These two routes authenticate with a backend-owned
+// opaque token and intentionally bypass the normal renderer header middleware.
+router.get('/runtime/game-start', enforceRuntimeLoopback, proxyToFastAPI)
+router.get('/runtime/game-quit', enforceRuntimeLoopback, proxyToFastAPI)
 router.use('/', enforceScopeHeader, enforceDeviceHeaders, (req, res) => {
   proxyToFastAPI(req, res)
 })

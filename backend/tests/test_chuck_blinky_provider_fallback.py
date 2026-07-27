@@ -59,3 +59,22 @@ def test_blinky_chat_returns_local_readiness_when_ai_provider_is_exhausted(monke
     assert "Status: degraded." in result["reply"]
     assert "physical LED proof still requires" in result["reply"]
     assert "Device Doctor or Roll Call" in result["reply"]
+    assert "action_error" not in result
+
+
+def test_blinky_provider_failure_blocks_persistent_change(monkeypatch):
+    monkeypatch.setattr(blinky_chat_service, "SecureAIClient", lambda: _FailingAIClient())
+    monkeypatch.setattr(
+        blinky_chat_service,
+        "_build_system_prompt",
+        lambda extra_context, is_diagnosis_mode, turn_mode, session_audience: "blinky prompt",
+    )
+
+    result = blinky_chat_service.chat_with_blinky(
+        message="Change the LED layout to blue",
+        history=[],
+        cabinet_id="cabinet-test",
+    )
+
+    assert result["action_error"]["code"] == "provider_unavailable"
+    assert "action_request" not in result

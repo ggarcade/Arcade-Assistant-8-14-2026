@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import platform
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -10,9 +11,11 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from backend.constants.drive_root import (
+    get_aa_root,
     get_bios_root,
     get_console_roms_root,
     get_drive_root,
+    get_manifest_path,
     get_emulators_root,
     get_launchbox_root,
     get_roms_root,
@@ -22,6 +25,9 @@ from backend.constants.drive_root import (
 )
 from backend.models.emulator_config import EmulatorDefinition
 from backend.routers.config_ops import log_change
+from backend.services.cabinet_overview_service import CabinetOverviewService
+from backend.services.controller_shared import reject_voice_write
+from backend.services.doc_readiness_service import DocReadinessService
 from backend.services.emulator_detector import EmulatorDetector
 from backend.services.launchbox_plugin_client import get_plugin_client
 from backend.services.system_health import health_service
@@ -517,7 +523,57 @@ def _build_summary_payload(request: Request, hardware_status: Dict[str, Any], ti
     }
 
 
-def _log_health_action(
+async def build_doc_readiness_payload(request: Request) -> Dict[str, Any]:
+    performance = health_service.collect_performance_snapshot(request.app.state)
+    hardware = health_service.collect_hardware()
+    summary = _build_summary_payload(request, hardware, performance["timestamp"])
+    drive_root: Path = request.app.state.drive_root
+    alerts = health_service.get_active_alerts(drive_root, performance, hardware)
+    return DocReadinessService().build(
+        summary=summary,
+        performance=performance,
+        hardware=hardware,
+        alerts=alerts,
+        timestamp=performance.get("timestamp"),
+    )
+
+
+def _has_openai_stt_credentials() -> bool:
+    return bool(
+        os.getenv("OPENAI_API_KEY")
+        or os.getenv("WHISPER_API_KEY")
+        or (
+            os.getenv("SUPABASE_URL")
+            and (
+                os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+                or os.getenv("SUPABASE_SERVICE_KEY")
+            )
+        )
+    )
+
+
+def _resolve_stt_provider() -> str:
+    configured_provider = (os.getenv("STT_PROVIDER") or "").strip().lower()
+    if configured_provider in {"whisper", "whisper_openai", "openai_whisper"}:
+        configured_provider = "openai"
+    if configured_provider:
+        if configured_provider == "openai" and _has_openai_stt_credentials():
+            return "openai"
+        if configured_provider == "deepgram" and os.getenv("DEEPGRAM_API_KEY"):
+            return "deepgram"
+        if configured_provider == "local" and os.getenv("WHISPER_LOCAL"):
+            return "local"
+        return "unconfigured"
+    if os.getenv("DEEPGRAM_API_KEY"):
+        return "deepgram"
+    if os.getenv("WHISPER_LOCAL"):
+        return "local"
+    if _has_openai_stt_credentials():
+        return "openai"
+    return "unconfigured"
+
+
+async def _log_health_action(
     request: Request,
     target_suffix: str,
     payload: Dict[str, Any],
@@ -526,7 +582,7 @@ def _log_health_action(
     drive_root: Optional[Path] = getattr(request.app.state, "drive_root", None)
     if not drive_root:
         return
-    log_change(
+    await log_change(
         request,
         drive_root,
         f"health/{target_suffix}",
@@ -540,65 +596,125 @@ def _log_health_action(
 router = APIRouter()
 
 
-def _startup_library_status(request: Request) -> Dict[str, Any]:
-    # WHY: the frontend StartupGate blocks until /health carries
-    # library.loaded === true; app.state.startup_library is preferred when the
-    # startup pipeline maintains it, else derive from the in-memory parser.
-    library = getattr(request.app.state, "startup_library", None)
-    if isinstance(library, dict):
-        return library
+def _startup_elapsed_s(request: Request) -> Optional[int]:
+    started_at = getattr(request.app.state, "startup_started_at", None)
+    if not started_at:
+        return None
     try:
-        from backend.routers.launchbox import parser
-        stats = parser.get_cache_stats(exclude_lora_specialized=False)
-        game_count = int(stats.get("total_games") or 0)
-        cache_source = str(stats.get("cache_source") or "unknown")
-        return {
-            "loaded": game_count > 0,
-            "game_count": game_count,
-            "platform_count": int(stats.get("platforms_count") or 0),
-            "source": "disk" if stats.get("loaded_from_disk") else cache_source,
-            "cache_source": cache_source,
-        }
+        return max(0, int(time.time() - float(started_at)))
     except Exception:
-        # Library still parsing (or parser unavailable): report not-loaded so
-        # the gate keeps waiting instead of erroring the whole health payload.
-        return {
-            "loaded": False,
-            "game_count": 0,
-            "platform_count": 0,
-            "source": "unknown",
-            "cache_source": "unknown",
-        }
+        return None
+
+
+def _startup_warnings(request: Request) -> List[Dict[str, Any]]:
+    warnings = getattr(request.app.state, "startup_warnings", [])
+    return warnings if isinstance(warnings, list) else []
+
+
+def _startup_library(request: Request) -> Dict[str, Any]:
+    library = getattr(request.app.state, "startup_library", None)
+    default = {
+        "loaded": False,
+        "game_count": 0,
+        "platform_count": 0,
+        "source": "unknown",
+        "cache_source": "unknown",
+        "mock_data": False,
+    }
+    return dict(library) if isinstance(library, dict) else default
+
+
+def _startup_services(request: Request) -> Dict[str, str]:
+    services = getattr(request.app.state, "startup_services", None)
+    if not isinstance(services, dict):
+        return {}
+    return {str(key): str(value) for key, value in services.items()}
+
+
+def _startup_health_fields(request: Request) -> Dict[str, Any]:
+    return {
+        "warmup_progress": str(
+            getattr(request.app.state, "warmup_progress", None)
+            or "Starting local services."
+        ),
+        "library": _startup_library(request),
+        "services": _startup_services(request),
+        "startup_elapsed_s": _startup_elapsed_s(request),
+    }
+
+
+def _build_lightweight_health_payload(request: Request, timestamp: str) -> Dict[str, Any]:
+    drive_root = getattr(request.app.state, "drive_root", None)
+    manifest = getattr(request.app.state, "manifest", {}) or {}
+    policies = getattr(request.app.state, "policies", {}) or {}
+    sanctioned_paths = manifest.get("sanctioned_paths", [])
+    manifest_path = get_manifest_path()
+    policies_path = get_aa_root() / "policies.json"
+    active_policy_contract = bool(manifest_path.exists() and sanctioned_paths)
+    stt_provider = _resolve_stt_provider()
+    return {
+        "status": "ok",
+        "timestamp": timestamp,
+        "drive_root": str(drive_root) if drive_root is not None else str(get_drive_root()),
+        "manifest_exists": manifest_path.exists(),
+        "policies_exists": active_policy_contract,
+        "policy_contract": {
+            "status": "ok" if active_policy_contract else "error",
+            "active_source": "manifest_sanctioned_paths",
+            "legacy_config_policies_exists": policies_path.exists(),
+            "legacy_config_policies_required_for_runtime": False,
+            "sanctioned_paths_ready": bool(sanctioned_paths),
+        },
+        "sanctioned_paths_count": len(sanctioned_paths),
+        "emulators": list(policies.keys()),
+        "backup_on_write": bool(getattr(request.app.state, "backup_on_write", False)),
+        "dry_run_default": bool(getattr(request.app.state, "dry_run_default", False)),
+        "platform": platform.system(),
+        "wsl": _is_wsl(),
+        "writes_allowed": bool(getattr(request.app.state, "writes_allowed", False)),
+        "write_block_reason": getattr(request.app.state, "write_block_reason", None),
+        "startup_errors": list(getattr(request.app.state, "startup_errors", []) or []),
+        "stt_configured": stt_provider != "unconfigured",
+        "stt_provider": stt_provider,
+        "stt_model": os.getenv("STT_MODEL") or os.getenv("WHISPER_MODEL") or "whisper-1",
+        "tts_usage": None,
+        "llm_provider": "gemini",
+    }
 
 
 @router.get("")
 async def health_check(request: Request):
-    ready = getattr(request.app.state, 'ready', False)
-    startup_started = getattr(request.app.state, 'startup_started_at', None)
-    startup_error = getattr(request.app.state, 'startup_error', None)
+    ready = bool(getattr(request.app.state, "ready", False))
+    startup_status = getattr(request.app.state, "startup_status", None)
+    startup_error = getattr(request.app.state, "startup_error", None)
+    startup_warnings = _startup_warnings(request)
+    startup_fields = _startup_health_fields(request)
+    timestamp = datetime.now().isoformat()
 
-    # During warmup: return minimal 200 response without touching app.state fields
-    # that may not exist yet (drive_root, manifest, etc.)
-    if not ready:
-        elapsed = round(time.time() - startup_started, 1) if startup_started else 0
-        status = "error" if startup_error else "warming_up"
+    if startup_error and not ready:
         return JSONResponse(content={
-            "status": status,
+            "status": "error",
             "ready": False,
-            "startup_elapsed_s": elapsed,
-            "startup_error": startup_error,
+            "startup_error": str(startup_error),
+            "startup_warnings": startup_warnings,
+            **startup_fields,
+            "timestamp": timestamp,
         })
 
-    # Fully ready: return the complete health payload with ready flag
-    try:
-        performance = health_service.collect_performance_snapshot(request.app.state)
-        hardware = health_service.collect_hardware()
-        payload = _build_summary_payload(request, hardware, performance["timestamp"])
-        payload["ready"] = True
-        payload["library"] = _startup_library_status(request)
-        return JSONResponse(content=payload)
-    except Exception as exc:  # pragma: no cover - defensive
-        return JSONResponse(status_code=200, content={"status": "error", "ready": True, "error": str(exc)})
+    if not ready:
+        return JSONResponse(content={
+            "status": startup_status or "warming_up",
+            "ready": False,
+            "startup_warnings": startup_warnings,
+            **startup_fields,
+            "timestamp": timestamp,
+        })
+
+    payload = _build_lightweight_health_payload(request, timestamp)
+    payload["ready"] = True
+    payload["startup_warnings"] = startup_warnings
+    payload.update(startup_fields)
+    return JSONResponse(content=payload)
 
 
 @router.get("/summary")
@@ -606,6 +722,22 @@ async def health_summary(request: Request):
     performance = health_service.collect_performance_snapshot(request.app.state)
     hardware = health_service.collect_hardware()
     return _build_summary_payload(request, hardware, performance["timestamp"])
+
+
+@router.get("/appliance-readiness")
+async def health_appliance_readiness(request: Request):
+    return await build_doc_readiness_payload(request)
+
+
+@router.get("/cabinet-overview")
+async def health_cabinet_overview(request: Request):
+    drive_root: Path = request.app.state.drive_root
+    doc_readiness = await build_doc_readiness_payload(request)
+    return await CabinetOverviewService().build(
+        drive_root,
+        doc_readiness=doc_readiness,
+        app_state=request.app.state,
+    )
 
 
 @router.get("/performance")
@@ -651,18 +783,20 @@ async def health_alerts_history(request: Request):
 @router.post("/alerts/{alert_id}/dismiss")
 async def dismiss_alert(alert_id: str, request: Request, payload: Dict[str, Any] = Body(default_factory=dict)):
     _require_mutation_headers(request)
+    reject_voice_write(request, "doc.alert_dismiss")
     drive_root: Path = request.app.state.drive_root
     reason = payload.get("reason")
     result = health_service.dismiss_alert(drive_root, alert_id, reason)
-    _log_health_action(request, f"alerts/{alert_id}/dismiss", {"reason": reason}, result="dismissed")
+    await _log_health_action(request, f"alerts/{alert_id}/dismiss", {"reason": reason}, result="dismissed")
     return result
 
 
 @router.post("/actions/optimize")
 async def optimize_action(request: Request, payload: Dict[str, Any] = Body(default_factory=dict)):
     _require_mutation_headers(request)
+    reject_voice_write(request, "doc.optimize")
     action_payload = {"action": "optimize", "parameters": payload or {}}
-    _log_health_action(request, "actions/optimize", action_payload, result="queued")
+    await _log_health_action(request, "actions/optimize", action_payload, result="queued")
     return {
         "status": "queued",
         "message": "Optimization request recorded",
@@ -672,147 +806,6 @@ async def optimize_action(request: Request, payload: Dict[str, Any] = Body(defau
 
 @router.get("/diagnose")
 async def diagnose_all(request: Request):
-    """
-    Unified diagnostic endpoint - "What's wrong?"
-    
-    Aggregates health status from all panels into a single, human-readable
-    response. This is the endpoint to call when someone at the cabinet
-    asks "What's wrong?" or "Is everything working?"
-    
-    Returns:
-        issues: List of detected problems with suggested fixes
-        status: overall | degraded | critical
-        summary: Human-readable summary for voice/chat
-        panels: Per-panel status breakdown
-    """
-    issues = []
-    panels = {}
-    
-    drive_root: Path = request.app.state.drive_root
-    
-    # 1. Check Controller Health
-    try:
-        from ..services.usb_detector import detect_usb_devices, USBBackendError, USBPermissionError
-        try:
-            devices = detect_usb_devices(include_unknown=False, use_cache=True)
-            panels["controller"] = {"status": "ok", "devices": len(devices)}
-        except USBBackendError:
-            panels["controller"] = {"status": "degraded", "error": "usb_backend_unavailable"}
-            issues.append({
-                "panel": "Controller Chuck",
-                "severity": "warning",
-                "problem": "USB backend unavailable - controller detection limited",
-                "fix": "Run on Windows or attach USB device via usbipd on WSL"
-            })
-        except USBPermissionError:
-            panels["controller"] = {"status": "degraded", "error": "permission_denied"}
-            issues.append({
-                "panel": "Controller Chuck",
-                "severity": "warning",
-                "problem": "USB permission denied",
-                "fix": "Run as Administrator (Windows) or add user to plugdev (Linux)"
-            })
-    except Exception as e:
-        panels["controller"] = {"status": "unknown", "error": str(e)}
-    
-    # 2. Check LED Status
-    try:
-        led_config = drive_root / "config" / "led" / "led_config.json"
-        if led_config.exists():
-            panels["led"] = {"status": "ok", "config_exists": True}
-        else:
-            panels["led"] = {"status": "ok", "config_exists": False, "note": "simulation_mode"}
-    except Exception as e:
-        panels["led"] = {"status": "unknown", "error": str(e)}
-    
-    # 3. Check Emulator Configs
-    try:
-        emulators_dir = drive_root / "config" / "emulators"
-        if emulators_dir.exists():
-            emulator_configs = list(emulators_dir.glob("*.json"))
-            panels["console_wizard"] = {"status": "ok", "configs": len(emulator_configs)}
-        else:
-            panels["console_wizard"] = {"status": "ok", "configs": 0}
-    except Exception as e:
-        panels["console_wizard"] = {"status": "unknown", "error": str(e)}
-    
-    # 4. Check LaunchBox/LoRa
-    try:
-        launchers_file = drive_root / "config" / "launchers.json"
-        if launchers_file.exists():
-            panels["lora"] = {"status": "ok", "launchers_configured": True}
-        else:
-            panels["lora"] = {"status": "degraded", "launchers_configured": False}
-            issues.append({
-                "panel": "LoRa",
-                "severity": "info",
-                "problem": "Launchers config not found",
-                "fix": "Configure emulator paths in launchers.json"
-            })
-    except Exception as e:
-        panels["lora"] = {"status": "unknown", "error": str(e)}
-    
-    # 5. Check Gunner (Light Guns)
-    try:
-        gun_config = drive_root / "config" / "gun_models.json"
-        panels["gunner"] = {"status": "ok", "custom_config": gun_config.exists()}
-    except Exception as e:
-        panels["gunner"] = {"status": "unknown", "error": str(e)}
-    
-    # 6. Check ScoreKeeper
-    try:
-        scores_file = drive_root / "state" / "scorekeeper" / "scores.jsonl"
-        tournaments_dir = drive_root / "state" / "scorekeeper" / "tournaments"
-        panels["scorekeeper"] = {
-            "status": "ok",
-            "scores_file": scores_file.exists(),
-            "tournaments": len(list(tournaments_dir.glob("*.json"))) if tournaments_dir.exists() else 0
-        }
-    except Exception as e:
-        panels["scorekeeper"] = {"status": "unknown", "error": str(e)}
-    
-    # 7. Check active alerts
-    try:
-        performance = health_service.collect_performance_snapshot(request.app.state)
-        hardware = health_service.collect_hardware()
-        alerts = health_service.get_active_alerts(drive_root, performance, hardware)
-        for alert in alerts:
-            issues.append({
-                "panel": "System",
-                "severity": alert.get("severity", "warning"),
-                "problem": alert.get("message", "Unknown alert"),
-                "fix": alert.get("action", "Check system health panel")
-            })
-    except Exception:
-        pass
-    
-    # Determine overall status
-    if any(i["severity"] == "critical" for i in issues):
-        overall_status = "critical"
-    elif any(i["severity"] == "warning" for i in issues):
-        overall_status = "degraded"
-    elif issues:
-        overall_status = "info"
-    else:
-        overall_status = "ok"
-    
-    # Build human-readable summary
-    if not issues:
-        summary = "Everything looks good! All systems are operational."
-    elif len(issues) == 1:
-        issue = issues[0]
-        summary = f"I found 1 issue: {issue['problem']}. {issue['fix']}"
-    else:
-        summary = f"I found {len(issues)} issues: "
-        summary += "; ".join([f"({i+1}) {issue['problem']}" for i, issue in enumerate(issues[:3])])
-        if len(issues) > 3:
-            summary += f" ...and {len(issues) - 3} more."
-    
-    return {
-        "status": overall_status,
-        "summary": summary,
-        "issues": issues,
-        "issue_count": len(issues),
-        "panels": panels,
-        "timestamp": health_service.collect_performance_snapshot(request.app.state).get("timestamp")
-    }
+    """Return a diagnosis derived from the same appliance-readiness verdict."""
+    readiness = await build_doc_readiness_payload(request)
+    return DocReadinessService().diagnosis_from_readiness(readiness)

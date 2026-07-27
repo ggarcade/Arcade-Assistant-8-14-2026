@@ -15,7 +15,13 @@ import { useProfileContext } from '../../context/ProfileContext';
 import useGemSpeech from '../../hooks/useGemSpeech';
 import { getGatewayUrl } from '../../services/gateway';
 import { buildStandardHeaders } from '../../utils/identity';
-import { loadConversation, saveConversation, buildConversationKey } from '../../services/sessionStore';
+import {
+    loadActivePreview,
+    loadConversation,
+    saveActivePreview,
+    saveConversation,
+    buildConversationKey,
+} from '../../services/sessionStore';
 import { ensureQuietBeforeListen } from './voiceGuards';
 import ProfileBadge from './ProfileBadge';
 import StatusLabel, { formatStatusLabel } from './StatusLabel';
@@ -110,6 +116,83 @@ const normalizeSessionAudience = (value, fallback = 'customer') => {
 // SESSION_PERSIST: debounce window for the trailing conversation save. Long enough
 // to coalesce a burst of turns, short enough that the unmount flush is the rare case.
 const CONVERSATION_SAVE_DEBOUNCE_MS = 500;
+const PREVIEW_ACTIVE_STATUSES = new Set(['previewing', 'ready', 'blocked', 'error', 'expired', 'applying']);
+export const BLINKY_ACTION_CONTRACT_VERSION = 1;
+export const BLINKY_COMMERCIAL_ACTION_CONTRACT_VERSION = 2;
+const BLINKY_PERSISTENT_PREVIEW_CAPABILITIES = new Set([
+    'led.profile.apply',
+    'led.channel.apply',
+    'led.game_profile.apply',
+    'led.design.remember_game',
+    'led.design.commercial.publish',
+    'led.platform_scheme.apply',
+    'led.natural_fit.collection.apply',
+    'led.blinky_export.sync',
+    'led.device_doctor.repair',
+]);
+const BLINKY_RETIRED_PREVIEW_CAPABILITIES = new Set([
+    'led.design.preference.apply',
+]);
+const BLINKY_CAPABILITY_CONTRACT_VERSIONS = new Map([
+    ['led.design.commercial.publish', BLINKY_COMMERCIAL_ACTION_CONTRACT_VERSION],
+]);
+const BLINKY_SUPPORTED_ACTION_CONTRACT_VERSIONS = new Set([
+    BLINKY_ACTION_CONTRACT_VERSION,
+    BLINKY_COMMERCIAL_ACTION_CONTRACT_VERSION,
+]);
+
+const isCompatibleBlinkyActionContract = (capabilityId, contractVersion) => {
+    const expected = BLINKY_CAPABILITY_CONTRACT_VERSIONS.get(capabilityId)
+        || BLINKY_ACTION_CONTRACT_VERSION;
+    return Number(contractVersion) === expected;
+};
+
+export function readableActionError(error, fallback = 'The preview request failed.') {
+    if (typeof error === 'string' && error.trim()) return error.trim();
+    const detail = error?.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail.trim();
+    if (detail?.message) return String(detail.message);
+    if (detail && typeof detail === 'object') {
+        try {
+            return JSON.stringify(detail);
+        } catch {
+            // Fall through to the remaining stable fields.
+        }
+    }
+    return String(error?.error || error?.message || fallback);
+}
+
+export function normalizeBlinkyActionRequest(actionRequest) {
+    if (!actionRequest || typeof actionRequest !== 'object') return null;
+    const requestId = String(actionRequest.request_id || actionRequest.requestId || '').trim();
+    const capabilityId = String(actionRequest.capability_id || actionRequest.capabilityId || '').trim();
+    const rawPayload = actionRequest.payload;
+    if (
+        !requestId
+        || !BLINKY_PERSISTENT_PREVIEW_CAPABILITIES.has(capabilityId)
+        || actionRequest.phase !== 'preview'
+        || !rawPayload
+        || typeof rawPayload !== 'object'
+        || Array.isArray(rawPayload)
+    ) return null;
+    const payload = { ...rawPayload };
+    delete payload.previewId;
+    delete payload.preview_id;
+    delete payload.confirmed;
+    return {
+        type: 'blinky_capability_action',
+        requestId,
+        capabilityId,
+        contractVersion: Number(
+            actionRequest.action_contract_version || actionRequest.contractVersion
+        ) || null,
+        action: 'preview',
+        phase: 'preview',
+        title: String(actionRequest.title || 'Review Blinky preview'),
+        display: String(actionRequest.title || 'Review Blinky preview'),
+        payload,
+    };
+}
 
 /**
  * WHAT: Maps the sidebar's internal message objects to the frozen persistence
@@ -287,7 +370,10 @@ async function engineeringBayChat({
     });
     if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail ?? `${personaId} AI request failed`);
+        throw new Error(readableActionError(
+            err,
+            `${personaId} AI request failed (${res.status})`
+        ));
     }
     return res.json();
 }
@@ -341,6 +427,7 @@ MessageBubble.displayName = 'EBMessageBubble';
 export function EngineeringBaySidebar({
     persona,
     contextAssembler,
+    preferFreshContext = false,
     className = '',
     isOpen,
     onClose,
@@ -352,9 +439,13 @@ export function EngineeringBaySidebar({
     actionFilter,
     onCapabilityAction,
     autoExecuteCapabilityAction,
+    onPreviewRecovery,
     onModeChange,
     diagnosticControlsRef,
     onProposedFixFocus,
+    allowTypedPreviewCancel = false,
+    contextNotice = null,
+    focusComposerSignal = null,
 }) {
     const { profile, loading: profileLoading } = useProfileContext();
     const [messages, setMessages] = useState([]);
@@ -385,7 +476,10 @@ export function EngineeringBaySidebar({
     const pendingAutoListenRef = useRef(false);
     const prevDiagActiveRef = useRef(false);
     const lastMicWarningRef = useRef('');
+    const lastSpeakingLightErrorRef = useRef({ message: '', at: 0 });
     const initialMessagesAppliedRef = useRef(false);
+    const pendingActionRef = useRef(pendingAction);
+    const activePreviewRestoreKeyRef = useRef('');
     // SESSION_PERSIST refs: guard restore-once-per-mount, hold the debounced save
     // timer, and mirror the latest user id / profile-loading state so the
     // synchronous unmount flush can read them without a stale closure.
@@ -393,6 +487,12 @@ export function EngineeringBaySidebar({
     const conversationSaveTimerRef = useRef(null);
     const conversationUserIdRef = useRef('guest');
     const profileLoadingRef = useRef(true);
+
+    useEffect(() => {
+        if (!focusComposerSignal) return undefined;
+        const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+        return () => window.cancelAnimationFrame(frame);
+    }, [focusComposerSignal]);
 
     const addMessage = useCallback((content, role = 'assistant', metadata = {}) => {
         const timestamp = metadata.timestamp ?? new Date().toISOString();
@@ -410,11 +510,13 @@ export function EngineeringBaySidebar({
                 ...(mode ? { mode } : {}),
                 ...(sessionAudience ? { sessionAudience } : {}),
                 ...(metadata.capabilityActions ? { capabilityActions: metadata.capabilityActions } : {}),
+                ...(metadata.previewEvent ? { previewEvent: true } : {}),
             },
         ]);
     }, []);
 
     useEffect(() => { messagesRef.current = messages; }, [messages]);
+    useEffect(() => { pendingActionRef.current = pendingAction; }, [pendingAction]);
 
     useEffect(() => {
         if (initialMessagesAppliedRef.current || !Array.isArray(initialMessages) || initialMessages.length === 0) {
@@ -477,6 +579,88 @@ export function EngineeringBaySidebar({
         setMessages((prev) => (prev.length > 0 ? prev : restoredMessages));
         console.log(`[Sidebar:${persona.id}] Restored`, restoredMessages.length, 'conversation message(s) from local storage.');
     }, [profileLoading, profile, persona.id, initialMessages]);
+
+    useEffect(() => {
+        if (persona.id !== 'blinky' || profileLoading) {
+            return;
+        }
+        const userId = profile?.userId || 'guest';
+        const restoreKey = buildConversationKey(userId, persona.id);
+        if (activePreviewRestoreKeyRef.current === restoreKey) {
+            return;
+        }
+        activePreviewRestoreKeyRef.current = restoreKey;
+        const livePreview = pendingActionRef.current?.preview
+            && PREVIEW_ACTIVE_STATUSES.has(pendingActionRef.current.preview.status)
+            ? pendingActionRef.current
+            : null;
+        // Profile resolution can finish after a fresh preview has already been
+        // staged. Preserve that reviewed in-memory gate; the persistence effect
+        // below will write it under the newly resolved profile key.
+        if (livePreview) {
+            return;
+        }
+        const restored = loadActivePreview(persona.id, userId);
+        if (!restored?.preview || !PREVIEW_ACTIVE_STATUSES.has(restored.preview.status)) {
+            pendingActionRef.current = null;
+            setPendingAction(null);
+            return;
+        }
+        const restoredCapabilityId = String(
+            restored.preview.capabilityId || restored.capabilityId || ''
+        ).trim();
+        if (!BLINKY_PERSISTENT_PREVIEW_CAPABILITIES.has(restoredCapabilityId)) {
+            saveActivePreview(persona.id, userId, null);
+            pendingActionRef.current = null;
+            setPendingAction(null);
+            return;
+        }
+        const contractCompatible = isCompatibleBlinkyActionContract(
+            restoredCapabilityId,
+            restored.contractVersion
+        );
+        const refreshAction = contractCompatible ? normalizeBlinkyActionRequest({
+            ...restored.preview.refreshAction,
+            requestId: restored.preview.requestId || restored.requestId,
+            capabilityId: restored.preview.capabilityId || restored.capabilityId,
+            phase: 'preview',
+        }) : null;
+        const nextAction = {
+            ...restored,
+            payload: { ...(restored.payload || {}), previewId: null, preview_id: null },
+            preview: {
+                ...restored.preview,
+                status: refreshAction ? 'expired' : 'blocked',
+                previewId: null,
+                expiresAt: null,
+                summary: !contractCompatible
+                    ? 'Preview blocked because it was created with a stale or incompatible Blinky action contract. Cancel it and request a new preview.'
+                    : refreshAction
+                    ? 'Refreshing the saved preview against current cabinet state.'
+                    : 'The saved preview cannot be safely refreshed. Cancel it and request a new preview.',
+                refreshAction,
+                needsRefresh: Boolean(refreshAction),
+            },
+        };
+        pendingActionRef.current = nextAction;
+        setPendingAction(nextAction);
+    }, [persona.id, profile, profileLoading]);
+
+    useEffect(() => {
+        if (persona.id !== 'blinky' || profileLoading) {
+            return;
+        }
+        const userId = profile?.userId || 'guest';
+        if (activePreviewRestoreKeyRef.current !== buildConversationKey(userId, persona.id)) {
+            return;
+        }
+        const currentAction = pendingActionRef.current;
+        const activePreview = currentAction?.preview
+            && PREVIEW_ACTIVE_STATUSES.has(currentAction.preview.status)
+            ? currentAction
+            : null;
+        saveActivePreview(persona.id, userId, activePreview);
+    }, [pendingAction, persona.id, profile, profileLoading]);
 
     // SESSION_PERSIST: debounced save on every transcript change. Gated so it never
     // runs before restore (which would overwrite stored history with the empty
@@ -541,6 +725,56 @@ export function EngineeringBaySidebar({
             if (externalEnvelopeMessages.length > localTurnCount) {
                 setMessages(fromEnvelopeMessages(externalEnvelopeMessages, persona.id));
             }
+            if (persona.id === 'blinky') {
+                const externalPreview = loadActivePreview(persona.id, userId);
+                const externalCapabilityId = String(
+                    externalPreview?.preview?.capabilityId || externalPreview?.capabilityId || ''
+                ).trim();
+                const supportedExternalPreview = BLINKY_PERSISTENT_PREVIEW_CAPABILITIES.has(
+                    externalCapabilityId
+                );
+                if (externalPreview && !supportedExternalPreview) {
+                    saveActivePreview(persona.id, userId, null);
+                }
+                const synchronizedPreview = supportedExternalPreview
+                    && externalPreview?.preview
+                    && PREVIEW_ACTIVE_STATUSES.has(externalPreview.preview.status)
+                    ? {
+                        ...externalPreview,
+                        preview: {
+                            ...externalPreview.preview,
+                            // Only the window that restored the stale preview regenerates it.
+                            needsRefresh: false,
+                        },
+                    }
+                    : null;
+                const localPreview = pendingActionRef.current?.preview
+                    && PREVIEW_ACTIVE_STATUSES.has(pendingActionRef.current.preview.status)
+                    ? pendingActionRef.current
+                    : null;
+                const localRequestId = localPreview?.preview?.requestId;
+                const externalRequestId = synchronizedPreview?.preview?.requestId;
+                // A second cabinet renderer can still be finishing a stale
+                // conversation write when this window receives a ready preview.
+                // Never let that empty or unrelated record dismiss the reviewed
+                // local gate; only its explicit Confirm/Cancel lifecycle may do so.
+                if (
+                    localPreview
+                    && (
+                        !synchronizedPreview
+                        || localRequestId !== externalRequestId
+                    )
+                ) {
+                    return;
+                }
+                if (
+                    JSON.stringify(synchronizedPreview)
+                    !== JSON.stringify(pendingActionRef.current)
+                ) {
+                    pendingActionRef.current = synchronizedPreview;
+                    setPendingAction(synchronizedPreview);
+                }
+            }
         };
         window.addEventListener('storage', handleExternalConversationChange);
         return () => window.removeEventListener('storage', handleExternalConversationChange);
@@ -555,13 +789,41 @@ export function EngineeringBaySidebar({
         }
     }, [isOpen]);
 
+    useEffect(() => {
+        if (persona.id !== 'blinky' || typeof window === 'undefined') {
+            return undefined;
+        }
+        const handleSpeakingLightError = (event) => {
+            const message = readableActionError(
+                event?.detail,
+                'Commercial LEDBlinky rejected the speaking-light effect.'
+            );
+            const now = Date.now();
+            const previous = lastSpeakingLightErrorRef.current;
+            if (previous.message === message && now - previous.at < 5000) {
+                return;
+            }
+            lastSpeakingLightErrorRef.current = { message, at: now };
+            addMessage(`Speaking light unavailable: ${message}`, 'system');
+        };
+        window.addEventListener('aa:blinky-effect-error', handleSpeakingLightError);
+        return () => window.removeEventListener('aa:blinky-effect-error', handleSpeakingLightError);
+    }, [addMessage, persona.id]);
+
     const handleTimeout = useCallback(() => {
         addMessage('Diagnosis mode timed out.', 'system');
     }, [addMessage]);
 
+    const diagnosisContextAssemblerRef = useRef(contextAssembler);
+    diagnosisContextAssemblerRef.current = contextAssembler;
+    const diagnosisContextAssembler = useCallback((...args) => {
+        const assembler = diagnosisContextAssemblerRef.current;
+        return typeof assembler === 'function' ? assembler(...args) : null;
+    }, []);
+
     const diag = useDiagnosisMode({
         panelId: persona.id,
-        contextAssembler,
+        contextAssembler: diagnosisContextAssembler,
         chips: persona.chips ?? [],
         voiceId: persona.voiceId ?? null,
         voiceProfile: persona.voiceProfile ?? null,
@@ -578,6 +840,11 @@ export function EngineeringBaySidebar({
         // addMessage is stable ([] deps) so this does not cause enterDiagMode churn.
         onGreeting: addMessage,
     });
+
+    useEffect(() => {
+        if (!preferFreshContext || !diag.diagMode) return;
+        void diag.refreshContext?.();
+    }, [diag.diagMode, diag.refreshContext, preferFreshContext]);
 
     const handleDefaultVoiceTranscript = useCallback((text) => {
         const transcript = String(text || '').trim();
@@ -630,6 +897,120 @@ export function EngineeringBaySidebar({
     const activeProfileName = (profile?.displayName || '').trim() || 'Guest';
     const activeProfileId = (profile?.userId || '').trim() || 'guest';
     const activePlayerPosition = profile?.preferences?.playerPosition || null;
+
+    const stageBlinkyPreview = useCallback(async (
+        capabilityAction,
+        { mode = 'chat', sessionAudience = 'customer', replace = false } = {}
+    ) => {
+        const requestedCapabilityId = String(
+            capabilityAction?.capabilityId || capabilityAction?.capability_id || ''
+        ).trim();
+        if (BLINKY_RETIRED_PREVIEW_CAPABILITIES.has(requestedCapabilityId)) {
+            addMessage(
+                'Browser-local design saving is retired. Ask Blinky to prepare a commercial LEDBlinky preview.',
+                'assistant',
+                { previewEvent: true }
+            );
+            return null;
+        }
+        const safeAction = normalizeBlinkyActionRequest({
+            ...capabilityAction,
+            phase: 'preview',
+        });
+        if (!safeAction) {
+            throw new Error('Blocked: the saved preview request is invalid or no longer supported.');
+        }
+        const existing = pendingActionRef.current;
+        if (
+            !replace
+            && existing?.preview
+            && PREVIEW_ACTIVE_STATUSES.has(existing.preview.status)
+            && existing.preview.requestId !== safeAction.requestId
+        ) {
+            addMessage(
+                'Preview blocked: apply or cancel the visible preview before proposing another lighting change.',
+                'assistant',
+                { previewEvent: true }
+            );
+            return null;
+        }
+
+        const previewingAction = {
+            ...safeAction,
+            mode,
+            sessionAudience,
+            preview: {
+                status: 'previewing',
+                requestId: safeAction.requestId,
+                capabilityId: safeAction.capabilityId,
+                summary: `Preparing preview: ${safeAction.title || safeAction.display}`,
+                previewId: null,
+                expiresAt: null,
+                blockers: [],
+                affectedTargets: [],
+                refreshAction: {
+                    ...safeAction,
+                    action: 'preview',
+                    phase: 'preview',
+                },
+            },
+        };
+        pendingActionRef.current = previewingAction;
+        setPendingAction(previewingAction);
+        addMessage(previewingAction.preview.summary, 'assistant', { previewEvent: true });
+
+        if (typeof onCapabilityAction !== 'function') {
+            const message = 'This preview capability is not wired for the Blinky panel.';
+            const failed = {
+                ...previewingAction,
+                preview: {
+                    ...previewingAction.preview,
+                    status: 'error',
+                    summary: message,
+                    error: message,
+                },
+            };
+            pendingActionRef.current = failed;
+            setPendingAction(failed);
+            addMessage(`Preview failed: ${message}`, 'assistant', { previewEvent: true });
+            return failed;
+        }
+
+        try {
+            const result = await onCapabilityAction(safeAction, { mode, sessionAudience });
+            if (!result?.pendingAction?.preview) {
+                throw new Error('The preview service returned no reviewable preview card.');
+            }
+            const readyAction = {
+                ...result.pendingAction,
+                mode,
+                sessionAudience,
+            };
+            pendingActionRef.current = readyAction;
+            setPendingAction(readyAction);
+            addMessage(
+                result.message || readyAction.preview.summary || 'Preview ready for review.',
+                'assistant',
+                { previewEvent: true }
+            );
+            return readyAction;
+        } catch (error) {
+            const message = readableActionError(error);
+            const failed = {
+                ...previewingAction,
+                preview: {
+                    ...previewingAction.preview,
+                    status: 'error',
+                    summary: message,
+                    error: message,
+                },
+            };
+            pendingActionRef.current = failed;
+            setPendingAction(failed);
+            addMessage(`Preview failed: ${message}`, 'assistant', { previewEvent: true });
+            return failed;
+        }
+    }, [addMessage, onCapabilityAction]);
 
     const sendMessage = useCallback(async (text, options = {}) => {
         const trimmed = (text ?? '').trim();
@@ -703,7 +1084,7 @@ export function EngineeringBaySidebar({
                 }
                 setPendingAction(null);
             } catch (err) {
-                addMessage(`Error: Execute failed: ${err.message}`, 'system');
+                addMessage(`Error: Execute failed: ${readableActionError(err)}`, 'system');
             } finally {
                 setExecuteLoading(false);
                 if (diagModeRef.current) pendingAutoListenRef.current = true;
@@ -711,13 +1092,27 @@ export function EngineeringBaySidebar({
             return;
         }
 
-        if (
+        const isBlinkyPendingCommand = (
             persona.id === 'blinky'
-            && turnMode === 'voice'
             && pendingAction
             && isPanelCapabilityAction(pendingAction)
-            && (BLINKY_CONFIRM_PHRASES.has(normalizedVoiceCommand) || BLINKY_CANCEL_PHRASES.has(normalizedVoiceCommand))
-        ) {
+            && (
+                (
+                    turnMode === 'voice'
+                    && (
+                        BLINKY_CONFIRM_PHRASES.has(normalizedVoiceCommand)
+                        || BLINKY_CANCEL_PHRASES.has(normalizedVoiceCommand)
+                    )
+                )
+                || (
+                    allowTypedPreviewCancel
+                    && turnMode === 'chat'
+                    && Boolean(pendingAction.preview)
+                    && BLINKY_CANCEL_PHRASES.has(normalizedVoiceCommand)
+                )
+            )
+        );
+        if (isBlinkyPendingCommand) {
             stopSpeaking();
             setIsSpeaking(false);
             pendingAutoListenRef.current = false;
@@ -731,7 +1126,16 @@ export function EngineeringBaySidebar({
             });
 
             if (BLINKY_CANCEL_PHRASES.has(normalizedVoiceCommand)) {
-                addMessage('Cancelled.', 'system');
+                if (pendingAction?.preview) {
+                    addMessage(
+                        `Cancelled preview: ${pendingAction.preview.summary || pendingAction.display}`,
+                        'assistant',
+                        { previewEvent: true }
+                    );
+                } else {
+                    addMessage('Cancelled.', 'system');
+                }
+                pendingActionRef.current = null;
                 setPendingAction(null);
                 if (diagModeRef.current) pendingAutoListenRef.current = true;
                 return;
@@ -744,6 +1148,19 @@ export function EngineeringBaySidebar({
             }
 
             setExecuteLoading(true);
+            const applyingAction = pendingAction?.preview
+                ? {
+                    ...pendingAction,
+                    preview: {
+                        ...pendingAction.preview,
+                        status: 'applying',
+                    },
+                }
+                : pendingAction;
+            if (pendingAction?.preview) {
+                pendingActionRef.current = applyingAction;
+                setPendingAction(applyingAction);
+            }
             try {
                 const confirmedAction = {
                     ...pendingAction,
@@ -758,18 +1175,61 @@ export function EngineeringBaySidebar({
                     voiceConfirmed: true,
                 });
                 if (result?.message) {
-                    addMessage(result.message, result.role || 'system');
+                    addMessage(
+                        result.message,
+                        pendingAction?.preview ? 'assistant' : (result.role || 'system'),
+                        { previewEvent: Boolean(pendingAction?.preview) }
+                    );
                 } else {
                     addMessage(`OK: ${confirmedAction.display || confirmedAction.description || 'Capability action completed.'}`, 'system');
                 }
-                setPendingAction(null);
+                if (result?.pendingAction && isPanelCapabilityAction(result.pendingAction)) {
+                    const nextAction = {
+                        ...result.pendingAction,
+                        mode: turnMode,
+                        sessionAudience,
+                    };
+                    pendingActionRef.current = nextAction;
+                    setPendingAction(nextAction);
+                } else {
+                    pendingActionRef.current = null;
+                    setPendingAction(null);
+                }
             } catch (err) {
-                addMessage(`Error: Execute failed: ${err.message}`, 'system');
+                const message = readableActionError(err, 'The lighting change could not be applied.');
+                if (pendingAction?.preview) {
+                    const failed = {
+                        ...pendingAction,
+                        payload: {
+                            ...(pendingAction.payload || {}),
+                            previewId: null,
+                            preview_id: null,
+                        },
+                        preview: {
+                            ...pendingAction.preview,
+                            status: 'error',
+                            previewId: null,
+                            expiresAt: null,
+                            summary: message,
+                            error: message,
+                        },
+                    };
+                    pendingActionRef.current = failed;
+                    setPendingAction(failed);
+                    addMessage(`Apply failed: ${message}`, 'assistant', { previewEvent: true });
+                } else {
+                    addMessage(`Error: Execute failed: ${message}`, 'system');
+                }
             } finally {
                 setExecuteLoading(false);
                 if (diagModeRef.current) pendingAutoListenRef.current = true;
             }
             return;
+        }
+
+        if (pendingAction && !pendingAction.preview) {
+            pendingActionRef.current = null;
+            setPendingAction(null);
         }
 
         stopSpeaking();
@@ -805,7 +1265,6 @@ export function EngineeringBaySidebar({
         }
 
         setLoading(true);
-        setPendingAction(null);
 
         const history = messagesRef.current
             .filter(m => m.role === 'user' || m.role === 'assistant')
@@ -821,7 +1280,7 @@ export function EngineeringBaySidebar({
             }));
 
         try {
-            let extraContext = diag.context ?? null;
+            let extraContext = preferFreshContext ? null : (diag.context ?? null);
             if (!extraContext && contextAssembler) {
                 try {
                     extraContext = await contextAssembler({
@@ -867,7 +1326,7 @@ export function EngineeringBaySidebar({
                 },
             };
 
-            const { reply } = await engineeringBayChat({
+            const chatResult = await engineeringBayChat({
                 persona,
                 panelLabel: persona.name || persona.id,
                 message: trimmed,
@@ -877,17 +1336,119 @@ export function EngineeringBaySidebar({
                 sessionAudience,
                 extraContext,
             });
+            const reply = chatResult?.reply || '';
+            const responseContractVersion = Number(chatResult?.action_contract_version);
+            const responseCapabilityId = String(
+                chatResult?.action_request?.capability_id
+                || chatResult?.action_request?.capabilityId
+                || chatResult?.action_error?.capability_id
+                || ''
+            ).trim();
+            const responseCapabilityRetired = (
+                persona.id === 'blinky'
+                && BLINKY_RETIRED_PREVIEW_CAPABILITIES.has(responseCapabilityId)
+            );
+            const contractCompatible = persona.id !== 'blinky'
+                || (
+                    responseCapabilityId
+                        ? isCompatibleBlinkyActionContract(
+                            responseCapabilityId,
+                            responseContractVersion
+                        )
+                        : BLINKY_SUPPORTED_ACTION_CONTRACT_VERSIONS.has(responseContractVersion)
+                );
+            const structuredAction = persona.id === 'blinky'
+                && contractCompatible
+                && !responseCapabilityRetired
+                ? normalizeBlinkyActionRequest({
+                    ...chatResult?.action_request,
+                    action_contract_version: responseContractVersion,
+                })
+                : null;
+            const structuredError = persona.id === 'blinky'
+                ? responseCapabilityRetired
+                    ? null
+                    : contractCompatible
+                    ? chatResult?.action_error
+                    : {
+                        request_id: turnId,
+                        code: 'action_contract_mismatch',
+                        message: `Blinky action contract mismatch for ${responseCapabilityId || 'this response'} (backend ${Number.isFinite(responseContractVersion) ? responseContractVersion : 'missing'}). Apply is disabled until the cabinet app and backend are updated together.`,
+                    }
+                : null;
+            const structuredActionBlockedByExisting = Boolean(
+                structuredAction
+                && pendingActionRef.current?.preview
+                && PREVIEW_ACTIVE_STATUSES.has(pendingActionRef.current.preview.status)
+                && pendingActionRef.current.preview.requestId !== structuredAction.requestId
+            );
 
-            const { action, cleanText } = parseActionBlock(reply);
-            if (cleanText) {
+            const { action, cleanText } = persona.id === 'blinky'
+                ? { action: null, cleanText: contractCompatible ? reply : '' }
+                : parseActionBlock(reply);
+            if (responseCapabilityRetired) {
+                addMessage(
+                    'Browser-local design saving is retired. Ask Blinky to prepare a commercial LEDBlinky preview.',
+                    'assistant',
+                    { previewEvent: true }
+                );
+            } else if (cleanText && !structuredActionBlockedByExisting) {
                 addMessage(cleanText, 'assistant', {
                     mode: turnMode,
                     sessionAudience,
                     capabilityActions: action ? [action] : undefined,
                 });
             }
-            let suppressCleanTextSpeech = false;
-            if (action) {
+            const isPurePreferencePreviewReply = (
+                structuredAction?.capabilityId === 'led.design.commercial.publish'
+                || structuredError?.capability_id === 'led.design.commercial.publish'
+            );
+            let suppressCleanTextSpeech = isPurePreferencePreviewReply || responseCapabilityRetired;
+            if (structuredError) {
+                const message = readableActionError(structuredError, 'Blinky could not prepare that preview.');
+                const existingPreview = pendingActionRef.current?.preview;
+                if (
+                    existingPreview
+                    && PREVIEW_ACTIVE_STATUSES.has(existingPreview.status)
+                    && existingPreview.requestId !== structuredError.request_id
+                ) {
+                    addMessage(
+                        `Preview blocked: ${message} The existing preview remains available.`,
+                        'assistant',
+                        { previewEvent: true }
+                    );
+                } else {
+                const blockedAction = {
+                    type: 'blinky_capability_action',
+                    requestId: structuredError.request_id || turnId,
+                    capabilityId: structuredError.capability_id || 'led.preview.blocked',
+                    action: 'preview',
+                    display: 'Preview blocked',
+                    mode: turnMode,
+                    sessionAudience,
+                    payload: {},
+                    preview: {
+                        status: 'blocked',
+                        requestId: structuredError.request_id || turnId,
+                        capabilityId: structuredError.capability_id || null,
+                        summary: message,
+                        previewId: null,
+                        expiresAt: null,
+                        blockers: [message],
+                        affectedTargets: [],
+                        refreshAction: null,
+                    },
+                };
+                pendingActionRef.current = blockedAction;
+                setPendingAction(blockedAction);
+                addMessage(`Preview blocked: ${message}`, 'assistant', { previewEvent: true });
+                }
+            } else if (structuredAction) {
+                await stageBlinkyPreview(structuredAction, {
+                    mode: turnMode,
+                    sessionAudience,
+                });
+            } else if (action) {
                 const actionVerdict = typeof actionFilter === 'function'
                     ? actionFilter(action, { mode: turnMode, sessionAudience })
                     : { ok: true };
@@ -916,17 +1477,20 @@ export function EngineeringBaySidebar({
                                 addMessage(`OK: ${capabilityAction.display || capabilityAction.description || 'Capability action completed.'}`, 'system');
                             }
                             if (result?.pendingAction && isPanelCapabilityAction(result.pendingAction)) {
-                                setPendingAction({
+                                const nextAction = {
                                     ...result.pendingAction,
                                     mode: turnMode,
                                     sessionAudience,
-                                });
+                                };
+                                pendingActionRef.current = nextAction;
+                                setPendingAction(nextAction);
                             }
                             suppressCleanTextSpeech = result?.suppressAssistantSpeech === true;
                         } catch (err) {
-                            addMessage(`Error: Execute failed: ${err.message}`, 'system');
+                            addMessage(`Error: Execute failed: ${readableActionError(err)}`, 'system');
                         }
                     } else {
+                        pendingActionRef.current = capabilityAction;
                         setPendingAction(capabilityAction);
                     }
                 }
@@ -936,7 +1500,7 @@ export function EngineeringBaySidebar({
 
             const ttsOpts = getPersonaTtsOptions(persona);
 
-            if (cleanText?.trim() && !suppressCleanTextSpeech) {
+            if (cleanText?.trim() && !suppressCleanTextSpeech && !structuredActionBlockedByExisting) {
                 setIsSpeaking(true);
                 try {
                     await speak(cleanText, ttsOpts);
@@ -953,7 +1517,36 @@ export function EngineeringBaySidebar({
         } catch (err) {
             setLoading(false);
             setIsSpeaking(false);
-            addMessage(`Error: ${err.message ?? `${persona.name} is unreachable.`}`, 'system');
+            const message = readableActionError(err, `${persona.name} is unreachable.`);
+            if (persona.id === 'blinky' && !pendingActionRef.current?.preview) {
+                const failedAction = {
+                    type: 'blinky_capability_action',
+                    requestId: turnId,
+                    capabilityId: 'led.preview.unavailable',
+                    action: 'preview',
+                    display: 'Preview unavailable',
+                    mode: turnMode,
+                    sessionAudience,
+                    payload: {},
+                    preview: {
+                        status: 'error',
+                        requestId: turnId,
+                        capabilityId: null,
+                        summary: message,
+                        previewId: null,
+                        expiresAt: null,
+                        blockers: [],
+                        affectedTargets: [],
+                        refreshAction: null,
+                        error: message,
+                    },
+                };
+                pendingActionRef.current = failedAction;
+                setPendingAction(failedAction);
+                addMessage(`Preview failed: ${message}`, 'assistant', { previewEvent: true });
+            } else {
+                addMessage(`Error: ${message}`, 'system');
+            }
         }
     }, [
         loading,
@@ -962,9 +1555,12 @@ export function EngineeringBaySidebar({
         addMessage,
         persona,
         contextAssembler,
+        preferFreshContext,
         actionFilter,
         autoExecuteCapabilityAction,
         onCapabilityAction,
+        allowTypedPreviewCancel,
+        stageBlinkyPreview,
         pendingAction,
         activeProfileName,
         activeProfileId,
@@ -991,10 +1587,23 @@ export function EngineeringBaySidebar({
             if (typeof onCapabilityAction !== 'function') {
                 addMessage('Blocked: This capability action is not wired for this panel.', 'system');
                 setPendingAction(null);
-                return;
+                throw new Error('This capability action is not wired for this panel.');
             }
 
             setExecuteLoading(true);
+            const applyingAction = action?.preview
+                ? {
+                    ...action,
+                    preview: {
+                        ...action.preview,
+                        status: 'applying',
+                    },
+                }
+                : action;
+            if (action?.preview) {
+                pendingActionRef.current = applyingAction;
+                setPendingAction(applyingAction);
+            }
             try {
                 const actionMode = normalizeSidebarMode(action.mode, diagModeRef.current ? 'voice' : 'chat');
                 const voiceConfirmed = actionMode === 'voice';
@@ -1005,21 +1614,52 @@ export function EngineeringBaySidebar({
                     voiceConfirmed,
                 });
                 if (result?.message) {
-                    addMessage(result.message, result.role || 'system');
+                    addMessage(
+                        result.message,
+                        action?.preview ? 'assistant' : (result.role || 'system'),
+                        { previewEvent: Boolean(action?.preview) }
+                    );
                 } else {
                     addMessage(`OK: ${action.display || action.description || 'Capability action completed.'}`, 'system');
                 }
                 if (result?.pendingAction && isPanelCapabilityAction(result.pendingAction)) {
-                    setPendingAction({
+                    const nextAction = {
                         ...result.pendingAction,
                         mode: actionMode,
                         sessionAudience: sessionAudienceRef.current,
-                    });
+                    };
+                    pendingActionRef.current = nextAction;
+                    setPendingAction(nextAction);
                 } else {
+                    pendingActionRef.current = null;
                     setPendingAction(null);
                 }
             } catch (err) {
-                addMessage(`Error: Execute failed: ${err.message}`, 'system');
+                const message = readableActionError(err, 'The lighting change could not be applied.');
+                if (action?.preview) {
+                    const failed = {
+                        ...action,
+                        payload: {
+                            ...(action.payload || {}),
+                            previewId: null,
+                            preview_id: null,
+                        },
+                        preview: {
+                            ...action.preview,
+                            status: 'error',
+                            previewId: null,
+                            expiresAt: null,
+                            summary: message,
+                            error: message,
+                        },
+                    };
+                    pendingActionRef.current = failed;
+                    setPendingAction(failed);
+                    addMessage(`Apply failed: ${message}`, 'assistant', { previewEvent: true });
+                } else {
+                    addMessage(`Error: Execute failed: ${message}`, 'system');
+                }
+                throw new Error(message);
             } finally {
                 setExecuteLoading(false);
             }
@@ -1058,16 +1698,99 @@ export function EngineeringBaySidebar({
             addMessage(`OK: ${action.description ?? 'Fix applied.'}`, 'system');
             setPendingAction(null);
         } catch (err) {
-            addMessage(`Error: Execute failed: ${err.message}`, 'system');
+            addMessage(`Error: Execute failed: ${readableActionError(err)}`, 'system');
         } finally {
             setExecuteLoading(false);
         }
     }, [addMessage, onCapabilityAction, persona.id]);
 
+    const handleRetryPreview = useCallback(async () => {
+        const current = pendingActionRef.current;
+        const refreshAction = normalizeBlinkyActionRequest({
+            ...current?.preview?.refreshAction,
+            requestId: current?.preview?.requestId || current?.requestId,
+            capabilityId: current?.preview?.capabilityId || current?.capabilityId,
+            phase: 'preview',
+        });
+        if (!refreshAction) {
+            throw new Error('This preview cannot be safely refreshed. Cancel it and request a new preview.');
+        }
+        await stageBlinkyPreview(refreshAction, {
+            mode: current?.mode || 'chat',
+            sessionAudience: current?.sessionAudience || sessionAudienceRef.current,
+            replace: true,
+        });
+    }, [stageBlinkyPreview]);
+
+    const handlePreviewRecovery = useCallback(async (recoveryAction) => {
+        if (!recoveryAction || typeof onPreviewRecovery !== 'function') {
+            throw new Error('This preview does not have an available recovery workflow.');
+        }
+        await onPreviewRecovery(recoveryAction, pendingActionRef.current);
+        addMessage(
+            recoveryAction.message || 'Opened the guided recovery workflow. The blocked preview remains available for Refresh Preview.',
+            'assistant',
+            { previewEvent: true }
+        );
+    }, [addMessage, onPreviewRecovery]);
+
     const handleCancelAction = useCallback(() => {
-        addMessage('Cancelled.', 'system');
+        if (pendingActionRef.current?.preview) {
+            addMessage(
+                `Cancelled preview: ${pendingActionRef.current.preview.summary || pendingActionRef.current.display}`,
+                'assistant',
+                { previewEvent: true }
+            );
+        } else {
+            addMessage('Cancelled.', 'system');
+        }
+        pendingActionRef.current = null;
         setPendingAction(null);
     }, [addMessage]);
+
+    useEffect(() => {
+        if (persona.id !== 'blinky' || !pendingAction?.preview?.needsRefresh) {
+            return;
+        }
+        handleRetryPreview();
+    }, [handleRetryPreview, pendingAction, persona.id]);
+
+    useEffect(() => {
+        if (pendingAction?.preview?.status !== 'ready' || !pendingAction.preview.expiresAt) {
+            return undefined;
+        }
+        const expire = () => {
+            const current = pendingActionRef.current;
+            if (current?.preview?.status !== 'ready') {
+                return;
+            }
+            const expired = {
+                ...current,
+                payload: {
+                    ...(current.payload || {}),
+                    previewId: null,
+                    preview_id: null,
+                },
+                preview: {
+                    ...current.preview,
+                    status: 'expired',
+                    previewId: null,
+                    expiresAt: null,
+                    summary: 'This preview expired. Refresh it before applying.',
+                },
+            };
+            pendingActionRef.current = expired;
+            setPendingAction(expired);
+            addMessage('Preview expired. Refresh it before applying.', 'assistant', { previewEvent: true });
+        };
+        const remaining = new Date(pendingAction.preview.expiresAt).getTime() - Date.now();
+        if (!Number.isFinite(remaining) || remaining <= 0) {
+            expire();
+            return undefined;
+        }
+        const timer = window.setTimeout(expire, remaining);
+        return () => window.clearTimeout(timer);
+    }, [addMessage, pendingAction]);
 
     const handleKeyDown = useCallback((e) => {
         if (e.key === 'Enter' && !e.shiftKey) {
@@ -1329,12 +2052,16 @@ export function EngineeringBaySidebar({
             </div>
 
             {pendingAction && (
-                <ExecutionCard
-                    proposal={pendingAction}
-                    onExecute={() => handleExecuteAction(pendingAction)}
-                    onCancel={handleCancelAction}
-                    loading={executeLoading}
-                />
+                <div className="eb-preview-dock" aria-label="Active preview">
+                    <ExecutionCard
+                        proposal={pendingAction}
+                        onExecute={() => handleExecuteAction(pendingAction)}
+                        onCancel={handleCancelAction}
+                        onRetry={handleRetryPreview}
+                        onRecovery={handlePreviewRecovery}
+                        loading={executeLoading}
+                    />
+                </div>
             )}
 
             {isActive && chips.length > 0 && !loading && !effectiveMicRecording && (
@@ -1350,6 +2077,17 @@ export function EngineeringBaySidebar({
                         >
                             More {chipPage + 1}/{chipPageCount}
                         </button>
+                    )}
+                </div>
+            )}
+
+            {contextNotice && (
+                <div className="eb-context-notice" role="status">
+                    <span className="eb-context-notice__title">
+                        {typeof contextNotice === 'string' ? contextNotice : contextNotice.title}
+                    </span>
+                    {typeof contextNotice !== 'string' && contextNotice.detail && (
+                        <span className="eb-context-notice__detail">{contextNotice.detail}</span>
                     )}
                 </div>
             )}

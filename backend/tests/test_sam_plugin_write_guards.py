@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.routers import hiscore, tournament_router
+from backend.routers import hiscore, scorekeeper, tournament_router
 
 
 def _client_with_router(router):
@@ -67,3 +67,21 @@ def test_tournament_plugin_write_routes_reject_voice_mode():
 
     assert response.status_code == 403
     assert "Voice mode cannot perform" in response.json()["detail"]
+
+
+def test_scorekeeper_cold_read_builds_in_memory_without_writing_cache(tmp_path):
+    scores_file = scorekeeper.get_scores_file(tmp_path)
+    scores_file.parent.mkdir(parents=True, exist_ok=True)
+    scores_file.write_text(
+        '{"game":"Pac-Man","game_id":"pacman","player":"AAA","score":12345}\n',
+        encoding="utf-8",
+    )
+
+    app = FastAPI()
+    app.state.drive_root = tmp_path
+    app.include_router(scorekeeper.router)
+    response = TestClient(app).get("/by-game")
+
+    assert response.status_code == 200
+    assert response.json()["games"][0]["game_id"] == "pacman"
+    assert not scorekeeper.get_high_scores_index_file(tmp_path).exists()

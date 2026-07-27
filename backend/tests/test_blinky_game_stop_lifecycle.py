@@ -40,10 +40,18 @@ async def test_system_start_launches_long_lived_primary_without_waiting_for_exit
 
     manager = _fresh_manager(monkeypatch)
     launches = []
-    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", lambda: [])
+    state = {"launched": False}
+
+    def fake_processes():
+        if state["launched"]:
+            return [{"pid": 456, "path": str(manager.executable_path)}]
+        return []
+
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", fake_processes)
 
     async def fake_launch_primary():
         launches.append("primary")
+        state["launched"] = True
         return True, "OK"
 
     monkeypatch.setattr(manager, "_launch_primary", fake_launch_primary)
@@ -69,7 +77,7 @@ async def test_system_start_replaces_primary_that_cannot_accept_handoffs(monkeyp
 
     async def fake_run_cli(*args, timeout=5.0):
         calls.append(("probe", args))
-        return False, "Timeout"
+        return False, blinky_service.command_timeout_message(" ".join(args), timeout)
 
     async def fake_terminate():
         calls.append(("terminate", 123))
@@ -88,6 +96,415 @@ async def test_system_start_replaces_primary_that_cannot_accept_handoffs(monkeyp
     assert result["success"] is True
     assert result["recovery"]["terminated"] == [123]
     assert calls == [("probe", ("1",)), ("terminate", 123), ("launch", "1")]
+
+
+async def test_configuration_restart_replaces_only_exact_vendor_process(monkeypatch):
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    state = {"phase": "before"}
+
+    async def no_wait(_delay):
+        return None
+
+    def fake_processes():
+        if state["phase"] == "before":
+            return [{"pid": 123, "path": str(manager.executable_path)}]
+        if state["phase"] == "terminated":
+            return []
+        return [{"pid": 456, "path": str(manager.executable_path)}]
+
+    async def fake_terminate():
+        state["phase"] = "terminated"
+        return {"success": True, "terminated": [123], "failures": []}
+
+    async def fake_launch():
+        state["phase"] = "launched"
+        return True, "OK"
+
+    async def fake_run_cli(*args, timeout=5.0):
+        state.setdefault("handoffs", []).append(args)
+        return True, "OK"
+
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", fake_processes)
+    monkeypatch.setattr(blinky_service.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(manager, "_terminate_stale_vendor_processes", fake_terminate)
+    monkeypatch.setattr(manager, "_launch_primary", fake_launch)
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.restart_configuration()
+
+    assert result["success"] is True
+    assert result["old_pids"] == [123]
+    assert result["new_pids"] == [456]
+    assert result["configuration_reloaded"] is True
+    assert result["replacement_stable_ms"] == 1000
+    assert result["physical_verified"] is False
+    # The restart is only finished once the new resident answers a handoff.
+    assert state["handoffs"] == [("1",)]
+    assert result["handoff_ready"]["success"] is True
+
+
+async def test_configuration_restart_waits_for_a_cold_resident_to_answer(monkeypatch):
+    """A resident that is visible but not yet ready must be waited for, not raced."""
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    state = {"phase": "before", "handoffs": 0}
+
+    async def no_wait(_delay):
+        return None
+
+    def fake_processes():
+        if state["phase"] == "before":
+            return [{"pid": 123, "path": str(manager.executable_path)}]
+        if state["phase"] == "terminated":
+            return []
+        return [{"pid": 456, "path": str(manager.executable_path)}]
+
+    async def fake_terminate():
+        state["phase"] = "terminated"
+        return {"success": True, "terminated": [123], "failures": []}
+
+    async def fake_launch():
+        state["phase"] = "launched"
+        return True, "OK"
+
+    async def fake_run_cli(*args, timeout=5.0):
+        state["handoffs"] += 1
+        # LEDBlinky is still reading its configuration for the first two tries.
+        if state["handoffs"] < 3:
+            return False, blinky_service.command_timeout_message(" ".join(args), timeout)
+        return True, "OK"
+
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", fake_processes)
+    monkeypatch.setattr(blinky_service.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(manager, "_terminate_stale_vendor_processes", fake_terminate)
+    monkeypatch.setattr(manager, "_launch_primary", fake_launch)
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.restart_configuration()
+
+    assert result["success"] is True
+    assert state["handoffs"] == 3
+    assert manager._is_running is True
+
+
+async def test_configuration_restart_fails_truthfully_when_no_handoff_is_answered(monkeypatch):
+    """A resident that never answers must degrade with a message naming the handoff."""
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    manager.HANDOFF_READY_TIMEOUT_SECONDS = 0.0
+    state = {"phase": "before"}
+
+    async def no_wait(_delay):
+        return None
+
+    def fake_processes():
+        if state["phase"] == "before":
+            return [{"pid": 123, "path": str(manager.executable_path)}]
+        if state["phase"] == "terminated":
+            return []
+        return [{"pid": 456, "path": str(manager.executable_path)}]
+
+    async def fake_terminate():
+        state["phase"] = "terminated"
+        return {"success": True, "terminated": [123], "failures": []}
+
+    async def fake_launch():
+        state["phase"] = "launched"
+        return True, "OK"
+
+    async def fake_run_cli(*args, timeout=5.0):
+        return False, "Timeout"
+
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", fake_processes)
+    monkeypatch.setattr(blinky_service.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(manager, "_terminate_stale_vendor_processes", fake_terminate)
+    monkeypatch.setattr(manager, "_launch_primary", fake_launch)
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.restart_configuration()
+
+    assert result["success"] is False
+    assert result["configuration_reloaded"] is False
+    assert result["handoff_ready"]["success"] is False
+    assert "did not acknowledge a command handoff" in result["message"]
+    assert manager._is_running is False
+
+
+def test_command_timeout_message_names_the_command_and_the_cause():
+    """The user must never be shown the bare word "Timeout" with no cause."""
+    from backend.services import blinky_service
+
+    message = blinky_service.command_timeout_message("15 DEFAULT MAME", 5.0)
+
+    assert message != "Timeout"
+    assert "15 DEFAULT MAME" in message
+    assert "not accepting commands" in message
+    # The one predicate that recognises this outcome, so control flow never
+    # depends on matching user-facing prose.
+    assert blinky_service.command_timed_out(message) is True
+    assert blinky_service.command_timed_out("Exit code 1") is False
+    assert blinky_service.command_timed_out(None) is False
+
+
+async def test_no_command_is_fired_without_a_resident_to_receive_it(monkeypatch):
+    """With no session, every command path refuses truthfully instead of hanging."""
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    fired = []
+
+    async def refuse_session():
+        return {
+            "success": False,
+            "message": "Refused to use an LEDBlinky frontend process outside the configured vendor executable path.",
+            "foreign_processes": [{"pid": 999, "path": "C:/Other/LEDBlinky.exe"}],
+        }
+
+    async def fake_run_cli(*args, timeout=5.0):
+        fired.append(args)
+        raise AssertionError("a command must not be sent when no resident is listening")
+
+    monkeypatch.setattr(manager, "_ensure_frontend_session", refuse_session)
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    manager._game_lighting_active = True
+    manager._current_game = "mslug"
+
+    results = {
+        "all_off": await manager.all_off(),
+        "play_animation": await manager.play_animation("x.lwax"),
+        "stop_animation": await manager.stop_animation(),
+        "game_stop": await manager.game_stop(),
+        "set_port": await manager.set_port(1, 48, controller_id=1),
+        "show_game_controls": await manager.show_game_controls("mslug", "MAME"),
+        "solid_color": await manager.set_mapped_solid_color(
+            "#FF0000",
+            {"p1.button1.red": {"channel": 1, "device_id": 1}},
+        ),
+    }
+
+    assert fired == []
+    for name, result in results.items():
+        assert result["success"] is False, name
+        assert "Refused to use an LEDBlinky" in result["message"], name
+        assert blinky_service.command_timed_out(result["message"]) is False, name
+
+
+class _FakeProcess:
+    def __init__(self, pid, name, exe=None, exe_error=None):
+        self.pid = pid
+        self.info = {"name": name}
+        self._exe = exe
+        self._exe_error = exe_error
+
+    def exe(self):
+        if self._exe_error is not None:
+            raise self._exe_error
+        return self._exe
+
+
+def _census_over(processes, monkeypatch):
+    from backend.services import blinky_service
+
+    monkeypatch.setattr(blinky_service.os, "name", "nt")
+    monkeypatch.setattr(
+        blinky_service.psutil,
+        "process_iter",
+        lambda _attrs: list(processes),
+    )
+    return blinky_service.find_ledblinky_processes()
+
+
+def test_census_reads_processes_in_process_without_spawning_a_shell(monkeypatch):
+    from backend.services import blinky_service
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("the process census must not spawn a subprocess")
+
+    monkeypatch.setattr(blinky_service.subprocess, "run", fail_if_called)
+
+    found = _census_over(
+        [
+            _FakeProcess(1, "explorer.exe", "C:/Windows/explorer.exe"),
+            _FakeProcess(456, "LEDBlinky.exe", "W:/LEDBlinky/LEDBlinky.exe"),
+        ],
+        monkeypatch,
+    )
+
+    assert found == [{"pid": 456, "path": "W:/LEDBlinky/LEDBlinky.exe"}]
+
+
+def test_census_keeps_an_uninspectable_process_foreign(monkeypatch):
+    from backend.services import blinky_service
+
+    found = _census_over(
+        [
+            _FakeProcess(
+                999,
+                "LEDBlinky.exe",
+                exe_error=blinky_service.psutil.AccessDenied(999),
+            )
+        ],
+        monkeypatch,
+    )
+
+    assert found == [{"pid": 999, "path": None}]
+
+    canonical, foreign = blinky_service.partition_ledblinky_processes(
+        found,
+        Path("W:/LEDBlinky/LEDBlinky.exe"),
+    )
+    assert canonical == []
+    assert foreign == found
+
+
+def test_census_failure_is_not_reported_as_an_idle_cabinet(monkeypatch):
+    """An empty census must only ever mean empty, never 'we could not tell'."""
+    from backend.services import blinky_service
+
+    def exploding_iter(_attrs):
+        raise OSError("process table unavailable")
+
+    monkeypatch.setattr(blinky_service.os, "name", "nt")
+    monkeypatch.setattr(blinky_service.psutil, "process_iter", exploding_iter)
+
+    try:
+        blinky_service.find_ledblinky_processes()
+    except OSError:
+        return
+    raise AssertionError("a failed census must raise rather than report no processes")
+
+
+async def test_configuration_restart_refuses_same_name_outside_vendor_path(monkeypatch):
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    monkeypatch.setattr(
+        blinky_service,
+        "find_ledblinky_processes",
+        lambda: [{"pid": 999, "path": "C:/Other/LEDBlinky.exe"}],
+    )
+
+    async def forbidden_terminate():
+        raise AssertionError("restart must not terminate an untrusted process")
+
+    monkeypatch.setattr(manager, "_terminate_stale_vendor_processes", forbidden_terminate)
+
+    result = await manager.restart_configuration()
+
+    assert result["success"] is False
+    assert result["refused"][0]["pid"] == 999
+    assert result["physical_verified"] is False
+
+
+async def test_configuration_restart_rejects_replacement_that_does_not_remain_stable(monkeypatch):
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    state = {"phase": "before", "replacement_observations": 0}
+
+    def fake_processes():
+        if state["phase"] == "before":
+            return [{"pid": 123, "path": str(manager.executable_path)}]
+        if state["phase"] == "terminated":
+            return []
+        state["replacement_observations"] += 1
+        if state["replacement_observations"] <= 2:
+            return [{"pid": 456, "path": str(manager.executable_path)}]
+        return []
+
+    async def fake_terminate():
+        state["phase"] = "terminated"
+        return {"success": True, "terminated": [123], "failures": []}
+
+    async def fake_launch():
+        state["phase"] = "launched"
+        return True, "OK"
+
+    async def no_wait(_delay):
+        return None
+
+    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", fake_processes)
+    monkeypatch.setattr(blinky_service.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(manager, "_terminate_stale_vendor_processes", fake_terminate)
+    monkeypatch.setattr(manager, "_launch_primary", fake_launch)
+
+    result = await manager.restart_configuration()
+
+    assert result["success"] is False
+    assert result["configuration_reloaded"] is False
+    assert result["replacement_stable_ms"] == 0
+    assert manager._is_running is False
+
+
+def test_status_partitions_processes_and_reconciles_stale_managed_state(monkeypatch):
+    from backend.services import blinky_service
+
+    manager = _fresh_manager(monkeypatch)
+    foreign = {"pid": 999, "path": "C:/Other/LEDBlinky.exe"}
+    state = {"processes": [foreign]}
+    manager._is_running = True
+    monkeypatch.setattr(
+        blinky_service,
+        "find_ledblinky_processes",
+        lambda: list(state["processes"]),
+    )
+
+    stale = manager.get_status()
+
+    assert stale["is_running"] is False
+    assert stale["process_running"] is False
+    assert stale["managed_is_running"] is False
+    assert stale["processes"] == []
+    assert stale["canonical_processes"] == []
+    assert stale["foreign_processes"] == [foreign]
+    assert stale["foreign_process_running"] is True
+    assert stale["all_processes"] == [foreign]
+    assert stale["expected_path"] == str(manager.executable_path)
+    assert stale["stale_managed_state_reconciled"] is True
+
+    canonical = {"pid": 123, "path": str(manager.executable_path)}
+    state["processes"] = [canonical, foreign]
+    current = manager.get_status()
+
+    assert current["is_running"] is True
+    assert current["process_running"] is True
+    assert current["processes"] == [canonical]
+    assert current["canonical_processes"] == [canonical]
+    assert current["foreign_processes"] == [foreign]
+    assert current["all_processes"] == [canonical, foreign]
+    assert current["stale_managed_state_reconciled"] is False
+
+
+async def test_frontend_session_refuses_foreign_primary_and_clears_stale_flag(
+    monkeypatch,
+    tmp_path,
+):
+    from backend.services import blinky_service
+
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    foreign = {"pid": 999, "path": "C:/Other/LEDBlinky.exe"}
+    manager._is_running = True
+    monkeypatch.setattr(
+        blinky_service,
+        "find_ledblinky_processes",
+        lambda: [foreign],
+    )
+
+    async def forbidden_start():
+        raise AssertionError("foreign primary must not be adopted or replaced")
+
+    monkeypatch.setattr(manager, "system_start", forbidden_start)
+
+    result = await manager._ensure_frontend_session()
+
+    assert result["success"] is False
+    assert result["foreign_processes"] == [foreign]
+    assert result["stale_managed_state_reconciled"] is True
+    assert manager._is_running is False
 
 
 async def test_game_stop_invokes_command_4_after_game_launch_without_frontend_running(monkeypatch):
@@ -155,24 +572,127 @@ async def test_game_stop_no_active_game_does_not_run_vendor_command(monkeypatch)
 
 
 async def test_stop_effects_sends_all_off_even_when_animation_stop_times_out(monkeypatch):
+    from backend.services import blinky_service
+
     manager = _fresh_manager(monkeypatch)
     calls = []
 
     async def fake_run_cli(*args, timeout=5.0):
         calls.append(args)
         if args == ("11",):
-            return False, "Timeout"
+            return False, blinky_service.command_timeout_message(" ".join(args), timeout)
         return True, "OK"
 
     monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
 
     result = await manager.stop_effects()
 
+    timed_out = blinky_service.command_timeout_message("11", 5.0)
     assert result["success"] is True
     assert result["cleared"] is True
     assert result["animation"]["success"] is False
-    assert result["warning"] == "Animation stop reported Timeout, but all-off was sent to the LED-Wiz outputs."
+    assert result["warning"] == (
+        f"Animation stop reported {timed_out}, but all-off was sent to the LED-Wiz outputs."
+    )
     assert [call[0] for call in calls] == ["14", "11", "14"]
+
+
+# =============================================================================
+# All-off reaches every board a paint can reach
+#
+# WHY: Command 14 without an "LW,board" prefix only lands on the default board.
+# Painting is board-qualified, so on a multi-board cabinet Stop All Effects
+# cleared board 1, left boards 2 and 3 lit, and still reported "LED outputs
+# cleared" (2026-07-27).
+# =============================================================================
+
+
+def _record_all_off(monkeypatch, manager):
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0):
+        calls.append(tuple(args))
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    return calls
+
+
+async def test_all_off_clears_every_port_on_every_named_board(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = _record_all_off(monkeypatch, manager)
+
+    result = await manager.all_off([1, 2, 3])
+
+    assert result["success"] is True
+    assert result["controllers"] == [1, 2, 3]
+    entries = calls[0][1].split("|")
+    # Whole boards, not just the mapped ports: a light on an unmapped output
+    # is still a light the operator has to be able to kill.
+    assert len(entries) == 96
+    assert entries[0] == "LW,1,1,0"
+    assert entries[31] == "LW,1,32,0"
+    assert entries[32] == "LW,2,1,0"
+    assert entries[-1] == "LW,3,32,0"
+    assert all(entry.endswith(",0") for entry in entries)
+
+
+async def test_all_off_without_a_mapping_keeps_the_unaddressed_form(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = _record_all_off(monkeypatch, manager)
+
+    result = await manager.all_off()
+
+    assert result["controllers"] == []
+    entries = calls[0][1].split("|")
+    assert entries == [f"{port},0" for port in range(1, 33)]
+
+
+async def test_all_off_normalizes_and_dedupes_board_ids(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = _record_all_off(monkeypatch, manager)
+
+    result = await manager.all_off(["ledwiz_0", 1, "2", None])
+
+    # ledwiz_0 and 1 are the same board; None is not a board at all.
+    assert result["controllers"] == [1, 2]
+    assert {entry.split(",")[1] for entry in calls[0][1].split("|")} == {"1", "2"}
+
+
+async def test_stop_effects_names_the_boards_on_both_clears(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = _record_all_off(monkeypatch, manager)
+
+    result = await manager.stop_effects([1, 2])
+
+    assert result["cleared"] is True
+    assert [call[0] for call in calls] == ["14", "11", "14"]
+    for clear in (calls[0], calls[2]):
+        assert {entry.split(",")[1] for entry in clear[1].split("|")} == {"1", "2"}
+
+
+async def test_all_off_and_paint_agree_on_the_boards_for_one_channel_map(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = _record_all_off(monkeypatch, manager)
+    channels = {
+        "p1.button1.red": {"device_id": "1", "channel": 1},
+        "p1.button1.green": {"device_id": "ledwiz_1", "channel": 2},
+        "p1.button1.blue": {"device_id": "3", "channel": 4},
+    }
+    boards_from_map = sorted({
+        manager.normalize_controller_id(entry["device_id"])
+        for entry in channels.values()
+    })
+
+    await manager.set_mapped_solid_color("#ffffff", channels)
+    await manager.all_off(boards_from_map)
+
+    def boards_in(command):
+        return {entry.split(",")[1] for entry in command.split("|")}
+
+    # Whatever a paint can light, the all-off that follows it must clear.
+    painted, cleared = boards_in(calls[0][1]), boards_in(calls[1][1])
+    assert painted == cleared == {"1", "2", "3"}
 
 
 async def test_mapped_solid_color_uses_board_qualified_rgb_outputs(monkeypatch):
@@ -416,6 +936,32 @@ async def test_missing_vocabulary_passes_emulator_through(monkeypatch, tmp_path)
     assert calls == [("some rom", "Nestopia")]
 
 
+async def test_managed_animation_can_preserve_commercial_led_state(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    calls = _record_run_cli(monkeypatch, manager)
+    _skip_session_ensure(monkeypatch, manager)
+
+    result = await manager.play_animation(
+        "aa-managed-test.lwax",
+        single_loop=True,
+        no_clear=True,
+    )
+
+    assert result["success"] is True
+    assert calls == [("aa-managed-test.lwax", "S", "N")]
+
+
+async def test_managed_animation_stop_can_preserve_frontend_restore(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    calls = _record_run_cli(monkeypatch, manager)
+    _skip_session_ensure(monkeypatch, manager)
+
+    result = await manager.stop_animation(no_clear=True)
+
+    assert result["success"] is True
+    assert calls == [("11", "N")]
+
+
 async def test_game_selected_reports_coerced_emulator(monkeypatch, tmp_path):
     manager = _vocab_manager(monkeypatch, tmp_path)
     _record_run_cli(monkeypatch, manager)
@@ -424,6 +970,27 @@ async def test_game_selected_reports_coerced_emulator(monkeypatch, tmp_path):
 
     assert result["emulator"] == "OTHER"
     assert manager._pending_game == ("Adventure (USA)", "OTHER")
+
+
+async def test_show_game_controls_is_immediate_and_uses_coerced_lane(monkeypatch, tmp_path):
+    manager = _vocab_manager(monkeypatch, tmp_path)
+    calls = _record_run_cli(monkeypatch, manager)
+    _skip_session_ensure(monkeypatch, manager)
+
+    result = await manager.show_game_controls(
+        "Adventure (USA)",
+        "Stella",
+        selection={"title": "Adventure", "source": "launchbox"},
+    )
+
+    assert result["success"] is True
+    assert result["event"] == "show_game_controls"
+    assert result["emulator"] == "OTHER"
+    assert result["emulator_lane"] == "OTHER"
+    assert result["selection"]["emulator_lane"] == "OTHER"
+    assert result["selection"]["title"] == "Adventure"
+    assert result["physical_verified"] is False
+    assert calls == [("15", "Adventure (USA)", "OTHER")]
 
 
 async def test_game_launch_establishes_frontend_session_first(monkeypatch, tmp_path):
@@ -451,19 +1018,33 @@ async def test_game_launch_establishes_frontend_session_first(monkeypatch, tmp_p
     assert order[1] == ("cli", ("sf2", "MAME"))
 
 
-async def test_game_launch_skips_session_start_when_already_running(monkeypatch, tmp_path):
+async def test_game_launch_reconciles_stale_managed_running_state(monkeypatch, tmp_path):
     from backend.services import blinky_service
 
     manager = _vocab_manager(monkeypatch, tmp_path)
     manager._is_running = True
     calls = _record_run_cli(monkeypatch, manager)
+    starts = []
+    state = {"running": False}
 
-    async def fail_system_start():
-        raise AssertionError("system_start must not run when the FE session is active")
+    async def fake_system_start():
+        starts.append("start")
+        state["running"] = True
+        manager._is_running = True
+        return {"success": True, "event": "system_start", "message": "OK"}
 
-    monkeypatch.setattr(manager, "system_start", fail_system_start)
-    monkeypatch.setattr(blinky_service, "find_ledblinky_processes", lambda: [])
+    monkeypatch.setattr(manager, "system_start", fake_system_start)
+    monkeypatch.setattr(
+        blinky_service,
+        "find_ledblinky_processes",
+        lambda: (
+            [{"pid": 123, "path": str(manager.executable_path)}]
+            if state["running"]
+            else []
+        ),
+    )
 
     await manager.game_launch("sf2", "MAME")
 
+    assert starts == ["start"]
     assert calls == [("sf2", "MAME")]

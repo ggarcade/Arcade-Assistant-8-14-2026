@@ -5,13 +5,23 @@
  * runtime engine state, profile/channel mapping state, and current panel mode.
  */
 
-import { buildStandardHeaders } from '../../utils/identity';
+import { buildStandardHeaders } from '../../utils/identity.js';
 
 const PANEL_HEADERS = buildStandardHeaders({
   panel: 'led-blinky',
   scope: 'state',
   extraHeaders: { 'Content-Type': 'application/json' },
 });
+
+const compactSelectedGame = (selectedGame, fallbackSource = 'panel_selection') => selectedGame ? {
+  gameId: selectedGame.id || selectedGame.game_id || null,
+  rom: selectedGame.rom || selectedGame.rom_name || null,
+  title: selectedGame.title || selectedGame.game_title || null,
+  platform: selectedGame.platform || selectedGame.system_id || null,
+  emulatorLane: selectedGame.emulator_lane || selectedGame.emulator || null,
+  source: selectedGame.source || fallbackSource,
+  timestamp: selectedGame.timestamp || null,
+} : null;
 
 async function safeFetch(url) {
   try {
@@ -69,6 +79,62 @@ function deriveHardwareStatus({ commercialPhysicalReady, connectedDeviceCount, l
   if (simulationMode) return 'simulation';
   if (engineRunning && engineMode === 'hardware') return 'detected';
   return 'not_detected';
+}
+
+/**
+ * Assemble the visual-authoring handoff without reading any LED, controller,
+ * USB, or speaking-light endpoint. The frozen draft is the only cabinet detail
+ * Blinky needs until the user has reviewed and confirmed a commercial
+ * LEDBlinky publication.
+ */
+export function assembleBlinkyDesignContext(snapshot = {}) {
+  const selectedGame = snapshot.selectedGame || null;
+  const activeUserProfile = snapshot.activeUserProfile || {
+    id: snapshot.activeProfileId || 'default',
+    name: snapshot.activeProfileName || snapshot.activeProfileId || 'Default',
+  };
+  const visualizerState = snapshot.visualizerState?.schema_version === 1
+    ? snapshot.visualizerState
+    : null;
+  const visibleDraft = visualizerState?.visible_draft || null;
+  const visiblePlayerCount = visibleDraft?.player_count ?? snapshot.playerCount ?? null;
+
+  return {
+    tier1: {
+      diagMode: false,
+      timestamp: new Date().toISOString(),
+      panel: 'led-blinky',
+      game: compactSelectedGame(selectedGame, 'panel_selection'),
+      activeUserProfile,
+      cabinet: { playerCount: visiblePlayerCount },
+      scope: 'Grounded visual design and reviewed commercial LEDBlinky publication',
+      connection: {
+        gatewayConnectionStatus: snapshot.connectionStatus || 'not_queried',
+        simulationMode: Boolean(snapshot.simulationMode),
+        source: 'cached_panel_state',
+      },
+    },
+    tier2: {
+      panelState: {
+        activeTab: 'design',
+        mode: visualizerState?.mode || 'design',
+        playerCount: visiblePlayerCount,
+        designDraft: snapshot.designDraft || null,
+        visualizerState,
+      },
+      warning: snapshot.panelMessage || null,
+    },
+    tier3: {
+      ownership: 'Blinky owns visual LED design publication; controller mappings remain separate.',
+      safety: 'Design and Try are visual-only. Only the reviewed commercial publish confirmation may write LEDBlinky files; do not request speaking light, controller discovery, USB, or preview hardware output.',
+      handoffRules: [
+        'Copy the frozen design draft exactly; never reconstruct colors or cabinet controls.',
+        'Resolve only the requested game, family, platform, or cabinet-default scope.',
+        'Treat effect assignments and PREVIEW, PROPOSED, or SAVED state as part of the visible design.',
+        'Explicit controller remapping remains a separate grounded layout proposal.',
+      ],
+    },
+  };
 }
 
 export async function assembleBlinkyContext(snapshot = {}) {
@@ -162,15 +228,10 @@ export async function assembleBlinkyContext(snapshot = {}) {
       diagMode: true,
       timestamp: new Date().toISOString(),
       panel: 'led-blinky',
-      game: selectedGame ? {
-        gameId: selectedGame.id || selectedGame.game_id || null,
-        rom: selectedGame.rom || selectedGame.rom_name || null,
-        title: selectedGame.title || selectedGame.game_title || null,
-        platform: selectedGame.platform || selectedGame.system_id || null,
-        emulatorLane: selectedGame.emulator_lane || selectedGame.emulator || null,
-        source: snapshot.selectedGame ? 'panel_selection' : selectedGame.source || 'blinky_manager',
-        timestamp: selectedGame.timestamp || null,
-      } : null,
+      game: compactSelectedGame(
+        selectedGame,
+        snapshot.selectedGame ? 'panel_selection' : 'blinky_manager'
+      ),
       activeUserProfile,
       cabinet: { playerCount: snapshot.playerCount ?? null },
       scope: 'LED lighting hardware, LED engine, LED profiles, game bindings, channel mapping, and lighting tests',
@@ -235,6 +296,7 @@ export async function assembleBlinkyContext(snapshot = {}) {
     tier2: {
       panelState: {
         activeTab: snapshot.activeTab || null,
+        mode: snapshot.visualizerState?.mode || 'idle',
         playerCount: snapshot.playerCount ?? null,
         brightness: snapshot.brightness ?? null,
         testEffect: snapshot.testEffect || null,
@@ -242,6 +304,8 @@ export async function assembleBlinkyContext(snapshot = {}) {
         selectedStoredProfile: snapshot.selectedStoredProfile || null,
         selectedGame: snapshot.selectedGame || null,
         selectedGameProfileName: snapshot.selectedGameProfileName || null,
+        designDraft: snapshot.designDraft || null,
+        visualizerState: snapshot.visualizerState || null,
       },
       naturalFit: snapshot.naturalFit || naturalFit || null,
       channels: compactChannels(effectiveChannelState),

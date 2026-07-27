@@ -19,7 +19,7 @@ describe('CORS Configuration (P0-03)', () => {
       origin: ['https://localhost:8787', 'http://localhost:8787', 'http://localhost:5173', 'https://localhost:5173'],
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['x-device-id', 'x-scope', 'content-type', 'authorization', 'x-panel', 'x-corr-id'],
+      allowedHeaders: ['x-device-id', 'x-scope', 'content-type', 'authorization', 'x-panel', 'x-corr-id', 'x-aa-preview-required'],
       exposedHeaders: ['x-device-id', 'x-scope', 'x-panel', 'x-corr-id', 'x-tts-quota-warn']
     };
 
@@ -109,13 +109,14 @@ describe('CORS Configuration (P0-03)', () => {
         .options('/api/test')
         .set('Origin', 'http://localhost:5173')
         .set('Access-Control-Request-Method', 'POST')
-        .set('Access-Control-Request-Headers', 'x-device-id, x-scope, x-panel, x-corr-id');
+        .set('Access-Control-Request-Headers', 'x-device-id, x-scope, x-panel, x-corr-id, x-aa-preview-required');
 
       const allowedHeaders = res.headers['access-control-allow-headers'].toLowerCase();
       expect(allowedHeaders).toContain('x-device-id');
       expect(allowedHeaders).toContain('x-scope');
       expect(allowedHeaders).toContain('x-panel');
       expect(allowedHeaders).toContain('x-corr-id');
+      expect(allowedHeaders).toContain('x-aa-preview-required');
     });
 
     it('includes Access-Control-Expose-Headers in preflight response', async () => {

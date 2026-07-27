@@ -36,7 +36,7 @@ from ..services.score_tracking import (
     get_score_tracking_service,
 )
 from ..services.cabinet_identity import load_cabinet_identity
-from ..services.controller_shared import reject_voice_write
+from ..services.sam_safety import reject_voice_write
 
 # Initialize structured logger
 logger = structlog.get_logger(__name__)
@@ -580,7 +580,7 @@ async def load_high_scores_index(drive_root: Path, regenerate_if_stale: bool = T
     if not index_file.exists():
         needs_rebuild = True
         logger.info("high_scores_index_missing", action="will_rebuild")
-    elif regenerate_if_stale and scores_file.exists():
+    elif scores_file.exists():
         # Check if scores.jsonl is newer than the index
         scores_mtime = scores_file.stat().st_mtime
         index_mtime = index_file.stat().st_mtime
@@ -588,9 +588,10 @@ async def load_high_scores_index(drive_root: Path, regenerate_if_stale: bool = T
             needs_rebuild = True
             logger.info("high_scores_index_stale", action="will_rebuild")
     
-    if needs_rebuild and regenerate_if_stale:
+    if needs_rebuild:
         index = await build_high_scores_index(drive_root)
-        await save_high_scores_index(drive_root, index)
+        if regenerate_if_stale:
+            await save_high_scores_index(drive_root, index)
         return index
     
     # Load existing index
@@ -602,9 +603,10 @@ async def load_high_scores_index(drive_root: Path, regenerate_if_stale: bool = T
             return await asyncio.to_thread(_do_load)
         except Exception as e:
             logger.warning("high_scores_index_load_failed", error=str(e))
-            # Fall back to rebuilding
+            # Rebuild in memory for read-only callers; persist only when requested.
             index = await build_high_scores_index(drive_root)
-            await save_high_scores_index(drive_root, index)
+            if regenerate_if_stale:
+                await save_high_scores_index(drive_root, index)
             return index
     
     # No scores at all - return empty index
@@ -899,7 +901,7 @@ async def get_cabinet_high_scores(request: Request):
     """
     try:
         drive_root = request.app.state.drive_root
-        index = await load_high_scores_index(drive_root, regenerate_if_stale=True)
+        index = await load_high_scores_index(drive_root, regenerate_if_stale=False)
         
         return {
             "status": "ok",
@@ -925,7 +927,7 @@ async def get_game_high_scores(
     """
     try:
         drive_root = request.app.state.drive_root
-        index = await load_high_scores_index(drive_root, regenerate_if_stale=True)
+        index = await load_high_scores_index(drive_root, regenerate_if_stale=False)
         games = index.get("games", []) or []
 
         def _match(g: Dict[str, Any]) -> bool:
@@ -969,7 +971,7 @@ async def get_scores_by_game(request: Request):
     """
     try:
         drive_root = request.app.state.drive_root
-        index = await load_high_scores_index(drive_root, regenerate_if_stale=True)
+        index = await load_high_scores_index(drive_root, regenerate_if_stale=False)
         
         # Return the games array directly for frontend compatibility
         games = index.get("games", [])
@@ -3906,8 +3908,6 @@ async def get_mame_sync_status(request: Request):
     except Exception as e:
         logger.error("mame_status_failed", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
-
-
 
 
 

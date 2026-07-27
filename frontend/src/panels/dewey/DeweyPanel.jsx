@@ -56,12 +56,51 @@ const DEWEY_MEDIA_TIMING_KEY = 'DEWEY_MEDIA_TIMING'
 const DEWEY_TTS_MAX_SENTENCES = 6
 const DEWEY_TTS_MAX_CHARS = 700
 const DEWEY_REFERENCE_PHOTO_MAX_BYTES = 6 * 1024 * 1024
+const DEWEY_COACH_STATUS_PATH = '/api/local/dewey/coach/status'
+const DEFAULT_DEWEY_COACH_STATUS = {
+  enabled: false,
+  supportLevel: 'unavailable',
+  runtimeGame: null,
+  coachId: null,
+  coachLane: null,
+  coachLabel: null,
+  reason: 'status_unavailable'
+}
 const DEWEY_REFERENCE_PHOTO_TEST_HINT = 'Test: Attach any photo of box art, marquee, or cabinet piece and ask Dewey to find the matching one.'
 const DEWEY_GREETING_REPLY = "I'm here. Ask me for a cabinet, artwork, trivia, or an arcade-history question and I'll check the archive."
 const DEWEY_GREETING_RE = /^(?:hello|hi|hey|howdy|good\s+(?:morning|afternoon|evening))(?:,?\s+dewey)?[.!?]*$/i
 const DEWEY_ARCHIVE_DISCUSSION_RE = /\b(?:discussion|conversation|chat)\s+(?:about|on|over)\s+["'`]?[^.!?]{2,}|\b(?:discussing|talking|chatting|discuss|talk|chat)\s+(?:about|on|over)\s+["'`]?[^.!?]{2,}/i
 const DEWEY_ARCHIVE_METADATA_RE = /\b(?:what\s+year|when\s+(?:did|was)|release(?:d)?\s+year|came\s+out|come\s+out|who\s+(?:made|developed|published)|developer|publisher|maker|what\s+(?:platform|console|system)|which\s+(?:platform|console|system))\b/i
 const ARCADE_GALLERY_PLATFORM_TITLE_RE = /\b(?:arcade|mame|cabinet|machine)\b/i
+
+const fetchDeweyCoachStatus = async () => {
+  const response = await fetch(DEWEY_COACH_STATUS_PATH, {
+    headers: buildStandardHeaders({
+      panel: 'dewey',
+      scope: 'state',
+      turnMode: 'chat'
+    })
+  })
+  if (!response.ok) {
+    throw new Error(`Dewey coach status failed (${response.status})`)
+  }
+  const payload = await response.json()
+  return {
+    ...DEFAULT_DEWEY_COACH_STATUS,
+    ...(payload && typeof payload === 'object' ? payload : {}),
+    enabled: Boolean(payload?.enabled),
+    supportLevel: ['coach_ready', 'general_only'].includes(payload?.supportLevel)
+      ? payload.supportLevel
+      : 'unavailable',
+    runtimeGame: payload?.runtimeGame && typeof payload.runtimeGame === 'object'
+      ? payload.runtimeGame
+      : null,
+    coachId: payload?.coachId || null,
+    coachLane: payload?.coachLane || null,
+    coachLabel: payload?.coachLabel || null,
+    reason: String(payload?.reason || 'unknown')
+  }
+}
 
 const isDeweyGreeting = (value = '') => DEWEY_GREETING_RE.test(String(value || '').trim())
 const isDeweyArchiveDiscussionRequest = (value = '') => DEWEY_ARCHIVE_DISCUSSION_RE.test(String(value || '').trim())
@@ -1666,6 +1705,7 @@ export default function DeweyPanel() {
   const [imageViewer, setImageViewer] = useState(null)
   const [overlayBootFrameVisible, setOverlayBootFrameVisible] = useState(isOverlayMode)
   const [pendingReferencePhoto, setPendingReferencePhoto] = useState(null)
+  const [coachStatus, setCoachStatus] = useState(DEFAULT_DEWEY_COACH_STATUS)
   const isFetchingMore = useRef(false)
 
 
@@ -1719,6 +1759,35 @@ export default function DeweyPanel() {
   useEffect(() => {
     setSelectedProfileId(currentUser.id)
   }, [currentUser.id])
+
+  useEffect(() => {
+    let active = true
+    const refreshCoachStatus = async () => {
+      try {
+        const nextStatus = await fetchDeweyCoachStatus()
+        if (active) setCoachStatus(nextStatus)
+      } catch {
+        if (active) setCoachStatus(DEFAULT_DEWEY_COACH_STATUS)
+      }
+    }
+    refreshCoachStatus()
+    const intervalId = setInterval(refreshCoachStatus, 15000)
+    return () => {
+      active = false
+      clearInterval(intervalId)
+    }
+  }, [])
+
+  const coachBadgeMeta = useMemo(() => {
+    if (coachStatus?.supportLevel === 'coach_ready') {
+      return { label: 'Coach Ready', className: 'coach-ready' }
+    }
+    if (coachStatus?.supportLevel === 'general_only') {
+      return { label: 'General Coach', className: 'general-only' }
+    }
+    return { label: 'Coach Unavailable', className: 'unavailable' }
+  }, [coachStatus?.supportLevel])
+  const coachBadgeLabel = coachStatus?.coachLabel || coachBadgeMeta.label
 
   useEffect(() => {
     if (!isOverlayMode || typeof window === 'undefined') {
@@ -2152,8 +2221,8 @@ export default function DeweyPanel() {
   } = useGemSpeech({
     panelName: 'dewey',
     autoStopEnabled: true,
-    silenceDurationMs: 1200,
-    minSpeechMs: 350,
+    silenceDurationMs: 1500,
+    minSpeechMs: 500,
     chunkIntervalMs: 250,
     onRecordingStart: handleGemRecordingStart,
     onRecordingStop: handleGemRecordingStop,
@@ -3569,6 +3638,14 @@ export default function DeweyPanel() {
                   <span className="dh-header-session-tag">Historian Session</span>
                   <span className="dh-header-session-user">{currentUser.name || 'Guest Archeologist'}</span>
                 </div>
+                <span
+                  className={`dh-coach-status ${coachBadgeMeta.className}`}
+                  role="status"
+                  aria-label={`Dewey coaching status: ${coachBadgeLabel}`}
+                  title={coachStatus?.reason || coachBadgeLabel}
+                >
+                  {coachBadgeLabel}
+                </span>
               </div>
             </div>
           </header>

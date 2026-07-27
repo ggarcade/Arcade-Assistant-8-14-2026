@@ -62,6 +62,8 @@ def _patch_detected_board(monkeypatch):
     monkeypatch.setattr(LEDDeviceDoctorService, "_detect_direct_boards", direct_boards)
     monkeypatch.setattr(LEDDeviceDoctorService, "_detect_pnp_boards", pnp_boards)
     monkeypatch.setattr(LEDDeviceDoctorService, "_find_ledblinky_processes", lambda self: [])
+    monkeypatch.setattr(LEDDeviceDoctorService, "_registry_install_locations", lambda self: [])
+    monkeypatch.delenv("SystemDrive", raising=False)
     monkeypatch.setattr(
         LEDDeviceDoctorService,
         "_shim_snapshot",
@@ -159,6 +161,110 @@ async def test_device_doctor_repair_refuses_active_game(monkeypatch, tmp_path):
 
     assert error.value.code == "repair_not_available"
     assert "game lighting session is active" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_device_doctor_warns_about_bounded_alternate_install_without_adopting_it(
+    monkeypatch,
+    tmp_path,
+):
+    canonical = _make_ledblinky_root(tmp_path)
+    (canonical / "LEDBlinky.log").write_text("", encoding="utf-8")
+    _patch_detected_board(monkeypatch)
+
+    system_drive = tmp_path / "system-drive"
+    alternate = system_drive / "LEDBlinky"
+    alternate.mkdir(parents=True)
+    alternate_exe = alternate / "LEDBlinky.exe"
+    alternate_exe.write_text("alternate", encoding="utf-8")
+    monkeypatch.setenv("SystemDrive", str(system_drive))
+
+    service = LEDDeviceDoctorService(tmp_path)
+    status = await service.status()
+
+    assert status["status"] == "warning"
+    assert status["commercial_ledblinky"]["executable_path"] == str(
+        canonical / "LEDBlinky.exe"
+    )
+    assert status["install_discovery"]["canonical"]["path"] == str(
+        canonical / "LEDBlinky.exe"
+    )
+    assert status["alternate_installations"] == [
+        {
+            "path": str(alternate_exe),
+            "root": str(alternate),
+            "sources": ["system_drive"],
+            "exists": True,
+            "running": False,
+            "processes": [],
+            "canonical": False,
+        }
+    ]
+    assert "W:\\LEDBlinky remains canonical" in status["install_warnings"][0]
+    assert alternate_exe.read_text(encoding="utf-8") == "alternate"
+
+
+@pytest.mark.asyncio
+async def test_device_doctor_blocks_foreign_running_install_and_reports_all_sources(
+    monkeypatch,
+    tmp_path,
+):
+    canonical = _make_ledblinky_root(tmp_path)
+    (canonical / "LEDBlinky.log").write_text("", encoding="utf-8")
+    _patch_detected_board(monkeypatch)
+
+    system_drive = tmp_path / "system-drive"
+    system_alternate = system_drive / "LEDBlinky"
+    system_alternate.mkdir(parents=True)
+    (system_alternate / "LEDBlinky.exe").write_text("system", encoding="utf-8")
+    monkeypatch.setenv("SystemDrive", str(system_drive))
+
+    registry_alternate = tmp_path / "registry-install"
+    registry_alternate.mkdir()
+    (registry_alternate / "LEDBlinky.exe").write_text("registry", encoding="utf-8")
+    monkeypatch.setattr(
+        LEDDeviceDoctorService,
+        "_registry_install_locations",
+        lambda self: [str(registry_alternate)],
+    )
+
+    running_alternate = tmp_path / "running-install"
+    running_alternate.mkdir()
+    running_exe = running_alternate / "LEDBlinky.exe"
+    running_exe.write_text("running", encoding="utf-8")
+    foreign = {"pid": 999, "path": str(running_exe)}
+    monkeypatch.setattr(
+        LEDDeviceDoctorService,
+        "_find_ledblinky_processes",
+        lambda self: [foreign],
+    )
+
+    service = LEDDeviceDoctorService(tmp_path)
+    status = await service.status()
+
+    assert status["status"] == "blocked"
+    assert status["severity"] == "error"
+    assert status["repair_available"] is False
+    assert any("foreign LEDBlinky.exe process" in item for item in status["repair_blockers"])
+    assert status["process"]["running"] is False
+    assert status["process"]["processes"] == []
+    assert status["process"]["foreign_running"] is True
+    assert status["process"]["foreign_processes"] == [foreign]
+    assert status["process"]["all_processes"] == [foreign]
+
+    alternates = {record["path"]: record for record in status["alternate_installations"]}
+    assert alternates[str(system_alternate / "LEDBlinky.exe")]["sources"] == [
+        "system_drive"
+    ]
+    assert alternates[str(registry_alternate / "LEDBlinky.exe")]["sources"] == [
+        "registry_install_location"
+    ]
+    assert alternates[str(running_exe)]["sources"] == ["running_process"]
+    assert alternates[str(running_exe)]["running"] is True
+    assert status["install_discovery"]["canonical"]["path"] == str(
+        canonical / "LEDBlinky.exe"
+    )
+    assert running_exe.read_text(encoding="utf-8") == "running"
 
 
 def test_device_doctor_service_does_not_import_chuck_or_inputs():

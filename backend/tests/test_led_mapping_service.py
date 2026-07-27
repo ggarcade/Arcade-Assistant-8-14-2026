@@ -361,11 +361,33 @@ def test_led_channel_mapping_endpoints(tmp_path):
     preview = preview_response.json()
     assert preview["has_changes"] is True
     assert preview["channels"]["p1.button1"]["channel"] == 7
+    assert preview["preview_id"]
 
-    apply_headers = {**headers, "x-scope": "config"}
-    apply_response = client.post(
+    apply_headers = {
+        **headers,
+        "x-scope": "config",
+        "x-aa-preview-required": "true",
+    }
+    missing_token_response = client.post(
         "/api/local/led/channels/apply",
         json={**preview_payload, "dry_run": False},
+        headers=apply_headers,
+    )
+    assert missing_token_response.status_code == 409
+    stale_token_response = client.post(
+        "/api/local/led/channels/apply",
+        json={**preview_payload, "preview_id": "stale-preview", "dry_run": False},
+        headers=apply_headers,
+    )
+    assert stale_token_response.status_code == 409
+
+    apply_response = client.post(
+        "/api/local/led/channels/apply",
+        json={
+            **preview_payload,
+            "preview_id": preview["preview_id"],
+            "dry_run": False,
+        },
         headers=apply_headers,
     )
     assert apply_response.status_code == 200
@@ -384,13 +406,16 @@ def test_led_channel_mapping_endpoints(tmp_path):
     deleted = delete_response.json()
     assert deleted["status"] in {"applied", "no_changes"}
 
-    start_resp = client.post("/api/local/led/calibrate/start", headers=apply_headers)
-    assert start_resp.status_code == 200
-    token = start_resp.json()["token"]
+    calibration_start = client.post(
+        "/api/local/led/calibrate/start",
+        headers=apply_headers,
+    )
+    assert calibration_start.status_code == 200
+    calibration_token = calibration_start.json()["token"]
     assign_response = client.post(
         "/api/local/led/calibrate/assign",
         json={
-            "token": token,
+            "token": calibration_token,
             "logical_button": "p1.button1",
             "device_id": "mock-device",
             "channel": 9,
@@ -401,15 +426,201 @@ def test_led_channel_mapping_endpoints(tmp_path):
     assert assign_response.status_code == 200
     flash_response = client.post(
         "/api/local/led/calibrate/flash",
-        json={"token": token, "logical_button": "p1.button1", "duration_ms": 100},
+        json={
+            "token": calibration_token,
+            "logical_button": "p1.button1",
+            "duration_ms": 100,
+        },
         headers=apply_headers,
     )
     assert flash_response.status_code == 200
-    stop_resp = client.post(
+    stop_response = client.post(
         "/api/local/led/calibrate/stop",
-        json={"token": token},
+        json={"token": calibration_token},
         headers=apply_headers,
     )
-    assert stop_resp.status_code == 200
-    updated_channels = json.loads((drive_root / "configs" / "ledblinky" / "led_channels.json").read_text())
+    assert stop_response.status_code == 200
+    updated_channels = json.loads(
+        (drive_root / "configs" / "ledblinky" / "led_channels.json").read_text()
+    )
     assert updated_channels["channels"]["p1.button1"]["channel"] == 9
+
+
+
+def test_led_profile_preview_token_guards_blinky_apply(tmp_path):
+    app, _ = _build_led_router_app(tmp_path)
+    client = TestClient(app)
+    headers = {"x-device-id": "CAB-TEST", "x-panel": "led-blinky"}
+    payload = {
+        "profile_name": "reviewed-profile",
+        "scope": "profile",
+        "buttons": {"p1.button1": {"color": "#00E5FF"}},
+    }
+
+    preview_response = client.post(
+        "/api/local/led/profile/preview",
+        json=payload,
+        headers=headers,
+    )
+    assert preview_response.status_code == 200
+    preview = preview_response.json()
+    assert preview["preview_id"]
+
+    guarded_headers = {
+        **headers,
+        "x-scope": "config",
+        "x-aa-preview-required": "true",
+    }
+    missing_token_response = client.post(
+        "/api/local/led/profile/apply",
+        json={**payload, "dry_run": False},
+        headers=guarded_headers,
+    )
+    assert missing_token_response.status_code == 409
+
+    stale_token_response = client.post(
+        "/api/local/led/profile/apply",
+        json={**payload, "preview_id": "stale-preview", "dry_run": False},
+        headers=guarded_headers,
+    )
+    assert stale_token_response.status_code == 409
+
+    app.state.led_content_preview_registry = {}
+    restarted_backend_response = client.post(
+        "/api/local/led/profile/apply",
+        json={**payload, "preview_id": preview["preview_id"], "dry_run": False},
+        headers=guarded_headers,
+    )
+    assert restarted_backend_response.status_code == 409
+
+    expired_preview = client.post(
+        "/api/local/led/profile/preview",
+        json=payload,
+        headers=headers,
+    ).json()
+    app.state.led_content_preview_registry[expired_preview["preview_id"]]["expires_at"] = 0
+    expired_token_response = client.post(
+        "/api/local/led/profile/apply",
+        json={
+            **payload,
+            "preview_id": expired_preview["preview_id"],
+            "dry_run": False,
+        },
+        headers=guarded_headers,
+    )
+    assert expired_token_response.status_code == 409
+
+    preview = client.post(
+        "/api/local/led/profile/preview",
+        json=payload,
+        headers=headers,
+    ).json()
+    apply_response = client.post(
+        "/api/local/led/profile/apply",
+        json={
+            **payload,
+            "preview_id": preview["preview_id"],
+            "dry_run": False,
+        },
+        headers=guarded_headers,
+    )
+    assert apply_response.status_code == 200
+    applied = apply_response.json()
+    assert applied["status"] == "applied"
+    assert applied["dry_run"] is False
+    assert applied["preview"]["preview_id"] == preview["preview_id"]
+
+    replay_response = client.post(
+        "/api/local/led/profile/apply",
+        json={
+            **payload,
+            "preview_id": preview["preview_id"],
+            "dry_run": False,
+        },
+        headers=guarded_headers,
+    )
+    assert replay_response.status_code == 409
+
+
+def test_shared_legend_routes_require_confirmation_and_report_restart(
+    tmp_path,
+    monkeypatch,
+):
+    app, _drive_root = _build_led_router_app(tmp_path)
+    client = TestClient(app)
+    headers = {
+        "x-device-id": "CAB-TEST",
+        "x-panel": "led-blinky",
+        "x-scope": "config",
+        "x-turn-mode": "chat",
+    }
+    preview_id = "a" * 64
+
+    monkeypatch.setattr(
+        led.LEDBlinkyTranslator,
+        "preview_shared_legend",
+        lambda _root: {
+            "status": "ready",
+            "ready": True,
+            "has_changes": True,
+            "preview_id": preview_id,
+            "physical_verified": False,
+        },
+    )
+
+    def fake_apply(token, *, drive_root, updated_by):
+        assert token == preview_id
+        assert drive_root == Path(app.state.drive_root)
+        assert updated_by == "CAB-TEST"
+        return {
+            "status": "applied",
+            "transaction": {"readback_verified": True},
+            "physical_verified": False,
+        }
+
+    monkeypatch.setattr(
+        led.LEDBlinkyTranslator,
+        "apply_shared_legend",
+        fake_apply,
+    )
+
+    class FakeManager:
+        async def restart_configuration(self):
+            return {
+                "success": True,
+                "old_pids": [123],
+                "new_pids": [456],
+                "configuration_reloaded": True,
+                "physical_verified": False,
+            }
+
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        staticmethod(lambda: FakeManager()),
+    )
+
+    preview = client.post(
+        "/api/local/led/blinky/shared-legend/preview",
+        headers=headers,
+    )
+    assert preview.status_code == 200
+    assert preview.json()["preview_id"] == preview_id
+
+    unconfirmed = client.post(
+        "/api/local/led/blinky/shared-legend/apply",
+        json={"preview_id": preview_id, "confirmed": False},
+        headers=headers,
+    )
+    assert unconfirmed.status_code == 409
+
+    applied = client.post(
+        "/api/local/led/blinky/shared-legend/apply",
+        json={"preview_id": preview_id, "confirmed": True},
+        headers=headers,
+    )
+    assert applied.status_code == 200
+    assert applied.json()["status"] == "applied"
+    assert applied.json()["ledblinky_restart"]["old_pids"] == [123]
+    assert applied.json()["ledblinky_restart"]["new_pids"] == [456]
+    assert applied.json()["physical_verified"] is False

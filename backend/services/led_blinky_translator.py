@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import logging
 import re
+import secrets
+import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from pathlib import Path
@@ -13,7 +17,7 @@ from xml.dom import minidom
 from datetime import datetime
 
 from backend.constants.drive_root import get_drive_root, get_ledblinky_root
-from backend.services.led_transaction import transactional_write_text
+from backend.services.led_transaction import transactional_write_set, transactional_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +251,91 @@ DEFAULT_INPUT_CODES = {
     "CONTROL_TRACKBALL": "TRACKBALL",
 }
 
+SHARED_LEGEND_PREVIEW_TTL_SECONDS = 10 * 60
+_SHARED_LEGEND_PREVIEWS: Dict[str, Dict[str, Any]] = {}
+_INPUT_CODE_TAG_RE = re.compile(r"<port\b[^>]*\binputCodes=\"[^\"]*\"[^>]*/?>", re.IGNORECASE)
+_ATTRIBUTE_RE_TEMPLATE = r'\b{attribute}="([^"]*)"'
+_MAME_CABINET_CONTROL_RE = re.compile(
+    r"^(?:P[12]_BUTTON[1-8]|START[12]|COIN[12])$",
+    re.IGNORECASE,
+)
+_MAME_INPUT_TOKEN_RE = re.compile(r"^(?:JOYCODE|KEYCODE|MOUSECODE)_[A-Z0-9_]+$")
+
+
+class SharedLegendError(RuntimeError):
+    """Raised when the LED and Chuck legends cannot be joined safely."""
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _decode_utf8(payload: bytes, *, label: str) -> tuple[str, bool]:
+    has_bom = payload.startswith(b"\xef\xbb\xbf")
+    try:
+        return payload.decode("utf-8-sig"), has_bom
+    except UnicodeDecodeError as exc:
+        raise SharedLegendError(f"{label} is not UTF-8: {exc}") from exc
+
+
+def _encode_utf8(text: str, *, with_bom: bool) -> bytes:
+    payload = text.encode("utf-8")
+    return (b"\xef\xbb\xbf" + payload) if with_bom else payload
+
+
+def _attribute(tag: str, name: str) -> str:
+    match = re.search(
+        _ATTRIBUTE_RE_TEMPLATE.format(attribute=re.escape(name)),
+        tag,
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else ""
+
+
+def _replace_attribute(tag: str, name: str, value: str) -> str:
+    pattern = re.compile(
+        rf'(\b{re.escape(name)}=")[^"]*(")',
+        re.IGNORECASE,
+    )
+    if not pattern.search(tag):
+        raise SharedLegendError(f'LEDBlinky port is missing required "{name}" attribute')
+    return pattern.sub(lambda match: f"{match.group(1)}{value}{match.group(2)}", tag, count=1)
+
+
+def _replace_matching_input_token(current: str, authoritative: str) -> str:
+    """Replace only the authoritative token family, preserving vendor fallbacks."""
+
+    token = str(authoritative or "").strip().upper()
+    if not _MAME_INPUT_TOKEN_RE.fullmatch(token):
+        raise SharedLegendError(f"Unsupported MAME input code in Chuck profile: {authoritative}")
+    family = token.split("_", 1)[0] + "_"
+    values = [value for value in str(current or "").split("|") if value]
+    replaced = False
+    updated: list[str] = []
+    for value in values:
+        if value.upper().startswith(family):
+            if not replaced:
+                updated.append(token)
+                replaced = True
+            continue
+        updated.append(value)
+    if not replaced:
+        updated.append(token)
+    return "|" + "|".join(updated)
+
+
+def _shared_legend_blocker_code(message: str) -> str:
+    normalized = str(message or "").lower()
+    if "mame.ini" in normalized or "controller profile" in normalized or "ctrlr" in normalized:
+        return "controller_profile_not_ready"
+    if "settings.ini" in normalized or "mamecontrollerfile" in normalized:
+        return "ledblinky_settings_not_ready"
+    if "inputmap" in normalized or "input map" in normalized or "port" in normalized:
+        return "ledblinky_input_map_not_ready"
+    if "binding" in normalized:
+        return "cabinet_binding_not_ready"
+    return "shared_legend_not_ready"
+
 
 def _sanitize_genre_value(value: Optional[str]) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (value or "").strip().lower()).strip()
@@ -341,6 +430,8 @@ class LEDBlinkyTranslator:
     SOURCE_RELATIVE_PATH = Path("configs/ledblinky/led_channels.json")
     TARGET_FILENAME = "LEDBlinkyInputMap.xml"
     CONTROLS_FILENAME = "LEDBlinkyControls.xml"
+    SETTINGS_FILENAME = "Settings.ini"
+    MAME_RELATIVE_PATH = Path("Emulators") / "MAME"
 
     @classmethod
     def _drive_root(cls, drive_root: Optional[Path] = None) -> Path:
@@ -357,6 +448,236 @@ class LEDBlinkyTranslator:
     @classmethod
     def controls_xml_path(cls, drive_root: Optional[Path] = None) -> Path:
         return get_ledblinky_root(cls._drive_root(drive_root)) / cls.CONTROLS_FILENAME
+
+    @classmethod
+    def settings_path(cls, drive_root: Optional[Path] = None) -> Path:
+        return get_ledblinky_root(cls._drive_root(drive_root)) / cls.SETTINGS_FILENAME
+
+    @classmethod
+    def mame_root(cls, drive_root: Optional[Path] = None) -> Path:
+        return cls._drive_root(drive_root) / cls.MAME_RELATIVE_PATH
+
+    @classmethod
+    def resolve_active_mame_controller_profile(
+        cls,
+        drive_root: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Resolve the exact controller profile selected by the live MAME ini."""
+
+        root = cls._drive_root(drive_root)
+        mame_root = cls.mame_root(root)
+        ini_path = mame_root / "mame.ini"
+        if not ini_path.exists():
+            raise SharedLegendError(f"MAME mame.ini is missing: {ini_path}")
+        ini_bytes = ini_path.read_bytes()
+        ini_text, _with_bom = _decode_utf8(ini_bytes, label="MAME mame.ini")
+
+        ctrlr_matches = re.findall(
+            r"^[ \t]*ctrlr[ \t]+([^#;\r\n]+?)[ \t]*\r?$",
+            ini_text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        profiles = {
+            value.strip()
+            for value in ctrlr_matches
+            if value.strip() and value.strip().lower() not in {"none", "default"}
+        }
+        if len(profiles) != 1:
+            raise SharedLegendError(
+                "MAME controller profile selection is missing or ambiguous in "
+                f"{ini_path}: {sorted(profiles)}"
+            )
+        profile_name = next(iter(profiles))
+        if Path(profile_name).suffix and Path(profile_name).suffix.lower() != ".cfg":
+            raise SharedLegendError(f"Unsupported MAME controller profile name: {profile_name}")
+        profile_filename = profile_name if profile_name.lower().endswith(".cfg") else f"{profile_name}.cfg"
+
+        path_matches = re.findall(
+            r"^[ \t]*ctrlrpath[ \t]+([^#\r\n]+?)[ \t]*\r?$",
+            ini_text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        raw_paths = path_matches[-1].strip() if path_matches else "ctrlr"
+        candidates: list[Path] = []
+        for raw_path in re.split(r"[;]", raw_paths):
+            value = raw_path.strip().strip('"')
+            if not value:
+                continue
+            base = Path(value)
+            if not base.is_absolute():
+                base = mame_root / base
+            candidate = (base / profile_filename).resolve()
+            if candidate.exists() and candidate not in candidates:
+                candidates.append(candidate)
+        if len(candidates) != 1:
+            raise SharedLegendError(
+                f"Active MAME controller profile could not be resolved uniquely: {profile_name}; "
+                f"found {len(candidates)} matching files"
+            )
+        profile_path = candidates[0]
+        try:
+            profile_path.relative_to(root.resolve())
+        except ValueError as exc:
+            raise SharedLegendError(
+                f"Active MAME controller profile is outside the cabinet drive: {profile_path}"
+            ) from exc
+        return {
+            "profile_name": Path(profile_filename).stem,
+            "profile_path": profile_path,
+            "profile_relative_path": profile_path.relative_to(root.resolve()).as_posix(),
+            "profile_sha256": _sha256_bytes(profile_path.read_bytes()),
+            "mame_ini_path": ini_path,
+            "mame_ini_relative_path": ini_path.relative_to(root.resolve()).as_posix(),
+            "mame_ini_sha256": _sha256_bytes(ini_bytes),
+        }
+
+    @classmethod
+    def _load_controller_sequences(cls, profile_path: Path) -> Dict[str, str]:
+        try:
+            root = ET.parse(profile_path).getroot()
+        except (ET.ParseError, OSError) as exc:
+            raise SharedLegendError(
+                f"Active MAME controller profile is invalid: {profile_path}: {exc}"
+            ) from exc
+        sequences: Dict[str, str] = {}
+        for port in root.findall(".//port"):
+            control = str(port.get("type") or port.get("tag") or "").strip().upper()
+            if not _MAME_CABINET_CONTROL_RE.fullmatch(control):
+                continue
+            standard = next(
+                (
+                    node
+                    for node in port.findall("newseq")
+                    if str(node.get("type") or "").strip().lower() == "standard"
+                ),
+                None,
+            )
+            code = str(standard.text or "").strip().upper() if standard is not None else ""
+            if not _MAME_INPUT_TOKEN_RE.fullmatch(code):
+                raise SharedLegendError(
+                    f"Active MAME controller profile has an unsupported standard sequence "
+                    f"for {control}: {code or '<missing>'}"
+                )
+            previous = sequences.get(control)
+            if previous and previous != code:
+                raise SharedLegendError(
+                    f"Active MAME controller profile defines conflicting sequences for {control}"
+                )
+            sequences[control] = code
+        if not sequences:
+            raise SharedLegendError(
+                f"Active MAME controller profile contains no P1/P2 cabinet controls: {profile_path}"
+            )
+        duplicates: Dict[str, list[str]] = {}
+        for control, code in sequences.items():
+            duplicates.setdefault(code, []).append(control)
+        collisions = {
+            code: controls
+            for code, controls in duplicates.items()
+            if len(controls) > 1
+        }
+        if collisions:
+            raise SharedLegendError(
+                f"Active MAME controller profile reuses physical input codes: {collisions}"
+            )
+        return sequences
+
+    @classmethod
+    def _load_binding_sequences(
+        cls,
+        drive_root: Optional[Path] = None,
+    ) -> Optional[Dict[str, str]]:
+        """Return accepted binding codes, or None when bootstrap must use Chuck."""
+
+        root = cls._drive_root(drive_root)
+        binding_path = root / "config" / "mappings" / "cabinet_bindings.json"
+        if not binding_path.exists():
+            return None
+        try:
+            document = json.loads(binding_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SharedLegendError(f"Cabinet binding record is unreadable: {exc}") from exc
+        if not isinstance(document, dict) or int(document.get("version") or 0) < 2:
+            return None
+        if document.get("missing_controls"):
+            raise SharedLegendError("Cabinet binding record is incomplete")
+        bindings = document.get("bindings")
+        if not isinstance(bindings, dict):
+            raise SharedLegendError("Cabinet binding record has no bindings")
+
+        from backend.services.mame_config_generator import (
+            _convert_captured_to_mame_joycode,
+            _get_keycode_for_control,
+        )
+
+        sequences: Dict[str, str] = {}
+        for logical, binding in bindings.items():
+            vendor_control = LOGICAL_TO_CONTROL.get(str(logical).strip().lower())
+            if not vendor_control or not _MAME_CABINET_CONTROL_RE.fullmatch(vendor_control):
+                continue
+            captured = binding.get("input") if isinstance(binding, dict) else None
+            if not isinstance(captured, dict) or not captured.get("keycode"):
+                raise SharedLegendError(f"Cabinet binding is missing captured input for {logical}")
+            if captured.get("source_matches_cabinet") is False:
+                raise SharedLegendError(
+                    f"Cabinet binding for {logical} came from a non-authoritative source"
+                )
+            input_mode = str(captured.get("input_mode") or "xinput").strip().lower()
+            if input_mode == "keyboard":
+                code = _get_keycode_for_control(str(logical), captured)
+            else:
+                code = _convert_captured_to_mame_joycode(
+                    str(captured["keycode"]),
+                    str(logical),
+                )
+            normalized = str(code or "").strip().upper()
+            if not _MAME_INPUT_TOKEN_RE.fullmatch(normalized):
+                raise SharedLegendError(
+                    f"Cabinet binding produced an unsupported input code for {logical}: {normalized}"
+                )
+            sequences[vendor_control] = normalized
+        if not sequences:
+            raise SharedLegendError("Cabinet binding record contains no LED-addressable controls")
+        return sequences
+
+    @classmethod
+    def resolve_shared_input_codes(
+        cls,
+        drive_root: Optional[Path] = None,
+    ) -> tuple[Dict[str, str], Dict[str, Any]]:
+        """Resolve accepted cabinet codes, falling back to the active Chuck profile."""
+
+        root = cls._drive_root(drive_root)
+        controller = cls.resolve_active_mame_controller_profile(root)
+        controller_sequences = cls._load_controller_sequences(controller["profile_path"])
+        binding_sequences = cls._load_binding_sequences(root)
+        if binding_sequences is not None:
+            missing = sorted(set(controller_sequences) - set(binding_sequences))
+            conflicts = {
+                control: {
+                    "binding": binding_sequences[control],
+                    "controller": controller_sequences[control],
+                }
+                for control in sorted(set(binding_sequences) & set(controller_sequences))
+                if binding_sequences[control] != controller_sequences[control]
+            }
+            if missing or conflicts:
+                raise SharedLegendError(
+                    "Accepted cabinet binding does not agree with the active Chuck controller "
+                    f"profile; missing={missing}, conflicts={conflicts}"
+                )
+            sequences = binding_sequences
+            source = "cabinet_binding"
+        else:
+            sequences = controller_sequences
+            source = "active_chuck_controller_profile"
+        return sequences, {
+            "input_code_source": source,
+            **{
+                key: str(value) if isinstance(value, Path) else value
+                for key, value in controller.items()
+            },
+        }
     
     @classmethod
     def load_mapping(cls, drive_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -462,6 +783,25 @@ class LEDBlinkyTranslator:
         return vendor_codes.get(control_name) or DEFAULT_INPUT_CODES.get(control_name)
 
     @classmethod
+    def _resolve_shared_input_code_string(
+        cls,
+        logical_id: str,
+        vendor_codes: Dict[str, str],
+        shared_codes: Dict[str, str],
+    ) -> Optional[str]:
+        base_id, _component = cls._split_rgb_component(logical_id)
+        control_name = LOGICAL_TO_CONTROL.get(base_id)
+        current = cls._resolve_input_codes(logical_id, vendor_codes)
+        if not control_name or not _MAME_CABINET_CONTROL_RE.fullmatch(control_name):
+            return current
+        authoritative = shared_codes.get(control_name)
+        if not authoritative:
+            raise SharedLegendError(
+                f"Shared legend has no authoritative input code for {control_name}"
+            )
+        return _replace_matching_input_token(current or "", authoritative)
+
+    @classmethod
     def _normalized_entries(cls, channels: Dict[str, Any]) -> List[Dict[str, Any]]:
         entries: List[Dict[str, Any]] = []
         rgb_bases = {
@@ -529,6 +869,24 @@ class LEDBlinkyTranslator:
         root.set("format", "vendor-compatible")
 
         vendor_codes = cls._load_vendor_input_codes(root_path)
+        requires_shared_legend = any(
+            _MAME_CABINET_CONTROL_RE.fullmatch(
+                LOGICAL_TO_CONTROL.get(cls._split_rgb_component(entry["logical_id"])[0], "")
+            )
+            for entry in entries
+        )
+        if requires_shared_legend:
+            try:
+                shared_codes, shared_source = cls.resolve_shared_input_codes(root_path)
+            except SharedLegendError as exc:
+                return {
+                    "success": False,
+                    "error": str(exc),
+                    "blocker_code": _shared_legend_blocker_code(str(exc)),
+                }
+        else:
+            shared_codes = {}
+            shared_source = {"input_code_source": "vendor_non_cabinet_controls"}
         unknown_ids: List[str] = []
         grouped: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
         for entry in entries:
@@ -543,7 +901,18 @@ class LEDBlinkyTranslator:
             )
             for entry in controller_entries:
                 logical_id = entry["logical_id"]
-                input_codes = cls._resolve_input_codes(logical_id, vendor_codes)
+                try:
+                    input_codes = cls._resolve_shared_input_code_string(
+                        logical_id,
+                        vendor_codes,
+                        shared_codes,
+                    )
+                except SharedLegendError as exc:
+                    return {
+                        "success": False,
+                        "error": str(exc),
+                        "blocker_code": _shared_legend_blocker_code(str(exc)),
+                    }
                 if not input_codes:
                     unknown_ids.append(logical_id)
                     logger.warning("[Translator] Unknown logical ID: %s", logical_id)
@@ -602,12 +971,411 @@ class LEDBlinkyTranslator:
             "backup_path": transaction.get("backup_path"),
             "readback_verified": transaction.get("readback_verified", False),
             "audit_log_written": transaction.get("audit_log_written", False),
+            "shared_legend_source": shared_source,
         }
         
         if unknown_ids:
             result["warnings"] = {"unknown_logical_ids": unknown_ids}
         
         return result
+
+    @classmethod
+    def _patch_existing_input_map(
+        cls,
+        current_text: str,
+        shared_codes: Dict[str, str],
+    ) -> tuple[str, list[Dict[str, Any]]]:
+        try:
+            root = ET.fromstring(current_text)
+        except ET.ParseError as exc:
+            raise SharedLegendError(f"LEDBlinkyInputMap.xml is invalid: {exc}") from exc
+        if root.tag != "LEDBlinkyInputMap":
+            raise SharedLegendError(
+                f"LEDBlinkyInputMap.xml has an unexpected root element: {root.tag}"
+            )
+
+        addresses: Dict[str, list[Dict[str, str]]] = {}
+        for controller in root.findall("ledController"):
+            controller_id = str(controller.get("id") or "").strip()
+            for port in controller.findall("port"):
+                label = str(port.get("label") or "").strip().upper()
+                if _MAME_CABINET_CONTROL_RE.fullmatch(label):
+                    addresses.setdefault(label, []).append(
+                        {
+                            "controller_id": controller_id,
+                            "port": str(port.get("number") or "").strip(),
+                        }
+                    )
+        required = sorted(addresses)
+        missing = [label for label in required if label not in shared_codes]
+        if missing:
+            raise SharedLegendError(
+                f"Shared legend is missing input codes required by LEDBlinkyInputMap.xml: {missing}"
+            )
+
+        observed_before: Dict[str, set[str]] = {}
+        observed_after: Dict[str, set[str]] = {}
+
+        def replace_tag(match: re.Match[str]) -> str:
+            tag = match.group(0)
+            label = _attribute(tag, "label").strip().upper()
+            if label not in addresses:
+                return tag
+            current = _attribute(tag, "inputCodes")
+            updated = _replace_matching_input_token(current, shared_codes[label])
+            observed_before.setdefault(label, set()).add(current)
+            observed_after.setdefault(label, set()).add(updated)
+            return _replace_attribute(tag, "inputCodes", updated)
+
+        updated_text = _INPUT_CODE_TAG_RE.sub(replace_tag, current_text)
+        unvisited = [label for label in required if label not in observed_before]
+        if unvisited:
+            raise SharedLegendError(
+                f"LEDBlinkyInputMap.xml controls could not be patched safely: {unvisited}"
+            )
+        inconsistent = {
+            label: sorted(values)
+            for label, values in observed_before.items()
+            if len(values) > 1
+        }
+        if inconsistent:
+            raise SharedLegendError(
+                f"LEDBlinkyInputMap.xml has inconsistent RGB input codes: {inconsistent}"
+            )
+
+        mismatches = []
+        for label in required:
+            before = next(iter(observed_before[label]))
+            after = next(iter(observed_after[label]))
+            if before != after:
+                mismatches.append(
+                    {
+                        "control": label,
+                        "addresses": addresses[label],
+                        "before": before,
+                        "after": after,
+                        "authoritative_code": shared_codes[label],
+                    }
+                )
+        return updated_text, mismatches
+
+    @classmethod
+    def _patch_mame_controller_setting(
+        cls,
+        current_text: str,
+        profile_path: Path,
+    ) -> tuple[str, bool, str]:
+        pattern = re.compile(
+            r"^([ \t]*MameControllerFile[ \t]*=)[^\r\n]*",
+            re.IGNORECASE | re.MULTILINE,
+        )
+        matches = list(pattern.finditer(current_text))
+        if len(matches) != 1:
+            raise SharedLegendError(
+                "LEDBlinky Settings.ini must contain exactly one MameControllerFile setting"
+            )
+        expected = str(profile_path)
+        current_value = matches[0].group(0).split("=", 1)[1].strip()
+        updated = pattern.sub(
+            lambda match: f"{match.group(1)}{expected}",
+            current_text,
+            count=1,
+        )
+        return updated, current_value.lower() != expected.lower(), current_value
+
+    @staticmethod
+    def _input_map_semantic_fingerprint(input_map_text: str) -> str:
+        """Fingerprint cabinet control meaning without depending on XML formatting."""
+
+        try:
+            root = ET.fromstring(input_map_text)
+        except ET.ParseError as exc:
+            raise SharedLegendError(f"LEDBlinkyInputMap.xml is invalid: {exc}") from exc
+        semantics = []
+        for controller in root.findall("ledController"):
+            controller_id = str(controller.get("id") or "").strip()
+            for port in controller.findall("port"):
+                label = str(port.get("label") or "").strip().upper()
+                if not _MAME_CABINET_CONTROL_RE.fullmatch(label):
+                    continue
+                semantics.append(
+                    {
+                        "controller_id": controller_id,
+                        "port": str(port.get("number") or "").strip(),
+                        "label": label,
+                        "type": str(port.get("type") or "").strip().upper(),
+                        "input_codes": [
+                            token.strip().upper()
+                            for token in str(port.get("inputCodes") or "").split("|")
+                            if token.strip()
+                        ],
+                    }
+                )
+        if not semantics:
+            raise SharedLegendError(
+                "LEDBlinkyInputMap.xml contains no P1/P2 cabinet control semantics"
+            )
+        return _sha256_bytes(
+            json.dumps(
+                sorted(
+                    semantics,
+                    key=lambda item: (
+                        item["controller_id"],
+                        0 if item["port"].isdigit() else 1,
+                        int(item["port"]) if item["port"].isdigit() else item["port"],
+                        item["label"],
+                        item["type"],
+                    ),
+                ),
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        )
+
+    @staticmethod
+    def _unified_diff(before: str, after: str, label: str) -> str:
+        return "".join(
+            difflib.unified_diff(
+                before.splitlines(keepends=True),
+                after.splitlines(keepends=True),
+                fromfile=f"{label}:before",
+                tofile=f"{label}:after",
+            )
+        )
+
+    @classmethod
+    def _build_shared_legend_proposal(
+        cls,
+        drive_root: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        root = cls._drive_root(drive_root).resolve()
+        input_map_path = cls.xml_path(root).resolve()
+        settings_path = cls.settings_path(root).resolve()
+        for path, label in (
+            (input_map_path, "LEDBlinkyInputMap.xml"),
+            (settings_path, "LEDBlinky Settings.ini"),
+        ):
+            if not path.exists():
+                raise SharedLegendError(f"{label} is missing: {path}")
+
+        shared_codes, source = cls.resolve_shared_input_codes(root)
+        profile_path = Path(str(source["profile_path"])).resolve()
+
+        input_before = input_map_path.read_bytes()
+        input_text, input_bom = _decode_utf8(
+            input_before,
+            label="LEDBlinkyInputMap.xml",
+        )
+        input_updated, mismatches = cls._patch_existing_input_map(
+            input_text,
+            shared_codes,
+        )
+        input_after = _encode_utf8(input_updated, with_bom=input_bom)
+
+        settings_before = settings_path.read_bytes()
+        settings_text, settings_bom = _decode_utf8(
+            settings_before,
+            label="LEDBlinky Settings.ini",
+        )
+        settings_updated, settings_mismatch, previous_controller_file = (
+            cls._patch_mame_controller_setting(settings_text, profile_path)
+        )
+        settings_after = _encode_utf8(settings_updated, with_bom=settings_bom)
+        semantic_fingerprint = cls._input_map_semantic_fingerprint(input_updated)
+
+        writes = []
+        diffs: Dict[str, str] = {}
+        for path, before, after, label in (
+            (input_map_path, input_before, input_after, cls.TARGET_FILENAME),
+            (settings_path, settings_before, settings_after, cls.SETTINGS_FILENAME),
+        ):
+            if before == after:
+                continue
+            before_text, _ = _decode_utf8(before, label=label)
+            after_text, _ = _decode_utf8(after, label=label)
+            writes.append(
+                {
+                    "target_path": path,
+                    "expected_before": before,
+                    "payload": after,
+                }
+            )
+            diffs[path.relative_to(root).as_posix()] = cls._unified_diff(
+                before_text,
+                after_text,
+                path.relative_to(root).as_posix(),
+            )
+
+        fingerprint = hashlib.sha256()
+        for path, before, after in (
+            (input_map_path, input_before, input_after),
+            (settings_path, settings_before, settings_after),
+        ):
+            fingerprint.update(str(path).encode("utf-8"))
+            fingerprint.update(b"\0")
+            fingerprint.update(before)
+            fingerprint.update(b"\0")
+            fingerprint.update(after)
+            fingerprint.update(b"\0")
+        fingerprint.update(str(source.get("profile_sha256") or "").encode("ascii"))
+
+        return {
+            "fingerprint": fingerprint.hexdigest(),
+            "created_at": time.time(),
+            "expires_at": time.time() + SHARED_LEGEND_PREVIEW_TTL_SECONDS,
+            "writes": writes,
+            "mismatches": mismatches,
+            "settings_mismatch": settings_mismatch,
+            "previous_mame_controller_file": previous_controller_file,
+            "expected_mame_controller_file": str(profile_path),
+            "targets": [
+                Path(write["target_path"]).relative_to(root).as_posix()
+                for write in writes
+            ],
+            "diffs": diffs,
+            "source": source,
+            "shared_codes": shared_codes,
+            "semantic_fingerprint": semantic_fingerprint,
+            "drive_root": root,
+        }
+
+    @classmethod
+    def _public_shared_legend_result(
+        cls,
+        proposal: Dict[str, Any],
+        *,
+        preview_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        has_changes = bool(proposal["writes"])
+        return {
+            "status": "ready" if has_changes else "in_sync",
+            "ready": True,
+            "has_changes": has_changes,
+            "preview_id": preview_id,
+            "expires_at": proposal["expires_at"] if preview_id else None,
+            "mismatch_count": len(proposal["mismatches"]),
+            "mismatches": proposal["mismatches"],
+            "settings_mismatch": proposal["settings_mismatch"],
+            "previous_mame_controller_file": proposal["previous_mame_controller_file"],
+            "expected_mame_controller_file": proposal["expected_mame_controller_file"],
+            "targets": proposal["targets"],
+            "diffs": proposal["diffs"],
+            "sources": proposal["source"],
+            "semantic_fingerprint": proposal["semantic_fingerprint"],
+            "blockers": [],
+            "blocker_codes": [],
+            "physical_verified": False,
+        }
+
+    @classmethod
+    def preview_shared_legend(
+        cls,
+        drive_root: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        for token, entry in list(_SHARED_LEGEND_PREVIEWS.items()):
+            if float(entry.get("expires_at") or 0) <= now:
+                _SHARED_LEGEND_PREVIEWS.pop(token, None)
+        try:
+            proposal = cls._build_shared_legend_proposal(drive_root)
+        except SharedLegendError as exc:
+            return {
+                "status": "blocked",
+                "ready": False,
+                "has_changes": False,
+                "preview_id": None,
+                "mismatch_count": 0,
+                "mismatches": [],
+                "targets": [],
+                "diffs": {},
+                "blockers": [str(exc)],
+                "blocker_codes": [_shared_legend_blocker_code(str(exc))],
+                "physical_verified": False,
+            }
+        preview_id = secrets.token_hex(32)
+        _SHARED_LEGEND_PREVIEWS[preview_id] = proposal
+        return cls._public_shared_legend_result(proposal, preview_id=preview_id)
+
+    @classmethod
+    def shared_legend_status(
+        cls,
+        drive_root: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        try:
+            proposal = cls._build_shared_legend_proposal(drive_root)
+        except SharedLegendError as exc:
+            return {
+                "status": "blocked",
+                "ready": False,
+                "mismatch_count": 0,
+                "settings_match": False,
+                "blockers": [str(exc)],
+                "blocker_codes": [_shared_legend_blocker_code(str(exc))],
+                "physical_verified": False,
+            }
+        result = cls._public_shared_legend_result(proposal)
+        result["ready"] = not result["has_changes"]
+        result["status"] = "ready" if result["ready"] else "repair_required"
+        result["settings_match"] = not proposal["settings_mismatch"]
+        return result
+
+    @classmethod
+    def apply_shared_legend(
+        cls,
+        preview_id: str,
+        *,
+        drive_root: Optional[Path] = None,
+        updated_by: str,
+    ) -> Dict[str, Any]:
+        proposal = _SHARED_LEGEND_PREVIEWS.get(str(preview_id or ""))
+        if not proposal or float(proposal.get("expires_at") or 0) <= time.time():
+            _SHARED_LEGEND_PREVIEWS.pop(str(preview_id or ""), None)
+            raise SharedLegendError(
+                "Shared legend preview is missing or expired; preview again before applying"
+            )
+        root = cls._drive_root(drive_root).resolve()
+        if Path(proposal["drive_root"]).resolve() != root:
+            raise SharedLegendError("Shared legend preview belongs to another cabinet drive")
+        current = cls._build_shared_legend_proposal(root)
+        if current["fingerprint"] != proposal["fingerprint"]:
+            raise SharedLegendError(
+                "Shared legend preview is stale because the InputMap, Settings, "
+                "MAME controller selection, or Chuck profile changed"
+            )
+        if not proposal["writes"]:
+            _SHARED_LEGEND_PREVIEWS.pop(preview_id, None)
+            return {
+                "status": "no_changes",
+                **cls._public_shared_legend_result(proposal),
+            }
+        transaction = transactional_write_set(
+            drive_root=root,
+            writes=proposal["writes"],
+            audit_entry={
+                "scope": "ledblinky_shared_legend",
+                "action": "shared_legend_apply",
+                "updated_by": str(updated_by or "unknown"),
+                "input_code_source": proposal["source"]["input_code_source"],
+                "controller_profile": proposal["source"]["profile_relative_path"],
+                "mismatch_count": len(proposal["mismatches"]),
+            },
+        )
+        _SHARED_LEGEND_PREVIEWS.pop(preview_id, None)
+        status = cls.shared_legend_status(root)
+        if not status.get("ready"):
+            raise SharedLegendError(
+                "Shared legend files were written but semantic readback did not agree"
+            )
+        return {
+            "status": "applied",
+            "preview_id": preview_id,
+            "transaction": transaction,
+            "semantic_readback": status,
+            "mismatch_count": len(proposal["mismatches"]),
+            "mismatches": proposal["mismatches"],
+            "sources": proposal["source"],
+            "physical_verified": False,
+        }
     
     @classmethod
     def validate_xml(cls, drive_root: Optional[Path] = None) -> Dict[str, Any]:
@@ -659,6 +1427,31 @@ class LEDBlinkyTranslator:
                     label = port.get("label") or ""
                     if not label or " " in label:
                         raise ValueError(f"Non-canonical LEDBlinky port label: {label or '<missing>'}")
+            cabinet_labels = {
+                str(port.get("label") or "").strip().upper()
+                for port in ports
+                if _MAME_CABINET_CONTROL_RE.fullmatch(
+                    str(port.get("label") or "").strip().upper()
+                )
+            }
+            if cabinet_labels:
+                shared_codes, shared_source = cls.resolve_shared_input_codes(drive_root)
+                current_text, _with_bom = _decode_utf8(
+                    xml_path.read_bytes(),
+                    label="LEDBlinkyInputMap.xml",
+                )
+                _updated, mismatches = cls._patch_existing_input_map(
+                    current_text,
+                    shared_codes,
+                )
+                if mismatches:
+                    controls = [entry["control"] for entry in mismatches]
+                    raise ValueError(
+                        "LEDBlinkyInputMap.xml disagrees with the shared Chuck legend for "
+                        + ", ".join(controls)
+                    )
+            else:
+                shared_source = {"input_code_source": "vendor_non_cabinet_controls"}
             return {
                 "valid": True,
                 "path": str(xml_path),
@@ -669,8 +1462,9 @@ class LEDBlinkyTranslator:
                 "generated_by": root.get("generatedBy", "unknown"),
                 "generated_at": root.get("generatedAt", "unknown"),
                 "source": root.get("source", ""),
+                "shared_legend_source": shared_source,
             }
-        except (ET.ParseError, TypeError, ValueError) as exc:
+        except (ET.ParseError, OSError, SharedLegendError, TypeError, ValueError) as exc:
             return {
                 "valid": False,
                 "error": f"XML validation error: {exc}",

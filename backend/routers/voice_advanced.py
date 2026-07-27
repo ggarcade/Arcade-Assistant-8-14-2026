@@ -1,6 +1,6 @@
 """Voice Vicky Advanced NLP router with multi-stage parsing pipeline."""
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
@@ -10,6 +10,7 @@ import structlog
 import os
 from backend.services.supabase_client import send_telemetry as sb_send_telemetry
 from backend.services.led_priority_arbiter import get_led_arbiter, LEDPriority
+from backend.services.policies import require_scope
 
 from ..services.voice.pipeline import get_pipeline, ParsingPipeline, ParseResult
 from ..services.voice.models import LightingIntent
@@ -162,8 +163,8 @@ async def parse_preview(
 
 @router.post("/lighting-command-advanced")
 async def process_lighting_command_advanced(
-    request: LightingCommandRequest,
-    pipeline: ParsingPipeline = Depends(get_parsing_pipeline)
+    payload: LightingCommandRequest,
+    request: Request,
 ):
     """
     Process lighting command with advanced multi-stage parsing.
@@ -176,22 +177,25 @@ async def process_lighting_command_advanced(
     - data: {"stage": "best", "intent": {...}, "status": "applying"}
     - data: {"status": "complete", "success": true}
     """
+    require_scope(request, "state")
+    pipeline = await get_parsing_pipeline()
+
     async def event_generator():
         try:
-            yield f"data: {json.dumps({'status': 'parsing', 'transcript': request.transcript})}\n\n"
+            yield f"data: {json.dumps({'status': 'parsing', 'transcript': payload.transcript})}\n\n"
 
             # Build context
             context = {}
-            if request.user_id:
-                context['user_id'] = request.user_id
-            if request.active_panel:
-                context['active_panel'] = request.active_panel
+            if payload.user_id:
+                context['user_id'] = payload.user_id
+            if payload.active_panel:
+                context['active_panel'] = payload.active_panel
 
             # Parse through pipeline
             best_result = None
             best_confidence = 0.0
 
-            async for result in pipeline.parse(request.transcript, context):
+            async for result in pipeline.parse(payload.transcript, context):
                 # Stream each stage result
                 stage_update = {
                     "stage": result.stage,
@@ -210,12 +214,12 @@ async def process_lighting_command_advanced(
                     best_confidence = result.confidence
 
             # Check confidence threshold
-            if not best_result or best_confidence < request.confidence_threshold:
+            if not best_result or best_confidence < payload.confidence_threshold:
                 error_update = {
                     "status": "error",
                     "error": "Low confidence - command unclear",
                     "confidence": best_confidence,
-                    "threshold": request.confidence_threshold,
+                    "threshold": payload.confidence_threshold,
                     "suggestion": "Try rephrasing or use 'parse-preview' to test"
                 }
                 yield f"data: {json.dumps(error_update)}\n\n"

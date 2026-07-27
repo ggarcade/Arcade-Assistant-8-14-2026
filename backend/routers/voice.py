@@ -1,6 +1,6 @@
 """Voice Vicky router with lighting command endpoints."""
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional
@@ -9,6 +9,7 @@ import json
 import structlog
 import os
 from backend.services.supabase_client import send_telemetry as sb_send_telemetry
+from backend.services.policies import require_scope
 
 from ..services.voice.service import VoiceService
 from ..services.voice.models import LightingIntent
@@ -47,8 +48,8 @@ def get_voice_service() -> VoiceService:
 
 @router.post("/lighting-command")
 async def process_lighting_command_stream(
-    request: LightingCommandRequest,
-    service: VoiceService = Depends(get_voice_service)
+    payload: LightingCommandRequest,
+    request: Request,
 ):
     """
     Process lighting command with streaming progress.
@@ -61,11 +62,14 @@ async def process_lighting_command_stream(
     - data: {"status": "applying", "target": "p1"}
     - data: {"status": "complete", "success": true, "tts_response": "..."}
     """
+    require_scope(request, "state")
+    service = get_voice_service()
+
     async def event_generator():
         try:
             async for update in service.process_lighting_command(
-                request.transcript,
-                request.user_id
+                payload.transcript,
+                payload.user_id
             ):
                 yield f"data: {json.dumps(update)}\n\n"
         except asyncio.TimeoutError:

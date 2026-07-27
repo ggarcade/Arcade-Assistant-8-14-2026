@@ -154,7 +154,7 @@ async function createServer(options = {}) {
       origin: Array.from(new Set([...defaultOrigins, ...flintOrigins])),
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['x-device-id', 'x-scope', 'content-type', 'authorization', 'x-panel', 'x-corr-id', 'x-turn-mode', 'x-aa-voice-confirmed', 'x-user-profile', 'x-user-name', 'cache-control', 'x-session-owner'],
+      allowedHeaders: ['x-device-id', 'x-scope', 'content-type', 'authorization', 'x-panel', 'x-corr-id', 'x-turn-mode', 'x-aa-voice-confirmed', 'x-aa-preview-required', 'x-user-profile', 'x-user-name', 'cache-control', 'x-session-owner'],
       exposedHeaders: ['x-device-id', 'x-scope', 'x-panel', 'x-corr-id', 'x-tts-quota-warn', 'x-aa-spa-build']
     };
     const corsErrors = validateCorsOptions(corsOptions);

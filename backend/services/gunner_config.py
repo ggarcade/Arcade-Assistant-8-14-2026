@@ -59,6 +59,9 @@ class GunnerConfigService:
             local_storage_path = drive_root / '.aa' / 'state' / 'gun_profiles'
 
         self.local_storage_path = _ensure_storage_path(Path(local_storage_path))
+        # V1 compatibility: readiness may still refer to the established store
+        # by its legacy name. Both names intentionally point at the same path.
+        self.legacy_storage_path = self.local_storage_path
         logger.info("Local gunner storage: %s", self.local_storage_path)
 
     def save_profile(

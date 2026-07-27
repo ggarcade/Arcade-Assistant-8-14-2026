@@ -7,6 +7,7 @@ import json
 import shutil
 
 from ..services.diffs import compute_diff, has_changes
+from ..services.gunner_safety import reject_voice_write
 from ..services.policies import is_allowed_file
 
 router = APIRouter()
@@ -206,6 +207,7 @@ async def preview_calibration(request: Request, payload: CalibrationPayload):
 @router.post("/calibrate/apply")
 async def apply_calibration(request: Request, payload: CalibrationPayload):
     _require_lightgun_scope(request, ["state"])
+    reject_voice_write(request, "gunner.lightguns.calibration.apply")
     drive_root = request.app.state.drive_root
     manifest = getattr(request.app.state, "manifest", {}) or {}
     target_file = _calibration_file(drive_root, payload.device_id)
@@ -298,6 +300,7 @@ async def preview_profile(request: Request, payload: ProfilePayload):
 @router.post("/profile/apply")
 async def apply_profile(request: Request, payload: ProfilePayload):
     _require_lightgun_scope(request, ["config", "state"])
+    reject_voice_write(request, "gunner.lightguns.profile.apply")
     drive_root = request.app.state.drive_root
     manifest = getattr(request.app.state, "manifest", {}) or {}
     target_file = _profile_file(drive_root, payload.profile_name)
@@ -358,6 +361,7 @@ async def apply_profile(request: Request, payload: ProfilePayload):
 @router.post("/profile/restore")
 async def restore_profile(request: Request, payload: ProfileRestorePayload):
     _require_lightgun_scope(request, ["state", "backup", "config"])
+    reject_voice_write(request, "gunner.lightguns.profile.restore")
     drive_root = request.app.state.drive_root
     backup_path = Path(payload.backup_path)
     if not backup_path.is_absolute():
@@ -420,6 +424,7 @@ async def preview_test(request: Request, payload: TestPayload):
 @router.post("/test/apply")
 async def apply_test(request: Request, payload: TestPayload):
     _require_lightgun_scope(request, ["state"])
+    reject_voice_write(request, "gunner.lightguns.test.apply")
     drive_root = request.app.state.drive_root
     manifest = getattr(request.app.state, "manifest", {}) or {}
     tests_dir = _tests_dir(drive_root)

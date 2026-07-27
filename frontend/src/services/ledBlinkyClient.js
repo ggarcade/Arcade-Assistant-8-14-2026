@@ -9,7 +9,15 @@ const BASE = '/api/local/led'
 const BLINKY_BASE = '/api/local/blinky'
 const PANEL_KEY = 'led-blinky'
 
-const commonHeaders = ({ panel = PANEL_KEY, scope, json = true, corrId, turnMode, voiceConfirmed } = {}) => {
+const commonHeaders = ({
+  panel = PANEL_KEY,
+  scope,
+  json = true,
+  corrId,
+  turnMode,
+  voiceConfirmed,
+  previewRequired,
+} = {}) => {
   const headers = buildStandardHeaders({
     panel,
     scope,
@@ -26,6 +34,9 @@ const commonHeaders = ({ panel = PANEL_KEY, scope, json = true, corrId, turnMode
   }
   if (voiceConfirmed) {
     headers['x-aa-voice-confirmed'] = 'true'
+  }
+  if (previewRequired) {
+    headers['x-aa-preview-required'] = 'true'
   }
 
   return headers
@@ -85,7 +96,12 @@ export async function previewLEDProfile(profile) {
 export async function applyLEDProfile(profile, options = {}) {
   const res = await fetch(`${BASE}/profile/apply`, {
     method: 'POST',
-    headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
+    headers: commonHeaders({
+      scope: 'config',
+      turnMode: options.turnMode,
+      voiceConfirmed: options.voiceConfirmed,
+      previewRequired: options.previewRequired,
+    }),
     body: JSON.stringify(profile)
   })
 
@@ -342,7 +358,12 @@ export async function previewLEDChannels(payload) {
 export async function applyLEDChannels(payload, options = {}) {
   const res = await fetch(`${BASE}/channels/apply`, {
     method: 'POST',
-    headers: commonHeaders({ scope: 'config', turnMode: options.turnMode, voiceConfirmed: options.voiceConfirmed }),
+    headers: commonHeaders({
+      scope: 'config',
+      turnMode: options.turnMode,
+      voiceConfirmed: options.voiceConfirmed,
+      previewRequired: options.previewRequired,
+    }),
     body: JSON.stringify(payload)
   })
 
@@ -391,6 +412,57 @@ export async function launchLEDBlinkyInputMap() {
 
   if (!res.ok) {
     throw await res.json().catch(() => ({ error: 'Failed to launch native LEDBlinky input-map tool' }))
+  }
+  return await res.json()
+}
+
+export async function getBlinkyDesignEffectsCatalog() {
+  const res = await fetch(`${BLINKY_BASE}/effects/catalog`, {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false })
+  })
+  if (!res.ok) {
+    throw await res.json().catch(() => ({ error: 'Failed to load Blinky design effects' }))
+  }
+  return await res.json()
+}
+
+export async function getBlinkyDesignPreferences() {
+  const res = await fetch(`${BLINKY_BASE}/design/preferences`, {
+    method: 'GET',
+    headers: commonHeaders({ scope: 'state', json: false })
+  })
+  if (!res.ok) {
+    throw await res.json().catch(() => ({ error: 'Failed to load Blinky design preferences' }))
+  }
+  return await res.json()
+}
+
+export async function previewBlinkyDesignPublication(payload) {
+  const res = await fetch(`${BLINKY_BASE}/design/publication/preview`, {
+    method: 'POST',
+    headers: commonHeaders({ scope: 'config' }),
+    body: JSON.stringify(payload)
+  })
+  if (!res.ok) {
+    throw await res.json().catch(() => ({ error: 'Blinky design publication preview failed' }))
+  }
+  return await res.json()
+}
+
+export async function applyBlinkyDesignPublication(payload, options = {}) {
+  const res = await fetch(`${BLINKY_BASE}/design/publication/apply`, {
+    method: 'POST',
+    headers: commonHeaders({
+      scope: 'config',
+      turnMode: options.turnMode,
+      voiceConfirmed: options.voiceConfirmed,
+      previewRequired: true,
+    }),
+    body: JSON.stringify(payload)
+  })
+  if (!res.ok) {
+    throw await res.json().catch(() => ({ error: 'Blinky design publication apply failed' }))
   }
   return await res.json()
 }
@@ -698,6 +770,7 @@ async function requestCabinetWorkflow(path, {
   scope = 'state',
   turnMode,
   voiceConfirmed,
+  previewRequired,
 } = {}) {
   const res = await fetch(path, {
     method,
@@ -706,6 +779,7 @@ async function requestCabinetWorkflow(path, {
       json: body !== undefined,
       turnMode,
       voiceConfirmed,
+      previewRequired,
     }),
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
@@ -758,6 +832,20 @@ export const cancelLEDCabinetMarry = () => requestCabinetWorkflow(`${BASE}/marry
   body: {},
 })
 
+export const getSharedLegendStatus = () => requestCabinetWorkflow(`${BLINKY_BASE}/shared-legend/status`)
+
+export const previewSharedLegend = () => requestCabinetWorkflow(`${BLINKY_BASE}/shared-legend/preview`, {
+  method: 'POST',
+  scope: 'config',
+  body: {},
+})
+
+export const applySharedLegend = (previewId) => requestCabinetWorkflow(`${BLINKY_BASE}/shared-legend/apply`, {
+  method: 'POST',
+  scope: 'config',
+  body: { preview_id: previewId, confirmed: true },
+})
+
 const CONTROLLER_BASE = '/api/local/controller'
 
 export const previewCabinetBindingReconciliation = () => requestCabinetWorkflow(`${CONTROLLER_BASE}/cabinet-bindings/preview`, {
@@ -774,15 +862,22 @@ export const applyCabinetBindingReconciliation = (previewId) => requestCabinetWo
 
 export const getNaturalFitStatus = () => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/status`)
 
-export const previewNaturalFit = ({ roms = [], overrides = {} } = {}) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/preview`, {
+export const previewNaturalFit = ({ roms = [], overrides = {}, presetId, preset_id } = {}) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/preview`, {
   method: 'POST',
   scope: 'config',
-  body: { roms, overrides },
+  body: {
+    ...(presetId || preset_id
+      ? { preset_id: presetId || preset_id }
+      : { roms, overrides }),
+  },
 })
 
-export const applyNaturalFit = (previewId) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/apply`, {
+export const applyNaturalFit = (previewId, options = {}) => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/apply`, {
   method: 'POST',
   scope: 'config',
+  turnMode: options.turnMode,
+  voiceConfirmed: options.voiceConfirmed,
+  previewRequired: true,
   body: { preview_id: previewId, confirmed: true },
 })
 

@@ -11,12 +11,16 @@
 import express from 'express';
 import { getConfig } from '../services/remote_config.js';
 import wizard, { getLedChannelsPath } from '../services/wiring_wizard.js';
-import { speakingMode } from '../gems/aa-blinky/index.js';
 import { resolveRequestDeviceId } from '../utils/cabinetIdentity.js';
 import fs from 'fs';
 
 const router = express.Router();
 let speakingModeActive = false;
+const isSpeakingLightEnabled = () => (
+    ['1', 'true', 'yes', 'on'].includes(
+        String(process.env.AA_TTS_SPEAKING_LIGHT_ENABLED || '').trim().toLowerCase()
+    )
+);
 
 router.get('/config', async (req, res) => {
     try {
@@ -174,14 +178,83 @@ router.get('/wizard/speaking', (req, res) => {
     res.json({ success: true, speaking: speakingModeActive });
 });
 
-router.post('/lighting/speaking', (req, res) => {
+router.post('/lighting/speaking', async (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    if (!isSpeakingLightEnabled()) {
+        speakingModeActive = false;
+        return res.json({
+            success: true,
+            status: 'disabled',
+            speaking: false,
+            authority: 'gateway',
+            effect: 'disabled',
+            hardware_effects: false
+        });
+    }
+    if (!enabled && !speakingModeActive) {
+        return res.json({
+            success: true,
+            status: 'idle',
+            speaking: false,
+            authority: 'commercial_ledblinky',
+            effect: 'none',
+            hardware_effects: false
+        });
+    }
     try {
-        const enabled = Boolean(req.body?.enabled);
-        speakingMode(enabled);
+        const backendBase = String(
+            req.app?.locals?.fastapiUrl
+            || process.env.FASTAPI_URL
+            || 'http://127.0.0.1:8000'
+        ).replace(/\/+$/, '');
+        const endpoint = enabled
+            ? '/api/local/led/pattern/run'
+            : '/api/local/led/pattern/clear';
+        const upstream = await fetch(`${backendBase}${endpoint}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'x-device-id': resolveRequestDeviceId(req) || 'UNPROVISIONED',
+                'x-panel': 'voice',
+                'x-scope': 'state',
+                ...(req.headers['x-corr-id']
+                    ? { 'x-corr-id': String(req.headers['x-corr-id']) }
+                    : {})
+            },
+            ...(enabled
+                ? { body: JSON.stringify({ pattern: 'breathe', params: { source: 'tts' } }) }
+                : {})
+        });
+        const payload = await upstream.json().catch(() => ({}));
+        if (!upstream.ok) {
+            const detail = typeof payload?.detail === 'string'
+                ? payload.detail
+                : payload?.detail?.message || payload?.error || payload?.message;
+            return res.status(502).json({
+                success: false,
+                status: 'blocked',
+                speaking: speakingModeActive,
+                authority: 'commercial_ledblinky',
+                error: detail || `Commercial LEDBlinky rejected the speaking effect (${upstream.status})`
+            });
+        }
         speakingModeActive = enabled;
-        res.json({ success: true, speaking: speakingModeActive });
+        return res.json({
+            success: true,
+            speaking: speakingModeActive,
+            authority: 'commercial_ledblinky',
+            effect: enabled ? 'breathe' : 'clear',
+            hardware_effects: true,
+            upstream: payload
+        });
     } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        return res.status(502).json({
+            success: false,
+            status: 'error',
+            speaking: speakingModeActive,
+            authority: 'commercial_ledblinky',
+            error: error?.message || 'Commercial LEDBlinky speaking effect is unavailable'
+        });
     }
 });
 

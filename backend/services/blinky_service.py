@@ -24,7 +24,6 @@ CLI Reference (LEDBlinky.exe):
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -33,7 +32,9 @@ import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, Callable
+from typing import Optional, Dict, Any, Callable, Iterable, List
+
+import psutil
 
 from backend.constants.paths import Paths
 
@@ -41,35 +42,74 @@ logger = logging.getLogger(__name__)
 RGB_COMPONENTS = ("red", "green", "blue")
 
 
+# An LED-Wiz board exposes 32 outputs. An all-off sweeps the whole board rather
+# than only the mapped ports, so a light left on an unmapped output still dies.
+PORTS_PER_LEDWIZ = 32
+
+
+COMMAND_TIMEOUT_PREFIX = "LEDBlinky did not acknowledge"
+
+
+def command_timeout_message(command: str, timeout: float) -> str:
+    """Word a CLI timeout once, here, so no caller can surface a bare "Timeout".
+
+    Every route and chat handler that shows a failed command shows this string,
+    so it has to say what was sent and why it failed, not just that it did.
+    """
+    return (
+        f"{COMMAND_TIMEOUT_PREFIX} '{command}' within {timeout:.0f}s. "
+        "The resident LEDBlinky instance is not accepting commands."
+    )
+
+
+def command_timed_out(message: Any) -> bool:
+    """True when a CLI result was an unacknowledged handoff, not some other failure."""
+    return str(message or "").startswith(COMMAND_TIMEOUT_PREFIX)
+
+
 def find_ledblinky_processes() -> list[Dict[str, Any]]:
-    """Return OS-visible LEDBlinky processes without changing vendor state."""
+    """Return OS-visible LEDBlinky processes without changing vendor state.
+
+    Enumerated in-process. This census used to shell out to PowerShell, which
+    cost a third of a second per call, blocked the event loop, and carried its
+    own five-second timeout -- and a census that ran long was swallowed into an
+    empty list, so a busy cabinet reported "no LEDBlinky is running" and every
+    caller believed it. An empty list must only ever mean empty.
+
+    A process we are not permitted to inspect keeps a null path so that
+    partition_ledblinky_processes still treats it as foreign.
+    """
     if os.name != "nt":
         return []
-    command = (
-        "Get-Process -Name LEDBlinky -ErrorAction SilentlyContinue | "
-        "Select-Object Id,Path | ConvertTo-Json -Compress"
-    )
-    try:
-        completed = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", command],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except Exception:
-        return []
-    if completed.returncode != 0 or not completed.stdout.strip():
-        return []
-    try:
-        parsed = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        return []
-    entries = parsed if isinstance(parsed, list) else [parsed]
-    return [
-        {"pid": entry.get("Id"), "path": entry.get("Path")}
-        for entry in entries
-        if isinstance(entry, dict)
-    ]
+    found: list[Dict[str, Any]] = []
+    for process in psutil.process_iter(["name"]):
+        name = process.info.get("name") or ""
+        if name.casefold() != "ledblinky.exe":
+            continue
+        try:
+            path = process.exe()
+        except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+            path = None
+        found.append({"pid": process.pid, "path": path})
+    return found
+
+
+def partition_ledblinky_processes(
+    processes: list[Dict[str, Any]],
+    expected_path: Path | str,
+) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+    """Partition same-name processes by the configured executable path."""
+    normalized_expected = os.path.normcase(os.path.abspath(str(expected_path)))
+    canonical: list[Dict[str, Any]] = []
+    foreign: list[Dict[str, Any]] = []
+    for entry in processes:
+        raw_path = str(entry.get("path") or "").strip()
+        target = canonical if (
+            raw_path
+            and os.path.normcase(os.path.abspath(raw_path)) == normalized_expected
+        ) else foreign
+        target.append(entry)
+    return canonical, foreign
 
 
 class BlinkyProcessManager:
@@ -87,7 +127,13 @@ class BlinkyProcessManager:
     
     # Debounce settings
     DEBOUNCE_MS = 250  # 250ms debounce for game selection
-    
+
+    # A cold LEDBlinky resident needs several seconds to read its
+    # configuration before it will acknowledge a handoff. Wait for the
+    # acknowledgement instead of racing it.
+    HANDOFF_READY_TIMEOUT_SECONDS = 30.0
+    HANDOFF_RETRY_SECONDS = 0.5
+
     def __new__(cls) -> 'BlinkyProcessManager':
         """Singleton pattern - only one manager per process."""
         if cls._instance is None:
@@ -280,7 +326,17 @@ class BlinkyProcessManager:
             return fallback
         return requested
 
-    async def _ensure_frontend_session(self) -> None:
+    def _process_partitions(
+        self,
+    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]], list[Dict[str, Any]]]:
+        all_processes = find_ledblinky_processes()
+        canonical, foreign = partition_ledblinky_processes(
+            all_processes,
+            self.executable_path,
+        )
+        return all_processes, canonical, foreign
+
+    async def _ensure_frontend_session(self) -> Dict[str, Any]:
         """Establish the LEDBlinky FE session before game commands.
 
         WHY(LED-IDENTITY-1): nothing calls system_start automatically at boot,
@@ -288,21 +344,47 @@ class BlinkyProcessManager:
         'commercial_ready' gate that could never become true. Game events now
         self-heal the session instead of assuming someone else started it.
         """
-        if self._is_running:
-            return
         try:
-            existing = await asyncio.to_thread(find_ledblinky_processes)
+            all_processes = await asyncio.to_thread(find_ledblinky_processes)
         except Exception:
-            existing = []
-        if existing:
+            all_processes = []
+        canonical, foreign = partition_ledblinky_processes(
+            all_processes,
+            self.executable_path,
+        )
+        stale_managed_state_reconciled = self._is_running
+        if foreign:
+            self._is_running = False
+            message = (
+                "Refused to use an LEDBlinky frontend process outside the "
+                "configured vendor executable path."
+            )
+            logger.warning("[BlinkyProcessManager] %s", message)
+            return {
+                "success": False,
+                "message": message,
+                "expected_path": str(self.executable_path),
+                "canonical_processes": [],
+                "foreign_processes": foreign,
+                "stale_managed_state_reconciled": stale_managed_state_reconciled,
+            }
+
+        if canonical:
             self._is_running = True
-            return
+            return {
+                "success": True,
+                "canonical_processes": canonical,
+                "foreign_processes": [],
+            }
+
+        self._is_running = False
         result = await self.system_start()
         if not result.get("success"):
             logger.warning(
                 "[BlinkyProcessManager] Could not establish FE session: %s",
                 result.get("message"),
             )
+        return result
 
     async def _run_cli(
         self,
@@ -360,7 +442,7 @@ class BlinkyProcessManager:
                 process.kill()
                 await process.wait()
             logger.error(f"[BlinkyProcessManager] Command timed out after {timeout}s")
-            return False, "Timeout"
+            return False, command_timeout_message(" ".join(str(arg) for arg in args), timeout)
         except Exception as e:
             logger.error(f"[BlinkyProcessManager] Command error: {e}")
             return False, str(e)
@@ -383,17 +465,63 @@ class BlinkyProcessManager:
             logger.error("[BlinkyProcessManager] Failed to launch FE primary: %s", exc)
             return False, str(exc)
 
+    async def _session_unavailable(self, event: str) -> Optional[Dict[str, Any]]:
+        """Ensure a resident is present; describe the refusal if one cannot be.
+
+        A command sent when no resident is listening is never acknowledged: the
+        secondary hangs until _run_cli gives up. Any method that fires a command
+        must ask for the session first and say so plainly when there isn't one,
+        rather than spending the timeout and reporting it as a command failure.
+
+        Returns None when the session is usable, so callers read as a guard.
+        """
+        session = await self._ensure_frontend_session()
+        if not isinstance(session, dict) or session.get("success"):
+            return None
+        return {
+            "success": False,
+            "event": event,
+            "message": session.get("message") or "LEDBlinky frontend session unavailable",
+            "expected_path": str(self.executable_path),
+            "foreign_processes": session.get("foreign_processes", []),
+            "physical_verified": False,
+        }
+
+    async def _await_handoff_ready(self) -> tuple[bool, str]:
+        """Wait until the resident actually acknowledges a command handoff.
+
+        A replacement resident appears in the process table seconds before it
+        has finished reading its configuration, and a command sent inside that
+        window is never acknowledged: the secondary hangs until _run_cli gives
+        up and reports "Timeout". Presence is not readiness, so prove readiness
+        with a frontend-start handoff rather than guessing with a sleep.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.HANDOFF_READY_TIMEOUT_SECONDS
+        attempts = 0
+        while True:
+            attempts += 1
+            success, message = await self._run_cli("1")
+            if success:
+                logger.info(
+                    "[BlinkyProcessManager] Handoff acknowledged after %d attempt(s)",
+                    attempts,
+                )
+                return True, f"Handoff acknowledged after {attempts} attempt(s)"
+            if loop.time() >= deadline:
+                return False, (
+                    "LEDBlinky started but did not acknowledge a command handoff "
+                    f"within {self.HANDOFF_READY_TIMEOUT_SECONDS:.0f}s "
+                    f"after {attempts} attempt(s); last result: {message}"
+                )
+            await asyncio.sleep(self.HANDOFF_RETRY_SECONDS)
+
     async def _terminate_stale_vendor_processes(self) -> Dict[str, Any]:
         """Terminate only LEDBlinky processes running from the configured vendor path."""
-        expected_path = os.path.normcase(os.path.abspath(str(self.executable_path)))
-        matching = []
-        refused = []
-        for entry in find_ledblinky_processes():
-            raw_path = str(entry.get("path") or "").strip()
-            if raw_path and os.path.normcase(os.path.abspath(raw_path)) == expected_path:
-                matching.append(entry)
-            else:
-                refused.append(entry)
+        matching, refused = partition_ledblinky_processes(
+            find_ledblinky_processes(),
+            self.executable_path,
+        )
 
         if refused:
             return {
@@ -443,23 +571,61 @@ class BlinkyProcessManager:
         """
         logger.info("[BlinkyProcessManager] System Start (FE mode)")
         recovery = None
-        if find_ledblinky_processes():
+        _all_processes, canonical, foreign = self._process_partitions()
+        if foreign:
+            self._is_running = False
+            return {
+                "success": False,
+                "event": "system_start",
+                "message": (
+                    "Refused to start because an LEDBlinky-named process does not "
+                    "match the configured vendor executable path."
+                ),
+                "expected_path": str(self.executable_path),
+                "foreign_processes": foreign,
+                "recovery": None,
+            }
+
+        if canonical:
             # A healthy resident instance acknowledges a new FE Start command
             # and the secondary process exits.  A timeout proves the resident
             # instance cannot accept handoffs, so replace only that exact
             # vendor process and establish a clean primary.
             success, message = await self._run_cli("1")
-            if not success and message == "Timeout":
+            if not success and command_timed_out(message):
                 recovery = await self._terminate_stale_vendor_processes()
                 if recovery.get("success"):
                     await asyncio.sleep(0.2)
                     success, message = await self._launch_primary()
+                    if success:
+                        for _attempt in range(10):
+                            _all_processes, canonical, foreign = self._process_partitions()
+                            if canonical and not foreign:
+                                break
+                            await asyncio.sleep(0.1)
+                        success = bool(canonical and not foreign)
+                        if not success:
+                            message = "Configured LEDBlinky primary was not observed"
                 else:
                     message = recovery.get("message") or "Failed to terminate stale LEDBlinky process"
         else:
             success, message = await self._launch_primary()
+            if success:
+                for _attempt in range(10):
+                    _all_processes, canonical, foreign = self._process_partitions()
+                    if canonical and not foreign:
+                        break
+                    await asyncio.sleep(0.1)
+                success = bool(canonical and not foreign)
+                if not success:
+                    message = "Configured LEDBlinky primary was not observed"
 
-        self._is_running = bool(success)
+        if success:
+            _all_processes, canonical, foreign = self._process_partitions()
+            success = bool(canonical and not foreign)
+            if not success:
+                message = "Configured LEDBlinky primary did not remain available"
+        self._is_running = bool(success and canonical)
         return {
             "success": success,
             "event": "system_start",
@@ -473,7 +639,20 @@ class BlinkyProcessManager:
         Called when Arcade Assistant exits.
         """
         logger.info("[BlinkyProcessManager] System Quit")
-        if not find_ledblinky_processes():
+        _all_processes, canonical, foreign = self._process_partitions()
+        if foreign:
+            self._is_running = False
+            return {
+                "success": False,
+                "event": "system_quit",
+                "message": (
+                    "Refused to stop while an LEDBlinky-named process outside the "
+                    "configured vendor executable path is running."
+                ),
+                "expected_path": str(self.executable_path),
+                "foreign_processes": foreign,
+            }
+        if not canonical:
             self._is_running = False
             return {
                 "success": True,
@@ -484,6 +663,141 @@ class BlinkyProcessManager:
         success, message = await self._run_cli("2")
         self._is_running = False
         return {"success": success, "event": "system_quit", "message": message}
+
+    async def restart_configuration(self) -> Dict[str, Any]:
+        """Replace the exact configured vendor resident so files are re-read."""
+
+        before = find_ledblinky_processes()
+        matching_before, refused = partition_ledblinky_processes(
+            before,
+            self.executable_path,
+        )
+        if refused:
+            return {
+                "success": False,
+                "event": "configuration_restart",
+                "message": (
+                    "Refused to restart because an LEDBlinky-named process does not "
+                    "match the configured vendor executable path."
+                ),
+                "expected_path": str(self.executable_path),
+                "refused": refused,
+                "physical_verified": False,
+            }
+
+        termination = await self._terminate_stale_vendor_processes()
+        if not termination.get("success"):
+            return {
+                "success": False,
+                "event": "configuration_restart",
+                "message": termination.get("message") or "LEDBlinky termination failed",
+                "expected_path": str(self.executable_path),
+                "old_pids": [entry.get("pid") for entry in matching_before],
+                "termination": termination,
+                "physical_verified": False,
+            }
+
+        for _attempt in range(10):
+            remaining, foreign = partition_ledblinky_processes(
+                find_ledblinky_processes(),
+                self.executable_path,
+            )
+            if foreign:
+                return {
+                    "success": False,
+                    "event": "configuration_restart",
+                    "message": "A foreign LEDBlinky process appeared during restart",
+                    "expected_path": str(self.executable_path),
+                    "foreign_processes": foreign,
+                    "physical_verified": False,
+                }
+            if not remaining:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            return {
+                "success": False,
+                "event": "configuration_restart",
+                "message": "Configured LEDBlinky process did not exit after termination",
+                "expected_path": str(self.executable_path),
+                "old_pids": [entry.get("pid") for entry in matching_before],
+                "termination": termination,
+                "physical_verified": False,
+            }
+
+        launch_success, launch_message = await self._launch_primary()
+        new_processes: list[Dict[str, Any]] = []
+        foreign_after_launch: list[Dict[str, Any]] = []
+        if launch_success:
+            for _attempt in range(20):
+                new_processes, foreign_after_launch = partition_ledblinky_processes(
+                    find_ledblinky_processes(),
+                    self.executable_path,
+                )
+                if new_processes or foreign_after_launch:
+                    break
+                await asyncio.sleep(0.1)
+        old_pids = {entry.get("pid") for entry in matching_before}
+        new_pids = {
+            entry.get("pid")
+            for entry in new_processes
+            if isinstance(entry.get("pid"), int)
+        }
+        replacement_pids = new_pids - old_pids
+        stable = bool(replacement_pids and not foreign_after_launch)
+        if stable:
+            for _attempt in range(10):
+                await asyncio.sleep(0.1)
+                observed, observed_foreign = partition_ledblinky_processes(
+                    find_ledblinky_processes(),
+                    self.executable_path,
+                )
+                observed_pids = {
+                    entry.get("pid")
+                    for entry in observed
+                    if isinstance(entry.get("pid"), int)
+                }
+                if observed_foreign or not replacement_pids.intersection(observed_pids):
+                    stable = False
+                    foreign_after_launch = observed_foreign
+                    break
+        success = bool(launch_success and stable)
+        # The caller's very next act is to send this resident a command, so a
+        # restart is not finished until the resident answers one.
+        handoff_ready: Optional[Dict[str, Any]] = None
+        if success:
+            ready, ready_message = await self._await_handoff_ready()
+            handoff_ready = {"success": ready, "message": ready_message}
+            success = ready
+        self._is_running = success
+        if success:
+            result_message = "LEDBlinky configuration resident restarted"
+        elif not launch_success:
+            result_message = launch_message or "LEDBlinky replacement launch failed"
+        elif foreign_after_launch:
+            result_message = "A foreign LEDBlinky process appeared after restart"
+        elif handoff_ready is not None and not handoff_ready["success"]:
+            result_message = handoff_ready["message"]
+        elif new_pids:
+            result_message = (
+                "LEDBlinky replacement did not remain running for the stability window"
+            )
+        else:
+            result_message = "LEDBlinky replacement process was not observed"
+        return {
+            "success": success,
+            "event": "configuration_restart",
+            "message": result_message,
+            "expected_path": str(self.executable_path),
+            "old_pids": sorted(pid for pid in old_pids if isinstance(pid, int)),
+            "new_pids": sorted(new_pids),
+            "termination": termination,
+            "handoff_ready": handoff_ready,
+            "configuration_reloaded": success,
+            "replacement_stable_ms": 1000 if stable else 0,
+            "foreign_processes": foreign_after_launch,
+            "physical_verified": False,
+        }
     
     async def game_stop(self) -> Dict[str, Any]:
         """
@@ -504,6 +818,9 @@ class BlinkyProcessManager:
             }
 
         logger.info("[BlinkyProcessManager] Game Stop")
+        unavailable = await self._session_unavailable("game_stop")
+        if unavailable is not None:
+            return unavailable
         success, message = await self._run_cli("4")
         if success:
             self._current_game = None
@@ -513,14 +830,53 @@ class BlinkyProcessManager:
             self._game_lighting_active = False
         return {"success": success, "event": "game_stop", "message": message}
     
-    async def all_off(self) -> Dict[str, Any]:
+    async def all_off(
+        self,
+        controller_ids: Optional[Iterable[Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Turn every LED-Wiz port off without changing frontend lifecycle mode.
+
+        A cabinet can run several LED-Wiz boards. Command 14 without an
+        "LW,board" prefix only reaches the default board, so an unaddressed
+        all-off leaves the other boards lit while still reporting success.
+        Pass the controllers the channel map can light and every one of them
+        gets cleared. Callers with no mapping to hand fall back to the
+        unaddressed form, and the returned "controllers" list says which
+        boards were actually named.
         """
         logger.info("[BlinkyProcessManager] All Off")
-        commands = "|".join(f"{port},0" for port in range(1, 33))
-        success, message = await self._run_cli("14", commands)
-        return {"success": success, "event": "all_off", "message": message}
+        unavailable = await self._session_unavailable("all_off")
+        if unavailable is not None:
+            return unavailable
+        boards = self._normalize_controller_ids(controller_ids)
+        ports = range(1, PORTS_PER_LEDWIZ + 1)
+        if boards:
+            commands = "|".join(
+                f"LW,{board},{port},0" for board in boards for port in ports
+            )
+        else:
+            commands = "|".join(f"{port},0" for port in ports)
+        success, message = await self._run_cli("14", commands, timeout=10.0)
+        return {
+            "success": success,
+            "event": "all_off",
+            "message": message,
+            "controllers": boards,
+        }
+
+    @classmethod
+    def _normalize_controller_ids(
+        cls,
+        controller_ids: Optional[Iterable[Any]],
+    ) -> List[int]:
+        if not controller_ids:
+            return []
+        return sorted({
+            cls.normalize_controller_id(value)
+            for value in controller_ids
+            if value is not None
+        })
 
     @staticmethod
     def _split_rgb_component(logical_id: str) -> tuple[str, Optional[str]]:
@@ -545,7 +901,7 @@ class BlinkyProcessManager:
         return max(0, min(48, round((max(0, min(255, int(value))) / 255) * 48)))
 
     @staticmethod
-    def _normalize_controller_id(raw_device_id: Any, fallback_id: int = 1) -> int:
+    def normalize_controller_id(raw_device_id: Any, fallback_id: int = 1) -> int:
         value = str(raw_device_id or "").strip()
         if value.isdigit():
             return max(1, int(value))
@@ -577,7 +933,7 @@ class BlinkyProcessManager:
                 continue
             if port < 1:
                 continue
-            controller_id = self._normalize_controller_id(entry.get("device_id"))
+            controller_id = self.normalize_controller_id(entry.get("device_id"))
             assignments[(controller_id, port)] = intensities[component]
 
         if not assignments:
@@ -588,6 +944,12 @@ class BlinkyProcessManager:
                 "color": color,
                 "mapped_outputs": 0,
             }
+
+        # Asked for only once there is something to write, so a no-op paint
+        # never starts a resident just to be told there is nothing to do.
+        unavailable = await self._session_unavailable("solid_color")
+        if unavailable is not None:
+            return {**unavailable, "color": color, "mapped_outputs": len(assignments)}
 
         commands = "|".join(
             f"LW,{controller_id},{port},{intensity}"
@@ -667,7 +1029,13 @@ class BlinkyProcessManager:
                 rom, emulator = self._pending_game
                 logger.info(f"[BlinkyProcessManager] Debounce fired: {rom} ({emulator})")
 
-                await self._ensure_frontend_session()
+                session = await self._ensure_frontend_session()
+                if isinstance(session, dict) and not session.get("success"):
+                    logger.warning(
+                        "[BlinkyProcessManager] Game selection lighting refused: %s",
+                        session.get("message"),
+                    )
+                    return
                 # Command 15: Set Game (light controls only, no speech/animation)
                 success, message = await self._run_cli("15", rom, emulator)
                 
@@ -681,6 +1049,47 @@ class BlinkyProcessManager:
                     
         except asyncio.CancelledError:
             logger.debug("[BlinkyProcessManager] Debounce cancelled (user still scrolling)")
+
+    async def show_game_controls(
+        self,
+        rom: str,
+        emulator: str = "MAME",
+        selection: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Immediately light a game's controls with command 15."""
+        emulator = self._coerce_emulator(emulator)
+        selection_context = selection or self._next_selection
+        self._next_selection = None
+
+        if self._debounce_task and not self._debounce_task.done():
+            self._debounce_task.cancel()
+        self._pending_game = None
+        self._pending_selection = None
+
+        unavailable = await self._session_unavailable("show_game_controls")
+        if unavailable is not None:
+            return {**unavailable, "rom": rom, "emulator": emulator, "emulator_lane": emulator}
+
+        success, message = await self._run_cli("15", rom, emulator)
+        if success:
+            self._current_game = rom
+            self._current_selection = self._selection_record(
+                rom=rom,
+                emulator=emulator,
+                selection=selection_context,
+            )
+            self._last_selection = dict(self._current_selection)
+
+        return {
+            "success": success,
+            "event": "show_game_controls",
+            "rom": rom,
+            "emulator": emulator,
+            "emulator_lane": emulator,
+            "selection": self._current_selection if success else None,
+            "message": message,
+            "physical_verified": False,
+        }
     
     # =========================================================================
     # GAME LAUNCH (Immediate, No Debounce)
@@ -709,7 +1118,9 @@ class BlinkyProcessManager:
             self._pending_game = None
             self._pending_selection = None
 
-        await self._ensure_frontend_session()
+        unavailable = await self._session_unavailable("game_launch")
+        if unavailable is not None:
+            return {**unavailable, "rom": rom, "emulator": emulator}
         # Fire immediately with rom and emulator
         success, message = await self._run_cli(rom, emulator)
         
@@ -740,16 +1151,25 @@ class BlinkyProcessManager:
     async def play_animation(
         self, 
         animation_name: str,
-        single_loop: bool = False
+        single_loop: bool = False,
+        no_clear: bool = False,
+        cabinet_leds: bool = False,
     ) -> Dict[str, Any]:
         """
         Play an LED animation (.lwax file).
         """
         logger.info(f"[BlinkyProcessManager] Play animation: {animation_name}")
-        
+        unavailable = await self._session_unavailable("animation_play")
+        if unavailable is not None:
+            return unavailable
+
         args = [animation_name]
         if single_loop:
             args.append("S")  # SingleLoop option
+        if no_clear:
+            args.append("N")  # Preserve the commercial engine's current LED state.
+        if cabinet_leds:
+            args.append("C")
         
         success, message = await self._run_cli(*args)
         return {
@@ -759,18 +1179,33 @@ class BlinkyProcessManager:
             "message": message
         }
     
-    async def stop_animation(self) -> Dict[str, Any]:
+    async def stop_animation(
+        self,
+        no_clear: bool = False,
+        cabinet_leds: bool = False,
+    ) -> Dict[str, Any]:
         """
         Stop the current animation (Command 11).
         """
         logger.info("[BlinkyProcessManager] Stop animation")
-        success, message = await self._run_cli("11")
+        unavailable = await self._session_unavailable("animation_stop")
+        if unavailable is not None:
+            return unavailable
+        args = ["11"]
+        if no_clear:
+            args.append("N")
+        if cabinet_leds:
+            args.append("C")
+        success, message = await self._run_cli(*args)
         return {"success": success, "event": "animation_stop", "message": message}
 
-    async def stop_effects(self) -> Dict[str, Any]:
-        pre_clear = await self.all_off()
+    async def stop_effects(
+        self,
+        controller_ids: Optional[Iterable[Any]] = None,
+    ) -> Dict[str, Any]:
+        pre_clear = await self.all_off(controller_ids)
         animation = await self.stop_animation()
-        final_clear = await self.all_off()
+        final_clear = await self.all_off(controller_ids)
         cleared = bool(pre_clear.get("success") or final_clear.get("success"))
         warning = None
         if not animation.get("success"):
@@ -809,6 +1244,10 @@ class BlinkyProcessManager:
         intensity = max(0, min(48, intensity))
         logger.debug(f"[BlinkyProcessManager] Set port {port} -> {intensity}")
         
+        unavailable = await self._session_unavailable("set_port")
+        if unavailable is not None:
+            return {**unavailable, "port": port, "intensity": intensity}
+
         command = (
             f"LW,{controller_id},{port},{intensity}"
             if controller_id is not None
@@ -877,15 +1316,27 @@ class BlinkyProcessManager:
     
     def get_status(self) -> Dict[str, Any]:
         """Get current manager status including config migration info."""
-        processes = find_ledblinky_processes()
+        all_processes, canonical_processes, foreign_processes = self._process_partitions()
+        stale_managed_state_reconciled = bool(
+            self._is_running and not canonical_processes
+        )
+        if stale_managed_state_reconciled:
+            self._is_running = False
+        process_running = bool(canonical_processes)
         return {
             "available": self.is_available,
             "executable_path": str(self.executable_path),
+            "expected_path": str(self.executable_path),
             "working_directory": str(self.working_directory),
-            "is_running": bool(processes) or self._is_running,
+            "is_running": process_running,
             "managed_is_running": self._is_running,
-            "process_running": bool(processes),
-            "processes": processes,
+            "process_running": process_running,
+            "processes": canonical_processes,
+            "canonical_processes": canonical_processes,
+            "foreign_processes": foreign_processes,
+            "foreign_process_running": bool(foreign_processes),
+            "all_processes": all_processes,
+            "stale_managed_state_reconciled": stale_managed_state_reconciled,
             "current_game": self._current_game,
             "current_selection": self._current_selection,
             "last_selection": self._last_selection,
@@ -946,16 +1397,16 @@ class BlinkyService:
         )
     
     @classmethod
-    async def all_off(cls) -> dict:
-        return await cls._manager().all_off()
+    async def all_off(cls, controller_ids: Optional[Iterable[Any]] = None) -> dict:
+        return await cls._manager().all_off(controller_ids)
 
     @classmethod
     async def system_start(cls) -> dict:
         return await cls._manager().system_start()
 
     @classmethod
-    async def stop_effects(cls) -> dict:
-        return await cls._manager().stop_effects()
+    async def stop_effects(cls, controller_ids: Optional[Iterable[Any]] = None) -> dict:
+        return await cls._manager().stop_effects(controller_ids)
 
     @classmethod
     async def set_mapped_solid_color(cls, color: str, channels: Dict[str, Any]) -> dict:
@@ -964,6 +1415,19 @@ class BlinkyService:
     @classmethod
     async def set_game(cls, game_name: str) -> dict:
         return await cls._manager().game_launch(game_name)
+
+    @classmethod
+    async def show_game_controls(
+        cls,
+        rom: str,
+        emulator: str = "MAME",
+        selection: Optional[Dict[str, Any]] = None,
+    ) -> dict:
+        return await cls._manager().show_game_controls(
+            rom,
+            emulator,
+            selection=selection,
+        )
     
     @classmethod
     async def test_all_ports(cls, port_count: int = 32, delay_ms: int = 100) -> dict:

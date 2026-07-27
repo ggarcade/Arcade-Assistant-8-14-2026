@@ -58,6 +58,7 @@ router.use('/', enforceScopeHeader, async (req, res) => {
       'x-panel': req.headers['x-panel'],
       'x-corr-id': req.headers['x-corr-id'],
       'x-turn-mode': req.headers['x-turn-mode'],
+      'x-aa-preview-required': req.headers['x-aa-preview-required'],
       'x-user-profile': req.headers['x-user-profile'],
       'x-user-name': req.headers['x-user-name'],
       'x-session-owner': req.headers['x-session-owner'],

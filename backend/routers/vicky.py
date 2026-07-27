@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from backend.services.drive_a_ai_client import PanelConfigNotFound, PanelDisabled
 from backend.services.policies import require_scope
+from backend.services.vicky_readiness_service import VickyReadinessService
 from backend.services.vicky_service import chat_with_vicky
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,11 @@ class VickyChatResponse(BaseModel):
     isDiagnosisMode: bool
 
 
+class VickyDiagnoseRequest(BaseModel):
+    context: Dict = Field(default_factory=dict)
+    readiness: Optional[Dict] = None
+
+
 def _normalize_messages(payload: VickyChatRequest) -> List[Dict[str, str]]:
     if payload.messages:
         return [
@@ -58,6 +64,24 @@ def _normalize_messages(payload: VickyChatRequest) -> List[Dict[str, str]]:
     if payload.message:
         normalized_history.append({"role": "user", "content": payload.message})
     return normalized_history
+
+
+@router.get("/readiness")
+async def vicky_readiness(request: Request):
+    require_scope(request, "state")
+    drive_root = request.app.state.drive_root
+    return VickyReadinessService().build(drive_root)
+
+
+@router.post("/diagnose")
+async def vicky_diagnose(request: Request, payload: VickyDiagnoseRequest):
+    require_scope(request, "state")
+    drive_root = request.app.state.drive_root
+    return VickyReadinessService().diagnose(
+        drive_root,
+        runtime_context=payload.context,
+        readiness=payload.readiness,
+    )
 
 
 @router.post("/chat")

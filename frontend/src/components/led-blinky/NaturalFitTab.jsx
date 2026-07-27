@@ -2,14 +2,17 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   applyCabinetBindingReconciliation,
   applyNaturalFit,
+  applySharedLegend,
   cancelLEDCabinetMarry,
   confirmLEDCabinetMarryInput,
   finishLEDCabinetMarry,
   getLEDCabinetMarryStatus,
   getNaturalFitStatus,
+  getSharedLegendStatus,
   previewCabinetBindingReconciliation,
   previewLEDCabinetMarry,
   previewNaturalFit,
+  previewSharedLegend,
   revertNaturalFit,
   skipLEDCabinetMarryInput,
   startLEDCabinetMarry,
@@ -45,12 +48,14 @@ const errorText = (error) => {
 
 const prettyControl = (value) => String(value || '').replace('.', ' ').replace('button', 'button ')
 
-export default function NaturalFitTab({ showToast }) {
+export default function NaturalFitTab({ showToast, onOpenCalibration }) {
   const [naturalStatus, setNaturalStatus] = useState(null)
   const [marryStatus, setMarryStatus] = useState(null)
   const [marryPreview, setMarryPreview] = useState(null)
   const [reconcilePreview, setReconcilePreview] = useState(null)
   const [naturalPreview, setNaturalPreview] = useState(null)
+  const [sharedLegendStatus, setSharedLegendStatus] = useState(null)
+  const [sharedLegendPreview, setSharedLegendPreview] = useState(null)
   const [romText, setRomText] = useState('')
   const [overrideText, setOverrideText] = useState('{}')
   const [revertRom, setRevertRom] = useState('')
@@ -59,12 +64,14 @@ export default function NaturalFitTab({ showToast }) {
 
   const refresh = useCallback(async ({ quiet = false } = {}) => {
     try {
-      const [natural, marry] = await Promise.all([
+      const [natural, marry, sharedLegend] = await Promise.all([
         getNaturalFitStatus(),
         getLEDCabinetMarryStatus(),
+        getSharedLegendStatus(),
       ])
       setNaturalStatus(natural)
       setMarryStatus(marry)
+      setSharedLegendStatus(sharedLegend)
       setLastError('')
     } catch (error) {
       const message = errorText(error)
@@ -177,6 +184,35 @@ export default function NaturalFitTab({ showToast }) {
     }
   }
 
+  const inspectSharedLegend = async () => {
+    const result = await operate(
+      'Preview Shared Legend Repair',
+      previewSharedLegend,
+    )
+    if (result) {
+      setSharedLegendPreview(result)
+      showToast?.(
+        result.has_changes
+          ? `Shared Legend Repair is ready for ${result.mismatch_count || 0} mismatch(es).`
+          : 'Shared Legend is already synchronized.',
+        'success',
+      )
+    }
+  }
+
+  const commitSharedLegend = async () => {
+    if (!window.confirm('Apply this Shared Legend Repair and restart only the verified LEDBlinky resident?')) return
+    const result = await operate(
+      'Apply Shared Legend Repair',
+      () => applySharedLegend(sharedLegendPreview.preview_id),
+      'Shared Legend Repair applied with readback and a deterministic LEDBlinky restart.',
+    )
+    if (result) {
+      setSharedLegendPreview(null)
+      await refresh({ quiet: true })
+    }
+  }
+
   const requestedRoms = useMemo(() => romText
     .split(/[\s,]+/)
     .map((value) => value.trim().toLowerCase())
@@ -199,6 +235,22 @@ export default function NaturalFitTab({ showToast }) {
       setNaturalPreview(result)
       showToast?.(
         result.ready ? `Natural Fit preview is ready for ${result.summary?.planned || 0} game(s).` : `Natural Fit preview is blocked: ${result.blockers?.join('; ') || 'no eligible games'}`,
+        result.ready ? 'success' : 'error',
+      )
+    }
+  }
+
+  const inspectMissileFit = async () => {
+    const result = await operate(
+      'Preview Missile Command 5/6/8',
+      () => previewNaturalFit({ presetId: 'missile_command_568' }),
+    )
+    if (result) {
+      setNaturalPreview(result)
+      showToast?.(
+        result.ready
+          ? 'Missile Command 5/6/8 preview is ready.'
+          : `Missile Command preview is blocked: ${result.blockers?.join('; ') || 'readiness evidence is incomplete'}`,
         result.ready ? 'success' : 'error',
       )
     }
@@ -236,6 +288,9 @@ export default function NaturalFitTab({ showToast }) {
   }
 
   const saved = marryStatus?.saved || naturalStatus?.cabinet_bindings
+  const neoGeoPreset = naturalStatus?.presets?.neo_geo_mvs_4568
+  const missilePreset = naturalStatus?.presets?.missile_command_568
+  const calibrationReady = Boolean(saved?.calibration_proof?.ready)
   const capture = marryStatus?.captured_input
   const isSessionActive = ['waiting', 'complete'].includes(marryStatus?.status)
 
@@ -247,8 +302,64 @@ export default function NaturalFitTab({ showToast }) {
         </div>
       )}
 
+      <section style={{ ...card, borderColor: missilePreset?.ready ? 'rgba(34, 197, 94, .55)' : 'rgba(245, 158, 11, .55)' }}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>Missile Command comfort fit: 5/6/8</h2>
+        <p style={muted}>
+          {missilePreset?.matching_game_count ?? 0} installed canonical ROM(s) match the three-button trackball evidence. This preset moves both players&apos; three fire actions and matching red lights to physical buttons 5, 6, and 8; the trackball mapping is left unchanged.
+        </p>
+        {!missilePreset?.ready && Array.isArray(missilePreset?.blockers) && missilePreset.blockers.length > 0 && (
+          <div role="status" style={{ ...muted, color: '#fbbf24', marginBottom: 10 }}>
+            {missilePreset.blockers.join('; ')}
+          </div>
+        )}
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <button
+            className="led-panel__preset-btn"
+            disabled={Boolean(busy)}
+            onClick={inspectMissileFit}
+          >
+            {busy === 'Preview Missile Command 5/6/8' ? 'Previewing...' : 'Preview Missile Command 5/6/8'}
+          </button>
+          {naturalPreview?.preset_id === 'missile_command_568' && naturalPreview?.ready && (
+            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitNaturalFit}>Confirm Missile 5/6/8 Apply</button>
+          )}
+        </div>
+      </section>
+
+      <section style={{ ...card, borderColor: neoGeoPreset?.ready ? 'rgba(34, 197, 94, .55)' : 'rgba(245, 158, 11, .55)' }}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>Neo Geo MVS 4/5/6/8 preset</h2>
+        <p style={muted}>
+          {neoGeoPreset?.matching_game_count ?? 0} installed game(s) match. Preset readiness: {neoGeoPreset?.ready ? 'ready for a fresh Blinky preview' : 'blocked'}.
+        </p>
+        {!neoGeoPreset?.ready && Array.isArray(neoGeoPreset?.blockers) && neoGeoPreset.blockers.length > 0 && (
+          <div role="status" style={{ ...muted, color: '#fbbf24', marginBottom: 10 }}>
+            {neoGeoPreset.blockers.join('; ')}
+          </div>
+        )}
+        <ol style={{ ...muted, margin: 0, paddingLeft: 20 }}>
+          <li>Capture and save complete, operator-confirmed LED calibration proof.</li>
+          <li>Capture every physical input, preview the marry proof, and explicitly save it.</li>
+          <li>Preview and explicitly apply Chuck reconciliation.</li>
+          <li>Preview Shared Legend Repair and apply it only if a semantic mismatch is reported.</li>
+          <li>Refresh the preserved Neo Geo preview.</li>
+        </ol>
+      </section>
+
       <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>1. Marry this cabinet</h2>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>1. Confirm LED calibration</h2>
+        <p style={muted}>
+          Complete the output-first wizard and save the operator-observed proof before marrying inputs. This control opens the existing calibration surface; it does not start flashing outputs automatically.
+        </p>
+        <div style={{ ...muted, color: calibrationReady ? '#86efac' : '#fbbf24', marginBottom: 12 }}>
+          Calibration proof: {calibrationReady ? 'current and operator-confirmed' : 'required'}
+        </div>
+        <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => onOpenCalibration?.()}>
+          Open Calibration
+        </button>
+      </section>
+
+      <section style={card}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>2. Marry this cabinet</h2>
         <p style={muted}>
           Run the existing LED calibration first. This pass then pairs each proven RGB control with the physical input on this cabinet. It never writes emulator configs.
         </p>
@@ -256,7 +367,7 @@ export default function NaturalFitTab({ showToast }) {
           Saved proof: {saved?.exists ? `${saved.binding_count || 0} controls; ${saved.ready ? 'ready' : 'reconciliation required'}` : 'not created'}
         </div>
         {!isSessionActive ? (
-          <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={startMarry}>
+          <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={!calibrationReady || Boolean(busy)} onClick={startMarry}>
             {busy === 'Start cabinet marry pass' ? 'Starting...' : 'Start Cabinet Marry Pass'}
           </button>
         ) : (
@@ -299,7 +410,7 @@ export default function NaturalFitTab({ showToast }) {
       </section>
 
       <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>2. Reconcile with Chuck</h2>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>3. Reconcile with Chuck</h2>
         <p style={muted}>Preview the exact controls.json changes, then confirm them. Configure All remains a separate explicit step.</p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           <button className="led-panel__preset-btn" disabled={!saved?.exists || Boolean(busy)} onClick={inspectReconciliation}>Preview Reconciliation</button>
@@ -315,9 +426,36 @@ export default function NaturalFitTab({ showToast }) {
       </section>
 
       <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>3. Natural Fit preview and apply</h2>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>4. Shared Legend Repair</h2>
         <p style={muted}>
-          Phase A covers installed one- and two-button MAME games only. Fighting and Neo Geo layouts stay locked. LaunchBox and LoRa both resolve from the same ROM truth; commercial LEDBlinky remains the lighting authority.
+          Compare LEDBlinky&apos;s physical ports and controller-file setting with Chuck&apos;s active MAME profile. Apply is available only for a reviewed mismatch and restarts only the exact configured LEDBlinky executable.
+        </p>
+        <div style={{ ...muted, color: sharedLegendStatus?.ready ? '#86efac' : '#fbbf24', marginBottom: 12 }}>
+          Current status: {sharedLegendStatus?.ready ? 'synchronized' : sharedLegendStatus?.status || 'not checked'}
+          {sharedLegendStatus?.mismatch_count ? `; ${sharedLegendStatus.mismatch_count} mismatch(es)` : ''}
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectSharedLegend}>Preview Shared Legend Repair</button>
+          {sharedLegendPreview?.ready && sharedLegendPreview?.has_changes && (
+            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitSharedLegend}>Confirm Shared Legend Repair</button>
+          )}
+        </div>
+        {sharedLegendPreview && (
+          <pre style={{ marginTop: 12, padding: 10, maxHeight: 220, overflow: 'auto', color: sharedLegendPreview.blockers?.length ? '#fca5a5' : '#d1d5db', background: '#050505', borderRadius: 8, fontSize: 11 }}>
+            {JSON.stringify({
+              status: sharedLegendPreview.status,
+              mismatch_count: sharedLegendPreview.mismatch_count,
+              targets: sharedLegendPreview.targets,
+              blockers: sharedLegendPreview.blockers,
+            }, null, 2)}
+          </pre>
+        )}
+      </section>
+
+      <section style={card}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>5. Natural Fit preview and apply</h2>
+        <p style={muted}>
+          General Natural Fit still covers installed one- and two-button MAME games. The only supported Neo Geo bulk layout is the server-owned 4/5/6/8 preset shown above; other fighting and Neo Geo rules remain locked. Use the preserved Blinky card to preview that preset after cabinet proof and reconciliation. Commercial LEDBlinky remains the lighting authority.
         </p>
         <div style={{ ...muted, marginBottom: 12 }}>
           Managed games: {naturalStatus?.applied_count ?? 0}. Cabinet proof: {naturalStatus?.cabinet_bindings?.ready ? 'ready' : 'not ready'}.
@@ -334,7 +472,7 @@ export default function NaturalFitTab({ showToast }) {
         />
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
           <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectNaturalFit}>Preview Natural Fit</button>
-          {naturalPreview?.ready && (
+          {naturalPreview?.ready && naturalPreview?.preset_id !== 'missile_command_568' && (
             <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitNaturalFit}>Confirm Transactional Apply</button>
           )}
           <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => refresh()}>Refresh Status</button>
@@ -353,12 +491,12 @@ export default function NaturalFitTab({ showToast }) {
       </section>
 
       <section style={{ ...card, borderColor: 'rgba(239, 68, 68, .45)' }}>
-        <h2 style={{ color: '#fca5a5', fontSize: 17, margin: '0 0 10px' }}>Selective revert</h2>
+        <h2 style={{ color: '#fca5a5', fontSize: 17, margin: '0 0 10px' }}>Restore Classic</h2>
         <p style={muted}>Only exact Natural Fit-managed XML subtrees are removed. Any external edit causes a fail-loud refusal.</p>
         <input style={input} value={revertRom} onChange={(event) => setRevertRom(event.target.value)} placeholder="ROM for one-game revert" />
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => revertFit('game')}>Revert One Game</button>
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => revertFit('all')}>Revert All Managed Games</button>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => revertFit('game')}>Restore Classic for One Game</button>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => revertFit('all')}>Restore Classic for All Managed Games</button>
         </div>
       </section>
     </div>

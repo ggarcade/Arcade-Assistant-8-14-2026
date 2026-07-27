@@ -8,18 +8,17 @@ Provides HTTP endpoints and WebSocket connection for:
 - Real-time calibration feedback
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends, Request, Query
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Request, Query
 from pydantic import BaseModel, Field
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional
 import logging
 from pathlib import Path
 from datetime import datetime
 import json
 import shutil
 
-from ..services.gunner_hardware import HardwareDetector
 from ..services.gunner_config import gunner_config
-from ..services.gunner_factory import detector_factory, multi_gun_detector_factory
+from ..services.gunner_factory import detector_factory
 from ..services.gunner_service import (
     GunnerService,
     CalibData,
@@ -30,6 +29,9 @@ from ..services.gunner_service import (
 )
 from ..services.gunner.hardware import get_gun_registry
 from ..services.gunner.modes import RetroMode, MODE_HANDLERS
+from ..services.gunner_detection import scan_gunner_devices
+from ..services.gunner_readiness_service import GunnerReadinessService
+from ..services.gunner_safety import reject_voice_write
 from ..services.diffs import compute_diff, has_changes
 from ..services.policies import is_allowed_file
 
@@ -80,6 +82,12 @@ class TendencyPayload(BaseModel):
     handedness: Optional[str] = Field(None, description="preferred hand (left|right)")
     sensitivity: Optional[float] = Field(None, ge=0.0, le=100.0, description="Saved cabinet sensitivity")
     dry_run: Optional[bool] = None
+
+
+class DiagnosePayload(BaseModel):
+    """Read-only context for Gunner's appliance diagnosis."""
+    context: Dict[str, Any] = Field(default_factory=dict)
+    readiness: Optional[Dict[str, Any]] = None
 
 
 # ============================================================================
@@ -186,10 +194,7 @@ def _require_gunner_scope(request: Request, allowed_scopes: List[str]) -> str:
 # ============================================================================
 
 @router.get("/devices", status_code=200)
-async def get_devices(
-    request: Request,
-    detector: HardwareDetector = Depends(detector_factory)
-):
+async def get_devices(request: Request):
     """Get list of detected light gun devices.
 
     Returns all connected light guns including mock/virtual devices in development mode.
@@ -202,18 +207,27 @@ async def get_devices(
         List of device dictionaries with id, name, type, vid, pid
     """
     _require_gunner_scope(request, ["state", "local"])
-    try:
-        devices = detector.get_devices()
+    return scan_gunner_devices()
 
-        return {
-            "devices": devices,
-            "count": len(devices),
-            "mock_mode": any(d.get('type') == 'mock' for d in devices)
-        }
 
-    except Exception as e:
-        logger.error(f"Device enumeration failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Device enumeration failed: {str(e)}")
+@router.get("/readiness", status_code=200)
+async def get_readiness(request: Request):
+    """Return read-only, evidence-backed Gunner readiness."""
+    _require_gunner_scope(request, ["state", "local"])
+    drive_root = Path(getattr(request.app.state, "drive_root", Path(".")))
+    return GunnerReadinessService().build(drive_root)
+
+
+@router.post("/diagnose", status_code=200)
+async def diagnose_gunner(request: Request, payload: DiagnosePayload):
+    """Return Gunner's highest-impact issue without touching hardware state."""
+    _require_gunner_scope(request, ["state", "local"])
+    drive_root = Path(getattr(request.app.state, "drive_root", Path(".")))
+    return GunnerReadinessService().diagnose(
+        drive_root,
+        runtime_context=payload.context,
+        readiness=payload.readiness,
+    )
 
 
 @router.get("/profiles", status_code=200)
@@ -336,8 +350,7 @@ def _get_mode_features(mode: RetroMode) -> List[str]:
 @router.post("/calibrate/point", status_code=200)
 async def capture_calibration_point(
     payload: CapturePointRequest,
-    raw_request: Request,
-    detector: HardwareDetector = Depends(detector_factory)
+    raw_request: Request
 ):
     """Capture single point during 9-point calibration wizard.
 
@@ -355,7 +368,9 @@ async def capture_calibration_point(
         HTTPException: 400 for invalid device, 500 for capture failure
     """
     _require_gunner_scope(raw_request, ["state"])
+    reject_voice_write(raw_request, "gunner.calibrate.point")
     try:
+        detector = detector_factory()
         success = detector.capture_point(
             device_id=payload.device_id,
             x=payload.x,
@@ -391,13 +406,15 @@ async def capture_calibration_point(
 
 
 @router.post("/profile/apply", status_code=200)
-async def apply_legacy_profile(payload: LegacyProfileApplyRequest):
+async def apply_legacy_profile(payload: LegacyProfileApplyRequest, raw_request: Request):
     """
     Legacy compatibility endpoint for light gun profile apply requests.
 
     The modern API uses /profile/save and /profile/load; this stub acknowledges
     the profile request so acceptance tests can confirm the gateway path.
     """
+    _require_gunner_scope(raw_request, ["state", "config"])
+    reject_voice_write(raw_request, "gunner.profile.apply")
     try:
         logger.info(
             "legacy_profile_apply",
@@ -408,7 +425,8 @@ async def apply_legacy_profile(payload: LegacyProfileApplyRequest):
             "status": "applied" if not payload.dry_run else "dry_run",
             "profile": payload.profile,
             "dry_run": payload.dry_run,
-            "message": "Legacy light gun profile apply acknowledged"
+            "hardware_synced": False,
+            "message": "Legacy light gun profile request acknowledged locally; hardware sync is not wired"
         }
     except Exception as e:
         logger.error(f"Legacy profile apply failed: {e}", exc_info=True)
@@ -435,6 +453,7 @@ async def save_profile(
         HTTPException: 400 for invalid points, 500 for save failure
     """
     _require_gunner_scope(raw_request, ["state", "config"])
+    reject_voice_write(raw_request, "gunner.profile.save")
     drive_root = getattr(raw_request.app.state, "drive_root", Path("."))
     try:
         # Convert Pydantic models to dicts
@@ -522,8 +541,7 @@ async def load_profile(
 @router.post("/calibrate", response_model=CalibrationResult, status_code=200)
 async def calibrate_device(
     data: CalibData,
-    raw_request: Request,
-    detector: HardwareDetector = Depends(detector_factory)
+    raw_request: Request
 ) -> CalibrationResult:
     """Execute full 9-point calibration workflow.
 
@@ -548,7 +566,9 @@ async def calibrate_device(
         HTTPException: 400 for validation errors, 404 for device not found, 500 for failures
     """
     _require_gunner_scope(raw_request, ["state"])
+    reject_voice_write(raw_request, "gunner.calibrate")
     try:
+        detector = detector_factory()
         # Create service with dependencies
         service = GunnerService(
             detector=detector,
@@ -578,8 +598,7 @@ async def calibrate_device(
 @router.post("/calibrate/stream", status_code=200)
 async def calibrate_device_stream(
     data: CalibData,
-    raw_request: Request,
-    detector: HardwareDetector = Depends(detector_factory)
+    raw_request: Request
 ):
     """Stream calibration progress with real-time updates.
 
@@ -606,6 +625,8 @@ async def calibrate_device_stream(
     import json
 
     _require_gunner_scope(raw_request, ["state"])
+    reject_voice_write(raw_request, "gunner.calibrate.stream")
+    detector = detector_factory()
 
     async def event_generator():
         """Generate Server-Sent Events for calibration progress."""
@@ -676,6 +697,7 @@ async def preview_tendencies(request: Request, payload: TendencyPayload):
 async def apply_tendencies(request: Request, payload: TendencyPayload):
     """Apply gunner tendency changes with backup + audit logging."""
     _require_gunner_scope(request, ["state", "config", "backup"])
+    reject_voice_write(request, "gunner.tendencies.apply")
     drive_root = getattr(request.app.state, "drive_root", Path("."))
     manifest = getattr(request.app.state, "manifest", {}) or {}
     target_path = _tendencies_file(drive_root, payload.profile_id)
@@ -734,25 +756,22 @@ async def apply_tendencies(request: Request, payload: TendencyPayload):
 
 
 @router.post("/test", status_code=200)
-async def gunner_test(
-    request: Request,
-    detector: HardwareDetector = Depends(detector_factory)
-):
+async def gunner_test(request: Request):
     """Simple readiness probe for Gunner panel.
 
     Returns device count and mock-mode flag so gateway/CLI can verify connectivity.
     """
     _require_gunner_scope(request, ["state"])
-    try:
-        devices = detector.get_devices()
-    except Exception as exc:
-        logger.error(f"Gunner test failed: {exc}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Gunner test failed: {exc}")
+    scan = scan_gunner_devices()
+    devices = scan.get("devices") or []
+    scan_error = (scan.get("last_scan") or {}).get("error")
 
     return {
-        "status": "ok",
+        "status": "degraded" if scan_error else "ok",
         "device_count": len(devices),
-        "mock_mode": any(d.get("type") == "mock" for d in devices),
+        "mock_mode": bool(scan.get("mock_mode")),
+        "detector_status": scan.get("detector_status") or {},
+        "error": scan_error,
         "timestamp": datetime.utcnow().isoformat() + "Z"
     }
 
@@ -869,8 +888,7 @@ async def websocket_endpoint(
 @router.get("/advice", status_code=200)
 async def get_hardware_advice(
     request: Request,
-    game_mode: Optional[str] = Query(None, description="Game mode (time_crisis, house_dead, etc.)"),
-    detector: HardwareDetector = Depends(detector_factory)
+    game_mode: Optional[str] = Query(None, description="Game mode (time_crisis, house_dead, etc.)")
 ):
     """Get hardware-specific advice based on detected guns.
     
@@ -881,9 +899,11 @@ async def get_hardware_advice(
     Returns:
         Detected guns, their features, and mode-specific recommendations
     """
+    _require_gunner_scope(request, ["state", "local"])
     try:
         # Detect connected guns
-        devices = detector.get_devices()
+        scan = scan_gunner_devices()
+        devices = scan.get("devices") or []
         registry = get_gun_registry()
         
         guns_info = []
@@ -929,7 +949,9 @@ async def get_hardware_advice(
                 "status": "no_guns_detected",
                 "advice": "No light guns detected. Check USB connections and ensure guns are powered on.",
                 "guns": [],
-                "mock_mode": True
+                "mock_mode": bool(scan.get("mock_mode")),
+                "detector_status": scan.get("detector_status") or {},
+                "error": (scan.get("last_scan") or {}).get("error"),
             }
         
         # Generate summary advice based on detected hardware

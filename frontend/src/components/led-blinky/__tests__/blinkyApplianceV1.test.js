@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { classifyCommercialInstallState } from '../blinkyHardwareStatus.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf-8')
 
@@ -11,6 +12,16 @@ test('Blinky capability actions are executable by the shared sidebar', () => {
   assert.match(sidebar, /endsWith\('_capability_action'\)/)
   assert.match(panel, /type !== 'blinky_capability_action'/)
   assert.match(panel, /autoExecuteCapabilityAction=\{shouldAutoExecuteBlinkyCapability\}/)
+})
+
+test('Blinky cold-load does not write the default brightness to hardware', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+
+  assert.match(panel, /const brightnessInitialized = useRef\(false\)/)
+  assert.match(
+    panel,
+    /if \(!brightnessInitialized\.current\) \{\s*brightnessInitialized\.current = true\s*return undefined\s*\}[\s\S]*setLEDBrightness\(brightness\)/
+  )
 })
 
 test('LED orientation wizard uses GUI selection without controller input capture', () => {
@@ -90,13 +101,49 @@ test('LED effects use a visible commercial stop backed by the canonical all-off 
   assert.match(client, /BLINKY_BASE\}\/effects\/stop/)
   assert.doesNotMatch(client, /\/blinky\/animation\/stop/)
   assert.doesNotMatch(client, /\/blinky\/all-off/)
-  assert.match(panel, /Stop Effects/)
+  assert.match(panel, /Stop All Effects/)
   assert.match(panel, /color: panel\.design\.selectedColor/)
   assert.match(panel, /result\?\.warning/)
   assert.match(router, /@router\.post\("\/blinky\/effects\/stop"\)/)
   assert.match(router, /@router\.post\("\/pattern\/clear"\)[\s\S]*stop_effects/)
   assert.match(router, /effect == "solid"[\s\S]*set_mapped_solid_color/)
   assert.match(service, /async def set_mapped_solid_color/)
+})
+
+test('the visualizer draws what the boards are really outputting, not just the design', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const visualizer = read('../ButtonVisualizer.jsx')
+
+  // A solid paint and a stop both change the cabinet, so both report it.
+  assert.match(panel, /setLiveOutputColor\(nextColor\)/)
+  assert.match(panel, /setLiveOutputColor\(LED_OUTPUT_OFF_COLOR\)/)
+  // An effect and a published design are not flat output, so they release it.
+  assert.match(panel, /setLiveOutputColor\(null\)/)
+  assert.match(panel, /liveOutputColor=\{liveOutputColor\}/)
+
+  // Live output outranks the design everywhere except the draft surfaces,
+  // which are showing intent rather than the cabinet.
+  assert.match(visualizer, /showsLiveOutput/)
+  assert.match(visualizer, /mode !== 'design'[\s\S]{0,80}mode !== 'preview-design'/)
+  assert.match(visualizer, /getBlinkyDesignControlIds\(playerCount\)\.map\(id => \[id, liveOutputColor\]\)/)
+})
+
+test('Stop All Effects stays reachable and clears every mapped board', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const styles = read('../LEDBlinkyPanel.css')
+  const router = read('../../../../../backend/routers/led.py')
+  const service = read('../../../../../backend/services/blinky_service.py')
+
+  // The button is a sibling of the controls fieldset, so neither a disabled
+  // fieldset nor the design-mode gate can take the way back to zero away.
+  assert.match(panel, /<\/fieldset>[\s\S]{0,600}led-panel__preset-btn--stop/)
+  assert.match(styles, /\.led-panel__controls-row/)
+  assert.match(styles, /\.led-panel__preset-btn--stop/)
+
+  // All-off names the same boards a paint does.
+  assert.match(service, /LW,\{board\},\{port\},0/)
+  assert.match(router, /def _controller_ids_from_channels/)
+  assert.match(router, /stop_effects\(\s*_mapped_controller_ids\(request\)\s*\)/)
 })
 
 test('Blinky solid color controls send live mapped output instead of brush-only edits', () => {
@@ -125,22 +172,55 @@ test('Blinky solid color controls send live mapped output instead of brush-only 
   assert.match(styles, /\.led-panel__solid-swatch--active/)
 })
 
-test('Blinky designer can remember painted layouts as game-bound profiles', () => {
+test('Blinky designer tries visually before promoting a hardware-free persona draft', () => {
+  const sidebar = read('../../../panels/_kit/EngineeringBaySidebar.jsx')
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const palette = read('../ColorPalette.jsx')
+  const context = read('../blinkyContextAssembler.js')
   const client = read('../../../services/ledBlinkyClient.js')
   const router = read('../../../../../backend/routers/led.py')
   const constitution = read('../../../../../backend/services/blinky_constitution.py')
 
+  assert.match(panel, /captureBlinkyDesignDraft/)
+  assert.match(panel, /assembleBlinkyDesignContext/)
+  assert.match(panel, /const handleTryDesign = useCallback/)
+  assert.match(panel, /const handleBackToEditing = useCallback/)
+  assert.match(panel, /const handleUseWithBlinky = useCallback/)
+  assert.match(panel, /onTryDesign=\{handleTryDesign\}/)
+  assert.match(panel, /onBackToEditing=\{handleBackToEditing\}/)
+  assert.match(panel, /onUseWithBlinky=\{handleUseWithBlinky\}/)
+  assert.match(panel, /capabilityId === 'led\.design\.commercial\.publish'/)
+  assert.match(panel, /previewBlinkyDesignPublication/)
+  assert.match(panel, /applyBlinkyDesignPublication/)
+  assert.match(panel, /savedDesignProposal: serverSavedDesignProposal/)
+  assert.doesNotMatch(panel, /capabilityId === 'led\.design\.preference\.apply'/)
+  assert.doesNotMatch(panel, /saveBlinkyDesignPreference/)
+  assert.doesNotMatch(panel, /loadBlinkyDesignPreferences/)
+  assert.doesNotMatch(panel, /getActiveDesignPreference/)
+  assert.doesNotMatch(panel, /const \[savedDesignProposal/)
+  assert.doesNotMatch(panel, /Blinky-local design preferences/)
+  const persistentCapabilities = sidebar.match(
+    /const BLINKY_PERSISTENT_PREVIEW_CAPABILITIES = new Set\(\[([\s\S]*?)\]\);/
+  )?.[1] || ''
+  assert.doesNotMatch(persistentCapabilities, /led\.design\.preference\.apply/)
+  assert.match(sidebar, /BLINKY_RETIRED_PREVIEW_CAPABILITIES\.has\(requestedCapabilityId\)/)
+  assert.match(sidebar, /saveActivePreview\(persona\.id, userId, null\)/)
+  assert.match(palette, /Use with Blinky…/)
+  assert.match(palette, /draftReady/)
+  assert.match(palette, /Try this design/)
+  assert.match(palette, /DESIGN PREVIEW/)
+  assert.match(palette, /Back to editing/)
+  assert.doesNotMatch(palette, /Remember Game/)
+  assert.match(context, /designDraft/)
+  assert.match(constitution, /led\.design\.preference\.apply/)
+
+  // Keep the older chat/API contract available without exposing a competing GUI.
   assert.match(panel, /runtimeStateToGame/)
   assert.match(panel, /buildGameDesignProfileName/)
   assert.match(panel, /rememberCurrentDesignForGame/)
   assert.match(panel, /rememberLEDDesignForGame/)
   assert.match(panel, /getRuntimeState/)
   assert.match(panel, /capabilityId === 'led\.design\.remember_game'/)
-  assert.match(panel, /onRememberGameDesign=\{\(\) => rememberCurrentDesignForGame\(\)\}/)
-  assert.match(palette, /Remember Game/)
-  assert.match(palette, /isRememberingGameDesign/)
   assert.match(client, /\/api\/local\/runtime\/state/)
   assert.match(client, /\$\{BASE\}\/design\/remember-game/)
   assert.match(router, /class LEDDesignRememberGamePayload/)
@@ -189,18 +269,53 @@ test('Blinky panel separates software readiness from physical LED proof', () => 
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const hardwareTab = read('../HardwareTab.jsx')
   const context = read('../blinkyContextAssembler.js')
+  const hardwareStatus = read('../blinkyHardwareStatus.js')
   const connectionHook = read('../../../hooks/useLEDConnection.js')
 
-  const combined = `${panel}\n${hardwareTab}\n${context}\n${connectionHook}`
+  const combined = `${panel}\n${hardwareTab}\n${context}\n${hardwareStatus}\n${connectionHook}`
   assert.match(combined, /LED-Wiz Detected/)
   assert.match(combined, /commercialPhysicalReady/)
   assert.match(combined, /commercial_ledblinky_ready/)
   assert.match(combined, /LEDBlinky Live/)
+  assert.match(combined, /LEDBlinky Ready/)
+  assert.match(hardwareStatus, /commercialRunning[\s\S]*LEDBlinky Live[\s\S]*LEDBlinky Ready/)
+  assert.match(panel, /alternate_installations/)
+  assert.match(panel, /alternate_installs/)
+  assert.match(panel, /install_warnings/)
+  assert.match(panel, /install_warning/)
+  assert.match(panel, /foreign_process_running/)
+  assert.match(panel, /install_discovery\?\.foreign_running/)
+  assert.match(panel, /Warning: \$\{alternateInstallWarning\}/)
   assert.match(combined, /physical output proof remains pending downstairs/i)
   assert.match(combined, /Software Readiness \/ Physical Proof/)
   assert.match(combined, /physicalValidationStatus/)
   assert.match(combined, /software_ready_physical_pending/)
   assert.doesNotMatch(combined, /No physical LED controller is attached\. Preview and tests stay honest but virtual\./)
+})
+
+test('a canonical and foreign LEDBlinky process is blocked instead of shown Live', () => {
+  assert.deepEqual(
+    classifyCommercialInstallState({
+      commercialReady: true,
+      commercialRunning: true,
+      gameLightingActive: true,
+      foreignProcessRunning: true,
+    }),
+    {
+      kind: 'conflict',
+      label: 'LEDBlinky Install Conflict',
+      color: '#ef4444',
+    },
+  )
+
+  assert.equal(
+    classifyCommercialInstallState({
+      commercialReady: true,
+      commercialRunning: true,
+      foreignProcessRunning: false,
+    })?.label,
+    'LEDBlinky Live',
+  )
 })
 
 test('Blinky diagnostic proof mode records spoken visual evidence without GUI changes', () => {
@@ -263,13 +378,25 @@ test('Blinky exposes cabinet marry, Chuck reconciliation, and Natural Fit as exp
   const client = read('../../../services/ledBlinkyClient.js')
 
   assert.match(panel, /id: 'natural-fit'/)
-  assert.match(panel, /<NaturalFitTab showToast=\{showToast\}/)
+  assert.match(panel, /<NaturalFitTab[\s\S]*showToast=\{showToast\}/)
   assert.match(client, /\/marry\/start/)
   assert.match(client, /cabinet-bindings\/preview/)
   assert.match(client, /natural-fit\/apply/)
+  assert.match(client, /\$\{BLINKY_BASE\}\/shared-legend\/status/)
+  assert.match(client, /\$\{BLINKY_BASE\}\/shared-legend\/preview/)
+  assert.match(client, /\$\{BLINKY_BASE\}\/shared-legend\/apply/)
+  assert.match(client, /const BLINKY_BASE = '\/api\/local\/blinky'/)
+  assert.doesNotMatch(client, /\/api\/local\/led\/blinky\/shared-legend/)
+  assert.doesNotMatch(client, /\$\{BASE\}\/blinky\/shared-legend/)
   assert.match(naturalFit, /Run the existing LED calibration first/)
   assert.match(naturalFit, /Preview Reconciliation/)
   assert.match(naturalFit, /Confirm Transactional Apply/)
+  assert.match(naturalFit, /Missile Command comfort fit: 5\/6\/8/)
+  assert.match(naturalFit, /Preview Shared Legend Repair/)
+  assert.match(naturalFit, /Restore Classic for One Game/)
+  assert.match(naturalFit, /Neo Geo MVS 4\/5\/6\/8 preset/)
+  assert.match(naturalFit, /Refresh the preserved Neo Geo preview/)
+  assert.match(naturalFit, /only supported Neo Geo bulk layout is the server-owned 4\/5\/6\/8 preset/)
   assert.match(naturalFit, /window\.confirm/)
 })
 
@@ -282,6 +409,15 @@ test('Blinky game launch payload does not use LaunchBox id as rom fallback', () 
   assert.match(hook, /await ensureFrontendSession\(\)/)
   assert.doesNotMatch(fallbackBlock, /game\.gameId/)
   assert.doesNotMatch(fallbackBlock, /game\.id/)
+})
+
+test('opening LaunchBox does not start a Blinky hardware session', () => {
+  const hook = read('../../../hooks/useBlinkyGameSelection.js')
+  const mountEffect = hook.match(/useEffect\(\(\) => \{([\s\S]*?)\n    \}, \[\]\)/)?.[1] || ''
+
+  assert.doesNotMatch(mountEffect, /ensureFrontendSession/)
+  assert.match(hook, /const postBlinkyEvent = useCallback\(async/)
+  assert.match(hook, /await ensureFrontendSession\(\)/)
 })
 
 test('Blinky consumes Dewey handoff before conversation restore can mount', () => {

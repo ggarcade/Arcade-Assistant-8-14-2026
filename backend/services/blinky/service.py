@@ -159,14 +159,18 @@ class BlinkyService:
                 pattern = self._apply_overrides(pattern, overrides)
 
             # Get combined LED updates (active + inactive)
-            devices = get_devices()
-            if not devices:
-                raise ValueError("No LED devices found")
+            if preview_only:
+                # A visual preview must remain independent of USB/HID availability.
+                total_leds = 32
+            else:
+                devices = get_devices()
+                if not devices:
+                    raise ValueError("No LED devices found")
 
-            device = devices[0] if len(devices) == 1 else next(
-                (d for d in devices if d['id'] == device_id), devices[0]
-            )
-            total_leds = device['ports']
+                device = devices[0] if len(devices) == 1 else next(
+                    (d for d in devices if d['id'] == device_id), devices[0]
+                )
+                total_leds = device['ports']
 
             updates = pattern.get_combined_updates(total_leds)
 
@@ -219,8 +223,9 @@ class BlinkyService:
                 }
             }
 
-            # Emit bus event for ecosystem
-            await self._emit_pattern_applied_async(pattern)
+            # A preview is observational; applied events can trigger downstream work.
+            if not preview_only:
+                await self._emit_pattern_applied_async(pattern)
 
             # If tutor mode enabled, run coaching sequence
             if tutor_mode:

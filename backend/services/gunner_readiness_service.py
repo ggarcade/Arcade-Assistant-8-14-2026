@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -202,9 +203,17 @@ class GunnerReadinessService:
         path = Path(gunner_config.local_storage_path)
         legacy = Path(getattr(gunner_config, "legacy_storage_path", path))
         try:
-            path.mkdir(parents=True, exist_ok=True)
-            writable = path.exists() and path.is_dir()
-            profile_count = len(list(path.glob("*.json"))) if writable else 0
+            available = path.exists() and path.is_dir()
+            inspection_root = path if available else next(
+                (parent for parent in path.parents if parent.exists()),
+                None,
+            )
+            writable = bool(
+                inspection_root
+                and inspection_root.is_dir()
+                and os.access(inspection_root, os.W_OK)
+            )
+            profile_count = len(list(path.glob("*.json"))) if available else 0
             legacy_count = len(list(legacy.glob("*.json"))) if legacy.exists() else 0
         except Exception as exc:
             return {
@@ -216,9 +225,16 @@ class GunnerReadinessService:
         return {
             "id": "gunner.profile_store",
             "status": "ok" if writable else "error",
-            "summary": "Gunner canonical calibration profile store is available." if writable else "Gunner profile store is unavailable.",
+            "summary": (
+                "Gunner canonical calibration profile store is available."
+                if available
+                else "Gunner profile store is not initialized; its existing parent is available."
+                if writable
+                else "Gunner profile store is unavailable."
+            ),
             "details": {
                 "path": str(path),
+                "exists": available,
                 "profile_count": profile_count,
                 "legacy_path": str(legacy),
                 "legacy_profile_count": legacy_count,

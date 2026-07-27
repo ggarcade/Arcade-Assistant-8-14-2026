@@ -61,6 +61,7 @@ const buildForwardHeaders = (req) => {
     'x-device-id': req.headers['x-device-id'],
     'x-panel': req.headers['x-panel'] || PANEL_ID,
     'x-corr-id': req.headers['x-corr-id'] || randomUUID(),
+    'x-turn-mode': req.headers['x-turn-mode'],
     Accept: req.headers['accept'],
     Authorization: req.headers['authorization']
   }
@@ -170,7 +171,7 @@ const proxyToFastAPI = async (req, res, { stream = false } = {}) => {
   }
 }
 
-const sharedMiddleware = [ensureCorrelationId, ensureScopeDefault, enforceScopeHeader, enforceDeviceHeaders]
+const sharedMiddleware = [ensureCorrelationId, enforceScopeHeader, ensureScopeDefault, enforceDeviceHeaders]
 
 router.get('/devices', sharedMiddleware, (req, res) => proxyToFastAPI(req, res))
 router.get('/profiles', sharedMiddleware, (req, res) => proxyToFastAPI(req, res))

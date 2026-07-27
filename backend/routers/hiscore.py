@@ -8,13 +8,15 @@ Provides endpoints for ScoreKeeper Sam to access and manage high scores.
 @status: active
 """
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import json
 import logging
 
 from backend.services.hiscore_watcher import get_hiscore_watcher
+from backend.services.policies import require_scope
+from backend.services.sam_safety import reject_voice_write
 
 router = APIRouter(prefix="/api/local/hiscore", tags=["hiscore"])
 logger = logging.getLogger(__name__)
@@ -184,12 +186,14 @@ async def get_supported_games(
 
 
 @router.post("/refresh")
-async def refresh_all_hiscores() -> Dict[str, Any]:
+async def refresh_all_hiscores(request: Request) -> Dict[str, Any]:
     """
     Manually refresh and re-parse all hiscore files.
     
     Useful after bulk imports or manual file changes.
     """
+    require_scope(request, "state")
+    reject_voice_write(request, "refresh high-score files")
     watcher = get_hiscore_watcher()
     if not watcher:
         raise HTTPException(status_code=503, detail="Hiscore watcher not initialized")
@@ -259,7 +263,7 @@ class ManualScoreRequest(BaseModel):
 
 
 @router.post("/vision/game-exit")
-async def vision_process_game_exit(request: GameExitRequest) -> Dict[str, Any]:
+async def vision_process_game_exit(payload: GameExitRequest, request: Request) -> Dict[str, Any]:
     """
     Process a game exit event with AI Vision.
     
@@ -270,6 +274,8 @@ async def vision_process_game_exit(request: GameExitRequest) -> Dict[str, Any]:
     
     Call this endpoint when MAME exits.
     """
+    require_scope(request, "state")
+    reject_voice_write(request, "process a vision score")
     from backend.services.vision_score_service import get_vision_score_service
     
     service = get_vision_score_service()
@@ -280,14 +286,14 @@ async def vision_process_game_exit(request: GameExitRequest) -> Dict[str, Any]:
         )
     
     result = await service.process_game_exit(
-        game_rom=request.rom_name,
-        player_name=request.player_name
+        game_rom=payload.rom_name,
+        player_name=payload.player_name
     )
     
     if result:
         return {
             "status": "success",
-            "game": request.rom_name,
+            "game": payload.rom_name,
             "score_extracted": result.get("score"),
             "initials": result.get("initials"),
             "confidence": result.get("confidence"),
@@ -296,18 +302,20 @@ async def vision_process_game_exit(request: GameExitRequest) -> Dict[str, Any]:
     else:
         return {
             "status": "failed",
-            "game": request.rom_name,
+            "game": payload.rom_name,
             "message": "Could not extract score from screenshot"
         }
 
 
 @router.post("/vision/capture")
-async def vision_capture_screenshot(request: GameExitRequest) -> Dict[str, Any]:
+async def vision_capture_screenshot(payload: GameExitRequest, request: Request) -> Dict[str, Any]:
     """
     Capture a screenshot for a game (without AI processing).
     
     Useful for testing or manual extraction later.
     """
+    require_scope(request, "state")
+    reject_voice_write(request, "capture a score screenshot")
     from backend.services.vision_score_service import get_vision_score_service
     
     service = get_vision_score_service()
@@ -317,12 +325,12 @@ async def vision_capture_screenshot(request: GameExitRequest) -> Dict[str, Any]:
             detail="Vision score service not initialized"
         )
     
-    screenshot_path = service.capture_screen(request.rom_name)
+    screenshot_path = service.capture_screen(payload.rom_name)
     
     if screenshot_path:
         return {
             "status": "captured",
-            "game": request.rom_name,
+            "game": payload.rom_name,
             "screenshot_path": str(screenshot_path)
         }
     else:
@@ -359,12 +367,14 @@ async def vision_get_game_scores(rom_name: str) -> Dict[str, Any]:
 
 
 @router.post("/vision/manual")
-async def vision_manual_score_entry(request: ManualScoreRequest) -> Dict[str, Any]:
+async def vision_manual_score_entry(payload: ManualScoreRequest, request: Request) -> Dict[str, Any]:
     """
     Manually enter a score (fallback when AI can't extract).
     
     Useful for user corrections or games AI struggles with.
     """
+    require_scope(request, "state")
+    reject_voice_write(request, "save a manual score")
     from backend.services.vision_score_service import get_vision_score_service
     from datetime import datetime, timezone
     
@@ -376,24 +386,24 @@ async def vision_manual_score_entry(request: ManualScoreRequest) -> Dict[str, An
         )
     
     score_data = {
-        "score": request.score,
-        "initials": request.initials.upper()[:3],
+        "score": payload.score,
+        "initials": payload.initials.upper()[:3],
         "screen_type": "manual_entry",
         "confidence": 1.0,
-        "game_rom": request.rom_name,
+        "game_rom": payload.rom_name,
         "extracted_at": datetime.now(timezone.utc).isoformat(),
         "source": "manual"
     }
     
-    if request.player_name:
-        score_data["player_name"] = request.player_name
+    if payload.player_name:
+        score_data["player_name"] = payload.player_name
     
-    await service.save_score(request.rom_name, score_data)
+    await service.save_score(payload.rom_name, score_data)
     
     return {
         "status": "saved",
-        "game": request.rom_name,
-        "score": request.score,
+        "game": payload.rom_name,
+        "score": payload.score,
         "initials": score_data["initials"]
     }
 

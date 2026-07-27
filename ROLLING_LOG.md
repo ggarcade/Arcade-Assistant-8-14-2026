@@ -10163,3 +10163,228 @@ No live Cemu configuration was applied during this software pass.
   cabinet credential was mutated by this final software verification pass.
 - The immediate decision point is physical evidence from Greg's basement test,
   not additional speculative Cemu code changes.
+
+## 2026-07-24 - Reliable Blinky Preview Cards
+
+- Replaced prose-parsed Blinky mutation proposals with validated structured
+  preview actions and visible structured error cards.
+- Added the pinned, persistent preview lifecycle with transcript copies,
+  expiration/refresh, accessible announcements, normalized failures, and
+  cross-window active-preview synchronization.
+- Bound profile/channel Apply to ten-minute, single-use server preview tokens
+  and the exact reviewed content; stale, replayed, expired, and restart-invalid
+  tokens return 409.
+- Made Apply explicitly non-dry-run, captured Remember Game preview inputs, and
+  retained a visible blocked result for Neo Geo/MAME bulk platform requests.
+- Verification: 81 focused backend tests, 27 frontend tests, 14 relevant gateway
+  tests, Python compile, diff check, and production frontend build passed.
+- No cabinet/config write or physical LED action was run. Preview-only cabinet
+  visibility testing remains the next acceptance step.
+- Work remains uncommitted on `v2-clean`; no sync to divergent `master` was
+  attempted. NotebookLM/Scout/repomix were unavailable.
+
+## 2026-07-24 - Truthful Neo Geo 4/5/6/8 Mapping Repair
+
+- Added and deployed the server-owned
+  `led.natural_fit.collection.apply` / `neo_geo_mvs_4568` preview lane.
+- Live replay now deterministically returns the Natural Fit preview contract,
+  never the old platform scheme, a roll call, direct Apply, or a success claim.
+- The catalog resolves 138 eligible two-player Neo Geo MVS games and previews
+  MAME buttons 1/2/3/4 -> physical buttons 4/5/6/8 with
+  Red/Yellow/Green/Blue LED groups.
+- The live preview is safely blocked on missing `cabinet_bindings.json`, reports
+  zero target files, and keeps Apply disabled. No production mapping or physical
+  LED action was executed.
+- Preview/apply now revalidates cabinet, catalog, source, controller, LED,
+  Natural Fit state, commercial controls XML, and all managed per-ROM targets;
+  existing backup/readback/rollback/audit gates remain mandatory.
+- Gateway speaking effects now require a fresh commercial LEDBlinky 2xx for
+  every start/clear. The retired shim is not used and failures are visible.
+- Contract-version blocking, pinned/persistent cards, refresh/expiry, transcript
+  mirrors, normalized failures, and strict preview-token Apply are deployed in
+  the rebuilt Electron app.
+- Verification: 88 backend tests, 7 frontend lifecycle/persistence tests, 2
+  gateway speaking tests, 230-module production build, compile/diff check, and
+  Security Judge approval.
+- Backend, gateway, and Electron were restarted successfully. Automated visual
+  capture of the card was blocked by Windows Graphics Capture error 0x80004002;
+  manual observation after the marry pass remains open.
+- Branch remains `v2-clean` with preserved uncommitted work; no commit/push to
+  divergent `master` was attempted. NotebookLM/Scout/repomix remained
+  unavailable.
+
+## 2026-07-24 - Truthful Blinky Status and Recovery Repair
+
+- Neo Geo status/history and affirmative configuration requests now bypass
+  Gemini: history reads authoritative Natural Fit state, while affirmative
+  wording returns the exact server-owned `neo_geo_mvs_4568` preview.
+- Status truth uses `neo_geo_enabled`, separates transactional and physical
+  verification, and never creates an action card when status cannot be read.
+- Empty Natural Fit preview payloads normalize safely; ROM injection, extra
+  fields, wrong presets, and direct Apply remain blocked.
+- Stable `cabinet_binding_missing` / `cabinet_binding_not_ready` codes drive an
+  `OPEN NATURAL FIT` recovery button that navigates without starting marry or
+  clearing the pinned preview.
+- The Natural Fit tab now reports the 138-game preset and clearly orders marry
+  proof, Chuck reconciliation, and Blinky Refresh Preview.
+- Verification passed: 94 backend tests, 23 frontend tests, production build,
+  compilation, diff check, and Security Judge approval.
+- Backend and Electron were restarted; gateway remained healthy and unchanged.
+  Live preview-only replay confirmed contract version 1, 138 matches, blocked
+  missing evidence, zero targets/writes, `neo_geo_enabled: false`,
+  `applied_count: 0`, and marry `not_started`.
+- No Apply, marry-start, configuration write, or physical LED action occurred.
+  Branch remains dirty `v2-clean`; no commit/push was attempted. NotebookLM and
+  repomix remain unavailable.
+
+## 2026-07-25 - LEDBlinky Shared Legend + Missile Command Physical Gate
+
+- Repaired the real LEDBlinky/Chuck join instead of adding persona behavior:
+  15 of 16 P1/P2 JOYCODE entries in `LEDBlinkyInputMap.xml` now agree with the
+  active Chuck MAME profile, and `Settings.ini:MameControllerFile` points to
+  that resolved profile. The transaction was backed up, audited, read back, and
+  followed by an exact-path commercial LEDBlinky restart.
+- Greg's physical Command 15 checkpoint now shows classic Missile Command
+  buttons 1/2/3 plus a white trackball. The trackball white flickers slightly;
+  this is unresolved and is not marked fully verified.
+- Implemented binding version-2 readiness, semantic InputMap provenance, the
+  server-owned `missile_command_568` Natural Fit preset, both-player logical
+  1/2/3 -> physical 5/6/8 plans, stock action/color lookup, trackball
+  preservation, full drift binding, deterministic LEDBlinky restart, guarded
+  Restore Classic, and the operator-driven Natural Fit UI.
+- Live state is fail-closed: shared legend ready, zero semantic mismatches, one
+  installed Missile match, but `cabinet_bindings.json` is absent. Therefore the
+  Missile preset reports `cabinet_binding_missing`, Apply is disabled, and no
+  5/6/8 comfort file/group has been written. Neo Geo's 138-game preset remains
+  unapplied behind the same physical-evidence gate.
+- Verification passed: 57 focused backend tests, 27 frontend tests, production
+  build, live HTTP status, and diff check.
+- Resume with: output-first calibration proof (including observation of the
+  trackball flicker), no-skip P1/P2 marry, Chuck reconciliation, refreshed
+  Missile preview, explicit Apply, both-player launch/relaunch proof, Restore
+  Classic proof, then final reapply.
+- Branch remains dirty `v2-clean` with a mixed preserved working tree. No
+  blanket commit or push to divergent `master` was attempted.
+
+## 2026-07-26 - Arcade Assistant Startup Stabilization
+
+- Paused LED Blinky work and repaired the cabinet boot path first.
+- Proved the LED-first symptom was a stale Electron singleton preserving its
+  last URL, not the React default. Fresh and duplicate launches now converge on
+  the nine-persona `/assistants` Home.
+- Re-established deterministic startup order and readiness proof for the
+  launcher agent, backend, gateway, Electron renderer, full backend readiness,
+  and optional Dewey resolver warmup.
+- Repeat launches now preserve healthy repo-owned services, reset the visible
+  Electron route to Home, and produce a fresh ready marker.
+- Reuse is fail-closed: exact listener/runner ancestry is required, and the
+  gateway build header must match the hash in local `frontend/dist/index.html`.
+- Fixed the Electron/gateway heartbeat contract and made logon waits safe in a
+  non-interactive session.
+- The administrator-owned scheduled task remains an inaccessible stale `A:`
+  entry; a verified per-user startup fallback now invokes the current
+  `W:\Arcade Assistant Local\start-aa.bat`.
+- Cold start, repeat launch, quiet-running health, 7 Electron contracts, 6
+  appliance contracts, syntax/parser checks, and diff validation passed.
+- No LED Blinky code or hardware state was changed. The dirty `v2-clean`
+  worktree remains preserved; no commit or push was attempted.
+
+## 2026-07-26 - Stability-First Cross-Panel Recovery
+
+- Preserved a verified source/dist recovery baseline before touching the mixed
+  worktree: `W:\Arcade Assistant Recovery\source-baselines\20260726T164604Z`.
+- Made ordinary TTS hardware-free by default; guarded both basic and advanced
+  voice-lighting routes before hardware/parser initialization.
+- Restored live System Health readiness/overview/diagnosis and profile
+  current/primary/active-actor truth, including the legacy gateway paths.
+- Repaired Gunner graceful device fallback and write guards, Dewey profile
+  safety and voice/coach UI contracts, ScoreKeeper/Sam write safety, Vicky
+  readiness, and LaunchBox header defaults.
+- Kept Blinky to hygiene only: retired the old numeric-layout capability,
+  corrected shared-legend routing, and preserved the one-surface design-first
+  proposal lifecycle.
+- Rebuilt and deployed local SPA build `99466174`; Electron now opens the
+  nine-persona chooser. All eight primary panels cold-load without crashing.
+- Live Blinky proof: painted P1 Button 1, captured it, scoped it to Metal Slug,
+  saw `PROPOSED — NOT SAVED`, then cancelled back to Design. No speaking-light,
+  LED run/clear, hardware timeout, page error, or durable write occurred.
+- Critical tests are green (backend 112, gateway 22 plus final proxy 13,
+  Blinky frontend 51, Dewey UI 41). Security Judge reports no blocker.
+- Truthful residual state: LaunchBox's plugin bridge is offline, Gunner has no
+  detected compatible light gun, and legacy test-contract drift remains.
+  Product panels are stable enough for controlled work; missing hardware is
+  not misreported as healthy.
+- No commit, push, branch change, remote sync, Controller Check write, Chuck
+  write, or new Blinky feature was performed.
+
+## 2026-07-26 - LED Blinky Integrated Design Recovery
+
+- Removed the late-night workbench/sidecar presentation from the active Blinky
+  experience and restored one full-width cabinet visualizer with its palette
+  directly below it.
+- Preserved the existing cabinet-grounded paint -> Use with Blinky -> scope ->
+  `PROPOSED — NOT SAVED` -> confirm/cancel lifecycle.
+- Proposal review now locks every design and hardware-capable control; advanced
+  and hardware-validation surfaces are unmounted by default.
+- Fixed design-draft context freshness so chat always receives the latest
+  captured paint state.
+- Rebuilt and served SPA build `a627be7f`.
+- Focused tests passed 46/46; production builds and diff validation passed.
+- Live four-player acceptance fit in a 1080px viewport without page scrolling.
+  Paint, proposal, cancel restoration, confirm, and reload persistence passed
+  with zero related console or speaking-light errors.
+- Full handoff: `logs/2026-07-26-led-blinky-integrated-design-recovery.md`.
+- The dirty `v2-clean` tree and recovery baseline were preserved; no commit,
+  push, branch change, remote sync, Chuck write, or Controller Check write was
+  performed.
+
+## 2026-07-27 - LED Blinky Durability, Effects, and Awareness
+
+- Added installed commercial LEDBlinky effects to the one-surface design flow,
+  including whole-design and grounded row/player/utility groups.
+- Added safe on-screen Try plus reviewed, token-bound commercial publication
+  for exact game/family scopes and the cabinet default.
+- Commercial writes are cabinet-bound, source-hash checked, lock-protected,
+  journaled, transactional, and re-grounded against LaunchBox and the cabinet
+  legend before apply.
+- Blinky now receives and accurately describes live PREVIEW, PROPOSED, and
+  SAVED visualizer state, visible colors, 2P/4P layout, and effect assignments.
+- Fixed a 4P-to-2P stale effect-group render crash, a late preview-restore race,
+  cross-renderer preview replacement, and missing reviewed-preview gateway
+  header forwarding.
+- Live 1280x720 acceptance passed for paint -> effects -> Try -> Cancel, exact
+  Metal Slug save/reload, cabinet-default save/reload, and persona awareness.
+- Focused verification passed: 243 backend, 60 frontend, and 8 gateway tests
+  (311 total), OS-temporary production build, and diff hygiene.
+- SPA build `e9d92b2d` is live. Acceptance commercial artifacts were removed,
+  and the original commercial XML/INI hashes were restored byte-for-byte.
+- Four-player commercial publication remains intentionally fail-closed until
+  real P3/P4 RGB channel bindings exist; physical Try remains on-screen only
+  until rollback can be proven safe.
+- Full handoff:
+  `logs/2026-07-27-led-blinky-durability-effects-awareness.md`.
+- The dirty `v2-clean` tree remains preserved; no commit, push, remote sync,
+  Chuck write, Controller Check write, or other-panel feature change occurred.
+
+## 2026-07-27 - LED Blinky Commercial Publication Recovery
+
+- Preserved the pre-change source/live-bundle baseline at
+  `C:\Users\Street Tekken Cade\AppData\Local\Temp\aa-led-phase2-baseline-20260727-104603`.
+- Retired and explicitly cleared the blocked legacy
+  `led.design.preference.apply` preview from Electron storage.
+- Removed browser-local commercial Confirm; `SAVED` now requires a successful
+  commercial publication result.
+- Corrected canonical process truth and surfaced two non-running alternate
+  installations while keeping `W:\LEDBlinky` authoritative.
+- Added durable PID-bound activation receipts, per-application serialization,
+  retry no-op/resume behavior, and post-publication Command 15 activation.
+- Deployed SPA build `cfb0e184`, restarted the verified backend/Electron
+  process trees, and confirmed the live manager reports commercial LEDBlinky
+  installed but not running.
+- Verification passed: 228 focused backend tests, 61 frontend tests, Vite
+  production build, diff hygiene, and an approved Security Judge release audit.
+- Full handoff:
+  `logs/2026-07-27-led-commercial-phase2-recovery.md`.
+- No commercial hardware command, test preference, commit, push, branch change,
+  remote sync, Chuck write, Controller Check write, or other-panel change was
+  performed.

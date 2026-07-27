@@ -18,6 +18,7 @@ import { useLEDCalibrationWizard } from './useLEDCalibrationWizard'
 import { useLEDCalibrationSession } from './useLEDCalibrationSession'
 import useDesignMode from './useDesignMode'
 import { runLEDPattern, listLEDChannelMappings } from '../services/ledBlinkyClient'
+import { BLINKY_UTILITY_CONTROLS } from '../components/led-blinky/blinkyControlGeometry.js'
 
 // ─── Default idle colors (purple buttons, amber start/coin) ──────────
 const IDLE_COLORS = (() => {
@@ -30,10 +31,9 @@ const IDLE_COLORS = (() => {
         colors[`p${player}.start`] = utilColor
         colors[`p${player}.coin`] = utilColor
     }
-    colors['mouse.left'] = '#06b6d4'
-    colors['mouse.right'] = '#06b6d4'
-    colors['aux.1'] = utilColor
-    colors['aux.2'] = utilColor
+    BLINKY_UTILITY_CONTROLS.forEach(({ id, defaultColor }) => {
+        colors[id] = defaultColor
+    })
     return colors
 })()
 

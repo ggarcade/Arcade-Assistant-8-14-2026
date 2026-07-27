@@ -48,6 +48,52 @@ function hasSupabaseTtsProxy() {
   return Boolean(getSupabaseTtsProxyAuth());
 }
 
+router.post('/lighting-command', async (req, res) => {
+  try {
+    if (req.headers['x-scope'] !== 'state') {
+      return res.status(400).json({
+        error: 'Invalid scope',
+        message: 'Voice lighting commands require x-scope: state'
+      });
+    }
+    const backendUrl = req.app.locals.fastapiUrl;
+    if (!backendUrl) {
+      return res.status(503).json({
+        error: 'FastAPI unavailable',
+        message: 'Voice lighting service is not configured'
+      });
+    }
+    const response = await fetch(`${backendUrl}/api/voice/lighting-command`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(req.headers['x-scope'] ? { 'x-scope': req.headers['x-scope'] } : {}),
+        ...(req.headers['x-turn-mode'] ? { 'x-turn-mode': req.headers['x-turn-mode'] } : {}),
+        ...(req.headers['x-device-id'] ? { 'x-device-id': req.headers['x-device-id'] } : {}),
+        ...(req.headers['x-panel'] ? { 'x-panel': req.headers['x-panel'] } : {}),
+        ...(req.headers['x-corr-id'] ? { 'x-corr-id': req.headers['x-corr-id'] } : {}),
+        ...(req.headers['x-user-profile'] ? { 'x-user-profile': req.headers['x-user-profile'] } : {})
+      },
+      body: JSON.stringify(req.body || {})
+    });
+
+    res.status(response.status);
+    response.headers.forEach((value, key) => {
+      res.setHeader(key, value);
+    });
+    if (!response.body) {
+      return res.end();
+    }
+    return Readable.fromWeb(response.body).pipe(res);
+  } catch (error) {
+    console.error('[Voice Lighting Proxy] FastAPI unavailable:', error);
+    return res.status(503).json({
+      error: 'FastAPI unavailable',
+      message: 'Voice lighting service is unavailable'
+    });
+  }
+});
+
 // ElevenLabs configuration
 const ELEVENLABS_CONFIG = {
   baseUrl: 'https://api.elevenlabs.io/v1',

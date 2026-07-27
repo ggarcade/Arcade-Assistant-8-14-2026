@@ -9,6 +9,15 @@ import httpx
 from ..services.backup import create_backup
 from ..services.diffs import compute_diff, has_changes
 from ..services.policies import require_scope, is_allowed_file
+from ..services.profile_state_service import (
+    ProfileStateError,
+    resolve_active_actor,
+    save_profile_bundle,
+)
+from ..services.vicky_constitution import (
+    VickyCapabilityFault,
+    reject_voice_write as vicky_reject_voice_write,
+)
 
 router = APIRouter()
 
@@ -58,9 +67,43 @@ class PrimaryProfilePayload(BaseModel):
     training_phrases: List[str] = Field(default_factory=list)
     player_position: Optional[str] = None
     controller_assignment: Optional[str] = None
+    # Full player-to-controller assignment list, mirrored from the local profile
+    # preferences so the broadcast/primary profile round-trips assignments.
+    # Without it, a primary-only profile refresh resets selections to defaults.
+    players: List[SessionPlayer] = Field(default_factory=list)
     custom_vocabulary: Optional[List[str]] = None
     consent: Optional[bool] = None
     consent_active: Optional[bool] = None
+
+
+class ProfileBundlePayload(BaseModel):
+    """Bundled Vicky profile save payload.
+
+    This is intentionally additive and permissive because it replaces several
+    older frontend writes while preserving their existing field names.
+    """
+
+    profile_id: Optional[str] = Field(default=None, max_length=64)
+    user_id: Optional[str] = Field(default=None, max_length=64)
+    userId: Optional[str] = Field(default=None, max_length=64)
+    display_name: Optional[str] = Field(default=None, max_length=80)
+    displayName: Optional[str] = Field(default=None, max_length=80)
+    initials: Optional[str] = Field(default=None, max_length=8)
+    voice_prefs: Dict[str, str] = Field(default_factory=dict)
+    voiceAssignments: Dict[str, str] = Field(default_factory=dict)
+    vocabulary: Any = Field(default_factory=list)
+    custom_vocabulary: Any = None
+    training_phrases: Any = Field(default_factory=list)
+    player_position: Optional[str] = Field(default=None, max_length=8)
+    playerPosition: Optional[str] = Field(default=None, max_length=8)
+    seat: Optional[str] = Field(default=None, max_length=8)
+    controller_assignment: Optional[str] = Field(default=None, max_length=80)
+    players: List[Dict[str, Any]] = Field(default_factory=list)
+    consent: Any = None
+    consent_active: Optional[bool] = None
+    consentVersion: Optional[str] = Field(default=None, max_length=16)
+    consent_scopes: List[str] = Field(default_factory=list)
+    scopes: List[str] = Field(default_factory=list)
 
 
 # Paths (Golden Drive: all state under .aa)
@@ -97,6 +140,8 @@ def _build_primary_profile_object(path: Path, payload: PrimaryProfilePayload) ->
         "training_phrases": payload.training_phrases,
         "player_position": payload.player_position,
         "controller_assignment": payload.controller_assignment,
+        # Persist the full assignment list so GET /profile/primary returns it.
+        "players": [player.model_dump() for player in payload.players],
         "custom_vocabulary": payload.custom_vocabulary,
         "consent": payload.consent,
         "consent_active": payload.consent_active,
@@ -127,6 +172,13 @@ def _log_change(request: Request, scope: str, action: str, details: Dict[str, An
     }
     with open(log_file, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
+
+
+def _reject_voice_write(request: Request, action: str) -> None:
+    try:
+        vicky_reject_voice_write(request.headers.get("x-turn-mode"), action)
+    except VickyCapabilityFault as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 # Profile routes
@@ -180,6 +232,7 @@ async def preview_profile(request: Request, payload: UserProfile):
 async def apply_profile(request: Request, payload: UserProfile):
     try:
         require_scope(request, "state")
+        _reject_voice_write(request, "voice.profile_save")
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         path = _profile_file(drive_root)
@@ -260,6 +313,7 @@ async def preview_consent(request: Request, payload: ConsentPayload):
 async def apply_consent(request: Request, payload: ConsentPayload):
     try:
         require_scope(request, "state")
+        _reject_voice_write(request, "voice.consent_apply")
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         path = _consent_file(drive_root)
@@ -329,6 +383,7 @@ async def update_primary_profile(request: Request, payload: PrimaryProfilePayloa
     """
     try:
         require_scope(request, "state")
+        _reject_voice_write(request, "voice.profile_save")
         drive_root = request.app.state.drive_root
         manifest = request.app.state.manifest
         path = _primary_profile_file(drive_root)
@@ -399,5 +454,62 @@ async def get_primary_profile(request: Request):
         drive_root = request.app.state.drive_root
         data = _read_json(_primary_profile_file(drive_root)) or {}
         return {"profile": data, "exists": bool(data)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/profile/active-actor")
+async def get_active_actor(request: Request):
+    """Return the canonical active cabinet actor, with deterministic fallbacks."""
+    try:
+        drive_root = request.app.state.drive_root
+        return resolve_active_actor(drive_root)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/profile/save-and-broadcast")
+async def save_and_broadcast_profile(request: Request, payload: ProfileBundlePayload):
+    """Persist Vicky's profile bundle and broadcast the new active actor.
+
+    This is the appliance-grade write lane for profile identity. Older routes
+    remain available, but Vicky should use this endpoint so consent, primary
+    profile, legacy profile, and active actor do not drift.
+    """
+    try:
+        require_scope(request, "state")
+        _reject_voice_write(request, "voice.profile_save")
+        drive_root = request.app.state.drive_root
+        manifest = getattr(request.app.state, "manifest", {}) or {}
+        sanctioned_paths = manifest.get("sanctioned_paths", [])
+        result = save_profile_bundle(
+            drive_root=drive_root,
+            payload=payload.model_dump(exclude_none=True),
+            headers=dict(request.headers),
+            sanctioned_paths=sanctioned_paths,
+            backup_on_write=bool(getattr(request.app.state, "backup_on_write", False)),
+        )
+
+        broadcast_status = {"attempted": True, "ok": False, "error": None}
+        try:
+            response = httpx.post(
+                "http://localhost:8787/api/session/broadcast",
+                json=result["broadcast_event"],
+                timeout=2.0,
+            )
+            broadcast_status["ok"] = response.status_code < 400
+            broadcast_status["status_code"] = response.status_code
+        except Exception as exc:
+            broadcast_status["error"] = str(exc)
+
+        return {
+            **result,
+            "broadcast": broadcast_status,
+            "target_file": "state/profile/active_actor.json",
+        }
+    except ProfileStateError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

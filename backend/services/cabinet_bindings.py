@@ -26,6 +26,8 @@ class CabinetBindingError(RuntimeError):
 STORE_RELATIVE = Path("config") / "mappings" / "cabinet_bindings.json"
 CONTROLS_RELATIVE = Path("config") / "mappings" / "controls.json"
 LED_CHANNELS_RELATIVE = Path("configs") / "ledblinky" / "led_channels.json"
+CALIBRATION_PROOF_RELATIVE = Path(".aa") / "state" / "ledblinky" / "calibration_proof.json"
+INPUT_MAP_RELATIVE = Path("LEDBlinky") / "LEDBlinkyInputMap.xml"
 
 PANEL_GEOMETRY = {
     "p1": [["button1", "button2", "button3", "button7"], ["button4", "button5", "button6", "button8"]],
@@ -61,6 +63,8 @@ class CabinetBindingStore:
         self.store_path = self.drive_root / STORE_RELATIVE
         self.controls_path = self.drive_root / CONTROLS_RELATIVE
         self.channels_path = self.drive_root / LED_CHANNELS_RELATIVE
+        self.calibration_proof_path = self.drive_root / CALIBRATION_PROOF_RELATIVE
+        self.input_map_path = self.drive_root / INPUT_MAP_RELATIVE
 
     def _read_json(self, path: Path, label: str) -> Dict[str, Any]:
         if not path.exists():
@@ -109,7 +113,20 @@ class CabinetBindingStore:
         captures: Dict[str, Dict[str, Any]],
         *,
         cabinet_id: Optional[str] = None,
+        calibration_proof: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if not isinstance(calibration_proof, dict) or not calibration_proof.get("ready"):
+            raise CabinetBindingError(
+                "Operator-confirmed LED calibration proof is required before the marry pass can be saved"
+            )
+        from .led_blinky_translator import LEDBlinkyTranslator
+
+        shared_legend = LEDBlinkyTranslator.shared_legend_status(self.drive_root)
+        if not shared_legend.get("ready"):
+            raise CabinetBindingError(
+                "Shared LEDBlinky/Chuck legend is not ready: "
+                + "; ".join(shared_legend.get("blockers") or ["repair required"])
+            )
         if not captures:
             raise CabinetBindingError("No marry-pass captures are available")
         duplicate_codes: Dict[str, list[str]] = {}
@@ -138,9 +155,10 @@ class CabinetBindingStore:
             }
 
         missing_inputs = [logical for logical in MARRY_SEQUENCE if logical not in bindings]
+        shared_sources = shared_legend.get("sources") or {}
 
         return {
-            "version": 1,
+            "version": 2,
             "cabinet_id": self.cabinet_id(cabinet_id),
             "geometry": PANEL_GEOMETRY,
             "updated_at": _now_iso(),
@@ -149,6 +167,25 @@ class CabinetBindingStore:
                 "controls_sha256_at_capture": _hash_file(self.controls_path),
                 "led_channels_file": LED_CHANNELS_RELATIVE.as_posix(),
                 "led_channels_sha256": _hash_file(self.channels_path),
+                "calibration_proof": {
+                    "proof_file": str(
+                        calibration_proof.get("proof_path")
+                        or CALIBRATION_PROOF_RELATIVE.as_posix()
+                    ),
+                    "confirmed_at": calibration_proof.get("confirmed_at"),
+                    "fingerprint": deepcopy(calibration_proof.get("fingerprint") or {}),
+                },
+                "shared_legend": {
+                    "controller_profile_path": shared_sources.get(
+                        "profile_relative_path"
+                    ),
+                    "controller_profile_sha256": shared_sources.get(
+                        "profile_sha256"
+                    ),
+                    "input_map_semantic_fingerprint": shared_legend.get(
+                        "semantic_fingerprint"
+                    ),
+                },
             },
             "bindings": bindings,
             "missing_controls": sorted(set(missing_inputs + missing_led_controls)),
@@ -170,10 +207,71 @@ class CabinetBindingStore:
         )
         return {"status": "saved", "target_file": STORE_RELATIVE.as_posix(), **result, "document": document}
 
+    def _calibration_proof_status(self, expected_cabinet: str) -> Dict[str, Any]:
+        blockers: list[str] = []
+        proof: Dict[str, Any] = {}
+        if self.calibration_proof_path.exists():
+            try:
+                payload = json.loads(self.calibration_proof_path.read_text(encoding="utf-8"))
+                proof = payload if isinstance(payload, dict) else {}
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                proof = {}
+        fingerprint = proof.get("fingerprint") if isinstance(proof.get("fingerprint"), dict) else {}
+        proof_present = bool(
+            proof and proof.get("operator_observed_visible_output") is True
+        )
+        if not proof_present:
+            blockers.append("Operator-confirmed LED calibration proof is missing")
+        else:
+            if str(fingerprint.get("device_id") or "") != expected_cabinet:
+                blockers.append("LED calibration proof belongs to another cabinet")
+            if fingerprint.get("mapping_sha256") != _hash_file(self.channels_path):
+                blockers.append("LED channel mapping changed after calibration proof")
+            if fingerprint.get("input_map_sha256") != _hash_file(self.input_map_path):
+                blockers.append("LEDBlinkyInputMap.xml changed after calibration proof")
+        return {
+            "ready": not blockers,
+            "proof_path": CALIBRATION_PROOF_RELATIVE.as_posix(),
+            "confirmed_at": proof.get("confirmed_at"),
+            "fingerprint": fingerprint,
+            "blockers": blockers,
+        }
+
     def status(self, *, cabinet_id: Optional[str] = None) -> Dict[str, Any]:
         document = self.load_optional()
         if document is None:
-            return {"exists": False, "ready": False, "target_file": STORE_RELATIVE.as_posix()}
+            expected_cabinet = self.cabinet_id(cabinet_id)
+            calibration = self._calibration_proof_status(expected_cabinet)
+            from .led_blinky_translator import LEDBlinkyTranslator
+
+            shared_status = LEDBlinkyTranslator.shared_legend_status(self.drive_root)
+            return {
+                "exists": False,
+                "ready": False,
+                "target_file": STORE_RELATIVE.as_posix(),
+                "expected_cabinet_id": expected_cabinet,
+                "blockers": sorted(set([
+                    "Cabinet binding record is missing",
+                    *calibration.get("blockers", []),
+                    *(shared_status.get("blockers") or []),
+                ])),
+                "blocker_codes": sorted(set([
+                    "cabinet_binding_missing",
+                    *([] if calibration.get("ready") else [
+                        "led_calibration_proof_required"
+                    ]),
+                    *([] if shared_status.get("ready") else [
+                        "shared_legend_not_ready"
+                    ]),
+                ])),
+                "shared_legend": {
+                    "ready": bool(shared_status.get("ready")),
+                    "provenance_match": False,
+                    "status": shared_status,
+                    "blockers": shared_status.get("blockers") or [],
+                },
+                "calibration_proof": calibration,
+            }
         bindings = document.get("bindings") if isinstance(document.get("bindings"), dict) else {}
         expected_cabinet = self.cabinet_id(cabinet_id)
         cabinet_match = document.get("cabinet_id") == expected_cabinet
@@ -186,9 +284,94 @@ class CabinetBindingStore:
             or controls[logical].get("keycode") != (binding.get("input") or {}).get("keycode")
         ]
         missing = list(document.get("missing_controls") or [])
+        version = int(document.get("version") or 1)
+        calibration = self._calibration_proof_status(expected_cabinet)
+        captured_calibration = (
+            ((document.get("sources") or {}).get("calibration_proof") or {}).get(
+                "fingerprint"
+            )
+        )
+        calibration_provenance_match = (
+            version >= 2
+            and isinstance(captured_calibration, dict)
+            and captured_calibration == calibration.get("fingerprint")
+        )
+        if not calibration_provenance_match:
+            calibration = {
+                **calibration,
+                "ready": False,
+                "blockers": [
+                    *calibration.get("blockers", []),
+                    "Cabinet binding record does not contain the current calibration proof",
+                ],
+            }
+
+        from .led_blinky_translator import LEDBlinkyTranslator
+
+        shared_status = LEDBlinkyTranslator.shared_legend_status(self.drive_root)
+        captured_shared = (
+            ((document.get("sources") or {}).get("shared_legend"))
+            if version >= 2
+            else None
+        )
+        current_shared_sources = shared_status.get("sources") or {}
+        shared_provenance_match = bool(
+            isinstance(captured_shared, dict)
+            and captured_shared.get("controller_profile_path")
+            == current_shared_sources.get("profile_relative_path")
+            and captured_shared.get("controller_profile_sha256")
+            == current_shared_sources.get("profile_sha256")
+            and captured_shared.get("input_map_semantic_fingerprint")
+            == shared_status.get("semantic_fingerprint")
+        )
+        shared_ready = bool(shared_status.get("ready") and shared_provenance_match)
+        shared_blockers = list(shared_status.get("blockers") or [])
+        if version < 2:
+            shared_blockers.append(
+                "Version-1 cabinet binding must be refreshed through the physical marry pass"
+            )
+        elif not shared_provenance_match:
+            shared_blockers.append(
+                "Cabinet binding shared-legend provenance does not match the active Chuck/LEDBlinky configuration"
+            )
+
+        blockers: list[str] = []
+        blocker_codes: list[str] = []
+        if not cabinet_match:
+            blockers.append("Cabinet binding belongs to another cabinet")
+            blocker_codes.append("cabinet_identity_mismatch")
+        if not led_hash_match:
+            blockers.append("LED channel mapping changed after the marry pass")
+            blocker_codes.append("led_channel_drift")
+        if missing:
+            blockers.append("Cabinet marry pass is incomplete")
+            blocker_codes.append("cabinet_binding_incomplete")
+        if unreconciled:
+            blockers.append("Cabinet marry pass has not been reconciled through Chuck")
+            blocker_codes.append("chuck_reconciliation_required")
+        if not calibration.get("ready"):
+            blockers.extend(calibration.get("blockers") or [])
+            blocker_codes.append("led_calibration_proof_required")
+        if not shared_ready:
+            blockers.extend(shared_blockers)
+            blocker_codes.append(
+                "shared_legend_refresh_required"
+                if version < 2
+                else "shared_legend_not_ready"
+            )
+        ready = bool(
+            version >= 2
+            and cabinet_match
+            and led_hash_match
+            and not missing
+            and not unreconciled
+            and calibration.get("ready")
+            and shared_ready
+        )
         return {
             "exists": True,
-            "ready": cabinet_match and led_hash_match and not missing and not unreconciled,
+            "version": version,
+            "ready": ready,
             "target_file": STORE_RELATIVE.as_posix(),
             "cabinet_id": document.get("cabinet_id"),
             "expected_cabinet_id": expected_cabinet,
@@ -197,6 +380,15 @@ class CabinetBindingStore:
             "binding_count": len(bindings),
             "missing_controls": missing,
             "unreconciled_controls": unreconciled,
+            "calibration_proof": calibration,
+            "shared_legend": {
+                "ready": shared_ready,
+                "provenance_match": shared_provenance_match,
+                "status": shared_status,
+                "blockers": sorted(set(shared_blockers)),
+            },
+            "blockers": sorted(set(blockers)),
+            "blocker_codes": sorted(set(blocker_codes)),
         }
 
     def reconciliation_preview(self) -> Dict[str, Any]:

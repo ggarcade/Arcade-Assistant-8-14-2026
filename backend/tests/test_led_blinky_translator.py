@@ -2,13 +2,114 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from backend.services.led_blinky_translator import (
     GENRE_ANIMATION_CODES,
     LEDBlinkyTranslator,
+    SharedLegendError,
     normalize_genre,
     resolve_animation_code,
     resolve_genre_key,
 )
+from backend.services.led_transaction import LEDTransactionError
+
+
+def _write_active_chuck_profile(drive_root: Path, overrides=None) -> Path:
+    sequences = {
+        **{
+            f"P{player}_BUTTON{button}": f"JOYCODE_{player}_BUTTON{button}"
+            for player in (1, 2)
+            for button in range(1, 9)
+        },
+        "START1": "JOYCODE_1_START",
+        "COIN1": "JOYCODE_1_SELECT",
+        "START2": "JOYCODE_2_START",
+        "COIN2": "JOYCODE_2_SELECT",
+        **(overrides or {}),
+    }
+    mame = drive_root / "Emulators" / "MAME"
+    profile = mame / "ctrlr" / "arcadeassistant_chuck.cfg"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    (mame / "mame.ini").write_text(
+        "ctrlrpath                 ctrlr\nctrlr                     arcadeassistant_chuck\n",
+        encoding="utf-8",
+    )
+    ports = "\n".join(
+        f'      <port type="{control}"><newseq type="standard">{code}</newseq></port>'
+        for control, code in sequences.items()
+    )
+    profile.write_text(
+        '<?xml version="1.0"?>\n<mameconfig version="10">\n'
+        f'  <system name="default"><input>\n{ports}\n  </input></system>\n'
+        "</mameconfig>\n",
+        encoding="utf-8",
+    )
+    return profile
+
+
+def _write_shared_legend_fixture(drive_root: Path) -> Path:
+    actual = {
+        "P1_BUTTON1": "JOYCODE_1_BUTTON2",
+        "P1_BUTTON2": "JOYCODE_1_BUTTON4",
+        "P1_BUTTON3": "JOYCODE_1_SLIDER1_NEG_SWITCH",
+        "P1_BUTTON4": "JOYCODE_1_BUTTON1",
+        "P1_BUTTON5": "JOYCODE_1_BUTTON3",
+        "P1_BUTTON6": "JOYCODE_1_BUTTON6",
+        "P1_BUTTON7": "JOYCODE_1_SLIDER2_NEG_SWITCH",
+        "P1_BUTTON8": "JOYCODE_1_BUTTON5",
+        "P2_BUTTON1": "JOYCODE_2_BUTTON2",
+        "P2_BUTTON2": "JOYCODE_2_BUTTON4",
+        "P2_BUTTON3": "JOYCODE_2_BUTTON5",
+        "P2_BUTTON4": "JOYCODE_2_BUTTON1",
+        "P2_BUTTON5": "JOYCODE_2_BUTTON3",
+        "P2_BUTTON6": "JOYCODE_2_SLIDER2_NEG_SWITCH",
+        "P2_BUTTON7": "JOYCODE_2_BUTTON6",
+        "P2_BUTTON8": "JOYCODE_2_SLIDER1_NEG_SWITCH",
+    }
+    profile = _write_active_chuck_profile(drive_root, actual)
+    ledblinky = drive_root / "LEDBlinky"
+    ledblinky.mkdir(parents=True, exist_ok=True)
+    labels = [
+        *(f"P{player}_BUTTON{button}" for player in (1, 2) for button in range(1, 9)),
+        "START1",
+        "COIN1",
+        "START2",
+        "COIN2",
+    ]
+    ports = []
+    port_number = 1
+    for label in labels:
+        if label.startswith("P1_BUTTON"):
+            default_code = f"JOYCODE_1_BUTTON{label.rsplit('BUTTON', 1)[1]}"
+        elif label.startswith("P2_BUTTON"):
+            default_code = f"JOYCODE_2_BUTTON{label.rsplit('BUTTON', 1)[1]}"
+        elif label == "START1":
+            default_code = "JOYCODE_1_START"
+        elif label == "COIN1":
+            default_code = "JOYCODE_1_SELECT"
+        elif label == "START2":
+            default_code = "JOYCODE_2_START"
+        else:
+            default_code = "JOYCODE_2_SELECT"
+        input_codes = f"|KEYCODE_A|{default_code}|MOUSECODE_1_BUTTON1"
+        ports.append(
+            f'    <port number="{port_number}" label="{label}" type="S" '
+            f'inputCodes="{input_codes}" colorAdjust="0"/>'
+        )
+        port_number += 1
+    (ledblinky / "LEDBlinkyInputMap.xml").write_text(
+        '<?xml version="1.0"?>\n<LEDBlinkyInputMap>\n'
+        '  <ledController type="1" id="1">\n'
+        + "\n".join(ports)
+        + "\n  </ledController>\n</LEDBlinkyInputMap>\n",
+        encoding="utf-8",
+    )
+    (ledblinky / "Settings.ini").write_text(
+        "[MAME]\nMameControllerFile=\nLoadMameFilesAtStartup=1\n",
+        encoding="utf-8",
+    )
+    return profile
 
 
 def test_normalize_genre_variants():
@@ -44,6 +145,7 @@ def test_resolve_animation_code_defaults_to_static_on():
 
 def test_translator_generates_ledblinky_xml_from_led_channels_json(tmp_path):
     drive_root = tmp_path / "drive"
+    _write_active_chuck_profile(drive_root)
     source_dir = drive_root / "configs" / "ledblinky"
     source_dir.mkdir(parents=True)
     (source_dir / "led_channels.json").write_text(
@@ -133,6 +235,7 @@ def test_translator_exports_top_panel_rgb_controls(tmp_path):
 
 def test_translator_preserves_three_ledwiz_controller_boundaries(tmp_path):
     drive_root = tmp_path / "drive"
+    _write_active_chuck_profile(drive_root)
     source_dir = drive_root / "configs" / "ledblinky"
     source_dir.mkdir(parents=True)
     (source_dir / "led_channels.json").write_text(
@@ -165,13 +268,14 @@ def test_translator_preserves_three_ledwiz_controller_boundaries(tmp_path):
 
 def test_translator_validation_accepts_ledwiz_numeric_controller_type(tmp_path):
     drive_root = tmp_path / "drive"
+    _write_active_chuck_profile(drive_root)
     xml_dir = drive_root / "LEDBlinky"
     xml_dir.mkdir(parents=True)
     (xml_dir / "LEDBlinkyInputMap.xml").write_text(
         """<?xml version="1.0" ?>
 <LEDBlinkyInputMap>
   <ledController type="1" id="1">
-    <port number="1" label="P1_BUTTON1" type="S" inputCodes="|KEYCODE_LCONTROL" colorAdjust="0"/>
+    <port number="1" label="P1_BUTTON1" type="S" inputCodes="|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1" colorAdjust="0"/>
   </ledController>
 </LEDBlinkyInputMap>
 """,
@@ -248,6 +352,7 @@ def test_translator_validation_rejects_numeric_ledwiz_ports_outside_vendor_range
 
 def test_translator_prefers_calibrated_rgb_rows_over_stale_scalar_rows(tmp_path):
     drive_root = tmp_path / "drive"
+    _write_active_chuck_profile(drive_root)
     source_dir = drive_root / "configs" / "ledblinky"
     source_dir.mkdir(parents=True)
     (source_dir / "led_channels.json").write_text(
@@ -285,3 +390,86 @@ def test_translator_prefers_calibrated_rgb_rows_over_stale_scalar_rows(tmp_path)
         ("25", "P1_BUTTON1", "B"),
     ]
     assert ports_by_controller["2"] == [("11", "P2_BUTTON1", "S")]
+
+
+def test_shared_legend_preview_and_apply_repairs_nonordinal_codes_transactionally(tmp_path):
+    drive_root = tmp_path / "drive"
+    profile = _write_shared_legend_fixture(drive_root)
+
+    preview = LEDBlinkyTranslator.preview_shared_legend(drive_root)
+
+    assert preview["ready"] is True
+    assert preview["has_changes"] is True
+    assert preview["mismatch_count"] == 15
+    assert preview["settings_mismatch"] is True
+    assert set(preview["targets"]) == {
+        "LEDBlinky/LEDBlinkyInputMap.xml",
+        "LEDBlinky/Settings.ini",
+    }
+    p1_button1 = next(
+        entry for entry in preview["mismatches"] if entry["control"] == "P1_BUTTON1"
+    )
+    assert p1_button1["authoritative_code"] == "JOYCODE_1_BUTTON2"
+    assert "KEYCODE_A" in p1_button1["after"]
+    assert "MOUSECODE_1_BUTTON1" in p1_button1["after"]
+
+    result = LEDBlinkyTranslator.apply_shared_legend(
+        preview["preview_id"],
+        drive_root=drive_root,
+        updated_by="test",
+    )
+
+    assert result["status"] == "applied"
+    assert result["physical_verified"] is False
+    assert result["transaction"]["readback_verified"] is True
+    assert result["transaction"]["audit_log_written"] is True
+    assert LEDBlinkyTranslator.shared_legend_status(drive_root)["ready"] is True
+    settings = (drive_root / "LEDBlinky" / "Settings.ini").read_text(encoding="utf-8")
+    assert f"MameControllerFile={profile}" in settings
+    root = ET.parse(drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml").getroot()
+    p1_ports = [
+        port
+        for port in root.findall(".//port")
+        if port.get("label") == "P1_BUTTON1"
+    ]
+    assert len(p1_ports) == 1
+    assert (
+        p1_ports[0].get("inputCodes")
+        == "|KEYCODE_A|JOYCODE_1_BUTTON2|MOUSECODE_1_BUTTON1"
+    )
+
+
+def test_shared_legend_apply_rejects_stale_vendor_file(tmp_path):
+    drive_root = tmp_path / "drive"
+    _write_shared_legend_fixture(drive_root)
+    preview = LEDBlinkyTranslator.preview_shared_legend(drive_root)
+    settings = drive_root / "LEDBlinky" / "Settings.ini"
+    settings.write_text(settings.read_text(encoding="utf-8") + "ExternalChange=1\n", encoding="utf-8")
+
+    with pytest.raises(SharedLegendError, match="preview is stale"):
+        LEDBlinkyTranslator.apply_shared_legend(
+            preview["preview_id"],
+            drive_root=drive_root,
+            updated_by="test",
+        )
+
+
+def test_shared_legend_preview_blocks_ambiguous_controller_profile(tmp_path):
+    drive_root = tmp_path / "drive"
+    _write_shared_legend_fixture(drive_root)
+    mame = drive_root / "Emulators" / "MAME"
+    second = mame / "ctrlr" / "operator.cfg"
+    second.write_text(
+        (mame / "ctrlr" / "arcadeassistant_chuck.cfg").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (mame / "mame.ini").write_text(
+        "ctrlrpath ctrlr\nctrlr arcadeassistant_chuck\nctrlr operator\n",
+        encoding="utf-8",
+    )
+
+    preview = LEDBlinkyTranslator.preview_shared_legend(drive_root)
+
+    assert preview["status"] == "blocked"
+    assert preview["ready"] is False
+    assert preview["blocker_codes"] == ["controller_profile_not_ready"]

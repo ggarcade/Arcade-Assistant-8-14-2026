@@ -1,95 +1,175 @@
 /**
  * ButtonVisualizer — Central arcade panel visualizer
- * 
+ *
  * Evolved from ArcadePanelPreview. Renders the 4-player button layout
  * with a central trackball. Supports multiple modes:
  *   - idle: uniform preset colors, passive display
  *   - active: game-specific colors per button
  *   - calibration: highlight blinking port, click to map
  *   - design: click to open color picker
- * 
+ *   - preview-design: review a frozen design before choosing a scope
+ *   - proposed-design: show a frozen, unsaved cabinet design
+ *   - saved-design: show the active durable cabinet design
+ *
  * Layout toggle: 2-Player shows P1+P2 only, 4-Player shows all.
  */
 import React, { useMemo } from 'react'
+import {
+    BLINKY_DESIGN_EFFECTS,
+    buildDesignDraftIndex,
+    buildDesignProposalIndex,
+} from './blinkyLayoutPreference'
+import {
+    BLINKY_EFFECT_TARGETS,
+    BLINKY_PLAYER_GEOMETRY,
+    BLINKY_UTILITY_CONTROLS,
+    getBlinkyDesignControlIds,
+} from './blinkyControlGeometry'
 
 // ─── Button Layout Definitions ───────────────────────────────────────
-// 8-button layout for P1/P2 (Row 1: 1,2,3,7 | Row 2: 4,5,6,8 + ST/SE)
-// 4-button layout for P3/P4 (1,2,3,4 + ST/SE)
-const BUTTON_LAYOUTS = {
-    p1: {
-        label: 'P1',
-        buttons: [
-            { id: 'button1', row: 1, col: 0, label: '1' },
-            { id: 'button2', row: 1, col: 1, label: '2' },
-            { id: 'button3', row: 1, col: 2, label: '3' },
-            { id: 'button7', row: 1, col: 3, label: '7' },
-            { id: 'button4', row: 2, col: 0, label: '4' },
-            { id: 'button5', row: 2, col: 1, label: '5' },
-            { id: 'button6', row: 2, col: 2, label: '6' },
-            { id: 'button8', row: 2, col: 3, label: '8' },
-            { id: 'start', row: 0, col: 0, label: 'ST', isUtil: true },
-            { id: 'coin', row: 0, col: 1, label: 'SE', isUtil: true },
-        ]
-    },
-    p2: {
-        label: 'P2',
-        buttons: [
-            { id: 'button1', row: 1, col: 0, label: '1' },
-            { id: 'button2', row: 1, col: 1, label: '2' },
-            { id: 'button3', row: 1, col: 2, label: '3' },
-            { id: 'button7', row: 1, col: 3, label: '7' },
-            { id: 'button4', row: 2, col: 0, label: '4' },
-            { id: 'button5', row: 2, col: 1, label: '5' },
-            { id: 'button6', row: 2, col: 2, label: '6' },
-            { id: 'button8', row: 2, col: 3, label: '8' },
-            { id: 'start', row: 0, col: 0, label: 'ST', isUtil: true },
-            { id: 'coin', row: 0, col: 1, label: 'SE', isUtil: true },
-        ]
-    },
-    p3: {
-        label: 'P3',
-        buttons: [
-            { id: 'button1', row: 1, col: 0, label: '1' },
-            { id: 'button2', row: 1, col: 1, label: '2' },
-            { id: 'start', row: 1, col: 2, label: 'ST', isUtil: true },
-            { id: 'button3', row: 2, col: 0, label: '3' },
-            { id: 'button4', row: 2, col: 1, label: '4' },
-            { id: 'coin', row: 2, col: 2, label: 'SE', isUtil: true },
-        ]
-    },
-    p4: {
-        label: 'P4',
-        buttons: [
-            { id: 'start', row: 1, col: 0, label: 'ST', isUtil: true },
-            { id: 'button1', row: 1, col: 1, label: '1' },
-            { id: 'button2', row: 1, col: 2, label: '2' },
-            { id: 'coin', row: 2, col: 0, label: 'SE', isUtil: true },
-            { id: 'button3', row: 2, col: 1, label: '3' },
-            { id: 'button4', row: 2, col: 2, label: '4' },
-        ]
-    }
-}
+// The visual order and draft order intentionally share one cabinet geometry.
+const BUTTON_LAYOUTS = Object.fromEntries(
+    Object.entries(BLINKY_PLAYER_GEOMETRY).map(([player, geometry]) => [
+        `p${player}`,
+        {
+            label: geometry.label,
+            buttons: [
+                ...geometry.utilityControls.map((id, col) => ({
+                    id,
+                    row: 0,
+                    col,
+                    label: id === 'start' ? 'ST' : 'SE',
+                    isUtil: true,
+                })),
+                ...geometry.actionRows.flatMap((row, rowIndex) => (
+                    row.map((id, col) => ({
+                        id,
+                        row: rowIndex + 1,
+                        col,
+                        label: id.slice('button'.length),
+                    }))
+                )),
+            ],
+        },
+    ])
+)
 
 // ─── Single LED Button ───────────────────────────────────────────────
-const AUXILIARY_CONTROLS = [
-    { id: 'mouse.left', label: 'ML', title: 'Mouse Left', color: '#06b6d4' },
-    { id: 'mouse.right', label: 'MR', title: 'Mouse Right', color: '#06b6d4' },
-    { id: 'aux.1', label: 'A1', title: 'Aux 1', color: '#f59e0b' },
-    { id: 'aux.2', label: 'A2', title: 'Aux 2', color: '#f59e0b' },
-]
+const describeDesignControl = (designControl, designMode) => {
+    if (!designControl) return ''
+    const prefix = designMode === 'saved-design'
+        ? 'Saved design'
+        : designMode === 'preview-design'
+            ? 'Preview design'
+            : 'Proposed design'
+    return `${prefix}: ${designControl.legendLabel} is ${designControl.color}.`
+}
 
-function LEDButton({ color = '#333', label, title, isActive = true, isBlinking = false, isUtil = false, onClick, style }) {
-    const radius = isUtil ? 16 : 22
+const designStateForMode = (mode) => (
+    mode === 'saved-design'
+        ? 'saved'
+        : mode === 'preview-design'
+            ? 'preview'
+            : mode === 'design'
+                ? 'editing'
+            : 'proposed'
+)
+
+const DESIGN_EFFECT_LABELS = new Map(
+    BLINKY_DESIGN_EFFECTS.map(effect => [effect.effect_id, effect.label])
+)
+const DESIGN_EFFECT_TARGET_LABELS = new Map(
+    BLINKY_EFFECT_TARGETS.map(target => [target.id, target.label])
+)
+
+// A draft has not been compiled yet, so there is no real period to honour.
+// These are the reviewed templates' own cycle lengths, used only until the
+// design is published and the compiled animation reports its true duration.
+const DESIGN_EFFECT_DRAFT_SECONDS = new Map([
+    ['knight_rider', 1.4],
+    ['forward_sweep', 1.4],
+    ['slow_fade', 2.8],
+    ['dissolve', 2.2],
+    ['curtain', 2],
+    ['zippy', 0.95],
+])
+
+// What the compiled .lwax actually does: GroundedLwaxCompiler maps control N of
+// an assignment onto source port round(N * 31 / (count - 1)), and the reviewed
+// template walks its 32 ports exactly once per period. So a control's phase is
+// its position through the group, spread across exactly one period -- never
+// more. The previous fixed 0.09s step spread 24 controls over 2.07s inside a
+// 1.7s cycle, which wrapped and drew two sweep heads where the panel has one.
+const effectPhaseFraction = (designEffect) => {
+    const count = Math.max(designEffect.count || 1, 1)
+    const index = Math.max(designEffect.index || 0, 0)
+    if (count <= 1) return 0
+    if (designEffect.effectId === 'curtain') {
+        // Curtain closes from both edges towards the middle.
+        const distanceFromCenter = Math.abs(index - (count - 1) / 2)
+        return distanceFromCenter / (count - 1)
+    }
+    if (designEffect.effectId === 'dissolve') {
+        // Dissolve scatters rather than sweeps, but still inside one period.
+        return ((index * 7) % count) / count
+    }
+    return index / (count - 1)
+}
+
+const effectDelay = (designEffect, durationSeconds) => {
+    if (!designEffect) return undefined
+    return `${-(effectPhaseFraction(designEffect) * durationSeconds)}s`
+}
+
+function LEDButton({
+    color = '#333',
+    label,
+    title,
+    ariaLabel,
+    controlId,
+    designControl,
+    designEffect,
+    designMode,
+    compact = false,
+    isActive = true,
+    isBlinking = false,
+    isUtil = false,
+    onClick,
+    style,
+}) {
+    const radius = compact ? (isUtil ? 13 : 17) : (isUtil ? 16 : 22)
     const glowColor = isActive ? color : '#222'
     const fillColor = isActive ? color : '#1a1a1a'
+    const designDescription = describeDesignControl(designControl, designMode)
+    const effectDescription = designEffect
+        ? `${DESIGN_EFFECT_LABELS.get(designEffect.effectId) || designEffect.effectId} effect`
+        : ''
+    const completeAriaLabel = [
+        ariaLabel || title || label,
+        designDescription,
+        effectDescription,
+    ].filter(Boolean).join('. ')
 
     return (
         <div
-            className={`led-btn ${isBlinking ? 'led-btn--blinking' : ''} ${isUtil ? 'led-btn--util' : ''}`}
-            role={onClick ? 'button' : undefined}
+            className={[
+                'led-btn',
+                isBlinking ? 'led-btn--blinking' : '',
+                isUtil ? 'led-btn--util' : '',
+                // Only animate what the boards are actually doing. A published
+                // effect that has been stopped stays described but stays still.
+                designEffect?.animate
+                    ? `led-btn--design-effect led-btn--effect-${designEffect.effectId}`
+                    : '',
+            ].filter(Boolean).join(' ')}
+            role={onClick ? 'button' : 'img'}
             tabIndex={onClick ? 0 : undefined}
             title={title}
-            aria-label={title || label}
+            aria-label={completeAriaLabel}
+            data-control-id={controlId}
+            data-design-state={designControl ? designStateForMode(designMode) : undefined}
+            data-effect-id={designEffect?.effectId || undefined}
+            data-effect-target={designEffect?.targetId || undefined}
             onClick={onClick}
             onKeyDown={onClick ? (event) => {
                 if (event.key === 'Enter' || event.key === ' ') onClick()
@@ -109,6 +189,15 @@ function LEDButton({ color = '#333', label, title, isActive = true, isBlinking =
                     ? `0 0 8px ${glowColor}, 0 0 16px ${glowColor}40, inset 0 0 6px ${glowColor}30`
                     : 'none',
                 transition: 'all 0.2s ease',
+                ...(designEffect?.animate
+                    ? {
+                        animationDuration: `${designEffect.durationSeconds}s`,
+                        '--blinky-effect-delay': effectDelay(
+                            designEffect,
+                            designEffect.durationSeconds,
+                        ),
+                    }
+                    : {}),
                 ...style,
             }}
         >
@@ -143,7 +232,7 @@ function LEDButton({ color = '#333', label, title, isActive = true, isBlinking =
                 <span
                     style={{
                         color: isActive ? '#fff' : '#555',
-                        fontSize: isUtil ? 10 : 13,
+                        fontSize: compact ? (isUtil ? 9 : 11) : (isUtil ? 10 : 13),
                         fontWeight: 700,
                         fontFamily: 'system-ui, sans-serif',
                         textShadow: isActive ? '0 0 4px rgba(0,0,0,0.8)' : 'none',
@@ -162,7 +251,17 @@ function LEDButton({ color = '#333', label, title, isActive = true, isBlinking =
 
 // ─── Trackball ───────────────────────────────────────────────────────
 // Auxiliary top-panel controls.
-function AuxiliaryControls({ buttonColors, blinkingButton, mode, showP3P4, onAuxiliaryControlClick }) {
+function AuxiliaryControls({
+    buttonColors,
+    blinkingButton,
+    mode,
+    showP3P4,
+    hasPreferenceBanner,
+    compact,
+    designControls,
+    designEffects,
+    onAuxiliaryControlClick,
+}) {
     const isClickable = mode === 'calibration' || mode === 'design'
 
     return (
@@ -171,20 +270,28 @@ function AuxiliaryControls({ buttonColors, blinkingButton, mode, showP3P4, onAux
             aria-label="Top panel controls"
             style={{
                 position: 'absolute',
-                left: 28,
-                top: showP3P4 ? 30 : 22,
+                left: compact ? 14 : 28,
+                top: hasPreferenceBanner
+                    ? (compact ? 82 : (showP3P4 ? 118 : 110))
+                    : (compact ? 16 : (showP3P4 ? 30 : 22)),
                 zIndex: 2,
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 10,
+                gap: compact ? 6 : 10,
             }}
         >
-            {AUXILIARY_CONTROLS.map(control => (
+            {BLINKY_UTILITY_CONTROLS.map(control => (
                 <LEDButton
                     key={control.id}
-                    color={buttonColors[control.id] || control.color}
+                    color={buttonColors[control.id] || control.defaultColor}
                     label={control.label}
                     title={control.title}
+                    ariaLabel={`Top panel ${control.title}`}
+                    controlId={control.id}
+                    designControl={designControls?.[control.id]}
+                    designEffect={designEffects?.[control.id]}
+                    designMode={mode}
+                    compact={compact}
                     isActive={true}
                     isUtil={true}
                     isBlinking={mode === 'calibration' && blinkingButton === control.id}
@@ -196,18 +303,21 @@ function AuxiliaryControls({ buttonColors, blinkingButton, mode, showP3P4, onAux
 }
 
 // Central trackball target.
-function Trackball({ onClick, calibrationActive = false }) {
+function Trackball({ onClick, calibrationActive = false, compact = false }) {
+    const diameter = compact ? 84 : 120
     return (
         <div
-            role={onClick ? 'button' : undefined}
+            role={onClick ? 'button' : 'img'}
             tabIndex={onClick ? 0 : undefined}
             onClick={onClick}
             onKeyDown={onClick ? (event) => {
                 if (event.key === 'Enter' || event.key === ' ') onClick()
             } : undefined}
+            aria-label={calibrationActive ? 'Trackball calibration target' : 'Trackball'}
+            data-control-id="trackball"
             style={{
-                width: 120,
-                height: 120,
+                width: diameter,
+                height: diameter,
                 borderRadius: '50%',
                 background: 'radial-gradient(circle at 40% 35%, #1a3a4a, #0a1520)',
                 border: '3px solid #0ea5e9',
@@ -222,7 +332,7 @@ function Trackball({ onClick, calibrationActive = false }) {
             <span
                 style={{
                     color: '#0ea5e9',
-                    fontSize: 14,
+                    fontSize: compact ? 10 : 14,
                     fontWeight: 700,
                     letterSpacing: 2,
                     textTransform: 'uppercase',
@@ -236,7 +346,17 @@ function Trackball({ onClick, calibrationActive = false }) {
 }
 
 // ─── Player Button Group ─────────────────────────────────────────────
-function PlayerGroup({ player, layout, buttonColors, blinkingButton, mode, onButtonClick }) {
+function PlayerGroup({
+    player,
+    layout,
+    buttonColors,
+    blinkingButton,
+    mode,
+    designControls,
+    designEffects,
+    compact,
+    onButtonClick,
+}) {
     const { label, buttons } = layout
 
     // Separate util buttons and action buttons by row
@@ -260,15 +380,29 @@ function PlayerGroup({ player, layout, buttonColors, blinkingButton, mode, onBut
     }
 
     const isClickable = mode === 'calibration' || mode === 'design'
+    const controlProps = (button) => {
+        const controlId = `p${player}.${button.id}`
+        const physicalLabel = button.id.startsWith('button')
+            ? `Button ${button.id.slice('button'.length)}`
+            : button.id === 'start' ? 'Start' : 'Select'
+        return {
+            ariaLabel: `Player ${player} ${physicalLabel}`,
+            controlId,
+            designControl: designControls?.[controlId],
+            designEffect: designEffects?.[controlId],
+            designMode: mode,
+            compact,
+        }
+    }
 
     return (
-        <div className="player-group" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
-            <span style={{ color: '#9ca3af', fontSize: 14, fontWeight: 700, letterSpacing: 1, marginBottom: 4 }}>
+        <div className="player-group" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: compact ? 2 : 4 }}>
+            <span style={{ color: '#9ca3af', fontSize: compact ? 12 : 14, fontWeight: 700, letterSpacing: 1, marginBottom: compact ? 2 : 4 }}>
                 {label}
             </span>
 
             {/* Utility buttons (ST/SE) */}
-            <div style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
+            <div style={{ display: 'flex', gap: compact ? 4 : 6, marginBottom: compact ? 2 : 4 }}>
                 {utilButtons.map(btn => (
                     <LEDButton
                         key={btn.id}
@@ -278,12 +412,13 @@ function PlayerGroup({ player, layout, buttonColors, blinkingButton, mode, onBut
                         isUtil={true}
                         isBlinking={isBlinking(btn.id)}
                         onClick={isClickable ? () => handleClick(btn.id) : undefined}
+                        {...controlProps(btn)}
                     />
                 ))}
             </div>
 
             {/* Row 1 — action buttons */}
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: compact ? 4 : 6 }}>
                 {row1.map(btn => (
                     <LEDButton
                         key={btn.id}
@@ -292,12 +427,13 @@ function PlayerGroup({ player, layout, buttonColors, blinkingButton, mode, onBut
                         isActive={true}
                         isBlinking={isBlinking(btn.id)}
                         onClick={isClickable ? () => handleClick(btn.id) : undefined}
+                        {...controlProps(btn)}
                     />
                 ))}
             </div>
 
             {/* Row 2 — action buttons */}
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: compact ? 4 : 6 }}>
                 {row2.map(btn => (
                     <LEDButton
                         key={btn.id}
@@ -306,6 +442,7 @@ function PlayerGroup({ player, layout, buttonColors, blinkingButton, mode, onBut
                         isActive={true}
                         isBlinking={isBlinking(btn.id)}
                         onClick={isClickable ? () => handleClick(btn.id) : undefined}
+                        {...controlProps(btn)}
                     />
                 ))}
             </div>
@@ -317,22 +454,81 @@ function PlayerGroup({ player, layout, buttonColors, blinkingButton, mode, onBut
 export default function ButtonVisualizer({
     playerCount = 4,
     buttonColors = {},
-    mode = 'idle',         // idle | active | calibration | design
+    mode = 'idle',         // idle | active | calibration | design | preview-design | proposed-design | saved-design
+    designDraft = null,
+    designProposal = null,
+    designAnimation = null, // { durationMs, live } for a published design
+    liveOutputColor = null, // flat colour the boards are really outputting, if any
+    compact = false,
     blinkingButton = null, // e.g. "p1.button3" — for calibration mode
     onButtonClick,         // (player, buttonId) => void
     onTrackballClick,
     onAuxiliaryControlClick,
 }) {
-    const showP3P4 = playerCount > 2
+    const designIndex = useMemo(() => {
+        if (mode === 'design' || mode === 'preview-design') return buildDesignDraftIndex(designDraft)
+        if (mode === 'proposed-design' || mode === 'saved-design') {
+            return buildDesignProposalIndex(designProposal)
+        }
+        return null
+    }, [designDraft, designProposal, mode])
+
+    // A draft is intent, so it animates to show what you are building. A
+    // published design is a claim about the cabinet, so it only animates while
+    // the commercial engine is really running that compiled animation, and it
+    // runs at the compiled animation's own period rather than a guess.
+    const designEffects = useMemo(() => {
+        const effects = designIndex?.effects
+        if (!effects) return undefined
+        const isDraft = mode === 'design' || mode === 'preview-design'
+        const animate = isDraft || Boolean(designAnimation?.live)
+        if (!animate) return effects
+        const durationMs = Number(designAnimation?.durationMs)
+        return Object.fromEntries(
+            Object.entries(effects).map(([controlId, effect]) => [
+                controlId,
+                {
+                    ...effect,
+                    animate: true,
+                    durationSeconds: durationMs > 0
+                        ? durationMs / 1000
+                        : DESIGN_EFFECT_DRAFT_SECONDS.get(effect.effectId) || 1.7,
+                },
+            ])
+        )
+    }, [designAnimation, designIndex, mode])
+
+    const hasPreferenceBanner = Boolean(designIndex) && mode !== 'design'
+    const indexedDraft = designIndex?.proposal?.draft || designIndex?.draft
+    const effectivePlayerCount = indexedDraft?.player_count || playerCount
+    const showP3P4 = effectivePlayerCount > 2
+    const effectSummary = (indexedDraft?.effect_assignments || [])
+        .map(assignment => (
+            `${DESIGN_EFFECT_LABELS.get(assignment.effect_id) || assignment.effect_id}`
+            + ` · ${DESIGN_EFFECT_TARGET_LABELS.get(assignment.target_id) || assignment.target_id}`
+        ))
+        .join('  |  ')
+
+    // Design mode is showing intent, so the boards get no vote there. Every
+    // other mode is a claim about the cabinet, so a flat live output wins over
+    // the design: paint the panel red and the panel reads red.
+    const showsLiveOutput = Boolean(liveOutputColor)
+        && mode !== 'design'
+        && mode !== 'preview-design'
 
     // Build color map from either mapped form or direct colors
     const resolvedColors = useMemo(() => {
+        if (showsLiveOutput) {
+            return Object.fromEntries(
+                getBlinkyDesignControlIds(playerCount).map(id => [id, liveOutputColor])
+            )
+        }
         const colors = {}
         Object.entries(buttonColors).forEach(([key, color]) => {
             // Support both formats: "p1.button1" and "p1_button1"
             const dotKey = key.replace(/_/g, '.').toLowerCase()
             // Normalize to dot format
-            if (AUXILIARY_CONTROLS.some(control => control.id === dotKey)) {
+            if (BLINKY_UTILITY_CONTROLS.some(control => control.id === dotKey)) {
                 colors[dotKey] = color
             } else if (key.includes('_')) {
                 const match = key.match(/^p(\d+)_(.+)$/i)
@@ -341,17 +537,20 @@ export default function ButtonVisualizer({
                 colors[key] = color
             }
         })
-        return colors
-    }, [buttonColors])
+        return designIndex ? { ...colors, ...designIndex.colors } : colors
+    }, [buttonColors, designIndex, liveOutputColor, playerCount, showsLiveOutput])
 
     return (
         <div
             className="button-visualizer"
+            data-mode={mode}
+            data-design-preference-id={designIndex?.proposal?.preference_id || undefined}
+            data-design-draft-id={indexedDraft?.draft_id || undefined}
             style={{
                 background: '#0a0b14',
                 border: '1px solid #1f2937',
                 borderRadius: 16,
-                padding: '32px 24px',
+                padding: compact ? '14px 12px' : '32px 24px',
                 position: 'relative',
                 overflow: 'hidden',
             }}
@@ -366,11 +565,88 @@ export default function ButtonVisualizer({
                 }}
             />
 
+            {designIndex && (
+                <div
+                    className={`button-visualizer__design-banner button-visualizer__design-banner--${mode}`}
+                    role="status"
+                    aria-live="polite"
+                    style={{
+                        position: 'relative',
+                        zIndex: 2,
+                        maxWidth: 760,
+                        margin: compact ? '0 auto 10px' : '0 auto 22px',
+                        padding: compact ? '8px 12px' : '12px 16px',
+                        borderRadius: 10,
+                        border: `1px solid ${
+                            mode === 'proposed-design'
+                                ? '#f59e0b'
+                                : mode === 'preview-design'
+                                    ? '#38bdf8'
+                                    : '#22c55e'
+                        }`,
+                        background: mode === 'proposed-design'
+                            ? '#2a1809e8'
+                            : mode === 'preview-design'
+                                ? '#08243be8'
+                                : '#082516e8',
+                        boxShadow: mode === 'proposed-design'
+                            ? '0 0 18px #f59e0b28'
+                            : mode === 'preview-design'
+                                ? '0 0 18px #38bdf828'
+                                : '0 0 18px #22c55e28',
+                        textAlign: 'center',
+                    }}
+                >
+                    <div style={{
+                        color: mode === 'proposed-design'
+                            ? '#fbbf24'
+                            : mode === 'preview-design'
+                                ? '#7dd3fc'
+                                : '#4ade80',
+                        fontSize: compact ? 11 : 13,
+                        fontWeight: 900,
+                        letterSpacing: 1.2,
+                    }}>
+                        {mode === 'proposed-design'
+                            ? 'PROPOSED \u2014 NOT SAVED'
+                            : mode === 'preview-design'
+                                ? 'PREVIEW \u2014 NOT SAVED'
+                                : 'SAVED'}
+                    </div>
+                    <div style={{ color: '#e5e7eb', fontSize: compact ? 10 : 12, marginTop: 3 }}>
+                        {designIndex.proposal?.scope.label || 'Current cabinet design'}
+                        {' \u00b7 '}
+                        {indexedDraft.player_count} Players
+                        {' \u00b7 '}
+                        {indexedDraft.controls.length} cabinet controls
+                    </div>
+                    {effectSummary && (
+                        <div
+                            className="button-visualizer__effect-summary"
+                            style={{
+                                color: '#c4b5fd',
+                                fontSize: compact ? 9 : 11,
+                                marginTop: 3,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                            }}
+                        >
+                            {effectSummary}
+                        </div>
+                    )}
+                </div>
+            )}
+
             <AuxiliaryControls
                 buttonColors={resolvedColors}
                 blinkingButton={blinkingButton}
                 mode={mode}
                 showP3P4={showP3P4}
+                hasPreferenceBanner={hasPreferenceBanner}
+                compact={compact}
+                designControls={designIndex?.controls}
+                designEffects={designEffects}
                 onAuxiliaryControlClick={onAuxiliaryControlClick}
             />
 
@@ -381,11 +657,11 @@ export default function ButtonVisualizer({
                     display: 'grid',
                     gridTemplateColumns: '1fr auto 1fr',
                     gridTemplateRows: showP3P4 ? 'auto auto' : 'auto',
-                    gap: '24px 32px',
+                    gap: compact ? '12px 14px' : '24px 32px',
                     alignItems: 'center',
                     justifyItems: 'center',
-                    minHeight: showP3P4 ? 360 : 200,
-                    paddingLeft: showP3P4 ? 84 : 72,
+                    minHeight: compact ? (showP3P4 ? 260 : 145) : (showP3P4 ? 360 : 200),
+                    paddingLeft: compact ? (showP3P4 ? 56 : 48) : (showP3P4 ? 84 : 72),
                 }}
             >
                 {/* Row 1: P3 / Trackball / P4 (only if 4-player) */}
@@ -397,15 +673,25 @@ export default function ButtonVisualizer({
                             buttonColors={resolvedColors}
                             blinkingButton={blinkingButton}
                             mode={mode}
+                            designControls={designIndex?.controls}
+                            designEffects={designEffects}
+                            compact={compact}
                             onButtonClick={onButtonClick}
                         />
-                        <Trackball onClick={mode === 'calibration' ? onTrackballClick : undefined} calibrationActive={mode === 'calibration'} />
+                        <Trackball
+                            onClick={mode === 'calibration' ? onTrackballClick : undefined}
+                            calibrationActive={mode === 'calibration'}
+                            compact={compact}
+                        />
                         <PlayerGroup
                             player={4}
                             layout={BUTTON_LAYOUTS.p4}
                             buttonColors={resolvedColors}
                             blinkingButton={blinkingButton}
                             mode={mode}
+                            designControls={designIndex?.controls}
+                            designEffects={designEffects}
+                            compact={compact}
                             onButtonClick={onButtonClick}
                         />
                     </>
@@ -418,9 +704,18 @@ export default function ButtonVisualizer({
                     buttonColors={resolvedColors}
                     blinkingButton={blinkingButton}
                     mode={mode}
+                    designControls={designIndex?.controls}
+                    designEffects={designEffects}
+                    compact={compact}
                     onButtonClick={onButtonClick}
                 />
-                {!showP3P4 && <Trackball onClick={mode === 'calibration' ? onTrackballClick : undefined} calibrationActive={mode === 'calibration'} />}
+                {!showP3P4 && (
+                    <Trackball
+                        onClick={mode === 'calibration' ? onTrackballClick : undefined}
+                        calibrationActive={mode === 'calibration'}
+                        compact={compact}
+                    />
+                )}
                 {showP3P4 && <div />} {/* Empty center cell for 4P */}
                 <PlayerGroup
                     player={2}
@@ -428,6 +723,9 @@ export default function ButtonVisualizer({
                     buttonColors={resolvedColors}
                     blinkingButton={blinkingButton}
                     mode={mode}
+                    designControls={designIndex?.controls}
+                    designEffects={designEffects}
+                    compact={compact}
                     onButtonClick={onButtonClick}
                 />
             </div>

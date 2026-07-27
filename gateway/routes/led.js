@@ -81,6 +81,7 @@ const buildForwardHeaders = (req) => {
     'x-corr-id': req.headers['x-corr-id'] || randomUUID(),
     'x-turn-mode': req.headers['x-turn-mode'],
     'x-aa-voice-confirmed': req.headers['x-aa-voice-confirmed'],
+    'x-aa-preview-required': req.headers['x-aa-preview-required'],
     Authorization: req.headers['authorization']
   }
 

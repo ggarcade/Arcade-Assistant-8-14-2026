@@ -19,6 +19,13 @@ export const PLAYER_KEYS = ['player1', 'player2', 'player3', 'player4']
 export const FORM_KEY_REGEX = /^p(\d+)_button(\d+)$/i
 export const LOGICAL_KEY_REGEX = /^p(\d+)\.(button\d+)$/i
 
+const isSupportedGridButton = (player, button) => {
+    const playerNumber = Number(player)
+    const buttonNumber = Number(button)
+    const maxButton = playerNumber <= 2 ? 8 : playerNumber <= 4 ? 4 : 0
+    return playerNumber >= 1 && buttonNumber >= 1 && buttonNumber <= maxButton
+}
+
 export const normalizeButtonValue = (value) => {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
         return { ...value }
@@ -64,14 +71,16 @@ export const extractButtonsFromPayload = (payload = {}) => {
 }
 
 export const buildFormFromButtons = (buttons = {}) => {
-    const form = { ...DEFAULT_MAPPING_FORM }
+    const form = {}
     Object.entries(buttons).forEach(([logicalKey, value]) => {
         const match = logicalKey.match(LOGICAL_KEY_REGEX)
         if (!match) return
         const [, player, buttonKey] = match
+        const buttonIndex = buttonKey.slice('button'.length)
+        if (!isSupportedGridButton(player, buttonIndex)) return
         const formKey = `p${player}_${buttonKey.toLowerCase()}`
         const color = typeof value === 'string' ? value : value?.color
-        if (form[formKey] && color) {
+        if (color) {
             form[formKey] = color
         }
     })
@@ -84,6 +93,7 @@ export const buildButtonsFromForm = (form = {}) => {
         const match = formKey.match(FORM_KEY_REGEX)
         if (!match) return
         const [, player, buttonIndex] = match
+        if (!isSupportedGridButton(player, buttonIndex)) return
         buttons[`p${player}.button${buttonIndex}`] = { color }
     })
     return buttons

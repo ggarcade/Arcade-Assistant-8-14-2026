@@ -200,6 +200,24 @@ function normalizeEnvelopeMessage(message) {
     return { role: message.role, text, ts };
 }
 
+function normalizeActivePreview(activePreview) {
+    if (!activePreview || typeof activePreview !== 'object' || Array.isArray(activePreview)) {
+        return null;
+    }
+    if (typeof activePreview.capabilityId !== 'string' || !activePreview.capabilityId.trim()) {
+        return null;
+    }
+    const preview = activePreview.preview;
+    if (!preview || typeof preview !== 'object' || Array.isArray(preview)) {
+        return null;
+    }
+    try {
+        return JSON.parse(JSON.stringify(activePreview));
+    } catch {
+        return null;
+    }
+}
+
 /**
  * WHAT: Merges two envelope message lists into one de-duplicated, time-ordered
  * list (cross-window last-write-wins resolution).
@@ -280,6 +298,17 @@ export function loadConversation(persona, userId) {
         .filter((message) => message !== null);
 }
 
+export function loadActivePreview(persona, userId) {
+    ensureGuestBootSweep();
+    const storage = getLocalStorage();
+    if (!storage) {
+        return null;
+    }
+    const key = buildConversationKey(userId || 'guest', persona);
+    const envelope = readEnvelope(storage, key);
+    return normalizeActivePreview(envelope?.activePreview);
+}
+
 /**
  * WHAT: Saves a persona's conversation for a user id, merging with any existing
  * record (cross-window safe), capping at MAX_STORED_MESSAGES, and storing a
@@ -327,6 +356,7 @@ export function saveConversation(persona, userId, messages) {
         persona,
         messages: cappedMessages,
         digest,
+        activePreview: normalizeActivePreview(existingEnvelope?.activePreview),
     };
 
     try {
@@ -335,6 +365,42 @@ export function saveConversation(persona, userId, messages) {
         // QuotaExceededError (or any write failure) must never throw into render.
         // Fail loud with context, then no-op so the chat keeps working unsaved.
         console.warn('[SessionStore] Failed to save conversation for persona', persona, '- storage may be full. Conversation will not persist this turn.', writeError);
+    }
+}
+
+export function saveActivePreview(persona, userId, activePreview) {
+    ensureGuestBootSweep();
+    const storage = getLocalStorage();
+    if (!storage) {
+        return;
+    }
+    const safeUserId = userId || 'guest';
+    const key = buildConversationKey(safeUserId, persona);
+    const existingEnvelope = readEnvelope(storage, key);
+    const normalized = normalizeActivePreview(activePreview);
+    if (!existingEnvelope && !normalized) {
+        return;
+    }
+
+    const envelope = existingEnvelope || {
+        schemaVersion: SESSION_SCHEMA_VERSION,
+        userId: safeUserId,
+        deviceId: resolveDeviceId(),
+        persona,
+        messages: [],
+        digest: '',
+    };
+    envelope.updatedAt = new Date().toISOString();
+    if (normalized) {
+        envelope.activePreview = normalized;
+    } else {
+        delete envelope.activePreview;
+    }
+
+    try {
+        storage.setItem(key, JSON.stringify(envelope));
+    } catch (writeError) {
+        console.warn('[SessionStore] Failed to save active preview for persona', persona, writeError);
     }
 }
 

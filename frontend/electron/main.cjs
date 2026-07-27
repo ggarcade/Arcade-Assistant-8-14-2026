@@ -397,7 +397,7 @@ function createLoraWindow() {
                 lastMainFrameLoadFailed = false;
                 state.win.loadURL(LORA_URL);
             }
-        }, SHELL_LOAD_RETRY_MS);
+            }, 3000);
     });
 
     state.win.on('closed', () => {
@@ -617,7 +617,7 @@ function connectHotkeyBridge() {
         if (hotkeyPingTimer) clearInterval(hotkeyPingTimer);
         hotkeyPingTimer = setInterval(() => {
             if (hotkeyWs && hotkeyWs.readyState === WebSocket.OPEN) {
-                try { hotkeyWs.send('ping'); } catch { }
+                try { hotkeyWs.send(JSON.stringify({ type: 'ping' })); } catch { }
             }
         }, WS_PING_INTERVAL_MS);
     });
@@ -709,12 +709,42 @@ app.on('second-instance', () => {
         // the main Arcade Assistant window back. The old duplicate handler
         // returned early when the Dewey overlay was hidden, making relaunch look
         // broken even though the LoRa/all-panels window was still alive.
-        applyLoraBounds();
-        loraState.win.show();
-        if (typeof loraState.win.moveTop === 'function') loraState.win.moveTop();
-        loraState.win.focus();
-        loraState.isVisible = true;
-        try { console.log('[AA] Existing Arcade Assistant window activated from duplicate launch'); } catch { }
+        // A launcher activation is a new operator session. Reset the existing
+        // renderer to the canonical persona chooser instead of reviving the
+        // last panel that happened to be open.
+        loraState.isVisible = false;
+        loraState.win.hide();
+        loraState.win.loadURL(LORA_URL).then(() => {
+            if (!loraState.win || loraState.win.isDestroyed()) return;
+            applyLoraBounds();
+            loraState.win.show();
+            if (typeof loraState.win.moveTop === 'function') loraState.win.moveTop();
+            loraState.win.focus();
+            loraState.isVisible = true;
+            removeShellMarker(SHELL_FAILED_MARKER);
+            writeShellMarker(SHELL_READY_MARKER, {
+                status: 'ready',
+                window: 'arcade-assistant-shell',
+                url: LORA_URL,
+                reason: 'second-instance',
+            });
+            try { console.log('[AA] Existing Arcade Assistant window reset to the persona chooser'); } catch { }
+        }).catch((error) => {
+            removeShellMarker(SHELL_READY_MARKER);
+            writeShellMarker(SHELL_FAILED_MARKER, {
+                status: 'failed',
+                window: 'arcade-assistant-shell',
+                url: LORA_URL,
+                reason: 'second-instance',
+                error: error.message,
+            });
+            try { console.error(`[AA] Could not reload the persona chooser: ${error.message}`); } catch { }
+            dialog.showErrorBox(
+                'Arcade Assistant startup failed',
+                `The persona chooser could not be loaded.\n\n${error.message}`
+            );
+            app.exit(1);
+        });
         return;
     }
 

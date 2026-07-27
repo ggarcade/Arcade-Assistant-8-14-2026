@@ -34,10 +34,11 @@ import xml.etree.ElementTree as ET
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field, model_validator
 
 from ..constants.drive_root import DriveRootNotSetError, get_drive_root
 from ..services.policies import require_scope, is_allowed_file
@@ -78,6 +79,10 @@ from ..services.mame_hot_swap import (
 from ..services.controller_shared import log_controller_change, reject_voice_write
 from ..services.chuck_transaction import ChuckTransactionError, transactional_write_set
 from ..services.cabinet_bindings import CabinetBindingError, CabinetBindingStore
+from ..services.blinky_constitution import (
+    BlinkyCapabilityFault,
+    reject_voice_write as reject_blinky_voice_write,
+)
 from ..services.blinky_service import BlinkyProcessManager
 from ..services.natural_fit import NaturalFitError, NaturalFitService
 from ..services.controller_bridge import (
@@ -375,6 +380,15 @@ class CabinetBindingReconcileRequest(BaseModel):
 class NaturalFitPreviewRequest(BaseModel):
     roms: List[str] = Field(default_factory=list)
     overrides: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+    preset_id: Optional[
+        Literal["neo_geo_mvs_4568", "missile_command_568"]
+    ] = None
+
+    @model_validator(mode="after")
+    def validate_preset_scope(self) -> "NaturalFitPreviewRequest":
+        if self.preset_id and (self.roms or self.overrides):
+            raise ValueError("Natural Fit presets select ROMs server-side; roms and overrides are not accepted")
+        return self
 
 
 class NaturalFitApplyRequest(BaseModel):
@@ -420,7 +434,8 @@ async def apply_cabinet_binding_reconciliation(
 async def natural_fit_status(request: Request) -> Dict[str, Any]:
     require_scope(request, "state")
     try:
-        return NaturalFitService(Path(request.app.state.drive_root)).status(
+        return await run_in_threadpool(
+            NaturalFitService(Path(request.app.state.drive_root)).status,
             cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
         )
     except (NaturalFitError, CabinetBindingError) as exc:
@@ -431,10 +446,12 @@ async def natural_fit_status(request: Request) -> Dict[str, Any]:
 async def natural_fit_preview(request: Request, payload: NaturalFitPreviewRequest) -> Dict[str, Any]:
     require_scope(request, "config")
     try:
-        return NaturalFitService(Path(request.app.state.drive_root)).create_preview(
+        return await run_in_threadpool(
+            NaturalFitService(Path(request.app.state.drive_root)).create_preview,
             roms=payload.roms,
             overrides=payload.overrides,
             cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
+            preset_id=payload.preset_id,
         )
     except (NaturalFitError, CabinetBindingError, OSError, ET.ParseError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -443,23 +460,50 @@ async def natural_fit_preview(request: Request, payload: NaturalFitPreviewReques
 @router.post("/natural-fit/apply")
 async def natural_fit_apply(request: Request, payload: NaturalFitApplyRequest) -> Dict[str, Any]:
     require_scope(request, "config")
-    reject_voice_write(request, "Natural Fit apply")
+    try:
+        voice_confirmed = (
+            str(request.headers.get("x-aa-voice-confirmed") or "").strip().lower()
+            == "true"
+        )
+        reject_blinky_voice_write(
+            request.headers.get("x-turn-mode"),
+            "Natural Fit apply",
+            confirmed=voice_confirmed,
+        )
+    except BlinkyCapabilityFault as fault:
+        raise HTTPException(status_code=fault.status_code, detail=fault.message) from fault
     _ensure_writes_allowed(request)
     if not payload.confirmed:
         raise HTTPException(status_code=409, detail="Natural Fit apply requires explicit confirmation")
     try:
-        result = NaturalFitService(Path(request.app.state.drive_root)).apply(
+        result = await run_in_threadpool(
+            NaturalFitService(Path(request.app.state.drive_root)).apply,
             payload.preview_id,
             updated_by=request.headers.get("x-device-id", "unknown"),
             cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
         )
-        manager = BlinkyProcessManager.get_existing_instance()
-        if manager is not None:
-            await manager.system_quit()
-            result["ledblinky_restart"] = await manager.system_start()
+        try:
+            restart = (
+                await BlinkyProcessManager.get_instance().restart_configuration()
+            )
+        except Exception as exc:
+            restart = {
+                "success": False,
+                "message": f"LEDBlinky configuration restart failed: {exc}",
+                "physical_verified": False,
+            }
+        result["ledblinky_restart"] = restart
+        result["physical_verified"] = False
+        if not restart.get("success"):
+            result["warning"] = (
+                "The Natural Fit configuration was applied and read back, but "
+                "commercial LEDBlinky did not restart cleanly: "
+                + str(restart.get("message") or "unknown restart failure")
+                + ". Physical output is not verified."
+            )
         return result
     except NaturalFitError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/natural-fit/revert")
@@ -470,16 +514,25 @@ async def natural_fit_revert(request: Request, payload: NaturalFitRevertRequest)
     if not payload.confirmed:
         raise HTTPException(status_code=409, detail="Natural Fit revert requires explicit confirmation")
     try:
-        result = NaturalFitService(Path(request.app.state.drive_root)).revert(
+        result = await run_in_threadpool(
+            NaturalFitService(Path(request.app.state.drive_root)).revert,
             scope=payload.scope,
             rom=payload.rom,
             updated_by=request.headers.get("x-device-id", "unknown"),
             cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
         )
-        manager = BlinkyProcessManager.get_existing_instance()
-        if manager is not None:
-            await manager.system_quit()
-            result["ledblinky_restart"] = await manager.system_start()
+        try:
+            result["ledblinky_restart"] = (
+                await BlinkyProcessManager.get_instance().restart_configuration()
+            )
+        except Exception as exc:
+            result["ledblinky_restart"] = {
+                "success": False,
+                "message": f"LEDBlinky configuration restart failed: {exc}",
+                "physical_verified": False,
+            }
+            result["warning"] = result["ledblinky_restart"]["message"]
+        result["physical_verified"] = False
         return result
     except NaturalFitError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

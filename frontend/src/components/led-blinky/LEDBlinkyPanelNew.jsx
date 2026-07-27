@@ -9,18 +9,14 @@ import useGemSpeech from '../../hooks/useGemSpeech'
 import ButtonVisualizer from './ButtonVisualizer'
 import UserProfileSelector, { getLEDUserProfile } from './UserProfileSelector'
 import ColorPalette from './ColorPalette'
-import ArcadePanelPreview from './ArcadePanelPreview'
-// Tab components (restored)
-import GameProfilesTab from './GameProfilesTab'
-import RealtimeControlTab from './RealtimeControlTab'
-import HardwareTab from './HardwareTab'
-import LEDLayoutTab from './LEDLayoutTab'
-import CalibrationTab from './CalibrationTab'
-import NaturalFitTab from './NaturalFitTab'
 // Chat sidebar
 import { EngineeringBaySidebar, ENGINEERING_BAY_EMPTY_CHAT_PLACEHOLDER, deriveMicHandlersPhase } from '../../panels/_kit/EngineeringBaySidebar'
 import '../../panels/_kit/EngineeringBaySidebar.css'
-import { assembleBlinkyContext, buildBlinkyGreeting } from './blinkyContextAssembler'
+import {
+  assembleBlinkyContext,
+  assembleBlinkyDesignContext,
+  buildBlinkyGreeting,
+} from './blinkyContextAssembler'
 // Service functions
 import {
   applyLEDProfile,
@@ -65,8 +61,32 @@ import {
   getLEDPlatformSchemes,
   previewLEDPlatformScheme,
   applyLEDPlatformScheme,
+  previewNaturalFit,
+  applyNaturalFit,
+  getBlinkyDesignEffectsCatalog,
+  getBlinkyDesignPreferences,
+  previewBlinkyDesignPublication,
+  applyBlinkyDesignPublication,
 } from '../../services/ledBlinkyClient'
-import { extractButtonsFromPayload } from '../../utils/buttonMapping'
+import {
+  buildButtonsFromForm,
+  buildFormFromButtons,
+  extractButtonsFromPayload,
+} from '../../utils/buttonMapping'
+import {
+  captureBlinkyDesignDraft,
+  normalizeDesignProposal,
+  buildBlinkyRenderState,
+  buildBlinkyVisualizerState,
+  BLINKY_DESIGN_EFFECTS,
+  applyBlinkyDesignEffect,
+  normalizeBlinkyDesignEffectCatalog,
+  reconcileDesignEffectAssignments,
+} from './blinkyLayoutPreference'
+import {
+  getAvailableBlinkyEffectTargets,
+} from './blinkyControlGeometry'
+import { classifyCommercialInstallState } from './blinkyHardwareStatus'
 import './LEDBlinkyPanel.css'
 
 /** Blinky persona config for EngineeringBaySidebar */
@@ -110,6 +130,10 @@ const HARDWARE_SOLID_COLOR_OPTIONS = [
   { id: 'white', hex: '#FFFFFF', label: 'White' },
 ]
 
+// An LED-Wiz output at zero. Drawn as-is, so a cleared cabinet reads as dark
+// on screen instead of as whatever design was last published.
+const LED_OUTPUT_OFF_COLOR = '#000000'
+
 const SOFT_PALETTE_TO_HARDWARE_SOLID = {
   '#ef4444': '#FF0000',
   '#f97316': '#FF7F00',
@@ -127,6 +151,141 @@ const SOFT_PALETTE_TO_HARDWARE_SOLID = {
 const normalizeHardwareSolidColor = (color) => {
   const value = String(color || '#00FFFF').trim()
   return SOFT_PALETTE_TO_HARDWARE_SOLID[value.toLowerCase()] || value
+}
+
+const BLINKY_PREVIEW_TTL_SECONDS = 10 * 60
+const isBlockedArcadePlatform = (platform) => {
+  const normalized = String(platform || '').trim().toLowerCase()
+  return /\bneo[\s_-]*geo\b/i.test(normalized)
+    || new Set(['arcade', 'arcade mame', 'mame']).has(normalized)
+}
+
+const blinkyActionError = (error, fallback = 'Blinky action failed.') => {
+  if (error instanceof Error && error.message) return error
+  const detail = error?.detail
+  const detailMessage = typeof detail === 'string'
+    ? detail
+    : detail?.message || (detail ? JSON.stringify(detail) : '')
+  return new Error(error?.error || error?.message || detailMessage || fallback)
+}
+
+const normalizeServerDesignPreference = (value) => normalizeDesignProposal({
+  schema_version: 1,
+  preference_id: value?.preference_id,
+  scope: value?.scope,
+  draft: value?.draft,
+})
+
+const serverDesignPreferenceProposals = (value) => {
+  if (value?.schema_version !== 1 || !Array.isArray(value?.preferences)) return []
+  return value.preferences
+    .map(normalizeServerDesignPreference)
+    .filter(Boolean)
+}
+
+const activeServerDesignPreferenceRecord = (value) => {
+  if (
+    value?.schema_version !== 1
+    || !Array.isArray(value?.preferences)
+    || typeof value?.active_preference_id !== 'string'
+  ) return null
+  return value.preferences.find(preference => (
+    preference?.preference_id === value.active_preference_id
+  )) || null
+}
+
+const activeServerDesignPreference = (value) => (
+  normalizeServerDesignPreference(activeServerDesignPreferenceRecord(value))
+)
+
+// What the commercial engine is really running, so the visualizer can animate
+// at the compiled animation's own period and stay still when nothing is live.
+const activeServerDesignAnimation = (value) => {
+  const animation = activeServerDesignPreferenceRecord(value)?.animation
+  if (!animation || typeof animation.duration_ms !== 'number') return null
+  return { durationMs: animation.duration_ms, live: animation.live === true }
+}
+
+const createBlinkyIdempotencyKey = () => {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID()
+    }
+  } catch {
+    // Browser crypto may be unavailable in a test renderer.
+  }
+  return `blinky-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+const previewTargets = (data = {}) => {
+  if (Array.isArray(data?.targets)) return data.targets.filter(Boolean)
+  if (Array.isArray(data?.writes)) {
+    return data.writes.map(item => item?.target).filter(Boolean)
+  }
+  if (data?.target_file) return [data.target_file]
+  if (data?.preview?.target_file) return [data.preview.target_file]
+  if (data?.platform) return [data.platform]
+  if (data?.game?.title) return [data.game.title]
+  return []
+}
+
+const buildBlinkyPreviewAction = ({
+  action,
+  data = {},
+  summary,
+  applyAction = 'apply',
+  applyPayload,
+  blockers = data?.blockers,
+  warnings = data?.warnings,
+  blockerCodes = data?.blocker_codes,
+  recoveryAction = null,
+  explain = null,
+}) => {
+  const normalizedBlockers = Array.isArray(blockers) ? blockers.filter(Boolean).map(String) : []
+  const normalizedWarnings = Array.isArray(warnings) ? warnings.filter(Boolean).map(String) : []
+  const normalizedBlockerCodes = Array.isArray(blockerCodes) ? blockerCodes.filter(Boolean).map(String) : []
+  const requestId = String(action?.requestId || action?.request_id || '').trim()
+  // ponytail: read-derived previews without a server token use the validated request
+  // id as their UI gate; writable profile/channel previews return content-bound ids.
+  const previewId = String(data?.preview_id || data?.previewId || requestId).trim()
+  const expiresInSeconds = Number(data?.expires_in_seconds) || BLINKY_PREVIEW_TTL_SECONDS
+  const status = normalizedBlockers.length > 0 || data?.ready === false ? 'blocked' : 'ready'
+  const refreshAction = {
+    ...action,
+    action: 'preview',
+    phase: 'preview',
+    requestId,
+  }
+
+  return {
+    ...action,
+    action: applyAction,
+    display: action?.title || action?.display || action?.description || summary,
+    explain,
+    payload: {
+      ...(applyPayload || action?.payload || {}),
+      previewId,
+      preview_id: previewId,
+    },
+    preview: {
+      status,
+      requestId,
+      capabilityId: action?.capabilityId,
+      summary,
+      previewId: status === 'ready' ? previewId : null,
+      expiresAt: status === 'ready'
+        ? new Date(Date.now() + expiresInSeconds * 1000).toISOString()
+        : null,
+      blockers: normalizedBlockers,
+      blockerCodes: normalizedBlockerCodes,
+      warnings: normalizedWarnings,
+      affectedTargets: previewTargets(data),
+      diff: data?.diff || data?.preview?.diff || '',
+      writes: Array.isArray(data?.writes) ? data.writes : [],
+      refreshAction,
+      recoveryAction,
+    },
+  }
 }
 
 const RUNTIME_GAME_BINDING_MAX_AGE_MS = 2 * 60 * 60 * 1000
@@ -266,6 +425,52 @@ const describeHardware = (connection, production = {}) => {
     production.applianceReadiness?.ledblinky_export?.status?.ready ||
     production.applianceReadiness?.ledblinky_export?.validation?.valid
   )
+  const deviceDoctor = production.deviceDoctorStatus
+    || production.applianceReadiness?.device_doctor
+    || {}
+  const doctorCommercial = deviceDoctor.commercial_ledblinky || {}
+  const alternateInstallations = [
+    ...(Array.isArray(doctorCommercial.alternate_installs) ? doctorCommercial.alternate_installs : []),
+    ...(Array.isArray(doctorCommercial.alternate_installations) ? doctorCommercial.alternate_installations : []),
+    ...(Array.isArray(deviceDoctor.alternate_installations) ? deviceDoctor.alternate_installations : []),
+  ]
+  const installWarnings = [
+    doctorCommercial.install_warning,
+    ...(Array.isArray(doctorCommercial.install_warnings) ? doctorCommercial.install_warnings : []),
+    ...(Array.isArray(deviceDoctor.install_warnings) ? deviceDoctor.install_warnings : []),
+  ].map(value => String(value || '').trim()).filter(Boolean)
+  const alternateInstallRoots = [...new Set(
+    alternateInstallations
+      .map(install => String(install?.root || install?.path || '').trim())
+      .filter(Boolean)
+  )]
+  const hasAlternateInstall = Boolean(
+    doctorCommercial.multiple_installs
+    || deviceDoctor.multiple_installs
+    || alternateInstallations.length
+  )
+  const alternateInstallWarning = installWarnings[0] || (
+    hasAlternateInstall
+      ? `Alternate LEDBlinky installation${alternateInstallRoots.length === 1 ? '' : 's'} detected${alternateInstallRoots.length ? ` at ${alternateInstallRoots.join(', ')}` : ''}.`
+      : ''
+  )
+  const alternateInstallDetail = alternateInstallWarning
+    ? ` Warning: ${alternateInstallWarning}${/[.!?]$/.test(alternateInstallWarning) ? '' : '.'}`
+    : ''
+  const foreignProcessRunning = Boolean(
+    commercialStatus.foreign_process_running
+    || commercialStatus.foreign_running
+    || doctorCommercial.foreign_process_running
+    || doctorCommercial.foreign_running
+    || deviceDoctor.process?.foreign_running
+    || deviceDoctor.install_discovery?.foreign_running
+  )
+  const commercialInstallState = classifyCommercialInstallState({
+    commercialReady: production.productionOperational || commercialReady,
+    commercialRunning,
+    gameLightingActive: commercialStatus.game_lighting_active,
+    foreignProcessRunning,
+  })
   const lastError =
     connection.hardwareStatus?.backend_error ||
     connection.engineDiagnostics?.last_error ||
@@ -279,14 +484,25 @@ const describeHardware = (connection, production = {}) => {
     }
   }
 
-  if (production.productionOperational || commercialReady) {
+  if (commercialInstallState?.kind === 'conflict') {
+    return {
+      label: commercialInstallState.label,
+      color: commercialInstallState.color,
+      detail: `A non-canonical LEDBlinky process is running${alternateInstallRoots.length ? ` from ${alternateInstallRoots.join(', ')}` : ''}. Commercial publication is blocked until that process is stopped.${alternateInstallDetail}`
+    }
+  }
+
+  if (commercialInstallState?.kind === 'ready') {
     const boardCount = production.applianceReadiness?.ledwiz?.board_count ?? 'known'
     const activeGame = commercialStatus.current_game ? ` Current game lighting: ${commercialStatus.current_game}.` : ''
     const lastCommand = commercialStatus.last_command ? ` Last LEDBlinky command: ${commercialStatus.last_command}.` : ''
+    const runtimeDetail = commercialRunning
+      ? 'Normal game lighting is using commercial LEDBlinky.'
+      : 'The commercial engine is installed and ready to start when game lighting is requested.'
     return {
-      label: commercialStatus.game_lighting_active ? 'LEDBlinky Active' : 'LEDBlinky Live',
-      color: '#22c55e',
-      detail: `Commercial LEDBlinky is ${commercialRunning ? 'running' : 'available'} with ${boardCount} detected LED-Wiz board${boardCount === 1 ? '' : 's'}${exportReady ? ' and a valid LEDBlinkyInputMap.xml' : ''}. Arcade Assistant direct HID output may still report simulation, but normal game lighting is using commercial LEDBlinky.${activeGame}${lastCommand} Physical roll-call remains the final output proof.`
+      label: commercialInstallState.label,
+      color: commercialInstallState.color,
+      detail: `Commercial LEDBlinky is ${commercialRunning ? 'running' : 'available'} with ${boardCount} detected LED-Wiz board${boardCount === 1 ? '' : 's'}${exportReady ? ' and a valid LEDBlinkyInputMap.xml' : ''}. Arcade Assistant direct HID output may still report simulation. ${runtimeDetail}${activeGame}${lastCommand}${alternateInstallDetail} Physical roll-call remains the final output proof.`
     }
   }
 
@@ -359,8 +575,9 @@ const summarizePreview = (preview) => ({
 
 // Clone-prep needs the full Blinky surface visible, but runtime truth still
 // comes from the backend connection state so simulation cannot be hidden.
-const BLINKY_ADVANCED_TABS_ENABLED = import.meta.env.VITE_BLINKY_ADVANCED_TABS !== '0'
-const BLINKY_HARDWARE_VALIDATION_ENABLED = true
+const BLINKY_ADVANCED_TABS_ENABLED = false
+const BLINKY_HARDWARE_VALIDATION_ENABLED = false
+const BLINKY_LEGACY_TABS_MOUNTED = false
 
 const TABS = [
   { id: 'natural-fit', label: 'Natural Fit' },
@@ -369,7 +586,6 @@ const TABS = [
   { id: 'hardware',    label: '🔧 Hardware' },
   { id: 'layout',      label: '📐 LED Layout' },
   { id: 'calibration', label: '🎯 Calibration' },
-  { id: 'design',      label: '🖌️ Design' },
 ]
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -480,10 +696,11 @@ export default function LEDBlinkyPanel() {
   const [rememberGamePreview, setRememberGamePreview] = useState(null)
   const [isTesting, setIsTesting] = useState(false)
   const lastSpokenPort = useRef(0)
+  const brightnessInitialized = useRef(false)
 
   // ─── Tab State ──────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState(
-    BLINKY_ADVANCED_TABS_ENABLED ? 'profiles' : (BLINKY_HARDWARE_VALIDATION_ENABLED ? 'hardware' : null)
+    BLINKY_ADVANCED_TABS_ENABLED ? 'realtime' : (BLINKY_HARDWARE_VALIDATION_ENABLED ? 'hardware' : null)
   )
 
   // ─── Chat Drawer State ──────────────────────────────────────────────
@@ -563,6 +780,25 @@ export default function LEDBlinkyPanel() {
   const [demoFlashColor, setDemoFlashColor] = useState('#ff0000')
   const [isFlashingDemo, setIsFlashingDemo] = useState(false)
   const [mappingForm, setMappingForm] = useState({})
+  const [capturedDesignDraft, setCapturedDesignDraft] = useState(null)
+  const [capturedDesignRevision, setCapturedDesignRevision] = useState(null)
+  const [previewDesignDraft, setPreviewDesignDraft] = useState(null)
+  const [previewDesignRevision, setPreviewDesignRevision] = useState(null)
+  const [focusedDesignProposal, setFocusedDesignProposal] = useState(null)
+  const blinkyDesignProposalFocusedRef = useRef(false)
+  const blinkyDesignProposalClearTimerRef = useRef(null)
+  const [serverSavedDesignProposal, setServerSavedDesignProposal] = useState(null)
+  const [serverDesignPreferences, setServerDesignPreferences] = useState([])
+  const [serverDesignAnimation, setServerDesignAnimation] = useState(null)
+  // What the boards are flatly outputting right now, when that is something
+  // other than the design: a solid paint, or dark after a stop. null means the
+  // design is what the cabinet is showing, so the design is what we draw.
+  const [liveOutputColor, setLiveOutputColor] = useState(null)
+  const [designEffectAssignments, setDesignEffectAssignments] = useState([])
+  const [designEffectCatalog, setDesignEffectCatalog] = useState(BLINKY_DESIGN_EFFECTS)
+  const [designEffectCatalogMessage, setDesignEffectCatalogMessage] = useState(
+    'Loading cabinet effect availability…'
+  )
 
   // ─── Bridge State: LEDLayoutTab ─────────────────────────────────────
   const [channelState, setChannelState] = useState({ channels: {}, target_file: '', total_channels: 0, unmapped: 0, unknown: 0 })
@@ -695,16 +931,300 @@ export default function LEDBlinkyPanel() {
     setRememberGamePreview(null)
   }, [activeProfileId, gameBindings.selectedGame?.id])
 
+  useEffect(() => {
+    let cancelled = false
+
+    getBlinkyDesignEffectsCatalog()
+      .then((payload) => {
+        if (cancelled) return
+        const catalog = normalizeBlinkyDesignEffectCatalog(payload)
+        if (!catalog) throw new Error('Blinky returned an invalid effect catalog.')
+        setDesignEffectCatalog(catalog)
+        setDesignEffectCatalogMessage('Installed LEDBlinky effects ready.')
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setDesignEffectCatalog(BLINKY_DESIGN_EFFECTS)
+        setDesignEffectCatalogMessage(
+          error?.message || 'Installed effects could not be verified; publication will remain blocked.'
+        )
+      })
+
+    getBlinkyDesignPreferences()
+      .then((payload) => {
+        if (cancelled) return
+        setServerDesignPreferences(serverDesignPreferenceProposals(payload))
+        setServerSavedDesignProposal(activeServerDesignPreference(payload))
+        setServerDesignAnimation(activeServerDesignAnimation(payload))
+      })
+      .catch(() => {
+        if (cancelled) return
+        setServerDesignPreferences([])
+        setServerSavedDesignProposal(null)
+        setServerDesignAnimation(null)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   // ─── Derived Colors & Buttons ───────────────────────────────────────
   const editorColors = useMemo(() => {
     if (!panel.design.hasChanges) return panel.resolvedColors
     return { ...panel.IDLE_COLORS, ...panel.design.customColors }
   }, [panel.IDLE_COLORS, panel.design.customColors, panel.design.hasChanges, panel.resolvedColors])
 
+  const compatibleDesignEffectAssignments = useMemo(
+    () => reconcileDesignEffectAssignments(designEffectAssignments, playerCount),
+    [designEffectAssignments, playerCount]
+  )
+
+  const designRevision = useMemo(
+    () => JSON.stringify({
+      playerCount,
+      colors: panel.design.customColors,
+      effects: compatibleDesignEffectAssignments,
+    }),
+    [compatibleDesignEffectAssignments, panel.design.customColors, playerCount]
+  )
+  const designDraftReady = Boolean(
+    capturedDesignDraft
+    && capturedDesignRevision === designRevision
+  )
+  const designPreviewReady = Boolean(
+    previewDesignDraft
+    && previewDesignRevision === designRevision
+  )
+
+  useEffect(() => {
+    if (capturedDesignDraft && capturedDesignRevision !== designRevision) {
+      setCapturedDesignDraft(null)
+      setCapturedDesignRevision(null)
+    }
+    if (previewDesignDraft && previewDesignRevision !== designRevision) {
+      setPreviewDesignDraft(null)
+      setPreviewDesignRevision(null)
+    }
+  }, [
+    capturedDesignDraft,
+    capturedDesignRevision,
+    designRevision,
+    previewDesignDraft,
+    previewDesignRevision,
+  ])
+
+  const handleBlinkyProposalFocus = useCallback((explain) => {
+    if (explain?.kind === 'blinky_design_proposal') {
+      const proposal = normalizeDesignProposal(explain.designProposal)
+      if (!proposal) {
+        blinkyDesignProposalFocusedRef.current = false
+        setFocusedDesignProposal(null)
+        return
+      }
+      if (blinkyDesignProposalClearTimerRef.current !== null) {
+        clearTimeout(blinkyDesignProposalClearTimerRef.current)
+        blinkyDesignProposalClearTimerRef.current = null
+      }
+      blinkyDesignProposalFocusedRef.current = true
+      setFocusedDesignProposal(proposal)
+      setPreviewDesignDraft(null)
+      setPreviewDesignRevision(null)
+      return
+    }
+
+    const shouldCloseChat = blinkyDesignProposalFocusedRef.current
+    blinkyDesignProposalFocusedRef.current = false
+    setFocusedDesignProposal(null)
+    if (shouldCloseChat) {
+      blinkyDesignProposalClearTimerRef.current = setTimeout(() => {
+        blinkyDesignProposalClearTimerRef.current = null
+        if (!blinkyDesignProposalFocusedRef.current) setChatOpen(false)
+      }, 0)
+    }
+  }, [])
+
+  useEffect(() => () => {
+    if (blinkyDesignProposalClearTimerRef.current !== null) {
+      clearTimeout(blinkyDesignProposalClearTimerRef.current)
+    }
+  }, [])
+
+  const editableDesignDraft = useMemo(
+    () => captureBlinkyDesignDraft({
+      colors: editorColors,
+      effectAssignments: compatibleDesignEffectAssignments,
+      playerCount,
+      draftId: 'visible_design_v1',
+    }),
+    [compatibleDesignEffectAssignments, editorColors, playerCount]
+  )
+
+  const mappingPreviewColors = useMemo(
+    () => colorsFromButtons(buildButtonsFromForm(mappingForm)),
+    [mappingForm]
+  )
+
+  const idleVisualizerDraft = useMemo(
+    () => captureBlinkyDesignDraft({
+      colors: mappingPreviewColors,
+      effectAssignments: [],
+      playerCount,
+      draftId: 'visible_idle_v1',
+    }),
+    [mappingPreviewColors, playerCount]
+  )
+
+  const renderState = useMemo(
+    () => buildBlinkyRenderState({
+      panelMode: panel.mode,
+      focusedDesignProposal,
+      previewDesignDraft: designPreviewReady ? previewDesignDraft : null,
+      savedDesignProposal: serverSavedDesignProposal,
+    }),
+    [
+      designPreviewReady,
+      focusedDesignProposal,
+      panel.mode,
+      previewDesignDraft,
+      serverSavedDesignProposal,
+    ]
+  )
+
+  const visualizerState = useMemo(
+    () => buildBlinkyVisualizerState({
+      renderState,
+      selectedColor: panel.design.selectedColor,
+      paintedControlIds: Object.keys(panel.design.customColors),
+      visibleDraft: renderState.designDraft
+        || (renderState.mode === 'design'
+          ? (designDraftReady ? capturedDesignDraft : editableDesignDraft)
+          : idleVisualizerDraft),
+      savedPreferences: serverDesignPreferences,
+    }),
+    [
+      capturedDesignDraft,
+      designDraftReady,
+      editableDesignDraft,
+      idleVisualizerDraft,
+      panel.design.customColors,
+      panel.design.selectedColor,
+      renderState,
+      serverDesignPreferences,
+    ]
+  )
+
+  const previewButtonColors = useMemo(() => {
+    if (renderState.mode === 'design' || renderState.mode === 'preview-design') return editorColors
+    return mappingPreviewColors
+  }, [editorColors, mappingPreviewColors, renderState.mode])
+
   const currentButtons = useMemo(
     () => buildButtons(editorColors, playerCount),
     [editorColors, playerCount]
   )
+
+  const handleTryDesign = useCallback(() => {
+    try {
+      const draft = captureBlinkyDesignDraft({
+        colors: editorColors,
+        effectAssignments: compatibleDesignEffectAssignments,
+        playerCount,
+      })
+      setCapturedDesignDraft(null)
+      setCapturedDesignRevision(null)
+      setPreviewDesignDraft(draft)
+      setPreviewDesignRevision(designRevision)
+      showToast(
+        'On-screen preview ready. Cabinet lights were not changed because safe LED rollback is unavailable.',
+        'info'
+      )
+    } catch (error) {
+      showToast(error?.message || 'The current design could not be previewed.', 'error')
+    }
+  }, [
+    compatibleDesignEffectAssignments,
+    designRevision,
+    editorColors,
+    playerCount,
+    showToast,
+  ])
+
+  const handleBackToEditing = useCallback(() => {
+    setPreviewDesignDraft(null)
+    setPreviewDesignRevision(null)
+    showToast('Preview closed. Your painted design is unchanged.', 'info')
+  }, [showToast])
+
+  const handleUseWithBlinky = useCallback(() => {
+    if (!designPreviewReady || !previewDesignDraft) {
+      showToast('Preview this design before choosing where Blinky should use it.', 'error')
+      return
+    }
+    setCapturedDesignDraft(previewDesignDraft)
+    setCapturedDesignRevision(designRevision)
+    setPreviewDesignDraft(null)
+    setPreviewDesignRevision(null)
+    setChatOpen(true)
+    showToast('Preview captured. Tell Blinky which game or platform should use it.', 'success')
+  }, [designPreviewReady, designRevision, previewDesignDraft, showToast])
+
+  useEffect(() => {
+    const saved = normalizeDesignProposal(serverSavedDesignProposal)
+    if (saved) setPlayerCount(saved.draft.player_count)
+  }, [serverSavedDesignProposal])
+
+  const handleDesignToggle = useCallback(() => {
+    if (panel.mode !== 'design') {
+      const saved = normalizeDesignProposal(serverSavedDesignProposal)
+      if (saved) {
+        const savedColors = Object.fromEntries(
+          saved.draft.controls.map(control => [control.control_id, control.color])
+        )
+        panel.design.replaceCustomColors(savedColors, null, { silent: true })
+        setDesignEffectAssignments(saved.draft.effect_assignments)
+        setPlayerCount(saved.draft.player_count)
+      }
+    }
+    setPreviewDesignDraft(null)
+    setPreviewDesignRevision(null)
+    panel.toggleDesign()
+  }, [panel.design, panel.mode, panel.toggleDesign, serverSavedDesignProposal])
+
+  useEffect(() => {
+    setDesignEffectAssignments((current) => (
+      reconcileDesignEffectAssignments(current, playerCount)
+    ))
+  }, [playerCount])
+
+  const handleApplyDesignEffect = useCallback((effectId, targetId) => {
+    try {
+      setDesignEffectAssignments((current) => applyBlinkyDesignEffect(current, {
+        effectId,
+        targetId,
+        playerCount,
+      }))
+      setCapturedDesignDraft(null)
+      setCapturedDesignRevision(null)
+      setPreviewDesignDraft(null)
+      setPreviewDesignRevision(null)
+    } catch (error) {
+      showToast(error?.message || 'That effect could not be attached to this design.', 'error')
+    }
+  }, [playerCount, showToast])
+
+  const handlePlayerLayoutChange = useCallback((event) => {
+    const nextPlayerCount = Number(event.target.value)
+    setDesignEffectAssignments((current) => (
+      reconcileDesignEffectAssignments(current, nextPlayerCount)
+    ))
+    setCapturedDesignDraft(null)
+    setCapturedDesignRevision(null)
+    setPreviewDesignDraft(null)
+    setPreviewDesignRevision(null)
+    setPlayerCount(nextPlayerCount)
+  }, [])
+
   const solidColorOptions = useMemo(
     () => HARDWARE_SOLID_COLOR_OPTIONS,
     []
@@ -743,40 +1263,49 @@ export default function LEDBlinkyPanel() {
   const badge = panel.getStatusBadge(currentStatus)
   const hardwareSummary = useMemo(() => describeHardware(connection, {
     applianceReadiness,
+    deviceDoctorStatus,
     productionOperational,
     exportStatus,
-  }), [applianceReadiness, connection, exportStatus, productionOperational])
+  }), [applianceReadiness, connection, deviceDoctorStatus, exportStatus, productionOperational])
   const currentProfileSummary = useMemo(() => summarizePreview(profilePreview), [profilePreview])
+  const usesDesignContext = designDraftReady
+    || ['design', 'preview-design', 'proposed-design', 'saved-design'].includes(renderState.mode)
 
-  const blinkyContextAssembler = useCallback(() => assembleBlinkyContext({
-    activeTab,
-    playerCount,
-    brightness,
-    testEffect,
-    currentStatus,
-    connectionStatus: connection.connectionStatus,
-    simulationMode: connection.simulationMode,
-    wsConnectionCount: connection.wsConnectionCount,
-    queueDepth: connection.queueDepth,
-    pendingCommands: connection.pendingCommands,
-    activePatternName: connection.activePatternName,
-    registryMessage: connection.registryMessage,
-    connectedDevices: connection.connectedDevices,
-    registryDevices: connection.registryDevices,
-    engineHealth: connection.engineHealth,
-    engineEvents: connection.engineEvents,
-    deviceDoctorStatus,
-    applianceReadiness,
-    exportStatus,
-    channelState,
-    profileName,
-    selectedStoredProfile,
-    selectedGame: gameBindings.selectedGame,
-    selectedGameProfileName: gameBindings.selectedGameProfileName,
-    activeUserProfile,
-    currentProfileSummary,
-    panelMessage,
-  }), [
+  const blinkyContextAssembler = useCallback(() => {
+    const snapshot = {
+      activeTab,
+      playerCount,
+      brightness,
+      testEffect,
+      currentStatus,
+      connectionStatus: connection.connectionStatus,
+      simulationMode: connection.simulationMode,
+      wsConnectionCount: connection.wsConnectionCount,
+      queueDepth: connection.queueDepth,
+      pendingCommands: connection.pendingCommands,
+      activePatternName: connection.activePatternName,
+      registryMessage: connection.registryMessage,
+      connectedDevices: connection.connectedDevices,
+      registryDevices: connection.registryDevices,
+      engineHealth: connection.engineHealth,
+      engineEvents: connection.engineEvents,
+      deviceDoctorStatus,
+      applianceReadiness,
+      exportStatus,
+      channelState,
+      profileName,
+      selectedStoredProfile,
+      selectedGame: gameBindings.selectedGame,
+      selectedGameProfileName: gameBindings.selectedGameProfileName,
+      activeUserProfile,
+      currentProfileSummary,
+      panelMessage,
+      visualizerState,
+      designDraft: designDraftReady ? capturedDesignDraft : null,
+    }
+    if (usesDesignContext) return assembleBlinkyDesignContext(snapshot)
+    return assembleBlinkyContext(snapshot)
+  }, [
     activeTab,
     playerCount,
     brightness,
@@ -804,6 +1333,10 @@ export default function LEDBlinkyPanel() {
     activeUserProfile,
     currentProfileSummary,
     panelMessage,
+    capturedDesignDraft,
+    designDraftReady,
+    usesDesignContext,
+    visualizerState,
   ])
 
   const visibleProfiles = useMemo(
@@ -1072,17 +1605,32 @@ export default function LEDBlinkyPanel() {
     }
   }, [activeUserProfile, currentButtons, playerCount, profileName])
 
-  const rememberCurrentDesignForGame = useCallback(async ({ dryRun = !rememberGamePreview, options = {}, quiet = false, throwOnError = false } = {}) => {
+  const rememberCurrentDesignForGame = useCallback(async ({
+    dryRun = !rememberGamePreview,
+    options = {},
+    quiet = false,
+    throwOnError = false,
+    requestOverride = null,
+    previewId = null,
+  } = {}) => {
     setIsRememberingGameDesign(true)
     try {
-      const targetGame = await resolveDesignTargetGame()
-      const request = buildRememberGameDesignRequest(targetGame, { dryRun })
-      const confirming = !dryRun && rememberGamePreview?.preview_id
+      const targetGame = requestOverride
+        ? {
+            id: requestOverride.gameId,
+            title: requestOverride.profile?.metadata?.target_game_title || requestOverride.profile?.game || 'Unknown',
+            platform: requestOverride.profile?.metadata?.target_platform || 'Unknown',
+            rom_name: requestOverride.profile?.metadata?.target_rom || null,
+          }
+        : await resolveDesignTargetGame()
+      const request = requestOverride || buildRememberGameDesignRequest(targetGame, { dryRun })
+      const confirmationPreviewId = previewId || rememberGamePreview?.preview_id
+      const confirming = !dryRun && confirmationPreviewId
       const result = await rememberLEDDesignForGame(request, {
         ...options,
         userProfileId: activeUserProfile.id,
         userProfileName: activeUserProfile.name,
-        previewId: confirming ? rememberGamePreview.preview_id : undefined,
+        previewId: confirming ? confirmationPreviewId : undefined,
         confirmed: Boolean(confirming),
       })
       setProfileName(result?.profile_name || request.profile.profile_name)
@@ -1130,17 +1678,32 @@ export default function LEDBlinkyPanel() {
     showToast,
   ])
 
+  // Whether a published effect is actually running changes every time we touch
+  // the hardware. The visualizer animates from this answer, so a stale one
+  // leaves the panel sweeping buttons the boards have already stopped.
+  const refreshDesignAnimation = useCallback(async () => {
+    try {
+      setServerDesignAnimation(activeServerDesignAnimation(await getBlinkyDesignPreferences()))
+    } catch {
+      // If we cannot confirm an effect is live, do not keep claiming it is.
+      setServerDesignAnimation(null)
+    }
+  }, [])
+
   const runSafeTest = useCallback(async () => {
     setIsTesting(true)
     try {
       const result = await testAllLEDs({ durationMs: 1500 })
+      // The channel sweep ends on an all-off, so the cabinet finishes dark.
+      setLiveOutputColor(LED_OUTPUT_OFF_COLOR)
       showToast(result?.message || 'LED test queued', connection.simulationMode ? 'warning' : 'success')
     } catch (err) {
       showToast(err?.error || err?.detail || err?.message || 'Failed to run LED test', 'error')
     } finally {
       setIsTesting(false)
+      await refreshDesignAnimation()
     }
-  }, [connection.simulationMode, showToast])
+  }, [connection.simulationMode, refreshDesignAnimation, showToast])
 
   const applySolidColor = useCallback(async (color, { selectEffect = true } = {}) => {
     const nextColor = normalizeHardwareSolidColor(color)
@@ -1162,6 +1725,8 @@ export default function LEDBlinkyPanel() {
         )
         return result
       }
+      // The boards are now one flat colour. Say that on screen too.
+      setLiveOutputColor(nextColor)
       showToast(
         result?.message || `Solid color applied: ${nextColor}`,
         connection.simulationMode ? 'warning' : 'success'
@@ -1172,8 +1737,9 @@ export default function LEDBlinkyPanel() {
       return null
     } finally {
       setIsApplyingSolidColor(false)
+      await refreshDesignAnimation()
     }
-  }, [connection.simulationMode, panel.design, showToast])
+  }, [connection.simulationMode, panel.design, refreshDesignAnimation, showToast])
 
   const runSelectedEffect = useCallback(async () => {
     if (testEffect === 'solid') {
@@ -1187,13 +1753,16 @@ export default function LEDBlinkyPanel() {
         durationMs: 1500,
         color: panel.design.selectedColor || '#00E5FF',
       })
+      // An effect is not a flat output; the design underneath is what shows.
+      setLiveOutputColor(null)
       showToast(result?.message || `Effect queued: ${testEffect}`, connection.simulationMode ? 'warning' : 'success')
     } catch (err) {
       showToast(err?.error || err?.detail || err?.message || 'Failed to run LED effect', 'error')
     } finally {
       setIsRunningEffect(false)
+      await refreshDesignAnimation()
     }
-  }, [applySolidColor, connection.simulationMode, panel.design.selectedColor, showToast, testEffect])
+  }, [applySolidColor, connection.simulationMode, panel.design.selectedColor, refreshDesignAnimation, showToast, testEffect])
 
   const handlePaletteColorSelect = useCallback((color) => {
     if (panel.mode === 'design') {
@@ -1211,6 +1780,8 @@ export default function LEDBlinkyPanel() {
     setIsStoppingEffects(true)
     try {
       const result = await stopLEDEffects()
+      // Every mapped output is at zero, so the cabinet is dark, not designed.
+      setLiveOutputColor(LED_OUTPUT_OFF_COLOR)
       showToast(
         result?.warning || result?.message || 'Effects stopped and all LED outputs cleared.',
         result?.warning ? 'warning' : 'success'
@@ -1219,8 +1790,9 @@ export default function LEDBlinkyPanel() {
       showToast(err?.error || err?.detail || err?.message || 'Failed to stop LED effects', 'error')
     } finally {
       setIsStoppingEffects(false)
+      await refreshDesignAnimation()
     }
-  }, [showToast])
+  }, [refreshDesignAnimation, showToast])
 
   // Dispatch capability_action calls from the EngineeringBaySidebar (Blinky's prompt
   // emits {capabilityId, action, payload}). Turn mode is forwarded so the backend
@@ -1234,8 +1806,16 @@ export default function LEDBlinkyPanel() {
     const confirmedWriteOptions = {
       turnMode: mode,
       voiceConfirmed: mode === 'voice' && voiceConfirmed,
+      previewRequired: true,
+    }
+    const requireReadyPreview = () => {
+      const previewId = payload?.previewId || payload?.preview_id
+      if (!previewId || action?.preview?.status !== 'ready') {
+        throw new Error('Apply blocked: refresh and review a successful preview first.')
+      }
     }
 
+    try {
     // ── Readable lane ─────────────────────────────────────────────────
     if (capabilityId === 'led.appliance_readiness') {
       const data = await getLEDApplianceReadiness()
@@ -1391,33 +1971,104 @@ export default function LEDBlinkyPanel() {
     // ── Writable lane (preview unguarded; apply/delete forwards mode) ─
     if (capabilityId === 'led.profile.apply') {
       if (actionName === 'preview') {
-        const data = await previewLEDProfile(payload?.profile || buildPayload())
-        return { role: 'system', message: data?.summary || 'Profile preview ready. Review before applying.' }
+        const profilePayload = payload?.profile || buildPayload()
+        const data = await previewLEDProfile(profilePayload)
+        const summary = data?.summary || `Profile preview ready for ${data?.profile_name || profilePayload.profile_name}.`
+        const missingButtons = Array.isArray(data?.missing_buttons) ? data.missing_buttons : []
+        const blockers = missingButtons.length > 0
+          ? [`Missing LED mappings: ${missingButtons.join(', ')}`]
+          : []
+        return {
+          role: 'system',
+          message: summary,
+          preview: data,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data,
+            summary,
+            applyPayload: { ...payload, profile: profilePayload },
+            blockers,
+          }),
+        }
       }
       if (actionName === 'apply') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before saving that lighting change.' }
         }
-        const data = await applyLEDProfile(payload?.profile || buildPayload(), confirmedWriteOptions)
-        return { role: 'system', message: data?.message || 'LED profile applied.' }
+        requireReadyPreview()
+        const data = await applyLEDProfile({
+          ...(payload?.profile || buildPayload()),
+          preview_id: payload?.previewId || payload?.preview_id,
+          dry_run: false,
+        }, confirmedWriteOptions)
+        if (!['applied', 'no_changes'].includes(data?.status)) {
+          throw new Error(
+            data?.message || `The backend did not confirm the reviewed profile was applied (${data?.status || 'unknown status'}).`
+          )
+        }
+        return {
+          role: 'system',
+          message: data?.message || (data?.status === 'no_changes'
+            ? 'The reviewed LED profile already matches the saved configuration.'
+            : 'LED profile applied.'),
+        }
       }
     }
     if (capabilityId === 'led.channel.apply') {
       if (actionName === 'preview') {
-        const data = await previewLEDChannels(payload?.channels || payload)
-        return { role: 'system', message: data?.summary || 'Channel preview ready. Review before applying.' }
+        const channelPayload = payload?.channels || payload
+        const data = await previewLEDChannels(channelPayload)
+        const summary = data?.summary || `Channel preview ready for ${data?.total_channels ?? 'the requested'} mapping(s).`
+        const unknownLogical = Array.isArray(data?.unknown_logical) ? data.unknown_logical : []
+        const unmapped = Array.isArray(data?.unmapped) ? data.unmapped : []
+        const blockers = unknownLogical.length > 0
+          ? [`Unknown logical LED mappings: ${unknownLogical.join(', ')}`]
+          : []
+        const warnings = unmapped.length > 0
+          ? [`Unmapped cabinet controls remain: ${unmapped.join(', ')}`]
+          : []
+        return {
+          role: 'system',
+          message: summary,
+          preview: data,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data,
+            summary,
+            applyPayload: { ...payload, channels: channelPayload },
+            blockers,
+            warnings,
+          }),
+        }
       }
       if (actionName === 'apply') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before saving that lighting change.' }
         }
-        const data = await applyLEDChannels(payload?.channels || payload, confirmedWriteOptions)
-        return { role: 'system', message: data?.message || 'Channel mapping applied.' }
+        requireReadyPreview()
+        const channelPayload = payload?.channels || payload
+        const data = await applyLEDChannels({
+          ...channelPayload,
+          preview_id: payload?.previewId || payload?.preview_id,
+          dry_run: false,
+        }, confirmedWriteOptions)
+        if (!['applied', 'no_changes'].includes(data?.status)) {
+          throw new Error(
+            data?.message || `The backend did not confirm the reviewed channel map was applied (${data?.status || 'unknown status'}).`
+          )
+        }
+        return {
+          role: 'system',
+          message: data?.message || (data?.status === 'no_changes'
+            ? 'The reviewed channel map already matches the saved configuration.'
+            : 'Channel mapping applied.'),
+        }
       }
       if (actionName === 'delete') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before deleting a channel mapping.' }
         }
+        requireReadyPreview()
         const data = await deleteLEDChannelMapping(payload?.logicalButton || payload?.button, confirmedWriteOptions)
         return { role: 'system', message: data?.message || 'Channel mapping removed.' }
       }
@@ -1433,20 +2084,24 @@ export default function LEDBlinkyPanel() {
           userProfileId: activeUserProfile.id,
           userProfileName: activeUserProfile.name,
         })
+        const summary = data?.message || 'Game lighting preview ready. Review before publishing.'
         return {
           role: 'system',
-          message: data?.message || 'Game lighting preview ready. Review before publishing.',
-          pendingAction: {
-            ...action,
-            action: 'apply',
-            payload: { ...payload, gameId, profileName: selectedProfileName, previewId: data?.preview_id },
-          },
+          message: summary,
+          preview: data,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data,
+            summary,
+            applyPayload: { ...payload, gameId, profileName: selectedProfileName },
+          }),
         }
       }
       if (actionName === 'apply') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before saving a game-profile binding.' }
         }
+        requireReadyPreview()
         const data = await applyGameProfileBinding({
           gameId,
           profileName: selectedProfileName,
@@ -1459,31 +2114,37 @@ export default function LEDBlinkyPanel() {
     }
     if (capabilityId === 'led.design.remember_game') {
       if (actionName === 'preview') {
-        const { result, targetGame } = await rememberCurrentDesignForGame({
+        const { result, targetGame, request } = await rememberCurrentDesignForGame({
           dryRun: true,
           options: confirmedWriteOptions,
           quiet: true,
           throwOnError: true,
         })
+        const summary = result?.message || `LED design preview ready for ${targetGame.title}. Review before applying.`
         return {
           role: 'system',
-          message: result?.message || `LED design preview ready for ${targetGame.title}. Review before applying.`,
-          pendingAction: {
-            ...action,
-            action: 'apply',
-            payload: { ...payload, previewId: result?.preview_id },
-          },
+          message: summary,
+          preview: result,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data: result,
+            summary,
+            applyPayload: { ...payload, rememberRequest: request },
+          }),
         }
       }
       if (actionName === 'apply') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before remembering this game lighting.' }
         }
+        requireReadyPreview()
         const { result, targetGame } = await rememberCurrentDesignForGame({
           dryRun: false,
           options: confirmedWriteOptions,
           quiet: true,
           throwOnError: true,
+          requestOverride: payload?.rememberRequest,
+          previewId: payload?.previewId || payload?.preview_id,
         })
         return {
           role: 'system',
@@ -1500,21 +2161,39 @@ export default function LEDBlinkyPanel() {
         operation: payload?.operation || 'apply',
       }
       if (actionName === 'preview') {
+        if (isBlockedArcadePlatform(platformPayload.platform)) {
+          const summary = 'Neo Geo and MAME bulk platform previews are blocked because platform schemes support console games on the OTHER lane only.'
+          return {
+            role: 'system',
+            message: summary,
+            pendingAction: buildBlinkyPreviewAction({
+              action,
+              data: { ready: false },
+              summary,
+              applyPayload: platformPayload,
+              blockers: [summary],
+            }),
+          }
+        }
         const data = await previewLEDPlatformScheme(platformPayload)
+        const summary = data?.message || 'Platform lighting preview ready. Review every ROM before publishing.'
         return {
           role: 'system',
-          message: data?.message || 'Platform lighting preview ready. Review every ROM before publishing.',
-          pendingAction: {
-            ...action,
-            action: 'apply',
-            payload: { ...platformPayload, preview_id: data?.preview_id },
-          },
+          message: summary,
+          preview: data,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data,
+            summary,
+            applyPayload: platformPayload,
+          }),
         }
       }
       if (actionName === 'apply') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before publishing platform lighting.' }
         }
+        requireReadyPreview()
         const data = await applyLEDPlatformScheme({
           ...platformPayload,
           preview_id: payload?.previewId || payload?.preview_id,
@@ -1522,47 +2201,303 @@ export default function LEDBlinkyPanel() {
         return { role: 'system', message: data?.message || 'Platform lighting was published to commercial LEDBlinky.' }
       }
     }
+    if (capabilityId === 'led.design.commercial.publish') {
+      if (payload?.operation !== 'publish_design_commercial') {
+        throw new Error('Commercial design preview rejected: unsupported operation.')
+      }
+      const proposal = normalizeDesignProposal(payload?.design_proposal)
+      if (!proposal || proposal.schema_version !== 2) {
+        throw new Error('Commercial design preview rejected: malformed proposal.')
+      }
+      const draft = proposal.draft
+      const effectCount = draft.effect_assignments.length
+      const summary = `Proposed ${proposal.scope.label} design for ${draft.player_count} players, ${draft.controls.length} cabinet controls, and ${effectCount} effect group${effectCount === 1 ? '' : 's'}.`
+
+      if (actionName === 'preview') {
+        const data = await previewBlinkyDesignPublication({
+          request_id: action?.requestId || action?.request_id,
+          proposal,
+        })
+        if (
+          data?.status !== 'ready'
+          || typeof data?.preview_id !== 'string'
+          || typeof data?.preview_token !== 'string'
+          || typeof data?.preview_digest !== 'string'
+          || typeof data?.confirmation_token !== 'string'
+        ) {
+          throw new Error('Commercial design preview did not return complete review proofs.')
+        }
+        const changes = Array.isArray(data?.changes) ? data.changes : []
+        const diff = [
+          ...draft.controls.map(control => `${control.legend_label}: ${control.color}`),
+          ...draft.effect_assignments.map(assignment => (
+            `${assignment.target_id}: ${assignment.effect_id} (${assignment.control_ids.length} controls)`
+          )),
+          ...changes.map(change => `WRITE ${change.target}`),
+        ].join('\n')
+        const previewData = {
+          ...data,
+          ready: true,
+          targets: changes.map(change => change?.target).filter(Boolean),
+          diff,
+          writes: changes.map(change => ({
+            target: change?.target,
+            summary: change?.kind || 'commercial LEDBlinky publication',
+          })),
+        }
+        return {
+          role: 'system',
+          message: `${summary} Review the same visualizer before confirming the commercial write.`,
+          preview: previewData,
+          suppressAssistantSpeech: true,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data: previewData,
+            summary,
+            applyPayload: {
+              operation: 'publish_design_commercial',
+              design_proposal: proposal,
+              preview_token: data.preview_token,
+              preview_digest: data.preview_digest,
+              confirmation_token: data.confirmation_token,
+              idempotency_key: createBlinkyIdempotencyKey(),
+            },
+            explain: {
+              kind: 'blinky_design_proposal',
+              designProposal: proposal,
+            },
+          }),
+        }
+      }
+
+      if (actionName === 'apply') {
+        if (mode === 'voice' && !voiceConfirmed) {
+          return {
+            role: 'system',
+            message: 'Voice mode needs a second confirmation before publishing that design.',
+            suppressAssistantSpeech: true,
+          }
+        }
+        requireReadyPreview()
+        const result = await applyBlinkyDesignPublication({
+          preview_id: payload?.previewId || payload?.preview_id,
+          preview_token: payload?.preview_token,
+          preview_digest: payload?.preview_digest,
+          confirmation_token: payload?.confirmation_token,
+          idempotency_key: payload?.idempotency_key,
+        }, confirmedWriteOptions)
+        if (!['applied', 'applied_degraded', 'already_applied'].includes(result?.status)) {
+          throw new Error('Commercial LEDBlinky publication did not report a durable result.')
+        }
+
+        const savedProposal = normalizeDesignProposal(proposal)
+        setServerSavedDesignProposal(savedProposal)
+        setServerDesignPreferences((current) => [
+          ...current.filter(item => item.preference_id !== savedProposal.preference_id),
+          savedProposal,
+        ])
+        setCapturedDesignDraft(null)
+        setCapturedDesignRevision(null)
+        setPreviewDesignDraft(null)
+        setPreviewDesignRevision(null)
+        panel.enterIdle()
+        // The published design now owns the boards, so no flat output overrides it.
+        setLiveOutputColor(null)
+        // A Confirm may have just started an effect; read back whether it did.
+        await refreshDesignAnimation()
+        const resultMessage = result?.message || `Saved ${proposal.scope.label} to commercial LEDBlinky.`
+        const nextAction = String(result?.next_action || '').trim()
+        const visibleResultMessage = nextAction
+          ? `${resultMessage} Next: ${nextAction}`
+          : resultMessage
+        showToast(
+          visibleResultMessage,
+          result?.status === 'applied_degraded' ? 'warning' : 'success'
+        )
+        return {
+          role: 'system',
+          message: visibleResultMessage,
+          suppressAssistantSpeech: true,
+        }
+      }
+    }
+    if (capabilityId === 'led.natural_fit.collection.apply') {
+      const presetId = payload?.preset_id || payload?.presetId
+      if (actionName === 'preview') {
+        const data = await previewNaturalFit({ presetId })
+        const planned = Number(data?.matching_game_count ?? data?.summary?.planned ?? data?.plans?.length ?? 0)
+        const blockerCodes = Array.isArray(data?.blocker_codes) ? data.blocker_codes : []
+        const needsCabinetMarry = blockerCodes.some(code => (
+          code === 'cabinet_binding_missing' || code === 'cabinet_binding_not_ready'
+        ))
+        const summary = typeof data?.summary === 'string'
+          ? data.summary
+          : data?.ready
+            ? `Natural Fit preview is ready for ${planned} Neo Geo MVS game(s): both players map A/B/C/D to buttons 4/5/6/8 with red/yellow/green/blue lighting.`
+            : `Natural Fit preview is blocked for ${planned} Neo Geo MVS game(s). The proposed both-player layout is A/B/C/D on buttons 4/5/6/8 with red/yellow/green/blue lighting.`
+        return {
+          role: 'system',
+          message: summary,
+          preview: data,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data,
+            summary,
+            applyPayload: { preset_id: presetId },
+            blockers: data?.blockers,
+            blockerCodes,
+            warnings: data?.warnings,
+            recoveryAction: needsCabinetMarry
+              ? {
+                  type: 'open_natural_fit',
+                  label: 'OPEN NATURAL FIT',
+                  message: 'Opened Natural Fit. Complete cabinet marry proof and Chuck reconciliation, then reopen Blinky and Refresh Preview.',
+                }
+              : null,
+          }),
+        }
+      }
+      if (actionName === 'apply') {
+        if (mode === 'voice' && !voiceConfirmed) {
+          return { role: 'system', message: 'Voice mode needs a second confirmation before saving the Neo Geo controls and lighting preset.' }
+        }
+        requireReadyPreview()
+        const data = await applyNaturalFit(
+          payload?.previewId || payload?.preview_id,
+          confirmedWriteOptions
+        )
+        if (!['applied', 'no_changes'].includes(data?.status)) {
+          throw new Error(
+            data?.message || `The backend did not confirm the reviewed Natural Fit transaction (${data?.status || 'unknown status'}).`
+          )
+        }
+        return {
+          role: 'system',
+          message: data?.warning || data?.message || (
+            data?.status === 'no_changes'
+              ? 'The reviewed Neo Geo controls and lighting already match the saved configuration. Physical verification is still required.'
+              : `Applied the reviewed Neo Geo controls-and-lighting transaction to ${data?.plans_applied ?? 'the selected'} game(s). Physical verification is still required.`
+          ),
+        }
+      }
+    }
     if (capabilityId === 'led.blinky_export.sync') {
       if (actionName === 'read' || actionName === 'preview') {
         const data = await getLEDBlinkyExportStatus()
         setExportStatus(data)
-        return { role: 'system', message: `Export preview: JSON ${data?.json_exists ? 'present' : 'missing'}, XML ${data?.xml_exists ? 'present' : 'missing'}. Confirm before syncing.` }
+        const summary = `Export preview: JSON ${data?.json_exists ? 'present' : 'missing'}, XML ${data?.xml_exists ? 'present' : 'missing'}. Confirm before syncing.`
+        const blockers = [
+          ...(!data?.json_exists ? ['The source LED mapping JSON is missing.'] : []),
+          ...(data?.validation && data.validation.valid === false ? ['The current LEDBlinky export is not valid.'] : []),
+        ]
+        return {
+          role: 'system',
+          message: summary,
+          preview: data,
+          pendingAction: actionName === 'preview'
+            ? buildBlinkyPreviewAction({
+                action,
+                data,
+                summary,
+                applyAction: 'sync',
+                applyPayload: payload,
+                blockers,
+              })
+            : undefined,
+        }
       }
       if (actionName === 'sync') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before syncing LEDBlinky export files.' }
         }
+        requireReadyPreview()
         const data = await syncLEDBlinkyExport(confirmedWriteOptions)
+        if (data?.success === false) {
+          throw new Error(data?.error || data?.detail || 'LEDBlinky export sync failed.')
+        }
         const refreshed = await getLEDBlinkyExportStatus().catch(() => null)
         if (refreshed) setExportStatus(refreshed)
-        return { role: 'system', message: data?.success ? `LEDBlinky export synced: ${data?.mappings_count || 0} mapping(s).` : data?.error || 'LEDBlinky export sync completed with warnings.' }
+        return { role: 'system', message: `LEDBlinky export synced: ${data?.mappings_count || 0} mapping(s).` }
       }
     }
     if (capabilityId === 'led.device_doctor.repair') {
       if (actionName === 'preview') {
         const data = await getLEDDeviceDoctorStatus()
         setDeviceDoctorStatus(data)
-        return { role: 'system', message: data?.repair_available ? `${data.summary || 'Device Doctor repair is available.'} Confirm before repair runs.` : data?.next_action || 'Device Doctor repair is not available.' }
+        const summary = data?.repair_available
+          ? `${data.summary || 'Device Doctor repair is available.'} Confirm before repair runs.`
+          : data?.next_action || 'Device Doctor repair is not available.'
+        return {
+          role: 'system',
+          message: summary,
+          preview: data,
+          pendingAction: buildBlinkyPreviewAction({
+            action,
+            data,
+            summary,
+            applyAction: 'repair',
+            applyPayload: payload,
+            blockers: data?.repair_available ? [] : [summary],
+          }),
+        }
       }
       if (actionName === 'repair') {
         if (mode === 'voice' && !voiceConfirmed) {
           return { role: 'system', message: 'Voice mode needs a second confirmation before running Device Doctor repair.' }
         }
+        requireReadyPreview()
         const data = await repairLEDDeviceDoctor(confirmedWriteOptions)
+        if (data?.success === false) {
+          throw new Error(data?.error || data?.detail || data?.status || 'Device Doctor repair failed.')
+        }
         setDeviceDoctorRepairResult(data)
-        const refreshed = await getLEDDeviceDoctorStatus()
-        setDeviceDoctorStatus(refreshed)
-        return { role: 'system', message: data?.success ? 'Device Doctor repair completed and validation ran.' : data?.status || 'Device Doctor repair finished with warnings.' }
+        const refreshed = await getLEDDeviceDoctorStatus().catch(() => null)
+        if (refreshed) setDeviceDoctorStatus(refreshed)
+        return { role: 'system', message: 'Device Doctor repair completed and validation ran.' }
       }
     }
 
     throw new Error(`Unsupported Blinky capability action: ${capabilityId || 'missing capability'}`)
-  }, [activeUserProfile, buildPayload, gameBindings.selectedGame, rememberCurrentDesignForGame, selectedStoredProfile])
+    } catch (error) {
+      throw blinkyActionError(error, `Blinky could not ${actionName} ${capabilityId || 'that action'}.`)
+    }
+  }, [
+    activeUserProfile,
+    buildPayload,
+    gameBindings.selectedGame,
+    panel.enterIdle,
+    refreshDesignAnimation,
+    rememberCurrentDesignForGame,
+    selectedStoredProfile,
+    showToast,
+  ])
+
+  const handleBlinkyPreviewRecovery = useCallback(async (recoveryAction) => {
+    if (recoveryAction?.type !== 'open_natural_fit') {
+      throw new Error('Unsupported Blinky recovery workflow.')
+    }
+    if (!BLINKY_ADVANCED_TABS_ENABLED) {
+      throw new Error('The Natural Fit workflow is not enabled in this cabinet build.')
+    }
+    setActiveTab('natural-fit')
+    setChatOpen(false)
+  }, [])
 
   const shouldAutoExecuteBlinkyCapability = useCallback((action) => {
     if (action?.type !== 'blinky_capability_action') return false
     const capabilityId = String(action?.capabilityId || '').trim()
     const actionName = String(action?.action || '').trim().toLowerCase()
+    const previewSafe = new Set([
+      'led.profile.apply',
+      'led.channel.apply',
+      'led.game_profile.apply',
+      'led.design.remember_game',
+      'led.platform_scheme.apply',
+      'led.natural_fit.collection.apply',
+      'led.blinky_export.sync',
+      'led.device_doctor.repair',
+    ])
+    if (actionName === 'preview' && previewSafe.has(capabilityId)) return true
     const autoSafe = new Set([
       'led.appliance_readiness',
       'led.status',
@@ -1577,13 +2512,6 @@ export default function LEDBlinkyPanel() {
       'led.diagnostic_proof.history',
       'led.technician_playbook',
       'led.platform_scheme.read',
-      'led.test_pattern',
-      'led.pattern_run',
-      'led.brightness',
-      'led.voice_amplitude',
-      'led.refresh',
-      'led.roll_call',
-      'led.diagnostic_proof.start',
     ])
     if (!autoSafe.has(capabilityId)) return false
     return !['apply', 'delete', 'restore', 'reset', 'repair', 'sync'].includes(actionName)
@@ -1866,26 +2794,8 @@ export default function LEDBlinkyPanel() {
 
   const editProfileInDesigner = useCallback((profileName) => {
     if (profileName) setSelectedStoredProfile(profileName)
-    setActiveTab('design')
-  }, [])
-
-  // ─── RealtimeControlTab: Utilities ──────────────────────────────────
-  const buildButtonsFromForm = useCallback((form) => {
-    const buttons = {}
-    Object.entries(form || {}).forEach(([key, value]) => {
-      if (typeof value === 'string') buttons[key] = { color: value }
-      else if (value?.color) buttons[key] = value
-    })
-    return buttons
-  }, [])
-
-  const buildFormFromButtons = useCallback((buttons) => {
-    const form = {}
-    Object.entries(buttons || {}).forEach(([key, value]) => {
-      form[key] = typeof value === 'string' ? { color: value, label: key } : { ...value, label: key }
-    })
-    return form
-  }, [])
+    if (panel.mode !== 'design') panel.toggleDesign()
+  }, [panel.mode, panel.toggleDesign])
 
   // ═════════════════════════════════════════════════════════════════════
   //  Effects
@@ -1904,6 +2814,10 @@ export default function LEDBlinkyPanel() {
   }, [gameBindings, selectedStoredProfile])
 
   useEffect(() => {
+    if (!brightnessInitialized.current) {
+      brightnessInitialized.current = true
+      return undefined
+    }
     const timer = setTimeout(() => {
       setLEDBrightness(brightness).catch(() => {})
     }, 200)
@@ -1958,7 +2872,7 @@ export default function LEDBlinkyPanel() {
   // Sync mapping form from current button state
   useEffect(() => {
     setMappingForm(buildFormFromButtons(currentButtons))
-  }, [currentButtons, buildFormFromButtons])
+  }, [currentButtons])
 
   // ═════════════════════════════════════════════════════════════════════
   //  Render
@@ -1991,18 +2905,34 @@ export default function LEDBlinkyPanel() {
           </div>
 
           {/* ─── Controls Row ─────────────────────────────── */}
-          <div className="led-panel__controls">
+          <div className="led-panel__controls-row">
+          <fieldset
+            className="led-panel__controls"
+            disabled={['preview-design', 'proposed-design'].includes(renderState.mode)}
+            aria-label="LED Blinky controls"
+          >
             <div className="led-panel__control-group">
               <span className="led-panel__control-label">Layout:</span>
               <select
                 className="led-panel__select"
+                aria-label="Player layout"
                 value={playerCount}
-                onChange={(event) => setPlayerCount(Number(event.target.value))}
+                onChange={handlePlayerLayoutChange}
               >
                 <option value={4}>4-Player</option>
                 <option value={2}>2-Player</option>
               </select>
             </div>
+            <div className="led-panel__control-group">
+              <button
+                className={`led-panel__preset-btn ${panel.mode === 'design' ? 'led-panel__preset-btn--active' : ''}`}
+                onClick={handleDesignToggle}
+              >
+                {panel.mode === 'design' ? 'Exit Design' : 'Design'}
+              </button>
+            </div>
+            {panel.mode !== 'design' && (
+              <>
             <div className="led-panel__control-group">
               <button
                 className={`led-panel__preset-btn ${panel.mode === 'calibration' ? 'led-panel__preset-btn--active' : ''}`}
@@ -2032,17 +2962,10 @@ export default function LEDBlinkyPanel() {
               </button>
             </div>
             <div className="led-panel__control-group">
-              <button
-                className={`led-panel__preset-btn ${panel.mode === 'design' ? 'led-panel__preset-btn--active' : ''}`}
-                onClick={panel.toggleDesign}
-              >
-                {panel.mode === 'design' ? 'Exit Design' : 'Design'}
-              </button>
-            </div>
-            <div className="led-panel__control-group">
               <span className="led-panel__control-label">Effect:</span>
               <select
                 className="led-panel__select"
+                aria-label="Test effect"
                 value={testEffect}
                 onChange={(event) => setTestEffect(event.target.value)}
               >
@@ -2084,14 +3007,6 @@ export default function LEDBlinkyPanel() {
               >
                 {isRunningEffect || isApplyingSolidColor ? testEffect === 'solid' ? 'Applying...' : 'Running...' : 'Run Effect'}
               </button>
-              <button
-                className="led-panel__preset-btn"
-                onClick={stopAllEffects}
-                disabled={isStoppingEffects}
-                style={{ borderColor: '#ef4444', color: '#fecaca' }}
-              >
-                {isStoppingEffects ? 'Stopping...' : 'Stop Effects'}
-              </button>
             </div>
             <div className="led-panel__control-group">
               <button className="led-panel__preset-btn" onClick={runSafeTest} disabled={isTesting}>
@@ -2110,7 +3025,21 @@ export default function LEDBlinkyPanel() {
               />
               <span className="led-panel__brightness-value">{brightness}%</span>
             </div>
-
+              </>
+            )}
+          </fieldset>
+          {/* Outside the fieldset, and outside the design-mode gate, on purpose:
+              the way back to zero has to stay reachable while a proposal has the
+              rest of the row disabled and while Design mode hides it. */}
+          <button
+            type="button"
+            className="led-panel__preset-btn led-panel__preset-btn--stop"
+            onClick={stopAllEffects}
+            disabled={isStoppingEffects}
+            title="Clear every LED-Wiz output on every mapped board"
+          >
+            {isStoppingEffects ? 'Stopping...' : 'Stop All Effects'}
+          </button>
           </div>
 
           {/* ─── Calibration Bar (visible during calibration) ─ */}
@@ -2139,56 +3068,61 @@ export default function LEDBlinkyPanel() {
           )}
 
           {/* ─── ButtonVisualizer (always visible) ─────────── */}
-          <ButtonVisualizer
-            playerCount={playerCount}
-            buttonColors={editorColors}
-            mode={panel.mode}
-            blinkingButton={null}
-            onButtonClick={panel.handleButtonClick}
-            onTrackballClick={panel.handleTrackballClick}
-            onAuxiliaryControlClick={panel.handleLogicalButtonClick}
-          />
+          <div className="led-panel__visualizer-container">
+            <div className="led-panel__visualizer-canvas">
+              <ButtonVisualizer
+                playerCount={playerCount}
+                buttonColors={previewButtonColors}
+                mode={renderState.mode}
+                designDraft={renderState.designDraft}
+                designProposal={renderState.designProposal}
+                designAnimation={serverDesignAnimation}
+                liveOutputColor={liveOutputColor}
+                compact={['design', 'preview-design', 'proposed-design', 'saved-design'].includes(renderState.mode)}
+                blinkingButton={null}
+                onButtonClick={panel.handleButtonClick}
+                onTrackballClick={panel.handleTrackballClick}
+                onAuxiliaryControlClick={panel.handleLogicalButtonClick}
+              />
+            </div>
+          </div>
 
           {/* ─── ColorPalette (visible in design mode) ────── */}
           {panel.mode === 'design' && (
-            <ColorPalette
-              colors={panel.design.PALETTE_COLORS}
-              selectedColor={panel.design.selectedColor}
-              onColorSelect={handlePaletteColorSelect}
-              onFillAll={() => panel.design.fillAll(playerCount)}
-              onClearAll={panel.design.clearAll}
-              onSaveProfile={panel.design.saveProfile}
-              onLoadProfile={panel.design.loadProfile}
-              onDeleteProfile={panel.design.deleteProfile}
-              onRememberGameDesign={() => rememberCurrentDesignForGame()}
-              rememberGameDesignLabel={rememberGamePreview ? 'Confirm Remember Game' : 'Remember Game'}
-              profileNames={panel.design.profileNames}
-              activeProfileName={panel.design.activeProfileName}
-              hasChanges={panel.design.hasChanges}
-              isRememberingGameDesign={isRememberingGameDesign}
-            />
+            <fieldset
+              className="led-panel__design-tools"
+              disabled={renderState.mode === 'proposed-design'}
+              aria-label="LED design tools"
+            >
+              <ColorPalette
+                colors={panel.design.PALETTE_COLORS}
+                selectedColor={panel.design.selectedColor}
+                onColorSelect={handlePaletteColorSelect}
+                onFillAll={() => panel.design.fillAll(playerCount)}
+                onClearAll={panel.design.clearAll}
+                onSaveProfile={panel.design.saveProfile}
+                onLoadProfile={panel.design.loadProfile}
+                onDeleteProfile={panel.design.deleteProfile}
+                onTryDesign={handleTryDesign}
+                onBackToEditing={handleBackToEditing}
+                onUseWithBlinky={handleUseWithBlinky}
+                profileNames={panel.design.profileNames}
+                activeProfileName={panel.design.activeProfileName}
+                hasChanges={panel.design.hasChanges || designEffectAssignments.length > 0}
+                draftReady={designDraftReady}
+                previewMode={renderState.mode === 'preview-design'}
+                effectCatalog={designEffectCatalog}
+                effectTargets={getAvailableBlinkyEffectTargets(playerCount)}
+                effectAssignments={designEffectAssignments}
+                effectCatalogMessage={designEffectCatalogMessage}
+                onApplyEffect={handleApplyDesignEffect}
+                physicalPreviewMessage="On-screen preview only — cabinet lights were not changed because this LED stack cannot restore the previous lighting state safely."
+              />
+            </fieldset>
           )}
 
           {/* ─── Tab Bar ──────────────────────────────────── */}
           <div className="led-panel__tab-bar">
-            {BLINKY_ADVANCED_TABS_ENABLED && TABS.map(tab => (
-              <button
-                key={tab.id}
-                className={`led-panel__tab led-panel__tab--advanced ${activeTab === tab.id ? 'led-panel__tab--active' : ''}`}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                {tab.label}
-              </button>
-            ))}
-            {!BLINKY_ADVANCED_TABS_ENABLED && BLINKY_HARDWARE_VALIDATION_ENABLED && (
-              <button
-                className={`led-panel__tab led-panel__tab--hardware-validation ${activeTab === 'hardware' ? 'led-panel__tab--active' : ''}`}
-                onClick={() => setActiveTab('hardware')}
-                title="Office hardware validation: status, devices, engine health, and short LED tests"
-              >
-                Hardware Validation
-              </button>
-            )}
             <button
               className={`led-panel__chat-toggle${chatOpen ? ' led-panel__chat-toggle--open' : ''}`}
               onClick={() => setChatOpen(prev => !prev)}
@@ -2199,12 +3133,12 @@ export default function LEDBlinkyPanel() {
           </div>
 
           {/* ─── Tab Content ──────────────────────────────── */}
-          <div className={`led-panel__tab-content ${!BLINKY_ADVANCED_TABS_ENABLED && BLINKY_HARDWARE_VALIDATION_ENABLED && activeTab === 'hardware' ? 'led-panel__tab-content--hardware-validation' : 'led-panel__tab-content--advanced'}`}>
+          {BLINKY_LEGACY_TABS_MOUNTED && (
+          <div className="led-panel__tab-content led-panel__tab-content--advanced">
 
             {/* Game Profiles Tab */}
             {BLINKY_ADVANCED_TABS_ENABLED && activeTab === 'profiles' && (
               <GameProfilesTab
-                ArcadePanelPreview={ArcadePanelPreview}
                 mappingForm={mappingForm}
                 currentActiveButtons={currentButtons}
                 cabinetPlayerCount={playerCount}
@@ -2377,7 +3311,6 @@ export default function LEDBlinkyPanel() {
                 handleWizardMapButton={handleWizardMapButton}
                 showToast={showToast}
                 channelState={channelState}
-                ArcadePanelPreview={ArcadePanelPreview}
                 mappingForm={mappingForm}
                 currentActiveButtons={currentButtons}
                 toggleLED={toggleLED}
@@ -2391,111 +3324,14 @@ export default function LEDBlinkyPanel() {
 
             {/* Design Tab (inline) */}
             {BLINKY_ADVANCED_TABS_ENABLED && activeTab === 'natural-fit' && (
-              <NaturalFitTab showToast={showToast} />
-            )}
-
-            {BLINKY_ADVANCED_TABS_ENABLED && activeTab === 'design' && (
-              <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                {/* Design mode instructions */}
-                <div style={{ padding: '20px', background: '#0f0f0f', borderRadius: '12px', border: '1px solid #10b98140' }}>
-                  <div style={{ fontSize: '16px', fontWeight: '700', color: '#10b981', marginBottom: '12px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span>🖌️</span><span>Design Mode</span>
-                  </div>
-                  <p style={{ color: '#9ca3af', fontSize: '13px', margin: '0 0 12px 0', lineHeight: 1.6 }}>
-                    {panel.mode === 'design'
-                      ? 'Design mode is active. Click any button on the panel above to paint it with the selected color from the palette.'
-                      : 'Enter design mode to paint individual button colors. Click "Design" in the controls bar above or button below.'}
-                  </p>
-                  {panel.mode !== 'design' && (
-                    <button className="led-panel__preset-btn led-panel__preset-btn--active" onClick={panel.toggleDesign}>
-                      Enter Design Mode
-                    </button>
-                  )}
-                </div>
-
-                {/* Profile Preview & Apply */}
-                <div style={{ padding: '20px', background: '#0f0f0f', borderRadius: '12px', border: '1px solid #7c3aed' }}>
-                  <div style={{ fontSize: '16px', fontWeight: '700', color: '#9333ea', marginBottom: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span>💾</span><span>Profile Preview & Apply</span>
-                  </div>
-                  <p style={{ color: '#9ca3af', fontSize: '13px', margin: '0 0 16px 0' }}>
-                    Stored profiles come from the backend profile directory. Design-mode drafts remain browser-local unless you preview and apply them here.
-                  </p>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                    <div>
-                      <label style={{ color: '#9ca3af', fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '6px' }}>Stored profile</label>
-                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                        <select
-                          className="led-panel__select"
-                          value={selectedStoredProfile}
-                          onChange={(event) => setSelectedStoredProfile(event.target.value)}
-                          style={{ flex: 1, minWidth: '180px' }}
-                        >
-                          <option value="">Select a stored profile</option>
-                          {visibleProfiles.map((profile) => (
-                            <option key={profile.value} value={profile.value}>{profile.label}</option>
-                          ))}
-                        </select>
-                        <button className="led-panel__preset-btn" onClick={loadProfiles} disabled={isLoadingProfiles}>
-                          {isLoadingProfiles ? 'Loading...' : 'Reload'}
-                        </button>
-                        <button className="led-panel__preset-btn" onClick={loadStoredProfile} disabled={!selectedStoredProfile}>
-                          Load to Designer
-                        </button>
-                      </div>
-                    </div>
-                    <div>
-                      <label style={{ color: '#9ca3af', fontSize: '12px', fontWeight: '600', display: 'block', marginBottom: '6px' }}>Current profile name</label>
-                      <input
-                        className="led-panel__ops-input"
-                        value={profileName}
-                        onChange={(event) => setProfileName(event.target.value)}
-                        placeholder="operator-layout"
-                        style={{ width: '100%', background: '#111827', border: '1px solid #374151', borderRadius: '8px', color: '#e5e7eb', fontSize: '13px', padding: '8px 12px', outline: 'none' }}
-                      />
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
-                    <button className="led-panel__preset-btn" onClick={previewCurrent} disabled={isPreviewing}>
-                      {isPreviewing ? 'Previewing...' : 'Preview Current Layout'}
-                    </button>
-                    <button
-                      className="led-panel__preset-btn led-panel__preset-btn--active"
-                      onClick={applyCurrent}
-                      disabled={isApplying || !profilePreview || currentProfileSummary.missingButtons.length > 0}
-                    >
-                      {isApplying ? 'Applying...' : 'Apply and Save'}
-                    </button>
-                  </div>
-
-                  {/* Preview Diff */}
-                  {profilePreview ? (
-                    <div style={{ marginTop: '16px', padding: '14px', background: '#0a0b14', borderRadius: '10px', border: '1px solid #1f2937' }}>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', fontSize: '12px', color: '#9ca3af', marginBottom: '8px' }}>
-                        <span>Target: {currentProfileSummary.targetFile}</span>
-                        <span>Resolved channels: {currentProfileSummary.totalChannels}</span>
-                        <span>{currentProfileSummary.hasChanges ? 'Changes detected' : 'No diff'}</span>
-                      </div>
-                      <div style={{ fontSize: '12px', color: currentProfileSummary.missingButtons.length > 0 ? '#f59e0b' : '#6ee7b7', marginBottom: '8px' }}>
-                        {currentProfileSummary.missingButtons.length > 0
-                          ? `Missing hardware mappings: ${currentProfileSummary.missingButtons.join(', ')}`
-                          : 'All logical buttons in this preview resolve to a hardware channel.'}
-                      </div>
-                      {backupPath && <div style={{ fontSize: '12px', color: '#9ca3af' }}>Backup created: {backupPath}</div>}
-                      <pre style={{ margin: '8px 0 0', padding: '10px', background: '#000', borderRadius: '6px', color: '#d1d5db', fontSize: '11px', overflow: 'auto', maxHeight: '200px', whiteSpace: 'pre-wrap' }}>
-                        {currentProfileSummary.diff}
-                      </pre>
-                    </div>
-                  ) : (
-                    <div style={{ marginTop: '16px', padding: '14px', background: '#0a0b14', borderRadius: '10px', border: '1px solid #1f2937', color: '#6b7280', fontSize: '13px' }}>
-                      Preview the current layout to see the exact file target, diff, and missing wiring before applying it.
-                    </div>
-                  )}
-                </div>
-              </div>
+              <NaturalFitTab
+                showToast={showToast}
+                onOpenCalibration={() => setActiveTab('calibration')}
+              />
             )}
 
           </div>
+          )}
 
           {/* ─── Chat Drawer Overlay ─────────────────────── */}
           <div
@@ -2514,10 +3350,19 @@ export default function LEDBlinkyPanel() {
               <EngineeringBaySidebar
                 persona={BLINKY_PERSONA}
                 contextAssembler={blinkyContextAssembler}
+                preferFreshContext={usesDesignContext}
                 micHandlers={blinkyMicHandlers}
                 onSendRef={blinkySendRef}
                 onCapabilityAction={handleCapabilityAction}
                 autoExecuteCapabilityAction={shouldAutoExecuteBlinkyCapability}
+                onPreviewRecovery={handleBlinkyPreviewRecovery}
+                onProposedFixFocus={handleBlinkyProposalFocus}
+                allowTypedPreviewCancel
+                contextNotice={designDraftReady ? {
+                  title: 'Design draft ready',
+                  detail: `${capturedDesignDraft.player_count}P · ${capturedDesignDraft.controls.length} cabinet controls. Tell Blinky where to use it.`
+                } : null}
+                focusComposerSignal={designDraftReady ? capturedDesignDraft.draft_id : null}
                 initialMessages={handoffMessages}
               />
             ) : (
