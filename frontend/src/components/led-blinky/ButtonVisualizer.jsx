@@ -399,6 +399,7 @@ function PlayerGroup({
 
     const getColor = (buttonId) => {
         const key = `p${player}.${buttonId}`
+        if (mode === 'saved-design' && !designControls?.[key]) return '#333'
         return buttonColors[key] || '#333'
     }
 
@@ -486,6 +487,7 @@ function PlayerGroup({
 // ─── Main Visualizer ─────────────────────────────────────────────────
 export default function ButtonVisualizer({
     playerCount = 4,
+    layoutPlayerCount = null,
     buttonColors = {},
     mode = 'idle',         // idle | active | calibration | design | preview-design | proposed-design | saved-design
     designDraft = null,
@@ -537,7 +539,10 @@ export default function ButtonVisualizer({
 
     const hasPreferenceBanner = Boolean(designIndex) && mode !== 'design'
     const indexedDraft = designIndex?.proposal?.draft || designIndex?.draft
-    const effectivePlayerCount = indexedDraft?.player_count || playerCount
+    const frozenDraftOwnsLayout = mode === 'preview-design' || mode === 'proposed-design'
+    const effectivePlayerCount = frozenDraftOwnsLayout
+        ? indexedDraft?.player_count || layoutPlayerCount || playerCount
+        : layoutPlayerCount || playerCount
     const showP3P4 = effectivePlayerCount > 2
     const effectSummary = (indexedDraft?.effect_assignments || [])
         .map(assignment => (

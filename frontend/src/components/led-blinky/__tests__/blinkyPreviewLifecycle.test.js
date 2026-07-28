@@ -249,11 +249,7 @@ test('the original Design workspace captures locally, stays responsive, and has 
   assert.match(panel, /<ButtonVisualizer[\s\S]*?<fieldset[\s\S]*?<ColorPalette/)
   assert.match(
     panel,
-    /disabled=\{(?:designControlsLocked|\['preview-design', 'proposed-design'\]\.includes\(renderState\.mode\))\}/
-  )
-  assert.match(
-    panel,
-    /<fieldset[\s\S]{0,150}className="led-panel__controls"[\s\S]{0,180}disabled=\{(?:designControlsLocked|\['preview-design', 'proposed-design'\]\.includes\(renderState\.mode\))\}/
+    /<fieldset[\s\S]{0,150}className="led-panel__controls"[\s\S]{0,180}disabled=\{renderState\.mode === 'proposed-design'\}/
   )
   assert.match(panel, /aria-label="Player layout"/)
   assert.match(panel, /compact=\{\['design', 'preview-design', 'proposed-design', 'saved-design'\]\.includes\(renderState\.mode\)\}/)
@@ -273,6 +269,96 @@ test('the original Design workspace captures locally, stays responsive, and has 
   assert.match(context, /designDraft: snapshot\.designDraft \|\| null/)
   assert.doesNotMatch(context, /designDraft: visibleDraft/)
   assert.match(panel, /designDraft: designDraftReady \? capturedDesignDraft : null/)
+})
+
+test('frozen preview locks Layout but leaves Exit Design to the cabinet Try gate', () => {
+  const controlsFieldsetTag = panel.match(
+    /<fieldset\s+className="led-panel__controls"[\s\S]*?>/
+  )?.[0] || ''
+  const playerLayoutSelect = panel.match(
+    /<select\s+className="led-panel__select"\s+aria-label="Player layout"[\s\S]*?<\/select>/
+  )?.[0] || ''
+  const designControl = panel.match(
+    /<div className="led-panel__control-group">\s*<button[\s\S]*?onClick=\{handleDesignToggle\}[\s\S]*?<\/button>\s*<\/div>/
+  )?.[0] || ''
+
+  assert.match(
+    controlsFieldsetTag,
+    /disabled=\{renderState\.mode === 'proposed-design'\}/
+  )
+  assert.doesNotMatch(controlsFieldsetTag, /preview-design/)
+  assert.match(
+    playerLayoutSelect,
+    /disabled=\{renderState\.mode === 'preview-design'\}/
+  )
+  assert.match(designControl, /disabled=\{cabinetTryLocksDesign\}/)
+  assert.doesNotMatch(designControl, /preview-design|proposed-design/)
+  assert.match(designControl, /Exit Design/)
+})
+
+test('screen layout is view-only outside Design while frozen and authoring layouts keep their contracts', () => {
+  const layoutHandler = panel.match(
+    /const handlePlayerLayoutChange = useCallback\(\(event\) => \{[\s\S]*?\n  \}, \[[^\]]+\]\)/
+  )?.[0] || ''
+  const viewOnlyBranch = layoutHandler.match(
+    /if \(!layoutEditsAuthoring\) \{[\s\S]*?\n    \}/
+  )?.[0] || ''
+
+  assert.match(panel, /const \[screenPlayerCount, setScreenPlayerCount\] = useState\(2\)/)
+  assert.match(panel, /const screenPlayerCountWasChosenRef = useRef\(false\)/)
+  assert.match(
+    panel,
+    /const layoutIsFrozen = \['preview-design', 'proposed-design'\]\.includes\(renderState\.mode\)/
+  )
+  assert.match(
+    panel,
+    /const visiblePlayerCount = layoutIsFrozen[\s\S]*?renderState\.designDraft\?\.player_count[\s\S]*?screenPlayerCount/
+  )
+  assert.match(layoutHandler, /if \(layoutIsFrozen\) return/)
+  assert.match(viewOnlyBranch, /screenPlayerCountWasChosenRef\.current = true/)
+  assert.match(viewOnlyBranch, /setScreenPlayerCount\(nextPlayerCount\)/)
+  assert.match(viewOnlyBranch, /return/)
+  assert.doesNotMatch(
+    viewOnlyBranch,
+    /reconcileDesignEffectAssignments|setCapturedDesignDraft|setPreviewDesignDraft|setPlayerCount|fetch|LED|PhysicalTry/
+  )
+  assert.match(layoutHandler, /reconcileDesignEffectAssignments/)
+  assert.match(layoutHandler, /setCapturedDesignDraft\(null\)/)
+  assert.match(layoutHandler, /setPreviewDesignDraft\(null\)/)
+  assert.match(layoutHandler, /setPlayerCount\(nextPlayerCount\)/)
+
+  assert.match(panel, /Screen layout \(view only\):/)
+  assert.match(panel, /value=\{visiblePlayerCount\}/)
+  assert.match(
+    panel,
+    /<ButtonVisualizer[\s\S]*?playerCount=\{playerCount\}[\s\S]*?layoutPlayerCount=\{visiblePlayerCount\}/
+  )
+  assert.match(
+    panel,
+    /if \(saved && !screenPlayerCountWasChosenRef\.current\) \{[\s\S]*?setScreenPlayerCount\(saved\.draft\.player_count\)/
+  )
+
+  assert.match(
+    visualizer,
+    /const frozenDraftOwnsLayout = mode === 'preview-design' \|\| mode === 'proposed-design'/
+  )
+  assert.match(
+    visualizer,
+    /const effectivePlayerCount = frozenDraftOwnsLayout[\s\S]*?indexedDraft\?\.player_count \|\| layoutPlayerCount \|\| playerCount[\s\S]*?: layoutPlayerCount \|\| playerCount/
+  )
+  assert.doesNotMatch(
+    visualizer,
+    /const effectivePlayerCount = indexedDraft\?\.player_count \|\| playerCount/
+  )
+  assert.match(
+    visualizer,
+    /mode === 'saved-design' && !designControls\?\.\[key\][\s\S]*?return '#333'/
+  )
+  assert.match(visualizer, /getBlinkyDesignControlIds\(playerCount, \{ includeTrackball \}\)/)
+  assert.doesNotMatch(
+    visualizer,
+    /getBlinkyDesignControlIds\(layoutPlayerCount, \{ includeTrackball \}\)/
+  )
 })
 
 test('cancelling a focused Blinky design proposal closes its click-blocking chat backdrop', () => {

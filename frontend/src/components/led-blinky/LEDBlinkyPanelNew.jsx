@@ -798,6 +798,11 @@ export default function LEDBlinkyPanel() {
   // 2026-07-20). The wired channel map upgrades this to 4 when it loads, and
   // the Layout dropdown remains a manual override.
   const [playerCount, setPlayerCount] = useState(2)
+  // Screen layout is a temporary digital-twin view. It stays separate from
+  // playerCount so looking at 4P cannot rewrite a draft, profile, or cabinet
+  // command. A direct operator choice outranks late startup hydration.
+  const [screenPlayerCount, setScreenPlayerCount] = useState(2)
+  const screenPlayerCountWasChosenRef = useRef(false)
   const [brightness, setBrightness] = useState(75)
   const [testEffect, setTestEffect] = useState('rainbow')
   const [activeProfileId, setActiveProfileId] = useState('bobby')
@@ -940,6 +945,9 @@ export default function LEDBlinkyPanel() {
 
   useEffect(() => {
     if (cabinetPlayerCount) setPlayerCount(cabinetPlayerCount)
+    if (cabinetPlayerCount && !screenPlayerCountWasChosenRef.current) {
+      setScreenPlayerCount(cabinetPlayerCount)
+    }
   }, [cabinetPlayerCount])
   const [isLoadingChannels, setIsLoadingChannels] = useState(false)
   const [channelSelection, setChannelSelection] = useState({ logicalButton: '', deviceId: '', channel: '' })
@@ -1245,6 +1253,14 @@ export default function LEDBlinkyPanel() {
       serverSavedDesignProposal,
     ]
   )
+  const layoutIsFrozen = ['preview-design', 'proposed-design'].includes(renderState.mode)
+  const layoutEditsAuthoring = ['design', 'calibration'].includes(renderState.mode)
+  const layoutIsViewOnly = !layoutIsFrozen && !layoutEditsAuthoring
+  const visiblePlayerCount = layoutIsFrozen
+    ? (renderState.designDraft?.player_count || playerCount)
+    : layoutEditsAuthoring
+      ? playerCount
+      : screenPlayerCount
   const cabinetTryDraft = renderState.mode === 'preview-design'
     ? (designPreviewReady ? previewDesignDraft : null)
     : renderState.mode === 'design'
@@ -1570,6 +1586,9 @@ export default function LEDBlinkyPanel() {
   useEffect(() => {
     const saved = normalizeDesignProposal(serverSavedDesignProposal)
     if (saved) setPlayerCount(saved.draft.player_count)
+    if (saved && !screenPlayerCountWasChosenRef.current) {
+      setScreenPlayerCount(saved.draft.player_count)
+    }
   }, [serverSavedDesignProposal])
 
   const handleDesignToggle = useCallback(() => {
@@ -1630,6 +1649,12 @@ export default function LEDBlinkyPanel() {
 
   const handlePlayerLayoutChange = useCallback((event) => {
     const nextPlayerCount = Number(event.target.value)
+    if (layoutIsFrozen) return
+    if (!layoutEditsAuthoring) {
+      screenPlayerCountWasChosenRef.current = true
+      setScreenPlayerCount(nextPlayerCount)
+      return
+    }
     setDesignEffectAssignments((current) => (
       reconcileDesignEffectAssignments(current, nextPlayerCount, { includeTrackball })
     ))
@@ -1638,7 +1663,7 @@ export default function LEDBlinkyPanel() {
     setPreviewDesignDraft(null)
     setPreviewDesignRevision(null)
     setPlayerCount(nextPlayerCount)
-  }, [includeTrackball])
+  }, [includeTrackball, layoutEditsAuthoring, layoutIsFrozen])
 
   const solidColorOptions = useMemo(
     () => HARDWARE_SOLID_COLOR_OPTIONS,
@@ -3323,16 +3348,19 @@ export default function LEDBlinkyPanel() {
           <div className="led-panel__controls-row">
           <fieldset
             className="led-panel__controls"
-            disabled={['preview-design', 'proposed-design'].includes(renderState.mode)}
+            disabled={renderState.mode === 'proposed-design'}
             aria-label="LED Blinky controls"
           >
             <div className="led-panel__control-group">
-              <span className="led-panel__control-label">Layout:</span>
+              <span className="led-panel__control-label">
+                {layoutIsViewOnly ? 'Screen layout (view only):' : 'Layout:'}
+              </span>
               <select
                 className="led-panel__select"
                 aria-label="Player layout"
-                value={playerCount}
+                value={visiblePlayerCount}
                 onChange={handlePlayerLayoutChange}
+                disabled={renderState.mode === 'preview-design'}
               >
                 <option value={4}>4-Player</option>
                 <option value={2}>2-Player</option>
@@ -3491,6 +3519,7 @@ export default function LEDBlinkyPanel() {
             <div className="led-panel__visualizer-canvas">
               <ButtonVisualizer
                 playerCount={playerCount}
+                layoutPlayerCount={visiblePlayerCount}
                 buttonColors={previewButtonColors}
                 mode={renderState.mode}
                 designDraft={renderState.designDraft}
