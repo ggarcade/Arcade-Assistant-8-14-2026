@@ -80,12 +80,47 @@ def test_bridge_renders_mame_and_other_with_vendor_rgb_and_input_codes(tmp_path)
 
     mame = bridge.render_group(rom="galaga", title="Galaga", lane="MAME", buttons=buttons)
     assert 'color="48,0,0"' in mame["group"]
-    assert "inputCodes=" not in mame["group"]
+    # MAME groups must carry explicit codes too: LEDBlinky's controlDefaults
+    # have no CUSTOM/MOUSECODE names and stock joystick codes miss ports this
+    # cabinet wired differently, so codeless controls never lit at Set Game.
+    assert 'inputCodes="|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1"' in mame["group"]
     assert mame["conversions"][1]["vendor_rgb_0_48"] == [0, 12, 24]
 
     other = bridge.render_group(rom="10-Yard Fight (USA, Europe)", title="10-Yard Fight", lane="OTHER", buttons=buttons)
     assert 'inputCodes="|KEYCODE_LCONTROL|JOYCODE_1_BUTTON1"' in other["group"]
     assert other["lane"] == "OTHER"
+
+
+def test_bridge_quotes_generated_input_map_codes_over_stock_defaults(tmp_path):
+    drive_root, bridge = _bridge(tmp_path)
+    input_map = (
+        '<?xml version="1.0" ?>\n'
+        '<LEDBlinkyInputMap generatedBy="ArcadeAssistant">\n'
+        '  <ledController type="1" id="1">\n'
+        '    <port number="23" label="P1_BUTTON1" type="R" '
+        'inputCodes="|KEYCODE_LCONTROL|JOYCODE_1_BUTTON2|MOUSECODE_1_BUTTON1" colorAdjust="0"/>\n'
+        '  </ledController>\n'
+        '  <ledController type="1" id="3">\n'
+        '    <port number="7" label="CUSTOM1" type="R" inputCodes="|KEYCODE_F1" colorAdjust="0"/>\n'
+        '  </ledController>\n'
+        '</LEDBlinkyInputMap>\n'
+    )
+    (drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml").write_text(input_map, encoding="utf-8")
+    buttons = {
+        "p1.button1": {"color": "#FF0000"},
+        "aux.1": {"color": "#F59E0B"},
+    }
+
+    for lane in ("MAME", "OTHER"):
+        rendered = bridge.render_group(rom="DEFAULT", title="Cabinet", lane=lane, buttons=buttons)
+        # The wizard-derived port codes are the join LEDBlinky actually
+        # performs; the stock JOYCODE_1_BUTTON1 would miss this cabinet.
+        assert (
+            'name="P1_BUTTON1" voice="P1 Button1" color="48,0,0" '
+            'inputCodes="|KEYCODE_LCONTROL|JOYCODE_1_BUTTON2|MOUSECODE_1_BUTTON1"'
+        ) in rendered["group"]
+        assert 'name="CUSTOM1"' in rendered["group"]
+        assert 'inputCodes="|KEYCODE_F1"' in rendered["group"]
 
 
 def test_bridge_preserves_crlf_and_refuses_operator_owned_group(tmp_path):

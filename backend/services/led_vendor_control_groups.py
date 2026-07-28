@@ -25,8 +25,13 @@ class LEDVendorControlGroupBridge:
     """Render and merge AA-owned per-ROM groups into MAME or OTHER only."""
 
     CONTROLS_RELATIVE = Path("LEDBlinky/LEDBlinkyControls.xml")
+    INPUT_MAP_RELATIVE = Path("LEDBlinky/LEDBlinkyInputMap.xml")
     NATURAL_FIT_RELATIVE = Path("config/mappings/natural_fit.json")
     LANES = {"MAME", "OTHER"}
+    _PORT_CODES_RE = re.compile(
+        r'<port\b[^>]*\blabel="([^"]+)"[^>]*\binputCodes="([^"]*)"',
+        re.IGNORECASE,
+    )
 
     def __init__(self, drive_root: Path) -> None:
         self.drive_root = Path(drive_root)
@@ -67,6 +72,30 @@ class LEDVendorControlGroupBridge:
             rf'<controlGroup\b[^>]*\bgroupName="{re.escape(serialized_rom)}"[^>]*>.*?</controlGroup>',
             re.IGNORECASE | re.DOTALL,
         )
+
+    def _input_map_codes(self) -> Dict[str, str]:
+        """Input codes per control label from the generated LEDBlinkyInputMap.xml.
+
+        LEDBlinky joins a game's controls to LED ports through input codes,
+        and the InputMap is the port side of that join. MAME's built-in
+        controlDefaults cannot stand in for it on this cabinet: they carry no
+        CUSTOM or MOUSECODE control names at all, and their stock joystick
+        codes miss the slider-wired buttons the wizard recorded. Quoting the
+        map's own codes keeps both sides of the join in agreement by
+        construction.
+        """
+        path = self.drive_root / self.INPUT_MAP_RELATIVE
+        if not path.exists():
+            return {}
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return {}
+        codes: Dict[str, str] = {}
+        for label, value in self._PORT_CODES_RE.findall(text):
+            if value and label not in codes:
+                codes[label] = value
+        return codes
 
     def read_controls(self) -> tuple[bytes, str]:
         if not self.controls_path.exists():
@@ -133,6 +162,7 @@ class LEDVendorControlGroupBridge:
         conversions: list[Dict[str, Any]] = []
         unsupported: list[str] = []
         seen: set[str] = set()
+        map_codes = self._input_map_codes()
         for logical, raw_config in sorted(buttons.items()):
             if not isinstance(logical, str):
                 continue
@@ -145,7 +175,7 @@ class LEDVendorControlGroupBridge:
                 continue
             config = raw_config if isinstance(raw_config, dict) else {"color": raw_config}
             color, conversion = self._hex_to_vendor(config.get("color"), config.get("brightness", 100))
-            input_codes = DEFAULT_INPUT_CODES.get(canonical_name)
+            input_codes = map_codes.get(vendor_name) or DEFAULT_INPUT_CODES.get(canonical_name)
             if lane == "OTHER" and not input_codes:
                 unsupported.append(logical)
                 continue
@@ -184,7 +214,11 @@ class LEDVendorControlGroupBridge:
                     f'voice={quoteattr(self._voice(control["name"]))} '
                     f'color={quoteattr(control["color"])}'
                 )
-                if lane == "OTHER":
+                # Both lanes carry explicit codes. Leaving MAME to LEDBlinky's
+                # controlDefaults left CUSTOM/MOUSECODE controls unresolvable
+                # and pointed the stock joystick codes at ports this cabinet
+                # wired differently, so those controls never lit at Set Game.
+                if control["input_codes"]:
                     attrs += f' inputCodes={quoteattr(control["input_codes"])}'
                 lines.append(f"    <control {attrs}/>")
             lines.append("  </player>")
