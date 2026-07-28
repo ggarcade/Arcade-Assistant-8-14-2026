@@ -467,7 +467,12 @@ def test_grounded_compiler_is_deterministic_and_emits_only_resolved_ledwiz_ids(
         for node in root.findall("./Frame/State")
         if node.attrib["Device"] == "LEDWiz"
     }
-    assert ids == {"0", "1", "2"}
+    # Physical LED-Wiz units are one-based, and the wizard map's "ledwiz_N"
+    # is a zero-based enumeration of them. The paint path and the InputMap
+    # translator both ground ledwiz_N to board N + 1; compiled animation
+    # frames must address the same boards, or frames land one board low and
+    # board 1's pattern is sent to a unit that does not exist.
+    assert ids == {"1", "2", "3"}
     for frame in root.findall("Frame"):
         states = {
             int(node.attrib["Id"]): [

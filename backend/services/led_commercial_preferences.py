@@ -384,6 +384,17 @@ class EffectAssignmentValidator:
 
     @staticmethod
     def _endpoint(raw: Any, *, label: str) -> Dict[str, int]:
+        """Ground one wizard-map binding to a physical LED-Wiz board and port.
+
+        The wizard's led_channels.json is the single wiring truth for this
+        cabinet, and "ledwiz_N" in it is a zero-based enumeration of one-based
+        physical boards. Every other consumer already translates N -> N + 1
+        (BlinkyProcessManager.normalize_controller_id for paints and all-off,
+        the InputMap translator for LEDBlinky itself). This grounding used the
+        raw index instead, so every compiled animation frame landed one board
+        low: board 1's pattern went to a nonexistent board 0, board 2 wore
+        board 1's colors, and board 3 was never written at all.
+        """
         if not isinstance(raw, dict):
             raise CommercialPreferenceError(f"Missing RGB channel binding: {label}")
         device = raw.get("device_id")
@@ -394,7 +405,7 @@ class EffectAssignmentValidator:
         elif isinstance(device, str):
             match = _DEVICE_RE.fullmatch(device.strip())
             if match:
-                device_id = int(match.group("index"))
+                device_id = int(match.group("index")) + 1
             elif device.strip().isdigit():
                 device_id = int(device.strip())
             else:
@@ -403,8 +414,8 @@ class EffectAssignmentValidator:
             raise CommercialPreferenceError(f"Invalid LED-Wiz device for {label}")
         channel = raw.get("channel")
         if (
-            device_id < 0
-            or device_id > 31
+            device_id < 1
+            or device_id > 32
             or not isinstance(channel, int)
             or isinstance(channel, bool)
             or channel < 1
