@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,6 +30,90 @@ def _manager(tmp_path: Path) -> _IsolatedManager:
     return manager
 
 
+def _neutral_documents() -> tuple[bytes, bytes]:
+    control_ids = [
+        *(
+            f"p{player}.button{button}"
+            for player in (1, 2)
+            for button in range(1, 9)
+        ),
+        *(f"p{player}.{control}" for player in (1, 2) for control in ("start", "coin")),
+        "mouse.left",
+        "mouse.right",
+        "aux.1",
+        "aux.2",
+    ]
+    controls = []
+    for control_id in control_ids:
+        if ".button" in control_id:
+            color = "#9333EA"
+        elif control_id.startswith("mouse."):
+            color = "#06B6D4"
+        else:
+            color = "#F59E0B"
+        controls.append({"control_id": control_id, "color": color})
+    registry = {
+        "schema_version": 1,
+        "revision": 8,
+        "preferences": {
+            "global:global": {
+                "draft": {
+                    "draft_id": "cabinet-default-neutral-20260727",
+                    "controls": controls,
+                }
+            }
+        },
+    }
+
+    reserved = {
+        (2, 7),
+        (2, 8),
+        (2, 9),
+        (2, 10),
+        (2, 11),
+        (2, 12),
+        (3, 13),
+        (3, 14),
+        (3, 15),
+    }
+    available = []
+    for controller in (1, 2, 3):
+        for first_port in range(1, 31, 3):
+            candidate = tuple(
+                (controller, port)
+                for port in range(first_port, first_port + 3)
+            )
+            if not reserved.intersection(candidate):
+                available.append(candidate)
+
+    special = {
+        "p2.button6": ((2, 7), (2, 8), (2, 9)),
+        "p2.button8": ((2, 10), (2, 11), (2, 12)),
+    }
+    channels = {}
+    for control_id in control_ids:
+        endpoints = special.get(control_id) or available.pop(0)
+        for component, (controller, port) in zip(
+            ("red", "green", "blue"),
+            endpoints,
+        ):
+            channels[f"{control_id}.{component}"] = {
+                "device_id": f"ledwiz_{controller - 1}",
+                "channel": port,
+            }
+    for component, port in zip(("red", "green", "blue"), (13, 14, 15)):
+        channels[f"trackball.{component}"] = {
+            "device_id": "ledwiz_2",
+            "channel": port,
+        }
+    return (
+        (json.dumps(registry, sort_keys=True) + "\n").encode("utf-8"),
+        (json.dumps({"channels": channels}, sort_keys=True) + "\n").encode(
+            "utf-8"
+        ),
+    )
+
+
 def _guarded_manager(
     tmp_path: Path,
     *,
@@ -39,8 +124,10 @@ def _guarded_manager(
         tmp_path / "configs/ledblinky/commercial_preferences.json"
     )
     registry_path.parent.mkdir(parents=True)
-    registry_payload = b'{"revision":8}\n'
+    registry_payload, channel_mapping_payload = _neutral_documents()
     registry_path.write_bytes(registry_payload)
+    channel_mapping_path = tmp_path / "configs/ledblinky/led_channels.json"
+    channel_mapping_path.write_bytes(channel_mapping_payload)
     controls_path = tmp_path / "LEDBlinky/LEDBlinkyControls.xml"
     controls_payload = b"<controls />\n"
     controls_path.write_bytes(controls_payload)
@@ -75,6 +162,9 @@ def _guarded_manager(
         ).hexdigest(),
         baseline_settings_sha256=hashlib.sha256(
             settings_payload
+        ).hexdigest(),
+        baseline_channel_mapping_sha256=hashlib.sha256(
+            channel_mapping_payload
         ).hexdigest(),
         started_at=started_at,
         expires_at=started_at + timedelta(seconds=15),
@@ -220,6 +310,37 @@ def test_restore_refuses_changed_settings_before_commands(
     assert commands == []
 
 
+def test_restore_refuses_changed_channel_law_before_commands(
+    tmp_path,
+    monkeypatch,
+):
+    manager, guard, _asset = _guarded_manager(tmp_path)
+    commands = []
+    monkeypatch.setattr(
+        manager,
+        "_process_partitions",
+        lambda: ([], [{"pid": guard["canonical_pid"]}], []),
+    )
+
+    async def fake_run_cli(*args, **kwargs):
+        commands.append((args, kwargs))
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    channel_path = tmp_path / "configs/ledblinky/led_channels.json"
+    channel_path.write_bytes(channel_path.read_bytes() + b" ")
+    result = asyncio.run(
+        manager.restore_physical_try(
+            try_id=guard["try_id"],
+            owner_token=guard["owner_token"],
+            reason="test",
+        )
+    )
+
+    assert result["status"] == "restore_failed"
+    assert commands == []
+
+
 def test_successful_restore_uses_command_11_then_default_and_cleans_up(
     tmp_path,
     monkeypatch,
@@ -246,16 +367,82 @@ def test_successful_restore_uses_command_11_then_default_and_cleans_up(
     )
 
     assert result["status"] == "restored"
-    assert commands == [
+    assert commands[:2] == [
         (("11",), {"physical_try_owner": guard["owner_token"]}),
         (
             ("15", "DEFAULT", "MAME"),
             {"physical_try_owner": guard["owner_token"]},
         ),
     ]
+    assert commands[2][0][0] == "14"
+    assert commands[2][1] == {"physical_try_owner": guard["owner_token"]}
+    overlay = set(commands[2][0][1].split("|"))
+    assert len(overlay) == 75
+    assert {
+        "LW,2,7,28",
+        "LW,2,8,10",
+        "LW,2,9,44",
+        "LW,2,10,28",
+        "LW,2,11,10",
+        "LW,2,12,44",
+        "LW,3,13,3",
+        "LW,3,14,31",
+        "LW,3,15,44",
+    }.issubset(overlay)
     assert manager.read_physical_try_guard() is None
     assert not asset.exists()
-    assert "intent-equivalent" in result["restore_message"]
+    assert "wizard-legend neutral palette to 25 RGB controls" in result[
+        "restore_message"
+    ]
+
+
+def test_neutral_overlay_omits_incomplete_trackball_triplet(tmp_path):
+    manager = _manager(tmp_path)
+    registry_payload, channel_mapping_payload = _neutral_documents()
+    channel_document = json.loads(channel_mapping_payload)
+    channel_document["channels"].pop("trackball.blue")
+
+    overlay = manager._physical_try_neutral_overlay(
+        registry_payload,
+        (json.dumps(channel_document) + "\n").encode("utf-8"),
+    )
+
+    commands = set(overlay["commands"].split("|"))
+    assert overlay["control_count"] == 24
+    assert overlay["mapped_outputs"] == 72
+    assert not {"LW,3,13,3", "LW,3,14,31", "LW,3,15,44"}.intersection(
+        commands
+    )
+
+
+def test_neutral_overlay_failure_keeps_restore_guard_and_asset(
+    tmp_path,
+    monkeypatch,
+):
+    manager, guard, asset = _guarded_manager(tmp_path)
+    monkeypatch.setattr(
+        manager,
+        "_process_partitions",
+        lambda: ([], [{"pid": guard["canonical_pid"]}], []),
+    )
+
+    async def fake_run_cli(*args, **kwargs):
+        if args[0] == "14":
+            return False, "overlay refused"
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    result = asyncio.run(
+        manager.restore_physical_try(
+            try_id=guard["try_id"],
+            owner_token=guard["owner_token"],
+            reason="test",
+        )
+    )
+
+    assert result["status"] == "restore_failed"
+    assert manager.read_physical_try_guard() is not None
+    assert asset.exists()
 
 
 def test_restore_cleanup_treats_already_removed_matching_asset_as_idempotent(

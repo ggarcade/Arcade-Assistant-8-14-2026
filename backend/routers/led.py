@@ -3175,8 +3175,9 @@ def _commercial_coordinator(request: Request) -> CommercialPreferenceCoordinator
 PHYSICAL_TRY_SECONDS = 15
 PHYSICAL_TRY_RESTORE_MESSAGE = (
     "On stop or expiry, the backend stops the temporary animation and "
-    "re-issues Command 15 DEFAULT/MAME. That is an intent-equivalent "
-    "neutral/default restore, not an exact pre-Try hardware snapshot. "
+    "resets LEDBlinky with Command 15 DEFAULT/MAME, then applies the complete "
+    "neutral palette directly through the authoritative wizard RGB legend. "
+    "That restores the cabinet default, not an exact pre-Try hardware snapshot. "
     "SingleLoop prevents an abandoned effect from looping forever but does "
     "not itself prove neutral restoration."
 )
@@ -3793,6 +3794,9 @@ async def start_blinky_physical_try(
                 ],
                 "baseline_settings_sha256": prepared[
                     "baseline_settings_sha256"
+                ],
+                "baseline_channel_mapping_sha256": prepared[
+                    "channel_mapping_sha256"
                 ],
                 "started_at": started_at,
                 "expires_at": expires_at,

@@ -48,6 +48,7 @@ from backend.services.led_mutation_lock import (
 
 logger = logging.getLogger(__name__)
 RGB_COMPONENTS = ("red", "green", "blue")
+PHYSICAL_TRY_TRACKBALL_COLOR = "#0EA5E9"
 
 
 # An LED-Wiz board exposes 32 outputs. An all-off sweeps the whole board rather
@@ -144,7 +145,7 @@ class BlinkyProcessManager:
     # acknowledgement instead of racing it.
     HANDOFF_READY_TIMEOUT_SECONDS = 30.0
     HANDOFF_RETRY_SECONDS = 0.5
-    PHYSICAL_TRY_GUARD_SCHEMA = 1
+    PHYSICAL_TRY_GUARD_SCHEMA = 2
     PHYSICAL_TRY_TTL_SECONDS = 15
     PHYSICAL_TRY_GUARD_RELATIVE = Path(
         ".aa/state/led/physical_try.guard.json"
@@ -392,6 +393,7 @@ class BlinkyProcessManager:
             "baseline_registry_sha256",
             "baseline_controls_sha256",
             "baseline_settings_sha256",
+            "baseline_channel_mapping_sha256",
             "started_at",
             "expires_at",
             "status",
@@ -407,6 +409,9 @@ class BlinkyProcessManager:
         baseline_registry_sha256 = raw.get("baseline_registry_sha256")
         baseline_controls_sha256 = raw.get("baseline_controls_sha256")
         baseline_settings_sha256 = raw.get("baseline_settings_sha256")
+        baseline_channel_mapping_sha256 = raw.get(
+            "baseline_channel_mapping_sha256"
+        )
         status = raw.get("status")
         if (
             raw.get("schema_version") != self.PHYSICAL_TRY_GUARD_SCHEMA
@@ -426,6 +431,12 @@ class BlinkyProcessManager:
             or re.fullmatch(r"[0-9a-f]{64}", baseline_controls_sha256) is None
             or not isinstance(baseline_settings_sha256, str)
             or re.fullmatch(r"[0-9a-f]{64}", baseline_settings_sha256) is None
+            or not isinstance(baseline_channel_mapping_sha256, str)
+            or re.fullmatch(
+                r"[0-9a-f]{64}",
+                baseline_channel_mapping_sha256,
+            )
+            is None
             or status
             not in {"preparing", "running", "restoring", "restore_failed"}
         ):
@@ -488,6 +499,7 @@ class BlinkyProcessManager:
         baseline_registry_sha256: str,
         baseline_controls_sha256: str,
         baseline_settings_sha256: str,
+        baseline_channel_mapping_sha256: str,
         started_at: datetime,
         expires_at: datetime,
     ) -> Dict[str, Any]:
@@ -504,6 +516,9 @@ class BlinkyProcessManager:
                 "baseline_registry_sha256": baseline_registry_sha256,
                 "baseline_controls_sha256": baseline_controls_sha256,
                 "baseline_settings_sha256": baseline_settings_sha256,
+                "baseline_channel_mapping_sha256": (
+                    baseline_channel_mapping_sha256
+                ),
                 "started_at": started_at.astimezone(timezone.utc).isoformat(),
                 "expires_at": expires_at.astimezone(timezone.utc).isoformat(),
                 "status": "preparing",
@@ -743,13 +758,12 @@ class BlinkyProcessManager:
                     / "configs/ledblinky/commercial_preferences.json"
                 ).resolve()
                 try:
-                    registry_digest = hashlib.sha256(
-                        registry_path.read_bytes()
-                    ).hexdigest()
+                    registry_payload = registry_path.read_bytes()
                 except OSError as exc:
                     raise RuntimeError(
                         "authoritative commercial baseline is unavailable"
                     ) from exc
+                registry_digest = hashlib.sha256(registry_payload).hexdigest()
                 if registry_digest != guard["baseline_registry_sha256"]:
                     raise RuntimeError(
                         "authoritative commercial baseline changed during "
@@ -786,6 +800,30 @@ class BlinkyProcessManager:
                     raise RuntimeError(
                         "authoritative Settings.ini changed during physical Try"
                     )
+                channel_mapping_path = (
+                    self.working_directory.parent
+                    / "configs/ledblinky/led_channels.json"
+                ).resolve()
+                try:
+                    channel_mapping_payload = channel_mapping_path.read_bytes()
+                except OSError as exc:
+                    raise RuntimeError(
+                        "authoritative LED channel map is unavailable"
+                    ) from exc
+                channel_mapping_digest = hashlib.sha256(
+                    channel_mapping_payload
+                ).hexdigest()
+                if (
+                    channel_mapping_digest
+                    != guard["baseline_channel_mapping_sha256"]
+                ):
+                    raise RuntimeError(
+                        "authoritative LED channel map changed during physical Try"
+                    )
+                neutral_overlay = self._physical_try_neutral_overlay(
+                    registry_payload,
+                    channel_mapping_payload,
+                )
                 guard = self.update_physical_try_guard(
                     try_id=try_id,
                     owner_token=owner_token,
@@ -802,6 +840,11 @@ class BlinkyProcessManager:
                     "MAME",
                     physical_try_owner=owner_token,
                 )
+                overlaid, overlay_message = await self._run_cli(
+                    "14",
+                    neutral_overlay["commands"],
+                    physical_try_owner=owner_token,
+                )
                 _all, canonical, foreign = await asyncio.to_thread(
                     self._process_partitions
                 )
@@ -810,13 +853,18 @@ class BlinkyProcessManager:
                     and not foreign
                     and canonical[0].get("pid") == guard["canonical_pid"]
                 )
-                if not stopped or not restored or not stable_pid:
+                if not stopped or not restored or not overlaid or not stable_pid:
                     details = []
                     if not stopped:
                         details.append(f"Command 11 failed: {stop_message}")
                     if not restored:
                         details.append(
                             f"Command 15 DEFAULT/MAME failed: {restore_message}"
+                        )
+                    if not overlaid:
+                        details.append(
+                            "Wizard-legend neutral overlay failed: "
+                            f"{overlay_message}"
                         )
                     if not stable_pid:
                         details.append(
@@ -843,10 +891,11 @@ class BlinkyProcessManager:
                     "expires_at": guard["expires_at"],
                     "remaining_seconds": 0,
                     "restore_message": (
-                        "Stopped the temporary Try and re-issued the "
-                        "authoritative neutral/default intent via "
-                        "Command 15 DEFAULT/MAME; this is intent-equivalent, "
-                        "not an exact pre-Try hardware snapshot."
+                        "Stopped the temporary Try, reset LEDBlinky to "
+                        "DEFAULT/MAME, and applied the wizard-legend neutral "
+                        f"palette to {neutral_overlay['control_count']} RGB "
+                        "controls; this is the cabinet default, not an exact "
+                        "pre-Try hardware snapshot."
                     ),
                 }
             except Exception as exc:
@@ -1781,6 +1830,163 @@ class BlinkyProcessManager:
         if generic_match:
             return max(1, int(generic_match.group(1)))
         return max(1, int(fallback_id))
+
+    @classmethod
+    def _physical_try_neutral_overlay(
+        cls,
+        registry_payload: bytes,
+        channel_mapping_payload: bytes,
+    ) -> Dict[str, Any]:
+        """Build one direct-port neutral write from the immutable wizard map."""
+        try:
+            registry = json.loads(registry_payload.decode("utf-8-sig"))
+            channel_document = json.loads(
+                channel_mapping_payload.decode("utf-8-sig")
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                "Neutral DEFAULT sources are unreadable or corrupt"
+            ) from exc
+
+        preferences = registry.get("preferences")
+        baseline = (
+            preferences.get("global:global")
+            if isinstance(preferences, dict)
+            else None
+        )
+        draft = baseline.get("draft") if isinstance(baseline, dict) else None
+        raw_controls = draft.get("controls") if isinstance(draft, dict) else None
+        channels = channel_document.get("channels")
+        if not isinstance(raw_controls, list) or not isinstance(channels, dict):
+            raise RuntimeError("Neutral DEFAULT sources are incomplete")
+
+        expected_controls = {
+            *(
+                f"p{player}.button{button}"
+                for player in (1, 2)
+                for button in range(1, 9)
+            ),
+            *(f"p{player}.{control}" for player in (1, 2) for control in ("start", "coin")),
+            "mouse.left",
+            "mouse.right",
+            "aux.1",
+            "aux.2",
+        }
+        colors: Dict[str, str] = {}
+        for raw_control in raw_controls:
+            if not isinstance(raw_control, dict):
+                raise RuntimeError("Neutral DEFAULT control is invalid")
+            control_id = str(raw_control.get("control_id") or "").strip().lower()
+            color = str(raw_control.get("color") or "").strip().upper()
+            if (
+                control_id in colors
+                or control_id not in expected_controls
+                or re.fullmatch(r"#[0-9A-F]{6}", color) is None
+            ):
+                raise RuntimeError("Neutral DEFAULT control is invalid")
+            colors[control_id] = color
+        if set(colors) != expected_controls:
+            raise RuntimeError("Neutral DEFAULT does not contain all cabinet controls")
+
+        def endpoint(raw: Any) -> tuple[int, int]:
+            if not isinstance(raw, dict):
+                raise RuntimeError("Wizard RGB endpoint is missing")
+            raw_port = raw.get("channel")
+            if (
+                not isinstance(raw_port, int)
+                or isinstance(raw_port, bool)
+                or raw_port < 1
+                or raw_port > PORTS_PER_LEDWIZ
+            ):
+                raise RuntimeError("Wizard RGB endpoint is invalid")
+            raw_device = str(raw.get("device_id") or "").strip()
+            if raw_device.isdigit():
+                controller_id = int(raw_device)
+            else:
+                match = re.fullmatch(r"ledwiz_(\d+)", raw_device.casefold())
+                if match is None:
+                    raise RuntimeError("Wizard RGB controller is invalid")
+                controller_id = int(match.group(1)) + 1
+            if controller_id < 1 or controller_id > 32:
+                raise RuntimeError("Wizard RGB controller is invalid")
+            return controller_id, raw_port
+
+        global_owners: Dict[tuple[int, int], set[str]] = {}
+        for binding_id, raw_endpoint in channels.items():
+            if re.fullmatch(r".+\.(red|green|blue)", str(binding_id)) is None:
+                continue
+            try:
+                resolved = endpoint(raw_endpoint)
+            except RuntimeError:
+                continue
+            global_owners.setdefault(resolved, set()).add(str(binding_id))
+
+        def triplet(
+            control_id: str,
+            *,
+            required: bool,
+        ) -> Optional[Dict[str, tuple[int, int]]]:
+            resolved: Dict[str, tuple[int, int]] = {}
+            try:
+                for component in RGB_COMPONENTS:
+                    resolved[component] = endpoint(
+                        channels.get(f"{control_id}.{component}")
+                    )
+            except RuntimeError:
+                if required:
+                    raise
+                return None
+            endpoints = set(resolved.values())
+            unaliased = all(
+                len(global_owners.get(value, set())) == 1
+                for value in endpoints
+            )
+            if len(endpoints) != 3 or not unaliased:
+                if required:
+                    raise RuntimeError(
+                        f"Wizard RGB triplet is invalid: {control_id}"
+                    )
+                return None
+            return resolved
+
+        grounded = {
+            control_id: triplet(control_id, required=True)
+            for control_id in colors
+        }
+        trackball = triplet("trackball", required=False)
+        if trackball is not None:
+            colors["trackball"] = PHYSICAL_TRY_TRACKBALL_COLOR
+            grounded["trackball"] = trackball
+
+        assignments: Dict[tuple[int, int], int] = {}
+        for control_id, color in colors.items():
+            red, green, blue = cls._parse_hex_color(color)
+            intensities = dict(
+                zip(
+                    RGB_COMPONENTS,
+                    (
+                        cls._rgb_to_ledwiz_intensity(red),
+                        cls._rgb_to_ledwiz_intensity(green),
+                        cls._rgb_to_ledwiz_intensity(blue),
+                    ),
+                )
+            )
+            for component, resolved in grounded[control_id].items():
+                if resolved in assignments:
+                    raise RuntimeError("Neutral DEFAULT RGB endpoints overlap")
+                assignments[resolved] = intensities[component]
+
+        commands = "|".join(
+            f"LW,{controller_id},{port},{intensity}"
+            for (controller_id, port), intensity in sorted(assignments.items())
+        )
+        if not commands:
+            raise RuntimeError("Neutral DEFAULT resolves to no RGB outputs")
+        return {
+            "commands": commands,
+            "control_count": len(colors),
+            "mapped_outputs": len(assignments),
+        }
 
     async def set_mapped_solid_color(self, color: str, channels: Dict[str, Any]) -> Dict[str, Any]:
         red, green, blue = self._parse_hex_color(color)
