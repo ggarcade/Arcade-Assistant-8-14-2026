@@ -27,8 +27,15 @@ export const BLINKY_UTILITY_CONTROLS = Object.freeze([
     }),
 ])
 
+export const BLINKY_TRACKBALL_CONTROL = Object.freeze({
+    id: 'trackball',
+    label: 'TRACK',
+    title: 'Trackball',
+    defaultColor: '#0ea5e9',
+})
+
 const BLINKY_UTILITY_CONTROL_IDS = new Set(
-    BLINKY_UTILITY_CONTROLS.map(control => control.id)
+    [...BLINKY_UTILITY_CONTROLS, BLINKY_TRACKBALL_CONTROL].map(control => control.id)
 )
 
 export const BLINKY_PLAYER_GEOMETRY = Object.freeze({
@@ -89,7 +96,10 @@ export const getBlinkyPlayerControlIds = (player) => {
     ].map(control => `p${player}.${control}`)
 }
 
-export const getBlinkyDesignControlIds = (playerCount) => {
+export const getBlinkyDesignControlIds = (
+    playerCount,
+    { includeTrackball = false } = {}
+) => {
     if (!isBlinkyPlayerCount(playerCount)) return []
     const playerControlIds = Array.from(
         { length: playerCount },
@@ -98,6 +108,7 @@ export const getBlinkyDesignControlIds = (playerCount) => {
     return [
         ...playerControlIds,
         ...BLINKY_UTILITY_CONTROLS.map(control => control.id),
+        ...(includeTrackball ? [BLINKY_TRACKBALL_CONTROL.id] : []),
     ]
 }
 
@@ -118,10 +129,17 @@ export const normalizeBlinkyDesignControlId = (value) => {
         : null
 }
 
-export const getAvailableBlinkyEffectTargets = (playerCount) => (
+export const getAvailableBlinkyEffectTargets = (
+    playerCount,
+    { includeTrackball = false } = {}
+) => (
     isBlinkyPlayerCount(playerCount)
         ? BLINKY_EFFECT_TARGETS.filter(target => (
             !target.minimumPlayers || playerCount >= target.minimumPlayers
+        )).map(target => (
+            includeTrackball && target.id === 'left_utilities'
+                ? { ...target, label: `${target.label} / Trackball` }
+                : target
         ))
         : []
 )
@@ -130,13 +148,20 @@ export const getAvailableBlinkyEffectTargets = (playerCount) => (
  * Resolve a semantic effect target to the exact ordered controls on this layout.
  * The returned order is always the canonical visualizer/draft order.
  */
-export const getBlinkyEffectTargetControlIds = (targetId, playerCount) => {
+export const getBlinkyEffectTargetControlIds = (
+    targetId,
+    playerCount,
+    { includeTrackball = false } = {}
+) => {
     if (!isBlinkyPlayerCount(playerCount)) return []
-    const availableTarget = getAvailableBlinkyEffectTargets(playerCount)
+    const availableTarget = getAvailableBlinkyEffectTargets(
+        playerCount,
+        { includeTrackball }
+    )
         .find(target => target.id === targetId)
     if (!availableTarget) return []
 
-    const allControlIds = getBlinkyDesignControlIds(playerCount)
+    const allControlIds = getBlinkyDesignControlIds(playerCount, { includeTrackball })
     if (targetId === 'whole_design') return allControlIds
     if (targetId === 'left_utilities') {
         return allControlIds.filter(controlId => BLINKY_UTILITY_CONTROL_IDS.has(controlId))

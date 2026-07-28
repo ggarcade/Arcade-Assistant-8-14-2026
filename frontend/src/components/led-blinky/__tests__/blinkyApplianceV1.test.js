@@ -125,7 +125,7 @@ test('the visualizer draws what the boards are really outputting, not just the d
   // which are showing intent rather than the cabinet.
   assert.match(visualizer, /showsLiveOutput/)
   assert.match(visualizer, /mode !== 'design'[\s\S]{0,80}mode !== 'preview-design'/)
-  assert.match(visualizer, /getBlinkyDesignControlIds\(playerCount\)\.map\(id => \[id, liveOutputColor\]\)/)
+  assert.match(visualizer, /getBlinkyDesignControlIds\(playerCount, \{ includeTrackball \}\)[\s\S]{0,80}\.map\(id => \[id, liveOutputColor\]\)/)
 })
 
 test('Stop All Effects stays reachable and clears every mapped board', () => {

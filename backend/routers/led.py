@@ -5,9 +5,12 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
-from datetime import datetime
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -46,6 +49,11 @@ from ..services.led_commercial_preferences import (
 )
 from ..services.led_vendor_control_groups import LEDVendorControlGroupError
 from ..services.led_mapping_service import LEDMappingService
+from ..services.led_mutation_lock import (
+    LEDMutationLockError,
+    acquire_led_mutation_lease,
+    led_mutation_scope,
+)
 from ..services.led_native_integration import LEDNativeIntegrationService
 from ..services.launchbox_emulator_resolver import LaunchBoxEmulatorResolver
 from ..services.natural_fit import NaturalFitService
@@ -402,6 +410,26 @@ class BlinkyCommercialApplyPayload(BaseModel):
     preview_digest: str = Field(..., min_length=64, max_length=64)
     confirmation_token: str = Field(..., min_length=1, max_length=512)
     idempotency_key: str = Field(..., min_length=1, max_length=200)
+
+
+class BlinkyPhysicalTryStartPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft: Dict[str, Any]
+    duration_seconds: int = Field(..., strict=True)
+
+    @field_validator("duration_seconds")
+    @classmethod
+    def validate_duration_seconds(cls, value: int) -> int:
+        if value != 15:
+            raise ValueError("duration_seconds must be exactly 15")
+        return value
+
+
+class BlinkyPhysicalTryStopPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    try_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
 
 
 CONTENT_PREVIEW_TTL_SECONDS = 10 * 60
@@ -1621,13 +1649,17 @@ async def repair_led_device_doctor(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.device_doctor.repair")
     service = LEDDeviceDoctorService(Path(request.app.state.drive_root))
-    try:
-        return await service.repair()
-    except LEDDeviceDoctorError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"error": exc.code, "message": exc.message},
-        ) from exc
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="LEDBlinky device repair",
+    ):
+        try:
+            return await service.repair()
+        except LEDDeviceDoctorError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": exc.code, "message": exc.message},
+            ) from exc
 
 
 @router.get("/appliance-readiness")
@@ -3140,6 +3172,261 @@ def _commercial_coordinator(request: Request) -> CommercialPreferenceCoordinator
     return coordinator
 
 
+PHYSICAL_TRY_SECONDS = 15
+PHYSICAL_TRY_RESTORE_MESSAGE = (
+    "On stop or expiry, the backend stops the temporary animation and "
+    "re-issues Command 15 DEFAULT/MAME. That is an intent-equivalent "
+    "neutral/default restore, not an exact pre-Try hardware snapshot. "
+    "SingleLoop prevents an abandoned effect from looping forever but does "
+    "not itself prove neutral restoration."
+)
+
+
+async def _require_no_active_physical_try(
+    manager: BlinkyProcessManager,
+    *,
+    action: str,
+) -> None:
+    """Block vendor writes before they can invalidate Try restore intent."""
+    try:
+        allowed, message = await manager.external_mutation_allowed()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{action} refused because physical Try state is unreadable.",
+        ) from exc
+    if not allowed:
+        raise HTTPException(status_code=409, detail=message)
+
+
+@asynccontextmanager
+async def _exclusive_ledblinky_mutation(
+    request: Request,
+    *,
+    action: str,
+):
+    """Hold the shared mutex across the Try check and complete mutation."""
+
+    manager = BlinkyProcessManager.get_instance()
+    try:
+        with led_mutation_scope(
+            Path(request.app.state.drive_root),
+            purpose=action,
+        ):
+            await _require_no_active_physical_try(manager, action=action)
+            yield manager
+    except LEDMutationLockError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+async def _acquire_native_tool_lease(
+    request: Request,
+    *,
+    action: str,
+):
+    """Keep the shared mutation mutex until a native vendor tool exits."""
+
+    try:
+        lease = acquire_led_mutation_lease(
+            Path(request.app.state.drive_root),
+            purpose=action,
+        )
+    except LEDMutationLockError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        await _require_no_active_physical_try(
+            BlinkyProcessManager.get_instance(),
+            action=action,
+        )
+        return lease
+    except Exception:
+        lease.release()
+        raise
+
+
+async def _release_native_tool_lease_after_exit(process: Any, lease: Any) -> None:
+    try:
+        await asyncio.to_thread(process.wait)
+    finally:
+        lease.release()
+
+
+def _physical_try_canonical_pid(manager_status: Any) -> int:
+    if not isinstance(manager_status, dict):
+        raise CommercialPreferenceError(
+            "Physical Try requires readable LEDBlinky process state"
+        )
+    canonical = manager_status.get("canonical_processes")
+    if not isinstance(canonical, list):
+        canonical = manager_status.get("processes")
+    foreign = manager_status.get("foreign_processes")
+    if (
+        not isinstance(canonical, list)
+        or len(canonical) != 1
+        or bool(foreign)
+        or manager_status.get("foreign_process_running")
+    ):
+        raise CommercialPreferenceError(
+            "Physical Try requires exactly one canonical LEDBlinky process "
+            "and no foreign process"
+        )
+    pid = canonical[0].get("pid") if isinstance(canonical[0], dict) else None
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise CommercialPreferenceError(
+            "Physical Try canonical LEDBlinky PID is invalid"
+        )
+    return pid
+
+
+def _physical_try_admission(
+    request: Request,
+    manager_status: Any,
+) -> int:
+    pid = _physical_try_canonical_pid(manager_status)
+    if LEDCalibrationService.get_status().is_active:
+        raise CommercialPreferenceError(
+            "Physical Try is unavailable while LED calibration is active"
+        )
+    if (
+        manager_status.get("game_lighting_active")
+        or manager_status.get("has_pending_selection")
+        or manager_status.get("pending_selection")
+        or manager_status.get("pending_selection_record")
+    ):
+        raise CommercialPreferenceError(
+            "Physical Try is unavailable during a game lighting transition"
+        )
+    current_game = str(manager_status.get("current_game") or "").strip()
+    if current_game and current_game.casefold() != "default":
+        raise CommercialPreferenceError(
+            "Physical Try is unavailable while a real game is selected"
+        )
+    current_selection = manager_status.get("current_selection")
+    if current_selection is not None:
+        if not isinstance(current_selection, dict):
+            raise CommercialPreferenceError(
+                "Physical Try current selection state is ambiguous"
+            )
+        selected_rom = str(current_selection.get("rom") or "").strip()
+        selected_emulator = str(
+            current_selection.get("emulator") or ""
+        ).strip()
+        if (
+            selected_rom.casefold() != "default"
+            or selected_emulator.casefold() != "mame"
+        ):
+            raise CommercialPreferenceError(
+                "Physical Try is unavailable while a real game is selected"
+            )
+    if getattr(
+        request.app.state,
+        "blinky_managed_runtime_animation",
+        None,
+    ):
+        raise CommercialPreferenceError(
+            "Physical Try is unavailable while a managed animation is owned"
+        )
+    return pid
+
+
+def _physical_try_running_payload(guard: Dict[str, Any]) -> Dict[str, Any]:
+    expires_at = datetime.fromisoformat(guard["expires_at"]).astimezone(
+        timezone.utc
+    )
+    remaining = max(
+        0,
+        math.ceil(
+            (expires_at - datetime.now(timezone.utc)).total_seconds()
+        ),
+    )
+    guard_status = str(guard.get("status") or "")
+    return {
+        "schema_version": 1,
+        "try_id": guard["try_id"],
+        "status": "running" if guard_status == "running" else "starting",
+        "expires_at": guard["expires_at"],
+        "remaining_seconds": remaining,
+        "ttl_seconds": PHYSICAL_TRY_SECONDS,
+        "restore_message": PHYSICAL_TRY_RESTORE_MESSAGE,
+        "physical_verified": False,
+    }
+
+
+async def _expire_physical_try(
+    app_state: Any,
+    manager: BlinkyProcessManager,
+    *,
+    try_id: str,
+    owner_token: str,
+    expires_at: datetime,
+) -> None:
+    delay = max(
+        0.0,
+        (expires_at - datetime.now(timezone.utc)).total_seconds(),
+    )
+    try:
+        await asyncio.sleep(delay)
+        result = await manager.restore_physical_try(
+            try_id=try_id,
+            owner_token=owner_token,
+            reason="fixed_15_second_ttl",
+        )
+        app_state.blinky_physical_try_last_result = result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Physical Try TTL cleanup failed")
+    finally:
+        current = getattr(app_state, "blinky_physical_try_task", None)
+        if (
+            isinstance(current, dict)
+            and current.get("try_id") == try_id
+            and current.get("task") is asyncio.current_task()
+        ):
+            app_state.blinky_physical_try_task = None
+
+
+async def _physical_try_status(
+    request: Request,
+    manager: BlinkyProcessManager,
+) -> Dict[str, Any]:
+    try:
+        guard = manager.read_physical_try_guard(include_owner=True)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if guard is None:
+        return {
+            "schema_version": 1,
+            "try_id": None,
+            "status": "idle",
+            "expires_at": None,
+            "remaining_seconds": 0,
+            "ttl_seconds": PHYSICAL_TRY_SECONDS,
+            "restore_message": PHYSICAL_TRY_RESTORE_MESSAGE,
+            "physical_verified": False,
+        }
+    expires_at = datetime.fromisoformat(guard["expires_at"]).astimezone(
+        timezone.utc
+    )
+    if (
+        datetime.now(timezone.utc) >= expires_at
+        or guard.get("status") in {"restoring", "restore_failed"}
+    ):
+        result = await manager.restore_physical_try(
+            try_id=guard["try_id"],
+            owner_token=guard["owner_token"],
+            reason="status_reconciliation",
+        )
+        request.app.state.blinky_physical_try_last_result = result
+        return {
+            "schema_version": 1,
+            "ttl_seconds": PHYSICAL_TRY_SECONDS,
+            "physical_verified": False,
+            **result,
+        }
+    return _physical_try_running_payload(guard)
+
+
 def _commercial_activation_target(
     activation: Any,
     manager_status: Dict[str, Any],
@@ -3445,6 +3732,288 @@ async def blinky_commercial_design_preferences(request: Request) -> Dict[str, An
         )
     except CommercialPreferenceError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/blinky/design/physical-try/start")
+async def start_blinky_physical_try(
+    request: Request,
+    payload: BlinkyPhysicalTryStartPayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.design.physical_try.start")
+    if not getattr(request.app.state, "writes_allowed", True):
+        raise HTTPException(
+            status_code=503,
+            detail="Physical LEDBlinky Try is disabled on this appliance.",
+        )
+
+    coordinator = _commercial_coordinator(request)
+    manager = BlinkyProcessManager.get_instance()
+    await _require_no_active_physical_try(
+        manager,
+        action="Physical Try start",
+    )
+    try:
+        prepared = await run_in_threadpool(
+            coordinator.prepare_physical_try,
+            payload.draft,
+            duration_seconds=payload.duration_seconds,
+        )
+        manager_status = manager.get_status()
+        canonical_pid = _physical_try_admission(request, manager_status)
+        try_id = uuid4().hex
+        owner_token = secrets.token_hex(32)
+        asset = await run_in_threadpool(
+            coordinator.physical_try_asset_identity,
+            prepared,
+            try_id=try_id,
+        )
+        started_at = datetime.now(timezone.utc)
+        expires_at = started_at + timedelta(seconds=PHYSICAL_TRY_SECONDS)
+        guard = await run_in_threadpool(
+            coordinator.reserve_physical_try,
+            prepared,
+            acquire_guard=manager.acquire_physical_try_guard,
+            admission_check=lambda: _physical_try_admission(
+                request,
+                manager.get_status(),
+            ),
+            guard_fields={
+                "try_id": try_id,
+                "owner_token": owner_token,
+                "canonical_pid": canonical_pid,
+                "asset_relative_path": asset["relative_path"],
+                "asset_sha256": asset["sha256"],
+                "baseline_revision": prepared["baseline_revision"],
+                "baseline_registry_sha256": prepared[
+                    "baseline_registry_sha256"
+                ],
+                "baseline_controls_sha256": prepared[
+                    "baseline_controls_sha256"
+                ],
+                "baseline_settings_sha256": prepared[
+                    "baseline_settings_sha256"
+                ],
+                "started_at": started_at,
+                "expires_at": expires_at,
+            },
+        )
+    except (CommercialPreferenceError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    try:
+        await run_in_threadpool(
+            coordinator.write_physical_try_asset,
+            prepared,
+            try_id=try_id,
+        )
+    except Exception as exc:
+        try:
+            await run_in_threadpool(
+                manager.abandon_physical_try_preparation,
+                try_id=try_id,
+                owner_token=owner_token,
+            )
+        except Exception:
+            logger.exception(
+                "Could not abandon failed physical Try preparation"
+            )
+        detail = (
+            str(exc)
+            if isinstance(exc, CommercialPreferenceError)
+            else "Unable to install the temporary physical Try asset"
+        )
+        raise HTTPException(status_code=503, detail=detail) from exc
+
+    hardware_attempted = False
+    try:
+        with led_mutation_scope(
+            Path(request.app.state.drive_root),
+            purpose=f"Physical Try validated play {try_id}",
+        ):
+            owned_guard = manager.read_physical_try_guard(include_owner=True)
+            if (
+                owned_guard is None
+                or owned_guard.get("try_id") != try_id
+                or owned_guard.get("owner_token") != owner_token
+                or owned_guard.get("status") != "preparing"
+            ):
+                raise RuntimeError("Physical Try preparation ownership changed")
+            before_pid = _physical_try_canonical_pid(manager.get_status())
+            if before_pid != canonical_pid:
+                raise RuntimeError(
+                    "Canonical LEDBlinky PID changed before physical Try playback"
+                )
+            await run_in_threadpool(
+                coordinator.verify_physical_try_sources,
+                prepared,
+                asset_relative_path=asset["relative_path"],
+            )
+            hardware_attempted = True
+            played = await manager.play_animation(
+                asset["relative_path"],
+                single_loop=True,
+                physical_try_owner=owner_token,
+                managed_asset_sha256=asset["sha256"],
+            )
+            if not played.get("success"):
+                raise RuntimeError(
+                    played.get("message")
+                    or "LEDBlinky refused the temporary Try animation"
+                )
+            after_status = manager.get_status()
+            after_pid = _physical_try_canonical_pid(after_status)
+            if after_pid != canonical_pid:
+                raise RuntimeError(
+                    "Canonical LEDBlinky PID changed while starting physical Try"
+                )
+            guard = await run_in_threadpool(
+                manager.update_physical_try_guard,
+                try_id=try_id,
+                owner_token=owner_token,
+                status="running",
+            )
+    except Exception as exc:
+        if hardware_attempted:
+            cleanup = await manager.restore_physical_try(
+                try_id=try_id,
+                owner_token=owner_token,
+                reason="start_failure",
+            )
+        else:
+            try:
+                await run_in_threadpool(
+                    manager.abandon_physical_try_preparation,
+                    try_id=try_id,
+                    owner_token=owner_token,
+                )
+                cleanup = {
+                    "status": "abandoned_before_play",
+                    "restore_message": (
+                        "Physical Try validation failed before playback; the "
+                        "temporary asset and guard were removed without sending "
+                        "a hardware command."
+                    ),
+                }
+            except Exception as cleanup_exc:
+                logger.exception(
+                    "Could not abandon rejected physical Try preparation"
+                )
+                cleanup = {
+                    "status": "abandon_failed",
+                    "restore_message": str(cleanup_exc),
+                }
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": str(exc),
+                "cleanup_status": cleanup.get("status"),
+                "restore_message": cleanup.get("restore_message"),
+            },
+        ) from exc
+
+    task = asyncio.create_task(
+        _expire_physical_try(
+            request.app.state,
+            manager,
+            try_id=try_id,
+            owner_token=owner_token,
+            expires_at=expires_at,
+        )
+    )
+    request.app.state.blinky_physical_try_task = {
+        "try_id": try_id,
+        "task": task,
+    }
+    request.app.state.blinky_physical_try_last_result = None
+    return _physical_try_running_payload(guard)
+
+
+@router.post("/blinky/design/physical-try/stop")
+async def stop_blinky_physical_try(
+    request: Request,
+    payload: BlinkyPhysicalTryStopPayload,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.design.physical_try.stop")
+    if not getattr(request.app.state, "writes_allowed", True):
+        raise HTTPException(
+            status_code=503,
+            detail="Physical LEDBlinky Try is disabled on this appliance.",
+        )
+    manager = BlinkyProcessManager.get_instance()
+    try:
+        guard = manager.read_physical_try_guard(include_owner=True)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if guard is None:
+        last = getattr(
+            request.app.state,
+            "blinky_physical_try_last_result",
+            None,
+        )
+        if isinstance(last, dict) and last.get("try_id") == payload.try_id:
+            return {
+                "schema_version": 1,
+                "ttl_seconds": PHYSICAL_TRY_SECONDS,
+                "physical_verified": False,
+                **last,
+            }
+        return {
+            "schema_version": 1,
+            "try_id": payload.try_id,
+            "status": "idle",
+            "expires_at": None,
+            "remaining_seconds": 0,
+            "ttl_seconds": PHYSICAL_TRY_SECONDS,
+            "restore_message": (
+                "No matching active or recorded physical Try exists. No "
+                "restore command was issued and no physical state is claimed."
+            ),
+            "physical_verified": False,
+        }
+    if guard["try_id"] != payload.try_id:
+        raise HTTPException(
+            status_code=409,
+            detail="A different physical Try currently owns LEDBlinky.",
+        )
+    result = await manager.restore_physical_try(
+        try_id=guard["try_id"],
+        owner_token=guard["owner_token"],
+        reason="operator_stop",
+    )
+    request.app.state.blinky_physical_try_last_result = result
+    task_entry = getattr(
+        request.app.state,
+        "blinky_physical_try_task",
+        None,
+    )
+    if (
+        result.get("success")
+        and isinstance(task_entry, dict)
+        and task_entry.get("try_id") == payload.try_id
+    ):
+        task = task_entry.get("task")
+        if isinstance(task, asyncio.Task) and task is not asyncio.current_task():
+            task.cancel()
+        request.app.state.blinky_physical_try_task = None
+    return {
+        "schema_version": 1,
+        "ttl_seconds": PHYSICAL_TRY_SECONDS,
+        "physical_verified": False,
+        **result,
+    }
+
+
+@router.get("/blinky/design/physical-try/status")
+async def get_blinky_physical_try_status(
+    request: Request,
+) -> Dict[str, Any]:
+    require_scope(request, "state")
+    return await _physical_try_status(
+        request,
+        BlinkyProcessManager.get_instance(),
+    )
 
 
 @router.post("/blinky/design/publication/preview")
@@ -3840,6 +4409,7 @@ async def _activate_blinky_commercial_design(
         animation = await manager.play_animation(
             resolved_animation["relative_path"],
             no_clear=True,
+            managed_asset_sha256=resolved_animation["sha256"],
         )
     except Exception as exc:
         logger.exception("Commercial LEDBlinky managed effect playback failed")
@@ -4085,6 +4655,10 @@ async def apply_blinky_commercial_design(
         raise HTTPException(status_code=400, detail="Cabinet identity is required.")
     coordinator = _commercial_coordinator(request)
     manager = BlinkyProcessManager.get_instance()
+    await _require_no_active_physical_try(
+        manager,
+        action="Commercial LEDBlinky publication",
+    )
     manager_status: Dict[str, Any] = {}
     try:
         status_result = manager.get_status()
@@ -4169,6 +4743,7 @@ async def blinky_commercial_runtime_game_start(
     animation_result = await manager.play_animation(
         relative_path,
         no_clear=True,
+        managed_asset_sha256=animation_sha256,
     )
     if not animation_result.get("success"):
         raise HTTPException(
@@ -4420,8 +4995,11 @@ async def blinky_translate_mapping(request: Request) -> Dict[str, Any]:
     """
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.blinky_export.sync")
-    
-    result = LEDBlinkyTranslator.translate(Path(request.app.state.drive_root))
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="LEDBlinky input-map translation",
+    ):
+        result = LEDBlinkyTranslator.translate(Path(request.app.state.drive_root))
     
     if result.get("success"):
         logger.info(f"[Translator] Successfully translated {result.get('mappings_count')} mappings")
@@ -4470,24 +5048,28 @@ async def blinky_shared_legend_apply(
             status_code=409,
             detail="Shared legend apply requires explicit confirmation",
         )
-    try:
-        result = await run_in_threadpool(
-            LEDBlinkyTranslator.apply_shared_legend,
-            payload.preview_id,
-            drive_root=Path(request.app.state.drive_root),
-            updated_by=request.headers.get("x-device-id", "unknown"),
-        )
-    except (LEDTransactionError, SharedLegendError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    if result.get("status") == "applied":
-        restart = await BlinkyProcessManager.get_instance().restart_configuration()
-        result["ledblinky_restart"] = restart
-        if not restart.get("success"):
-            result["warning"] = (
-                "The shared legend was applied and read back, but commercial "
-                "LEDBlinky did not restart cleanly. Physical output is not verified."
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="Shared legend apply",
+    ) as manager:
+        try:
+            result = await run_in_threadpool(
+                LEDBlinkyTranslator.apply_shared_legend,
+                payload.preview_id,
+                drive_root=Path(request.app.state.drive_root),
+                updated_by=request.headers.get("x-device-id", "unknown"),
             )
+        except (LEDTransactionError, SharedLegendError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if result.get("status") == "applied":
+            restart = await manager.restart_configuration()
+            result["ledblinky_restart"] = restart
+            if not restart.get("success"):
+                result["warning"] = (
+                    "The shared legend was applied and read back, but commercial "
+                    "LEDBlinky did not restart cleanly. Physical output is not verified."
+                )
     return result
 
 
@@ -4529,24 +5111,36 @@ async def blinky_native_integration_status(request: Request) -> Dict[str, Any]:
 async def blinky_configure_native_integration(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.native_integration.configure")
-    try:
-        return LEDNativeIntegrationService(
-            Path(request.app.state.drive_root)
-        ).ensure_launchbox_integration()
-    except (FileNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="LEDBlinky native integration configuration",
+    ):
+        try:
+            return LEDNativeIntegrationService(
+                Path(request.app.state.drive_root)
+            ).ensure_launchbox_integration()
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/blinky/tools/controls-editor")
 async def blinky_launch_controls_editor(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.controls_editor.launch")
+    lease = await _acquire_native_tool_lease(
+        request,
+        action="LEDBlinky Controls Editor",
+    )
     try:
         return await LEDNativeIntegrationService(
             Path(request.app.state.drive_root)
-        ).launch_controls_editor()
+        ).launch_controls_editor(mutation_lease=lease)
     except FileNotFoundError as exc:
+        lease.release()
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception:
+        lease.release()
+        raise
 
 @router.post("/blinky/tools/input-map")
 async def blinky_launch_input_map(request: Request) -> Dict[str, Any]:
@@ -4557,7 +5151,6 @@ async def blinky_launch_input_map(request: Request) -> Dict[str, Any]:
     ports to logical button names. Uses vendor tool for safety.
     """
     require_scope(request, "config")
-    
     ledblinky_dir = Paths.Tools.LEDBlinky.root()
     exe_path = ledblinky_dir / "GenLEDBlinkyInputMap.exe"
     cwd = ledblinky_dir
@@ -4567,13 +5160,19 @@ async def blinky_launch_input_map(request: Request) -> Dict[str, Any]:
             "success": False,
             "error": f"GenLEDBlinkyInputMap.exe not found at {exe_path}"
         }
-    
+    lease = await _acquire_native_tool_lease(
+        request,
+        action="LEDBlinky Input Map",
+    )
     try:
         # Use Popen so it opens on server desktop without blocking API
-        subprocess.Popen(
+        process = subprocess.Popen(
             [str(exe_path)],
             cwd=str(cwd),
             creationflags=subprocess.CREATE_NEW_CONSOLE
+        )
+        asyncio.create_task(
+            _release_native_tool_lease_after_exit(process, lease)
         )
         logger.info(f"[Blinky] Launched GenLEDBlinkyInputMap.exe")
         return {
@@ -4582,6 +5181,7 @@ async def blinky_launch_input_map(request: Request) -> Dict[str, Any]:
             "tool": "GenLEDBlinkyInputMap.exe"
         }
     except Exception as e:
+        lease.release()
         logger.error(f"[Blinky] Failed to launch GenLEDBlinkyInputMap.exe: {e}")
         return {
             "success": False,
@@ -4607,12 +5207,18 @@ async def blinky_launch_config_wizard(request: Request) -> Dict[str, Any]:
             "success": False,
             "error": f"LEDBlinkyConfigWizard.exe not found at {exe_path}"
         }
-    
+    lease = await _acquire_native_tool_lease(
+        request,
+        action="LEDBlinky Config Wizard",
+    )
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             [str(exe_path)],
             cwd=str(cwd),
             creationflags=subprocess.CREATE_NEW_CONSOLE
+        )
+        asyncio.create_task(
+            _release_native_tool_lease_after_exit(process, lease)
         )
         logger.info(f"[Blinky] Launched LEDBlinkyConfigWizard.exe")
         return {
@@ -4621,6 +5227,7 @@ async def blinky_launch_config_wizard(request: Request) -> Dict[str, Any]:
             "tool": "LEDBlinkyConfigWizard.exe"
         }
     except Exception as e:
+        lease.release()
         logger.error(f"[Blinky] Failed to launch LEDBlinkyConfigWizard.exe: {e}")
         return {
             "success": False,
@@ -4646,12 +5253,18 @@ async def blinky_launch_output_test(request: Request) -> Dict[str, Any]:
             "success": False,
             "error": f"LEDBlinkyOutputTest.exe not found at {exe_path}"
         }
-    
+    lease = await _acquire_native_tool_lease(
+        request,
+        action="LEDBlinky Output Test",
+    )
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             [str(exe_path)],
             cwd=str(cwd),
             creationflags=subprocess.CREATE_NEW_CONSOLE
+        )
+        asyncio.create_task(
+            _release_native_tool_lease_after_exit(process, lease)
         )
         logger.info(f"[Blinky] Launched LEDBlinkyOutputTest.exe")
         return {
@@ -4660,6 +5273,7 @@ async def blinky_launch_output_test(request: Request) -> Dict[str, Any]:
             "tool": "LEDBlinkyOutputTest.exe"
         }
     except Exception as e:
+        lease.release()
         logger.error(f"[Blinky] Failed to launch LEDBlinkyOutputTest.exe: {e}")
         return {
             "success": False,
@@ -4726,34 +5340,38 @@ async def calibrate_wizard_start(request: Request, payload: WizardStartPayload) 
         device_ids = [f"ledwiz_{max(0, board.unit - 1)}" for board in boards]
         total_ports = min(len(device_ids) * 32, cabinet_output_count)
 
-    session = await LEDCalibrationService.start_wizard(
-        total_ports=total_ports,
-        player_count=payload.player_count,
-        device_id=payload.device_id,
-        device_ids=device_ids,
-        ports_per_device=32,
-    )
-    status = LEDCalibrationService.get_status()
-    logger.info(
-        "[Calibration] Wizard started: %s ports, %s players, %s boards",
-        total_ports,
-        payload.player_count,
-        len(device_ids or [payload.device_id]),
-    )
-    return {
-        "status": "started",
-        "token": session.token,
-        "current_port": session.current_port,
-        "total_ports": session.total_ports,
-        "player_count": session.player_count,
-        "device_id": session.device_id,
-        "device_ids": session.device_ids or [session.device_id],
-        "detected_boards": detected_boards,
-        "current_device_id": status.current_device_id,
-        "current_local_port": status.current_local_port,
-        "current_board_index": status.current_board_index,
-        "board_count": status.board_count,
-    }
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="LED calibration start",
+    ):
+        session = await LEDCalibrationService.start_wizard(
+            total_ports=total_ports,
+            player_count=payload.player_count,
+            device_id=payload.device_id,
+            device_ids=device_ids,
+            ports_per_device=32,
+        )
+        status = LEDCalibrationService.get_status()
+        logger.info(
+            "[Calibration] Wizard started: %s ports, %s players, %s boards",
+            total_ports,
+            payload.player_count,
+            len(device_ids or [payload.device_id]),
+        )
+        return {
+            "status": "started",
+            "token": session.token,
+            "current_port": session.current_port,
+            "total_ports": session.total_ports,
+            "player_count": session.player_count,
+            "device_id": session.device_id,
+            "device_ids": session.device_ids or [session.device_id],
+            "detected_boards": detected_boards,
+            "current_device_id": status.current_device_id,
+            "current_local_port": status.current_local_port,
+            "current_board_index": status.current_board_index,
+            "board_count": status.board_count,
+        }
 
 
 @router.post("/calibrate/wizard/confirm")
@@ -4832,10 +5450,13 @@ async def calibrate_wizard_finish(request: Request) -> Dict[str, Any]:
     """
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.calibration.finish")
-    
-    result = await LEDCalibrationService.finish(request=request)
-    logger.info(f"[Calibration] Wizard finished: {result}")
-    return result
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="LED calibration finish",
+    ):
+        result = await LEDCalibrationService.finish(request=request)
+        logger.info(f"[Calibration] Wizard finished: {result}")
+        return result
 
 
 @router.post("/calibrate/wizard/cancel")
@@ -4844,7 +5465,10 @@ async def calibrate_wizard_cancel(request: Request) -> Dict[str, Any]:
     Cancel the current calibration session without saving.
     """
     require_scope(request, "config")
-    
-    result = await LEDCalibrationService.cancel()
-    logger.info("[Calibration] Wizard cancelled")
-    return result
+    async with _exclusive_ledblinky_mutation(
+        request,
+        action="LED calibration cancel",
+    ):
+        result = await LEDCalibrationService.cancel()
+        logger.info("[Calibration] Wizard cancelled")
+        return result

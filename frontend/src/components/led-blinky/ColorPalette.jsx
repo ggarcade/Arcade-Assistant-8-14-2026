@@ -18,6 +18,8 @@ const ColorPalette = ({
     onTryDesign,
     onBackToEditing,
     onUseWithBlinky,
+    onStartCabinetTry,
+    onStopCabinetTry,
     profileNames = [],
     activeProfileName,
     hasChanges,
@@ -25,6 +27,12 @@ const ColorPalette = ({
     draftReady = false,
     previewMode = false,
     physicalPreviewMessage = '',
+    cabinetTryReady = false,
+    cabinetTryStatus = 'idle',
+    cabinetTryRemainingSeconds = 0,
+    cabinetTryError = '',
+    cabinetTryCanStop = false,
+    editingLocked = false,
     effectCatalog = [],
     effectTargets = [],
     effectAssignments = [],
@@ -37,12 +45,37 @@ const ColorPalette = ({
     const [selectedEffectTarget, setSelectedEffectTarget] = useState(
         effectTargets[0]?.id || 'whole_design'
     )
+    const cabinetTryBusy = cabinetTryStatus === 'checking'
+        || cabinetTryStatus === 'restoring'
+        || (cabinetTryStatus === 'starting' && !cabinetTryCanStop)
+    const cabinetTrySeconds = Math.max(0, Math.ceil(Number(cabinetTryRemainingSeconds) || 0))
+    const cabinetTryButtonLabel = cabinetTryStatus === 'checking'
+        ? 'Checking cabinet\u2026'
+        : cabinetTryStatus === 'starting'
+            ? cabinetTryCanStop
+                ? `Stop cabinet Try \u2014 ${cabinetTrySeconds}s`
+                : 'Starting cabinet Try\u2026'
+            : cabinetTryStatus === 'running'
+                ? `Stop cabinet Try \u2014 ${cabinetTrySeconds}s`
+                : cabinetTryStatus === 'restoring'
+                    ? 'Returning to DEFAULT\u2026'
+                    : cabinetTryStatus === 'error' && cabinetTryCanStop
+                        ? 'Retry return to DEFAULT'
+                        : cabinetTryStatus === 'error'
+                            ? 'Recheck cabinet Try'
+                            : 'Try on cabinet \u2014 15s'
 
     useEffect(() => {
         if (!effectTargets.some(target => target.id === selectedEffectTarget)) {
             setSelectedEffectTarget(effectTargets[0]?.id || 'whole_design')
         }
     }, [effectTargets, selectedEffectTarget])
+
+    useEffect(() => {
+        if (!editingLocked) return
+        setShowEffectMenu(false)
+        setShowProfileMenu(false)
+    }, [editingLocked])
 
     const handleSave = () => {
         if (newProfileName.trim()) {
@@ -86,6 +119,7 @@ const ColorPalette = ({
                                     : 'none',
                         }}
                         onClick={() => onColorSelect(color.hex)}
+                        disabled={editingLocked}
                         title={color.label}
                     >
                         {selectedColor === color.hex && (
@@ -101,10 +135,22 @@ const ColorPalette = ({
                         type="button"
                         className="color-palette__action-btn color-palette__action-btn--preview"
                         onClick={onTryDesign}
-                        disabled={!hasChanges || isCapturingDesign}
+                        disabled={editingLocked || !hasChanges || isCapturingDesign}
                         title="Freeze and inspect this design without saving it or changing cabinet lights"
                     >
                         Try this design
+                    </button>
+                )}
+                {onStartCabinetTry && (
+                    <button
+                        type="button"
+                        className="color-palette__action-btn color-palette__action-btn--blinky"
+                        onClick={cabinetTryCanStop ? onStopCabinetTry : onStartCabinetTry}
+                        disabled={cabinetTryBusy || (!cabinetTryCanStop && !cabinetTryReady)}
+                        title="Light this design on the cabinet for 15 seconds, then return to neutral DEFAULT. This does not publish the design."
+                        aria-describedby="cabinet-try-help"
+                    >
+                        {cabinetTryButtonLabel}
                     </button>
                 )}
                 {previewMode && onBackToEditing && (
@@ -112,6 +158,7 @@ const ColorPalette = ({
                         type="button"
                         className="color-palette__action-btn"
                         onClick={onBackToEditing}
+                        disabled={editingLocked}
                     >
                         Back to editing
                     </button>
@@ -121,7 +168,7 @@ const ColorPalette = ({
                         type="button"
                         className="color-palette__action-btn color-palette__action-btn--blinky"
                         onClick={onUseWithBlinky}
-                        disabled={isCapturingDesign}
+                        disabled={editingLocked || isCapturingDesign}
                         title="Use this exact preview with a game or platform"
                     >
                         {isCapturingDesign ? 'Capturing…' : 'Use with Blinky…'}
@@ -133,6 +180,7 @@ const ColorPalette = ({
                             type="button"
                             className="color-palette__action-btn"
                             onClick={onFillAll}
+                            disabled={editingLocked}
                             title="Fill all buttons with selected color"
                         >
                             Fill All
@@ -141,7 +189,7 @@ const ColorPalette = ({
                             type="button"
                             className="color-palette__action-btn"
                             onClick={onClearAll}
-                            disabled={!hasChanges}
+                            disabled={editingLocked || !hasChanges}
                             title="Clear all custom colors"
                         >
                             Clear
@@ -166,6 +214,7 @@ const ColorPalette = ({
                                 setShowEffectMenu(previous => !previous)
                                 setShowProfileMenu(false)
                             }}
+                            disabled={editingLocked}
                             aria-expanded={showEffectMenu}
                             aria-haspopup="dialog"
                         >
@@ -193,6 +242,7 @@ const ColorPalette = ({
                                     <select
                                         value={selectedEffectTarget}
                                         onChange={event => setSelectedEffectTarget(event.target.value)}
+                                        disabled={editingLocked}
                                     >
                                         {effectTargets.map(target => (
                                             <option key={target.id} value={target.id}>
@@ -206,6 +256,7 @@ const ColorPalette = ({
                                         type="button"
                                         className="color-palette__effect-choice"
                                         onClick={() => onApplyEffect('static', selectedEffectTarget)}
+                                        disabled={editingLocked}
                                     >
                                         Static
                                     </button>
@@ -218,6 +269,7 @@ const ColorPalette = ({
                                                 effect.effect_id,
                                                 selectedEffectTarget
                                             )}
+                                            disabled={editingLocked}
                                         >
                                             {effect.label}
                                         </button>
@@ -240,6 +292,7 @@ const ColorPalette = ({
                             setShowProfileMenu(!showProfileMenu)
                             setShowEffectMenu(false)
                         }}
+                        disabled={editingLocked}
                     >
                         Local Drafts {activeProfileName ? `(${activeProfileName})` : ''}
                     </button>
@@ -253,12 +306,13 @@ const ColorPalette = ({
                                     value={newProfileName}
                                     onChange={(event) => setNewProfileName(event.target.value)}
                                     onKeyDown={(event) => event.key === 'Enter' && handleSave()}
+                                    disabled={editingLocked}
                                 />
                                 <button
                                     type="button"
                                     className="color-palette__dropdown-btn color-palette__dropdown-btn--save"
                                     onClick={handleSave}
-                                    disabled={!newProfileName.trim() || !hasChanges}
+                                    disabled={editingLocked || !newProfileName.trim() || !hasChanges}
                                 >
                                     Save
                                 </button>
@@ -276,6 +330,7 @@ const ColorPalette = ({
                                             onLoadProfile(name)
                                             setShowProfileMenu(false)
                                         }}
+                                        disabled={editingLocked}
                                     >
                                         {name}
                                     </button>
@@ -283,6 +338,7 @@ const ColorPalette = ({
                                         type="button"
                                         className="color-palette__dropdown-btn color-palette__dropdown-btn--delete"
                                         onClick={() => onDeleteProfile(name)}
+                                        disabled={editingLocked}
                                         title={`Delete "${name}"`}
                                     >
                                         X
@@ -293,6 +349,28 @@ const ColorPalette = ({
                     )}
                 </div>}
             </div>
+            {onStartCabinetTry && (
+                <div
+                    id="cabinet-try-help"
+                    className="color-palette__preview-note"
+                    role={cabinetTryStatus === 'error' ? 'alert' : 'status'}
+                    aria-live={cabinetTryStatus === 'error' ? 'assertive' : 'polite'}
+                >
+                    {cabinetTryStatus === 'checking'
+                        ? 'Checking whether a cabinet Try is already running.'
+                        : cabinetTryStatus === 'starting'
+                            ? 'Starting a 15-second cabinet Try. Nothing is being published.'
+                            : cabinetTryStatus === 'running'
+                                ? `Cabinet Try active \u2014 ${cabinetTrySeconds}s remaining. It will return to neutral DEFAULT without publishing.`
+                                : cabinetTryStatus === 'restoring'
+                                    ? 'Returning the cabinet to neutral DEFAULT. Nothing was published.'
+                                    : cabinetTryStatus === 'restored'
+                                        ? 'Cabinet returned to neutral DEFAULT. Nothing was published.'
+                                        : cabinetTryStatus === 'error'
+                                            ? `Cabinet Try error: ${cabinetTryError || 'The cabinet state could not be confirmed.'}`
+                                            : 'Lights the cabinet for 15 seconds, then returns to neutral DEFAULT. This does not publish the design.'}
+                </div>
+            )}
             {previewMode && physicalPreviewMessage && (
                 <div className="color-palette__preview-note" role="status">
                     {physicalPreviewMessage}

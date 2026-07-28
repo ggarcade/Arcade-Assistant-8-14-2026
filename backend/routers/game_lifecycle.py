@@ -16,7 +16,6 @@ import asyncio
 import logging
 import json
 import os
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Request
 from backend.constants.drive_root import get_drive_root
 from backend.services.score_tracking import CanonicalGameEvent, get_score_tracking_service
+from backend.services.blinky_service import BlinkyProcessManager
 from backend.services.led_blinky_translator import resolve_animation_code, resolve_genre_key
 from pydantic import BaseModel, Field
 
@@ -173,7 +173,7 @@ async def _call_ledblinky(
     cinema_tag: Optional[str] = None,
     genre: Optional[str] = None,
 ) -> str:
-    """Call LEDBlinky.exe with the given animation code.
+    """Call LEDBlinky through the shared process/physical-Try guard.
     
     If the subprocess fails for any reason, falls back to the Python HID
     stack via _apply_genre_theme() so LEDs still respond.
@@ -187,53 +187,36 @@ async def _call_ledblinky(
     Returns:
         Status string: "ok", "not_found", "fallback_hid", or "error: <message>"
     """
-    if not LEDBLINKY_EXE.exists():
-        logger.warning(f"LEDBlinky not found at {LEDBLINKY_EXE} - falling back to HID")
-        if cinema_tag:
-            fb = await _apply_genre_theme(cinema_tag)
-            return f"not_found|fallback_{fb}"
-        return "not_found"
-    
     try:
+        manager = BlinkyProcessManager.get_instance()
         resolved_animation = animation_code or resolve_animation_code(genre=genre, cinema_tag=cinema_tag)
-        cmd = [str(LEDBLINKY_EXE), resolved_animation]
+        command_args = [resolved_animation]
         if rom_name:
-            cmd.append(rom_name)
-            
-        logger.info(f"[LEDBlinky] Calling: {' '.join(cmd)}")
-        
-        result = await asyncio.to_thread(
-            subprocess.run,
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            cwd=str(LEDBLINKY_EXE.parent),
+            command_args.append(str(rom_name))
+        logger.info(
+            "[LEDBlinky] Guarded lifecycle command: %s",
+            " ".join(command_args),
         )
-        
-        if result.returncode == 0:
-            logger.info(f"[LEDBlinky] Success: animation={resolved_animation} rom={rom_name}")
+        success, message = await manager.run_guarded_lifecycle_command(
+            *command_args,
+            timeout=5.0,
+        )
+
+        if success:
+            logger.info(
+                "[LEDBlinky] Success: animation=%s rom=%s",
+                resolved_animation,
+                rom_name,
+            )
             return "ok"
-        else:
-            logger.warning(f"[LEDBlinky] Non-zero exit: {result.returncode} - {result.stderr}")
-            if cinema_tag:
-                fb = await _apply_genre_theme(cinema_tag)
-                logger.info(f"[LEDBlinky] Fallback to HID: {fb}")
-                return f"error_exit_{result.returncode}|fallback_{fb}"
-            return f"error: exit code {result.returncode}"
-            
-    except subprocess.TimeoutExpired:
-        logger.error("[LEDBlinky] Timed out after 5s")
+        logger.warning("[LEDBlinky] Guarded command failed: %s", message)
+        missing = "not found" in message.casefold()
         if cinema_tag:
             fb = await _apply_genre_theme(cinema_tag)
-            return f"error_timeout|fallback_{fb}"
-        return "error: timeout"
-    except FileNotFoundError:
-        logger.error(f"[LEDBlinky] Executable not found: {LEDBLINKY_EXE}")
-        if cinema_tag:
-            fb = await _apply_genre_theme(cinema_tag)
-            return f"not_found|fallback_{fb}"
-        return "not_found"
+            logger.info("[LEDBlinky] Fallback to HID: %s", fb)
+            prefix = "not_found" if missing else "error"
+            return f"{prefix}|fallback_{fb}"
+        return "not_found" if missing else f"error: {message or 'command failed'}"
     except Exception as e:
         logger.error(f"[LEDBlinky] Unexpected error: {e}")
         if cinema_tag:
@@ -696,7 +679,5 @@ async def game_lifecycle_status():
         "service_tracked_games": service_games,
         "endpoints": ["/api/game/start", "/api/game/stop", "/api/game/status"],
     }
-
-
 
 

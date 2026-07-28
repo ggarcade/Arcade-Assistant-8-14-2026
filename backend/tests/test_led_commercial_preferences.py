@@ -12,6 +12,7 @@ import pytest
 
 from backend.services.led_commercial_preferences import (
     EFFECT_FILES,
+    TRACKBALL_CONTROL,
     UTILITY_CONTROLS,
     CommercialPreferenceCoordinator,
     CommercialPreferenceError,
@@ -23,6 +24,7 @@ from backend.services.led_commercial_preferences import (
     canonical_design_control_ids,
     canonical_effect_target,
 )
+from backend.services.led_vendor_control_groups import LEDVendorControlGroupBridge
 
 
 FIXED_NOW = datetime(2026, 7, 26, 12, 0, tzinfo=timezone.utc)
@@ -71,7 +73,7 @@ def _moving_template(effect_id: str, frame_count: int) -> str:
 
 
 def _control(control_id: str) -> dict:
-    if control_id in UTILITY_CONTROLS:
+    if control_id in (*UTILITY_CONTROLS, TRACKBALL_CONTROL):
         return {
             "control_id": control_id,
             "player": None,
@@ -122,9 +124,18 @@ def _draft(player_count: int = 2) -> dict:
     }
 
 
+def _draft_with_trackball(*, color: str = "#336699") -> dict:
+    draft = _draft()
+    trackball = _control(TRACKBALL_CONTROL)
+    trackball["color"] = color
+    draft["controls"].append(trackball)
+    return draft
+
+
 def _settings(*, start_command: str = "") -> str:
     return f"""[VersionInfo]
 Major=8
+LightPlayerStartCoin=1
 
 [RunCommands]
 UseRunExternalApps=0
@@ -305,6 +316,37 @@ def _coordinator(env: dict, **kwargs) -> CommercialPreferenceCoordinator:
     )
 
 
+def _write_authoritative_baseline(env: dict) -> Path:
+    draft = _draft()
+    draft["draft_id"] = "cabinet-default-neutral-20260727"
+    draft["effect_assignments"] = []
+    registry = CommercialPreferenceRegistry.empty()
+    registry["revision"] = 8
+    registry["preferences"]["global:global"] = {
+        "preference_id": "design_global_cabinet_default",
+        "scope": {
+            "kind": "global",
+            "id": "global",
+            "label": "Cabinet Default",
+        },
+        "draft": draft,
+        "effect_assignments": [],
+        "compiled_animation": None,
+        "publication_targets": [
+            {
+                "lane": "MAME",
+                "rom": "DEFAULT",
+                "title": "Cabinet Default",
+                "emulator": "MAME",
+            }
+        ],
+        "confirmed_at": "2026-07-27T00:00:00+00:00",
+    }
+    registry_path = env["root"] / "configs/ledblinky/commercial_preferences.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    return registry_path
+
+
 def _tree_snapshot(root: Path) -> dict[str, bytes]:
     return {
         str(path.relative_to(root)).replace("\\", "/"): path.read_bytes()
@@ -386,6 +428,325 @@ def test_assignment_validation_recomputes_canonical_subset_and_grounds_labels(tm
             overlap,
             controls_mapping=controls,
             channel_mapping=channels,
+        )
+
+
+def test_trackball_is_optional_and_legacy_24_control_drafts_remain_valid(tmp_path):
+    env = _write_environment(tmp_path)
+    controls, channels = _documents(env)
+    validator = EffectAssignmentValidator(
+        InstalledEffectCatalog(env["vendor_root"])
+    )
+
+    legacy = validator.validate(
+        _draft(),
+        controls_mapping=controls,
+        channel_mapping=channels,
+    )
+    assert len(legacy["draft"]["controls"]) == 24
+    assert TRACKBALL_CONTROL not in legacy["grounded_channels"]
+
+    current = validator.validate(
+        _draft_with_trackball(),
+        controls_mapping=controls,
+        channel_mapping=channels,
+    )
+    assert len(current["draft"]["controls"]) == 25
+    assert set(current["grounded_channels"][TRACKBALL_CONTROL]) == {
+        "red",
+        "green",
+        "blue",
+    }
+
+    partial_channels = deepcopy(channels)
+    partial_channels["channels"].pop("trackball.blue")
+    partial = validator.validate(
+        _draft(),
+        controls_mapping=controls,
+        channel_mapping=partial_channels,
+    )
+    assert TRACKBALL_CONTROL not in partial["grounded_channels"]
+    with pytest.raises(
+        CommercialPreferenceError,
+        match="complete visible cabinet layout",
+    ):
+        validator.validate(
+            _draft_with_trackball(),
+            controls_mapping=controls,
+            channel_mapping=partial_channels,
+        )
+
+    absent_channels = deepcopy(channels)
+    for component in ("red", "green", "blue"):
+        absent_channels["channels"].pop(f"trackball.{component}")
+    absent = validator.validate(
+        _draft(),
+        controls_mapping=controls,
+        channel_mapping=absent_channels,
+    )
+    assert TRACKBALL_CONTROL not in absent["grounded_channels"]
+
+
+def test_list_preferences_reports_trackball_availability_without_rewriting_revision_8(
+    tmp_path,
+):
+    env = _write_environment(tmp_path)
+    registry = CommercialPreferenceRegistry.empty()
+    registry["revision"] = 8
+    registry["preferences"]["global:global"] = {
+        "preference_id": "neutral",
+        "scope": {
+            "kind": "global",
+            "id": "global",
+            "label": "Cabinet Default",
+        },
+        "draft": _draft(),
+        "effect_assignments": [],
+        "compiled_animation": None,
+        "publication_targets": [],
+        "confirmed_at": "2026-07-27T00:00:00+00:00",
+    }
+    registry_path = tmp_path / "configs/ledblinky/commercial_preferences.json"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    coordinator = _coordinator(env)
+
+    listed = coordinator.list_preferences()
+
+    assert listed["revision"] == 8
+    assert listed["available_utility_controls"] == [
+        *UTILITY_CONTROLS,
+        TRACKBALL_CONTROL,
+    ]
+    assert len(listed["preferences"][0]["draft"]["controls"]) == 24
+    assert json.loads(registry_path.read_text(encoding="utf-8"))["revision"] == 8
+
+    complete_channels = json.loads(
+        env["channels_path"].read_text(encoding="utf-8")
+    )
+    channels = deepcopy(complete_channels)
+    channels["channels"].pop("trackball.blue")
+    env["channels_path"].write_text(json.dumps(channels), encoding="utf-8")
+    assert coordinator.list_preferences()["available_utility_controls"] == list(
+        UTILITY_CONTROLS
+    )
+
+    malformed_channels = deepcopy(complete_channels)
+    malformed_channels["channels"]["trackball.blue"] = "not-an-endpoint"
+    env["channels_path"].write_text(
+        json.dumps(malformed_channels),
+        encoding="utf-8",
+    )
+    assert coordinator.list_preferences()["available_utility_controls"] == list(
+        UTILITY_CONTROLS
+    )
+
+    aliased_channels = deepcopy(complete_channels)
+    aliased_channels["channels"]["trackball.blue"] = deepcopy(
+        aliased_channels["channels"]["p1.button1.red"]
+    )
+    env["channels_path"].write_text(
+        json.dumps(aliased_channels),
+        encoding="utf-8",
+    )
+    assert coordinator.list_preferences()["available_utility_controls"] == list(
+        UTILITY_CONTROLS
+    )
+
+
+def test_physical_try_preparation_is_read_only_and_binds_authoritative_baseline(
+    tmp_path,
+):
+    env = _write_environment(tmp_path)
+    registry_path = _write_authoritative_baseline(env)
+    coordinator = _coordinator(env)
+    channel_before = env["channels_path"].read_bytes()
+    channel_mtime_before = env["channels_path"].stat().st_mtime_ns
+    registry_before = registry_path.read_bytes()
+    controls_path = env["vendor_root"] / "LEDBlinkyControls.xml"
+    controls_before = controls_path.read_bytes()
+    settings_path = env["vendor_root"] / "Settings.ini"
+    settings_before = settings_path.read_bytes()
+    controls_mapping_before = env["controls_path"].read_bytes()
+
+    prepared = coordinator.prepare_physical_try(
+        _draft(),
+        duration_seconds=15,
+    )
+
+    assert prepared["duration_ms"] == 15_000
+    assert prepared["baseline_revision"] == 8
+    assert prepared["baseline_registry_sha256"] == hashlib.sha256(
+        registry_before
+    ).hexdigest()
+    assert prepared["baseline_controls_sha256"] == hashlib.sha256(
+        controls_before
+    ).hexdigest()
+    assert prepared["baseline_settings_sha256"] == hashlib.sha256(
+        settings_before
+    ).hexdigest()
+    assert prepared["controls_mapping_sha256"] == hashlib.sha256(
+        controls_mapping_before
+    ).hexdigest()
+    assert prepared["channel_mapping_sha256"] == hashlib.sha256(
+        channel_before
+    ).hexdigest()
+    assert set(prepared["source_digests"]) == {
+        "forward_sweep",
+        "slow_fade",
+    }
+    assert registry_path.read_bytes() == registry_before
+    assert settings_path.read_bytes() == settings_before
+    assert env["controls_path"].read_bytes() == controls_mapping_before
+    assert env["channels_path"].read_bytes() == channel_before
+    assert env["channels_path"].stat().st_mtime_ns == channel_mtime_before
+    assert not (
+        env["vendor_root"] / "lwa/ArcadeAssistantPreview"
+    ).exists()
+
+
+def test_physical_try_requires_start_and_coin_lighting_enabled(tmp_path):
+    env = _write_environment(tmp_path)
+    _write_authoritative_baseline(env)
+    settings_path = env["vendor_root"] / "Settings.ini"
+    settings_path.write_text(
+        settings_path.read_text(encoding="utf-8").replace(
+            "LightPlayerStartCoin=1",
+            "LightPlayerStartCoin=0",
+        ),
+        encoding="utf-8",
+    )
+    coordinator = _coordinator(env)
+
+    with pytest.raises(
+        CommercialPreferenceError,
+        match="LightPlayerStartCoin=1",
+    ):
+        coordinator.prepare_physical_try(_draft(), duration_seconds=15)
+
+
+@pytest.mark.parametrize(
+    "source_name",
+    ["settings", "controls_mapping", "channel_mapping", "effect"],
+)
+def test_physical_try_reserve_rejects_changed_compilation_source(
+    tmp_path,
+    source_name,
+):
+    env = _write_environment(tmp_path)
+    _write_authoritative_baseline(env)
+    coordinator = _coordinator(env)
+    prepared = coordinator.prepare_physical_try(
+        _draft(),
+        duration_seconds=15,
+    )
+    if source_name == "settings":
+        (env["vendor_root"] / "Settings.ini").write_text(
+            _settings() + "\n; changed\n",
+            encoding="utf-8",
+        )
+    elif source_name == "controls_mapping":
+        env["controls_path"].write_bytes(
+            env["controls_path"].read_bytes() + b"\n"
+        )
+    elif source_name == "channel_mapping":
+        env["channels_path"].write_bytes(
+            env["channels_path"].read_bytes() + b"\n"
+        )
+    else:
+        effect_path = env["vendor_root"] / "lwa/3forsweep.lwax"
+        effect_path.write_text(
+            _template("forward_sweep_changed"),
+            encoding="utf-8",
+        )
+    acquisitions = []
+
+    with pytest.raises(
+        CommercialPreferenceError,
+        match="changed after compilation|Reviewed effect source changed",
+    ):
+        coordinator.reserve_physical_try(
+            prepared,
+            acquire_guard=lambda **fields: acquisitions.append(fields),
+            guard_fields={},
+        )
+
+    assert acquisitions == []
+
+
+def test_physical_try_preplay_verification_binds_installed_asset(tmp_path):
+    env = _write_environment(tmp_path)
+    _write_authoritative_baseline(env)
+    coordinator = _coordinator(env)
+    prepared = coordinator.prepare_physical_try(
+        _draft(),
+        duration_seconds=15,
+    )
+    try_id = "a" * 32
+    asset = coordinator.write_physical_try_asset(
+        prepared,
+        try_id=try_id,
+    )
+
+    coordinator.verify_physical_try_sources(
+        prepared,
+        asset_relative_path=asset["relative_path"],
+    )
+    asset_path = env["vendor_root"] / asset["relative_path"]
+    asset_path.write_bytes(asset_path.read_bytes() + b"tampered")
+
+    with pytest.raises(
+        CommercialPreferenceError,
+        match="asset digest changed",
+    ):
+        coordinator.verify_physical_try_sources(
+            prepared,
+            asset_relative_path=asset["relative_path"],
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("revision", "revision-8"),
+        ("preference_id", "neutral DEFAULT"),
+        ("draft_id", "neutral DEFAULT"),
+        ("record_effects", "neutral DEFAULT"),
+        ("draft_effects", "neutral DEFAULT"),
+        ("compiled", "commercial preference global:global animation"),
+        ("target", "neutral DEFAULT"),
+    ],
+)
+def test_physical_try_rejects_non_authoritative_baseline(
+    tmp_path,
+    mutation,
+    message,
+):
+    env = _write_environment(tmp_path)
+    registry_path = _write_authoritative_baseline(env)
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    baseline = registry["preferences"]["global:global"]
+    if mutation == "revision":
+        registry["revision"] = 9
+    elif mutation == "preference_id":
+        baseline["preference_id"] = "other"
+    elif mutation == "draft_id":
+        baseline["draft"]["draft_id"] = "other"
+    elif mutation == "record_effects":
+        baseline["effect_assignments"] = [{"effect_id": "slow_fade"}]
+    elif mutation == "draft_effects":
+        baseline["draft"]["effect_assignments"] = [
+            {"effect_id": "slow_fade"}
+        ]
+    elif mutation == "compiled":
+        baseline["compiled_animation"] = {}
+    else:
+        baseline["publication_targets"] = []
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    with pytest.raises(CommercialPreferenceError, match=message):
+        _coordinator(env).prepare_physical_try(
+            _draft(),
+            duration_seconds=15,
         )
 
 
@@ -484,14 +845,123 @@ def test_grounded_compiler_is_deterministic_and_emits_only_resolved_ledwiz_ids(
         # solid state in every frame.
         button4 = validated["grounded_channels"]["p1.button4"]["red"]
         assert states[button4["device_id"]][button4["channel"] - 1] == 1
-        # Reference-only trackball ports remain visibly accented instead of
-        # being zeroed by an effect on the shared utility controller.
-        for endpoint in validated["grounded_channels"]["trackball"].values():
-            assert states[endpoint["device_id"]][endpoint["channel"] - 1] == 1
+        assert TRACKBALL_CONTROL not in validated["grounded_channels"]
     assert first["source_digests"] == {
         "forward_sweep": catalog.source("forward_sweep").sha256,
         "slow_fade": catalog.source("slow_fade").sha256,
     }
+
+
+def test_physical_try_compiler_bounds_effects_to_exactly_fifteen_seconds(
+    tmp_path,
+):
+    env = _write_environment(tmp_path)
+    controls, channels = _documents(env)
+    catalog = InstalledEffectCatalog(env["vendor_root"])
+    validated = EffectAssignmentValidator(catalog).validate(
+        _draft(),
+        controls_mapping=controls,
+        channel_mapping=channels,
+    )
+
+    compiled = GroundedLwaxCompiler(catalog).compile(
+        validated["draft"],
+        validated["grounded_channels"],
+        physical_try_duration_ms=15_000,
+    )
+
+    root = ET.fromstring(compiled["payload"])
+    assert compiled["duration_ms"] == 15_000
+    assert sum(
+        int(frame.attrib["Duration"]) for frame in root.findall("Frame")
+    ) == 15_000
+    assert compiled["frame_count"] == len(root.findall("Frame"))
+
+
+def test_physical_try_static_compiles_one_complete_fifteen_second_frame(
+    tmp_path,
+):
+    env = _write_environment(tmp_path)
+    controls, channels = _documents(env)
+    catalog = InstalledEffectCatalog(env["vendor_root"])
+    draft = _draft()
+    draft["effect_assignments"] = []
+    validated = EffectAssignmentValidator(catalog).validate(
+        draft,
+        controls_mapping=controls,
+        channel_mapping=channels,
+    )
+
+    compiled = GroundedLwaxCompiler(catalog).compile(
+        validated["draft"],
+        validated["grounded_channels"],
+        physical_try_duration_ms=15_000,
+    )
+
+    root = ET.fromstring(compiled["payload"])
+    frames = root.findall("Frame")
+    assert compiled["duration_ms"] == 15_000
+    assert compiled["frame_count"] == 1
+    assert len(frames) == 1
+    assert frames[0].attrib["Duration"] == "15000"
+
+
+def test_grounded_compiler_uses_the_trackball_draft_color(tmp_path):
+    env = _write_environment(tmp_path)
+    controls, channels = _documents(env)
+    catalog = InstalledEffectCatalog(env["vendor_root"])
+    validated = EffectAssignmentValidator(catalog).validate(
+        _draft_with_trackball(color="#FF8000"),
+        controls_mapping=controls,
+        channel_mapping=channels,
+    )
+
+    compiled = GroundedLwaxCompiler(catalog).compile(
+        validated["draft"],
+        validated["grounded_channels"],
+    )
+    root = ET.fromstring(compiled["payload"])
+    expected = {"red": 48, "green": 24, "blue": 0}
+    for frame in root.findall("Frame"):
+        intensities = {
+            int(node.attrib["Id"]): [
+                int(value) for value in node.attrib["Value"].split(",")
+            ]
+            for node in frame.findall("Intensity")
+        }
+        states = {
+            int(node.attrib["Id"]): [
+                int(value) for value in node.attrib["Value"].split(",")
+            ]
+            for node in frame.findall("State")
+        }
+        for component, endpoint in validated["grounded_channels"][
+            TRACKBALL_CONTROL
+        ].items():
+            index = endpoint["channel"] - 1
+            assert intensities[endpoint["device_id"]][index] == expected[component]
+            assert states[endpoint["device_id"]][index] == 1
+
+
+def test_vendor_bridge_renders_trackball_with_input_map_codes(tmp_path):
+    env = _write_environment(tmp_path)
+    (env["vendor_root"] / "LEDBlinkyInputMap.xml").write_text(
+        '<LEDBlinkyInputMap><ledController type="1" id="3">'
+        '<port number="13" type="R" label="TRACKBALL" '
+        'inputCodes="|MOUSECODE_1_ANALOG_X"/></ledController></LEDBlinkyInputMap>',
+        encoding="utf-8",
+    )
+
+    rendered = LEDVendorControlGroupBridge(env["root"]).render_group(
+        rom="mslug",
+        title="Metal Slug",
+        lane="OTHER",
+        buttons={TRACKBALL_CONTROL: {"color": "#336699"}},
+    )
+
+    assert 'name="TRACKBALL"' in rendered["group"]
+    assert 'color="10,19,29"' in rendered["group"]
+    assert 'inputCodes="|MOUSECODE_1_ANALOG_X"' in rendered["group"]
 
 
 def test_grounded_compiler_bounds_incommensurate_reviewed_effect_periods(tmp_path):

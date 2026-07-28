@@ -10388,3 +10388,40 @@ No live Cemu configuration was applied during this software pass.
 - No commercial hardware command, test preference, commit, push, branch change,
   remote sync, Chuck write, Controller Check write, or other-panel change was
   performed.
+
+## 2026-07-28 - LEDBlinky Physical Try
+
+- Added a distinct **Try on cabinet — 15s** workflow without changing the
+  existing screen-only Try or publishing a preference.
+- Added exact source/PID/asset validation, fixed-duration SingleLoop playback,
+  intent-equivalent neutral DEFAULT restore, cross-process command/write
+  exclusion, separate restore exclusion, and native-tool lifetime leases.
+- Production frontend rebuilt and the local Arcade Assistant stack restarted;
+  LEDBlinky PID 25580 remained untouched.
+- Security Judge approved. Verification passed: 135 backend tests, 65 frontend
+  tests, production Vite build, Python compilation, live health/status, and
+  diff hygiene.
+- Full handoff:
+  `logs/2026-07-28-ledblinky-physical-try.md`.
+- No commit, push, branch switch, blanket staging, or authoritative channel-map
+  write was performed.
+
+## 2026-07-28 - LEDBlinky Design Try Load Repair
+
+- Corrected the managed-animation CLI path boundary that made LEDBlinky resolve
+  physical Try assets beneath a duplicated `lwa\LWA` directory.
+- Bound the exact managed asset and SHA-256 under the mutation lease and added
+  fail-closed verification of fresh, asset-specific vendor-log load errors.
+- Prevented exit-code-0 vendor load failures from becoming a false running
+  state or TTL; the existing neutral-DEFAULT cleanup remains in force.
+- Completed capability-driven Trackball design inclusion and recoverable,
+  try-ID-owned frontend editing locks while retaining screen-only Try.
+- Verification passed: 148 relevant backend tests, 59 focused frontend tests,
+  Python compilation, production Vite build, live API checks, and diff hygiene.
+- Backend PID 26872 is HTTP-ready; LEDBlinky PID 25580 remained untouched.
+  Commercial preferences are still revision 8 neutral with no effects, and the
+  authoritative wizard legend timestamp/hash are unchanged.
+- No physical animation was fired. Owner-observed three-region controller
+  addressing and actual photon colors remain the final hardware acceptance.
+- Full handoff:
+  `logs/2026-07-28-ledblinky-design-try-repair.md`.

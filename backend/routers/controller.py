@@ -31,6 +31,7 @@ import secrets
 import shutil
 import time
 import xml.etree.ElementTree as ET
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +85,7 @@ from ..services.blinky_constitution import (
     reject_voice_write as reject_blinky_voice_write,
 )
 from ..services.blinky_service import BlinkyProcessManager
+from ..services.led_mutation_lock import LEDMutationLockError, led_mutation_scope
 from ..services.natural_fit import NaturalFitError, NaturalFitService
 from ..services.controller_bridge import (
     ControllerBridge,
@@ -144,6 +146,33 @@ def _ensure_writes_allowed(request: Request) -> None:
             "AA_DRIVE_ROOT is not set; writes are disabled until it is configured.",
         )
         raise HTTPException(status_code=503, detail=reason)
+
+
+async def _ensure_no_physical_try(action: str) -> BlinkyProcessManager:
+    manager = BlinkyProcessManager.get_instance()
+    try:
+        allowed, message = await manager.external_mutation_allowed()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{action} refused because physical Try state is unreadable.",
+        ) from exc
+    if not allowed:
+        raise HTTPException(status_code=409, detail=message)
+    return manager
+
+
+@asynccontextmanager
+async def _exclusive_ledblinky_mutation(request: Request, *, action: str):
+    try:
+        with led_mutation_scope(
+            Path(request.app.state.drive_root),
+            purpose=action,
+        ):
+            manager = await _ensure_no_physical_try(action)
+            yield manager
+    except LEDMutationLockError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _drive_root_from_request(request: Request, context: str) -> Path:
@@ -476,32 +505,36 @@ async def natural_fit_apply(request: Request, payload: NaturalFitApplyRequest) -
     if not payload.confirmed:
         raise HTTPException(status_code=409, detail="Natural Fit apply requires explicit confirmation")
     try:
-        result = await run_in_threadpool(
-            NaturalFitService(Path(request.app.state.drive_root)).apply,
-            payload.preview_id,
-            updated_by=request.headers.get("x-device-id", "unknown"),
-            cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
-        )
-        try:
-            restart = (
-                await BlinkyProcessManager.get_instance().restart_configuration()
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="Natural Fit apply",
+        ) as manager:
+            result = await run_in_threadpool(
+                NaturalFitService(Path(request.app.state.drive_root)).apply,
+                payload.preview_id,
+                updated_by=request.headers.get("x-device-id", "unknown"),
+                cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
             )
-        except Exception as exc:
-            restart = {
-                "success": False,
-                "message": f"LEDBlinky configuration restart failed: {exc}",
-                "physical_verified": False,
-            }
-        result["ledblinky_restart"] = restart
-        result["physical_verified"] = False
-        if not restart.get("success"):
-            result["warning"] = (
-                "The Natural Fit configuration was applied and read back, but "
-                "commercial LEDBlinky did not restart cleanly: "
-                + str(restart.get("message") or "unknown restart failure")
-                + ". Physical output is not verified."
-            )
-        return result
+            try:
+                restart = (
+                    await manager.restart_configuration()
+                )
+            except Exception as exc:
+                restart = {
+                    "success": False,
+                    "message": f"LEDBlinky configuration restart failed: {exc}",
+                    "physical_verified": False,
+                }
+            result["ledblinky_restart"] = restart
+            result["physical_verified"] = False
+            if not restart.get("success"):
+                result["warning"] = (
+                    "The Natural Fit configuration was applied and read back, but "
+                    "commercial LEDBlinky did not restart cleanly: "
+                    + str(restart.get("message") or "unknown restart failure")
+                    + ". Physical output is not verified."
+                )
+            return result
     except NaturalFitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -514,26 +547,30 @@ async def natural_fit_revert(request: Request, payload: NaturalFitRevertRequest)
     if not payload.confirmed:
         raise HTTPException(status_code=409, detail="Natural Fit revert requires explicit confirmation")
     try:
-        result = await run_in_threadpool(
-            NaturalFitService(Path(request.app.state.drive_root)).revert,
-            scope=payload.scope,
-            rom=payload.rom,
-            updated_by=request.headers.get("x-device-id", "unknown"),
-            cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
-        )
-        try:
-            result["ledblinky_restart"] = (
-                await BlinkyProcessManager.get_instance().restart_configuration()
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="Natural Fit revert",
+        ) as manager:
+            result = await run_in_threadpool(
+                NaturalFitService(Path(request.app.state.drive_root)).revert,
+                scope=payload.scope,
+                rom=payload.rom,
+                updated_by=request.headers.get("x-device-id", "unknown"),
+                cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
             )
-        except Exception as exc:
-            result["ledblinky_restart"] = {
-                "success": False,
-                "message": f"LEDBlinky configuration restart failed: {exc}",
-                "physical_verified": False,
-            }
-            result["warning"] = result["ledblinky_restart"]["message"]
-        result["physical_verified"] = False
-        return result
+            try:
+                result["ledblinky_restart"] = (
+                    await manager.restart_configuration()
+                )
+            except Exception as exc:
+                result["ledblinky_restart"] = {
+                    "success": False,
+                    "message": f"LEDBlinky configuration restart failed: {exc}",
+                    "physical_verified": False,
+                }
+                result["warning"] = result["ledblinky_restart"]["message"]
+            result["physical_verified"] = False
+            return result
     except NaturalFitError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

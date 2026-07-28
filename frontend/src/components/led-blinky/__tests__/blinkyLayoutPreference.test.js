@@ -22,6 +22,7 @@ import {
 } from '../blinkyLayoutPreference.js'
 import {
   BLINKY_PLAYER_GEOMETRY,
+  BLINKY_TRACKBALL_CONTROL,
   BLINKY_UTILITY_CONTROLS,
   getBlinkyDesignControlIds,
 } from '../blinkyControlGeometry.js'
@@ -125,6 +126,7 @@ test('one canonical geometry defines visual rows and frozen draft order', () => 
   )
   assert.equal(getBlinkyDesignControlIds(2).length, 24)
   assert.equal(getBlinkyDesignControlIds(4).length, 36)
+  assert.equal(getBlinkyDesignControlIds(2, { includeTrackball: true }).length, 25)
   assert.deepEqual(
     getBlinkyDesignControlIds(2).slice(-4),
     ['mouse.left', 'mouse.right', 'aux.1', 'aux.2']
@@ -199,6 +201,42 @@ test('captures every cabinet-grounded player and utility control with exact colo
       .filter(control => control.kind === 'utility')
       .every(control => typeof control.legend_label === 'string' && control.legend_label.length > 0)
   )
+})
+
+test('optional Trackball drafts coexist with the current 24-control commercial revision', () => {
+  const currentRevision = designDraft()
+  const nextDraft = captureBlinkyDesignDraft({
+    playerCount: 2,
+    draftId: 'draft_trackball',
+    includeTrackball: true,
+    colors: { trackball: '#123456' },
+  })
+  const wholeDesign = applyBlinkyDesignEffect([], {
+    effectId: 'slow_fade',
+    targetId: 'whole_design',
+    playerCount: 2,
+    assignmentId: 'effect_trackball_whole',
+    includeTrackball: true,
+  })
+  const effectDraft = captureBlinkyDesignDraft({
+    playerCount: 2,
+    draftId: 'draft_trackball_effect',
+    includeTrackball: true,
+    effectAssignments: wholeDesign,
+  })
+
+  assert.equal(normalizeDesignDraft(currentRevision).controls.length, 24)
+  assert.equal(normalizeDesignDraft(nextDraft).controls.length, 25)
+  assert.deepEqual(nextDraft.controls.at(-1), {
+    control_id: BLINKY_TRACKBALL_CONTROL.id,
+    player: null,
+    kind: 'utility',
+    physical_button: null,
+    legend_label: BLINKY_TRACKBALL_CONTROL.title,
+    color: '#123456',
+  })
+  assert.equal(wholeDesign[0].control_ids.at(-1), BLINKY_TRACKBALL_CONTROL.id)
+  assert.equal(buildDesignDraftIndex(effectDraft).effects.trackball.effectId, 'slow_fade')
 })
 
 test('whole-design and row effects compose against canonical cabinet controls', () => {
@@ -308,6 +346,10 @@ test('normalizes complete 2P/4P proposals and rejects incomplete or unsafe draft
   missingControl.draft.controls.pop()
   assert.equal(normalizeDesignProposal(missingControl), null)
 
+  const nonArrayControls = designProposal()
+  nonArrayControls.draft.controls = {}
+  assert.equal(normalizeDesignProposal(nonArrayControls), null)
+
   const duplicateControl = designProposal()
   duplicateControl.draft.controls[1] = { ...duplicateControl.draft.controls[0] }
   assert.equal(normalizeDesignProposal(duplicateControl), null)
@@ -332,7 +374,7 @@ test('normalizes complete 2P/4P proposals and rejects incomplete or unsafe draft
   missingUtilityLabel.draft.controls.at(-1).legend_label = ''
   assert.equal(normalizeDesignProposal(missingUtilityLabel), null)
 
-  for (const unknownId of ['trackball', 'aux.3', 'mouse.middle']) {
+  for (const unknownId of ['aux.3', 'mouse.middle']) {
     const unknownControl = designProposal()
     unknownControl.draft.controls.at(-1).control_id = unknownId
     assert.equal(normalizeDesignProposal(unknownControl), null)
@@ -689,7 +731,7 @@ test('legacy saved preferences hydrate utilities without rewriting storage', () 
   assert.equal(storage.getItem(BLINKY_DESIGN_PREFERENCES_KEY), raw)
 })
 
-test('the single visualizer renders design Try/proposals and keeps only Trackball inert', () => {
+test('the single visualizer renders design Try/proposals and gates Trackball editing by capability', () => {
   assert.match(visualizerSource, /BLINKY_PLAYER_GEOMETRY/)
   assert.match(visualizerSource, /mode === 'proposed-design' \|\| mode === 'saved-design'/)
   assert.match(visualizerSource, /designIndex \? \{ \.\.\.colors, \.\.\.designIndex\.colors \} : colors/)
@@ -705,7 +747,15 @@ test('the single visualizer renders design Try/proposals and keeps only Trackbal
   )
   assert.match(visualizerSource, /designControls\?\.\[control\.id\]/)
   assert.match(visualizerSource, /ariaLabel=\{`Top panel \$\{control\.title\}`\}/)
-  assert.match(visualizerSource, /data-control-id="trackball"/)
-  assert.match(visualizerSource, /onClick=\{mode === 'calibration' \? onTrackballClick : undefined\}/)
+  assert.match(visualizerSource, /data-control-id=\{BLINKY_TRACKBALL_CONTROL\.id\}/)
+  assert.match(
+    visualizerSource,
+    /mode === 'calibration'[\s\S]{0,120}mode === 'design' && includeTrackball[\s\S]{0,80}\? onTrackballClick/
+  )
+  assert.doesNotMatch(
+    visualizerSource,
+    /onAuxiliaryControlClick\(BLINKY_TRACKBALL_CONTROL\.id\)/
+  )
+  assert.match(visualizerSource, /designIndex\?\.controls\?\.\[BLINKY_TRACKBALL_CONTROL\.id\]/)
   assert.doesNotMatch(visualizerSource, /layoutProposal|proposed-layout|saved-layout|buildLayoutProposalIndex/)
 })

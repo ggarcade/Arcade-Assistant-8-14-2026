@@ -66,6 +66,8 @@ class _Coordinator:
             "status": "no_preference",
             "hardware_action": None,
         }
+        self.physical_digest = "f" * 64
+        self.physical_verify_error = None
 
     def catalog(self):
         self.calls.append(("catalog",))
@@ -201,6 +203,61 @@ class _Coordinator:
             "hardware_action": "stop_managed_preference",
         }
 
+    def prepare_physical_try(self, draft, *, duration_seconds):
+        self.calls.append(("physical_prepare", draft, duration_seconds))
+        return {
+            "payload": b"temporary-lwax",
+            "sha256": self.physical_digest,
+            "frame_count": 1,
+            "duration_ms": 15_000,
+            "baseline_revision": 8,
+            "baseline_registry_sha256": "a" * 64,
+            "baseline_controls_sha256": "b" * 64,
+            "baseline_settings_sha256": "c" * 64,
+            "controls_mapping_sha256": "d" * 64,
+            "channel_mapping_sha256": "e" * 64,
+            "source_digests": {},
+        }
+
+    def physical_try_asset_identity(self, prepared, *, try_id):
+        self.calls.append(("physical_identity", try_id))
+        return {
+            "relative_path": (
+                f"lwa/ArcadeAssistantPreview/"
+                f"aa_try_{try_id}_{prepared['sha256'][:16]}.lwax"
+            ),
+            "sha256": prepared["sha256"],
+        }
+
+    def write_physical_try_asset(self, prepared, *, try_id):
+        self.calls.append(("physical_write", try_id))
+        self.timeline.append("physical_write")
+        return self.physical_try_asset_identity(prepared, try_id=try_id)
+
+    def verify_physical_try_sources(
+        self,
+        prepared,
+        *,
+        asset_relative_path=None,
+    ):
+        self.calls.append(("physical_verify", asset_relative_path))
+        self.timeline.append("physical_verify")
+        if self.physical_verify_error is not None:
+            raise CommercialPreferenceError(self.physical_verify_error)
+
+    def reserve_physical_try(
+        self,
+        prepared,
+        *,
+        acquire_guard,
+        guard_fields,
+        admission_check=None,
+    ):
+        self.calls.append(("physical_reserve", guard_fields["try_id"]))
+        if admission_check is not None:
+            admission_check()
+        return acquire_guard(**dict(guard_fields))
+
 
 class _Manager:
     def __init__(self):
@@ -210,6 +267,12 @@ class _Manager:
         self.restart_success = True
         self.static_success = True
         self.play_success = True
+        self.guard = None
+
+    async def external_mutation_allowed(self):
+        if self.guard is not None:
+            return False, "LEDBlinky command refused while a physical Try is active"
+        return True, "OK"
 
     def get_status(self):
         self.calls.append(("status",))
@@ -243,6 +306,60 @@ class _Manager:
         self.calls.append(("stop", options))
         self.timeline.append("stop")
         return {"success": True}
+
+    def acquire_physical_try_guard(self, **guard):
+        if self.guard is not None:
+            raise RuntimeError("Another physical Try already owns LEDBlinky")
+        for field in ("started_at", "expires_at"):
+            if hasattr(guard.get(field), "isoformat"):
+                guard[field] = guard[field].isoformat()
+        self.guard = {
+            "schema_version": 1,
+            "status": "preparing",
+            **guard,
+        }
+        return dict(self.guard)
+
+    def update_physical_try_guard(self, *, try_id, owner_token, **changes):
+        if (
+            self.guard is None
+            or self.guard["try_id"] != try_id
+            or self.guard["owner_token"] != owner_token
+        ):
+            raise RuntimeError("Physical Try ownership changed")
+        self.guard.update(changes)
+        return dict(self.guard)
+
+    def read_physical_try_guard(self, *, include_owner=False):
+        if self.guard is None:
+            return None
+        result = dict(self.guard)
+        if not include_owner:
+            result.pop("owner_token", None)
+        return result
+
+    def abandon_physical_try_preparation(self, *, try_id, owner_token):
+        assert self.guard["try_id"] == try_id
+        assert self.guard["owner_token"] == owner_token
+        self.guard = None
+
+    async def restore_physical_try(self, *, try_id, owner_token, reason):
+        if self.guard is not None:
+            assert self.guard["try_id"] == try_id
+            assert self.guard["owner_token"] == owner_token
+            expires_at = self.guard["expires_at"]
+            self.guard = None
+        else:
+            expires_at = None
+        self.calls.append(("physical_restore", try_id, reason))
+        return {
+            "success": True,
+            "try_id": try_id,
+            "status": "restored",
+            "expires_at": expires_at,
+            "remaining_seconds": 0,
+            "restore_message": "Intent-equivalent DEFAULT restore.",
+        }
 
 
 def _patch_services(monkeypatch, coordinator, manager):
@@ -285,6 +402,194 @@ def test_preview_is_read_only_and_does_not_touch_commercial_runtime(
     )
     assert coordinator.calls[0][3]
     assert manager.calls == []
+
+
+def test_physical_try_uses_fixed_ttl_single_loop_and_explicit_stop(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    manager.status = {
+        "canonical_processes": [
+            {"pid": 9001, "path": r"W:\LEDBlinky\LEDBlinky.exe"}
+        ],
+        "foreign_processes": [],
+        "foreign_process_running": False,
+        "current_game": "DEFAULT",
+        "current_selection": {"rom": "DEFAULT", "emulator": "MAME"},
+        "game_lighting_active": False,
+        "has_pending_selection": False,
+        "pending_selection": None,
+        "pending_selection_record": None,
+    }
+    _patch_services(monkeypatch, coordinator, manager)
+    client, _app = _client(tmp_path)
+
+    started = client.post(
+        "/api/local/led/blinky/design/physical-try/start",
+        headers=_headers(),
+        json={"draft": {"draft_id": "editable"}, "duration_seconds": 15},
+    )
+
+    assert started.status_code == 200
+    body = started.json()
+    assert body["status"] == "running"
+    assert body["ttl_seconds"] == 15
+    assert body["remaining_seconds"] in {14, 15}
+    play = next(call for call in manager.calls if call[0] == "play")
+    assert play[2]["single_loop"] is True
+    assert len(play[2]["physical_try_owner"]) == 64
+    assert play[2]["managed_asset_sha256"] == "f" * 64
+    assert "exact pre-Try hardware snapshot" in body["restore_message"]
+    assert manager.guard["status"] == "running"
+    assert manager.guard["baseline_settings_sha256"] == "c" * 64
+    assert manager.timeline[-3:] == [
+        "physical_write",
+        "physical_verify",
+        "play",
+    ]
+
+    stopped = client.post(
+        "/api/local/led/blinky/design/physical-try/stop",
+        headers=_headers(),
+        json={"try_id": body["try_id"]},
+    )
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "restored"
+    assert manager.guard is None
+
+
+def test_physical_try_source_change_abandons_before_any_hardware_command(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    coordinator.physical_verify_error = "authoritative source changed"
+    manager = _Manager()
+    manager.status = {
+        "canonical_processes": [
+            {"pid": 9001, "path": r"W:\LEDBlinky\LEDBlinky.exe"}
+        ],
+        "foreign_processes": [],
+        "foreign_process_running": False,
+        "current_game": "DEFAULT",
+        "current_selection": {"rom": "DEFAULT", "emulator": "MAME"},
+        "game_lighting_active": False,
+        "has_pending_selection": False,
+        "pending_selection": None,
+        "pending_selection_record": None,
+    }
+    _patch_services(monkeypatch, coordinator, manager)
+    client, _app = _client(tmp_path)
+
+    response = client.post(
+        "/api/local/led/blinky/design/physical-try/start",
+        headers=_headers(),
+        json={"draft": {"draft_id": "editable"}, "duration_seconds": 15},
+    )
+
+    assert response.status_code == 503
+    assert not any(call[0] == "play" for call in manager.calls)
+    assert not any(call[0] == "physical_restore" for call in manager.calls)
+    assert manager.guard is None
+    assert response.json()["detail"]["cleanup_status"] == "abandoned_before_play"
+
+
+def test_physical_try_vendor_semantic_failure_restores_without_ttl(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    manager.play_success = False
+    manager.status = {
+        "canonical_processes": [
+            {"pid": 9001, "path": r"W:\LEDBlinky\LEDBlinky.exe"}
+        ],
+        "foreign_processes": [],
+        "foreign_process_running": False,
+        "current_game": "DEFAULT",
+        "current_selection": {"rom": "DEFAULT", "emulator": "MAME"},
+        "game_lighting_active": False,
+        "has_pending_selection": False,
+        "pending_selection": None,
+        "pending_selection_record": None,
+    }
+    _patch_services(monkeypatch, coordinator, manager)
+    client, app = _client(tmp_path)
+
+    response = client.post(
+        "/api/local/led/blinky/design/physical-try/start",
+        headers=_headers(),
+        json={"draft": {"draft_id": "editable"}, "duration_seconds": 15},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["cleanup_status"] == "restored"
+    assert manager.guard is None
+    assert any(call[0] == "physical_restore" for call in manager.calls)
+    assert not hasattr(app.state, "blinky_physical_try_task")
+
+
+def test_physical_try_rejects_any_duration_other_than_fifteen(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    _patch_services(monkeypatch, coordinator, manager)
+    client, _app = _client(tmp_path)
+
+    response = client.post(
+        "/api/local/led/blinky/design/physical-try/start",
+        headers=_headers(),
+        json={"draft": {}, "duration_seconds": 14},
+    )
+
+    assert response.status_code == 422
+    assert coordinator.calls == []
+    assert manager.calls == []
+
+
+def test_unknown_physical_try_stop_is_idle_and_claims_no_restore(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    _patch_services(monkeypatch, coordinator, manager)
+    client, _app = _client(tmp_path)
+
+    response = client.post(
+        "/api/local/led/blinky/design/physical-try/stop",
+        headers=_headers(),
+        json={"try_id": "a" * 32},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "idle"
+    assert "No restore command was issued" in response.json()["restore_message"]
+
+
+def test_publication_is_refused_before_any_write_during_physical_try(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    manager.guard = {"try_id": "a" * 32}
+    _patch_services(monkeypatch, coordinator, manager)
+    client, _app = _client(tmp_path)
+
+    response = client.post(
+        "/api/local/led/blinky/design/publication/apply",
+        headers=_headers(**{"x-aa-preview-required": "true"}),
+        json=_apply_payload(),
+    )
+
+    assert response.status_code == 409
+    assert not any(call[0] == "apply" for call in coordinator.calls)
 
 
 def test_apply_requires_write_authority_and_review_header(tmp_path, monkeypatch):
@@ -393,7 +698,7 @@ def test_already_applied_reconciles_static_then_effect_without_another_write(
         (
             "play",
             f"lwa/ArcadeAssistant/aa_{'b' * 24}.lwax",
-            {"no_clear": True},
+            {"no_clear": True, "managed_asset_sha256": "b" * 64},
         ),
     ]
     assert manager.timeline == [
@@ -632,7 +937,7 @@ def test_simultaneous_identical_retries_run_one_hardware_sequence():
                 (
                     "play",
                     f"lwa/ArcadeAssistant/aa_{'b' * 24}.lwax",
-                    {"no_clear": True},
+                    {"no_clear": True, "managed_asset_sha256": "b" * 64},
                 ),
             ],
         ),
@@ -805,7 +1110,7 @@ def test_runtime_plays_and_stops_only_owned_managed_animation(
         (
             "play",
             f"lwa/ArcadeAssistant/aa_{'b' * 24}.lwax",
-            {"no_clear": True},
+            {"no_clear": True, "managed_asset_sha256": "b" * 64},
         )
     ]
     assert app.state.blinky_managed_runtime_animation["preference_id"] == (
@@ -868,7 +1173,7 @@ def test_runtime_start_stops_unowned_effect_when_ownership_persistence_fails(
         (
             "play",
             f"lwa/ArcadeAssistant/aa_{'b' * 24}.lwax",
-            {"no_clear": True},
+            {"no_clear": True, "managed_asset_sha256": "b" * 64},
         ),
         ("stop", {"no_clear": True}),
     ]

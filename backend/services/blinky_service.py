@@ -24,6 +24,8 @@ CLI Reference (LEDBlinky.exe):
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
@@ -37,6 +39,12 @@ from typing import Optional, Dict, Any, Callable, Iterable, List
 import psutil
 
 from backend.constants.paths import Paths
+from backend.services.led_mutation_lock import (
+    ExclusiveLEDBlinkyLease,
+    LEDMutationLockError,
+    led_mutation_scope,
+    physical_try_restore_lock_path,
+)
 
 logger = logging.getLogger(__name__)
 RGB_COMPONENTS = ("red", "green", "blue")
@@ -48,6 +56,9 @@ PORTS_PER_LEDWIZ = 32
 
 
 COMMAND_TIMEOUT_PREFIX = "LEDBlinky did not acknowledge"
+MANAGED_ANIMATION_LOG_READ_LIMIT = 256 * 1024
+MANAGED_ANIMATION_LOG_TAIL_SIZE = 128
+MANAGED_ANIMATION_LOG_ERRORS = ("lwax file not found", "unable to load")
 
 
 def command_timeout_message(command: str, timeout: float) -> str:
@@ -133,6 +144,12 @@ class BlinkyProcessManager:
     # acknowledgement instead of racing it.
     HANDOFF_READY_TIMEOUT_SECONDS = 30.0
     HANDOFF_RETRY_SECONDS = 0.5
+    PHYSICAL_TRY_GUARD_SCHEMA = 1
+    PHYSICAL_TRY_TTL_SECONDS = 15
+    PHYSICAL_TRY_GUARD_RELATIVE = Path(
+        ".aa/state/led/physical_try.guard.json"
+    )
+    PHYSICAL_TRY_ASSET_RELATIVE = Path("lwa/ArcadeAssistantPreview")
 
     def __new__(cls) -> 'BlinkyProcessManager':
         """Singleton pattern - only one manager per process."""
@@ -164,6 +181,7 @@ class BlinkyProcessManager:
         self._config_errors: list[str] = []
         self._emulator_vocab: Optional[tuple[float, set[str]]] = None
         self._coerce_logged: set[str] = set()
+        self._physical_try_restore_lock: Optional[asyncio.Lock] = None
 
         logger.info("[BlinkyProcessManager] Initialized (singleton)")
     
@@ -259,6 +277,13 @@ class BlinkyProcessManager:
     def working_directory(self) -> Path:
         """Get the LEDBlinky folder for cwd."""
         return self.executable_path.parent
+
+    @property
+    def physical_try_guard_path(self) -> Path:
+        """Durable exclusion record shared by every backend LEDBlinky call."""
+        return (
+            self.working_directory.parent / self.PHYSICAL_TRY_GUARD_RELATIVE
+        ).resolve()
     
     @property
     def is_available(self) -> bool:
@@ -336,6 +361,575 @@ class BlinkyProcessManager:
         )
         return all_processes, canonical, foreign
 
+    @staticmethod
+    def _physical_try_datetime(value: Any, *, label: str) -> datetime:
+        if not isinstance(value, str):
+            raise RuntimeError(f"Physical Try guard {label} is invalid")
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Physical Try guard {label} is invalid"
+            ) from exc
+        if parsed.tzinfo is None:
+            raise RuntimeError(f"Physical Try guard {label} is invalid")
+        return parsed.astimezone(timezone.utc)
+
+    def _validate_physical_try_guard(
+        self,
+        raw: Any,
+    ) -> Dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise RuntimeError("Physical Try guard is corrupt")
+        required = {
+            "schema_version",
+            "try_id",
+            "owner_token",
+            "canonical_pid",
+            "asset_relative_path",
+            "asset_sha256",
+            "baseline_revision",
+            "baseline_registry_sha256",
+            "baseline_controls_sha256",
+            "baseline_settings_sha256",
+            "started_at",
+            "expires_at",
+            "status",
+        }
+        if not required.issubset(raw):
+            raise RuntimeError("Physical Try guard is incomplete")
+        try_id = raw.get("try_id")
+        owner_token = raw.get("owner_token")
+        canonical_pid = raw.get("canonical_pid")
+        asset_relative_path = raw.get("asset_relative_path")
+        asset_sha256 = raw.get("asset_sha256")
+        baseline_revision = raw.get("baseline_revision")
+        baseline_registry_sha256 = raw.get("baseline_registry_sha256")
+        baseline_controls_sha256 = raw.get("baseline_controls_sha256")
+        baseline_settings_sha256 = raw.get("baseline_settings_sha256")
+        status = raw.get("status")
+        if (
+            raw.get("schema_version") != self.PHYSICAL_TRY_GUARD_SCHEMA
+            or not isinstance(try_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", try_id) is None
+            or not isinstance(owner_token, str)
+            or re.fullmatch(r"[0-9a-f]{64}", owner_token) is None
+            or not isinstance(canonical_pid, int)
+            or isinstance(canonical_pid, bool)
+            or canonical_pid <= 0
+            or not isinstance(asset_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", asset_sha256) is None
+            or baseline_revision != 8
+            or not isinstance(baseline_registry_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", baseline_registry_sha256) is None
+            or not isinstance(baseline_controls_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", baseline_controls_sha256) is None
+            or not isinstance(baseline_settings_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", baseline_settings_sha256) is None
+            or status
+            not in {"preparing", "running", "restoring", "restore_failed"}
+        ):
+            raise RuntimeError("Physical Try guard is invalid")
+        expected_path = (
+            self.PHYSICAL_TRY_ASSET_RELATIVE
+            / f"aa_try_{try_id}_{asset_sha256[:16]}.lwax"
+        ).as_posix()
+        if asset_relative_path != expected_path:
+            raise RuntimeError("Physical Try guard asset identity is invalid")
+        started_at = self._physical_try_datetime(
+            raw.get("started_at"),
+            label="started_at",
+        )
+        expires_at = self._physical_try_datetime(
+            raw.get("expires_at"),
+            label="expires_at",
+        )
+        if (
+            expires_at - started_at
+        ).total_seconds() != self.PHYSICAL_TRY_TTL_SECONDS:
+            raise RuntimeError("Physical Try guard TTL is invalid")
+        return dict(raw)
+
+    def read_physical_try_guard(
+        self,
+        *,
+        include_owner: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Read and validate the durable guard; corrupt state fails closed."""
+        path = self.physical_try_guard_path
+        if not path.exists():
+            return None
+        try:
+            guard = self._validate_physical_try_guard(
+                json.loads(path.read_text(encoding="utf-8"))
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("Physical Try guard is unreadable or corrupt") from exc
+        if not include_owner:
+            guard.pop("owner_token", None)
+        return guard
+
+    @staticmethod
+    def _physical_try_document(value: Dict[str, Any]) -> bytes:
+        return (
+            json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True)
+            + "\n"
+        ).encode("utf-8")
+
+    def acquire_physical_try_guard(
+        self,
+        *,
+        try_id: str,
+        owner_token: str,
+        canonical_pid: int,
+        asset_relative_path: str,
+        asset_sha256: str,
+        baseline_revision: int,
+        baseline_registry_sha256: str,
+        baseline_controls_sha256: str,
+        baseline_settings_sha256: str,
+        started_at: datetime,
+        expires_at: datetime,
+    ) -> Dict[str, Any]:
+        """Atomically reserve LEDBlinky command ownership for one Try."""
+        guard = self._validate_physical_try_guard(
+            {
+                "schema_version": self.PHYSICAL_TRY_GUARD_SCHEMA,
+                "try_id": try_id,
+                "owner_token": owner_token,
+                "canonical_pid": canonical_pid,
+                "asset_relative_path": asset_relative_path,
+                "asset_sha256": asset_sha256,
+                "baseline_revision": baseline_revision,
+                "baseline_registry_sha256": baseline_registry_sha256,
+                "baseline_controls_sha256": baseline_controls_sha256,
+                "baseline_settings_sha256": baseline_settings_sha256,
+                "started_at": started_at.astimezone(timezone.utc).isoformat(),
+                "expires_at": expires_at.astimezone(timezone.utc).isoformat(),
+                "status": "preparing",
+            }
+        )
+        path = self.physical_try_guard_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            handle = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+        except FileExistsError as exc:
+            raise RuntimeError("Another physical Try already owns LEDBlinky") from exc
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(self._physical_try_document(guard))
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        return dict(guard)
+
+    def update_physical_try_guard(
+        self,
+        *,
+        try_id: str,
+        owner_token: str,
+        **changes: Any,
+    ) -> Dict[str, Any]:
+        guard = self.read_physical_try_guard(include_owner=True)
+        if (
+            guard is None
+            or guard.get("try_id") != try_id
+            or guard.get("owner_token") != owner_token
+        ):
+            raise RuntimeError("Physical Try ownership changed")
+        guard.update(changes)
+        guard = self._validate_physical_try_guard(guard)
+        path = self.physical_try_guard_path
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{try_id}.tmp"
+        )
+        try:
+            handle = os.open(
+                temporary,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(self._physical_try_document(guard))
+                stream.flush()
+                os.fsync(stream.fileno())
+            current = self.read_physical_try_guard(include_owner=True)
+            if (
+                current is None
+                or current.get("try_id") != try_id
+                or current.get("owner_token") != owner_token
+            ):
+                raise RuntimeError("Physical Try ownership changed")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return dict(guard)
+
+    def _delete_physical_try_asset(self, guard: Dict[str, Any]) -> None:
+        preview_root = (
+            self.working_directory / self.PHYSICAL_TRY_ASSET_RELATIVE
+        ).resolve()
+        target = (
+            self.working_directory / guard["asset_relative_path"]
+        ).resolve()
+        try:
+            target.relative_to(preview_root)
+        except ValueError as exc:
+            raise RuntimeError(
+                "Physical Try asset escaped its managed directory"
+            ) from exc
+        if not target.exists():
+            return
+        try:
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise RuntimeError("Physical Try asset could not be verified") from exc
+        if digest != guard["asset_sha256"]:
+            raise RuntimeError("Physical Try asset digest changed")
+        try:
+            target.unlink()
+        except OSError as exc:
+            raise RuntimeError("Physical Try asset could not be removed") from exc
+
+    def _remove_physical_try_guard(
+        self,
+        *,
+        try_id: str,
+        owner_token: str,
+    ) -> None:
+        guard = self.read_physical_try_guard(include_owner=True)
+        if guard is None:
+            return
+        if (
+            guard.get("try_id") != try_id
+            or guard.get("owner_token") != owner_token
+        ):
+            raise RuntimeError("Physical Try ownership changed")
+        self.physical_try_guard_path.unlink()
+
+    def abandon_physical_try_preparation(
+        self,
+        *,
+        try_id: str,
+        owner_token: str,
+    ) -> None:
+        """Release a guard before any Try command reached LEDBlinky."""
+        guard = self.read_physical_try_guard(include_owner=True)
+        if guard is None:
+            return
+        if (
+            guard.get("try_id") != try_id
+            or guard.get("owner_token") != owner_token
+            or guard.get("status") != "preparing"
+        ):
+            raise RuntimeError("Physical Try preparation ownership changed")
+        self._delete_physical_try_asset(guard)
+        self._remove_physical_try_guard(
+            try_id=try_id,
+            owner_token=owner_token,
+        )
+
+    def _physical_try_restore_lock_instance(self) -> asyncio.Lock:
+        if self._physical_try_restore_lock is None:
+            self._physical_try_restore_lock = asyncio.Lock()
+        return self._physical_try_restore_lock
+
+    async def restore_physical_try(
+        self,
+        *,
+        try_id: str,
+        owner_token: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Serialize one restore across processes and all LEDBlinky mutations."""
+
+        restore_lease = ExclusiveLEDBlinkyLease(
+            physical_try_restore_lock_path(self.working_directory.parent),
+            purpose=f"Physical Try restore {try_id}",
+        )
+        try:
+            restore_lease.acquire()
+        except LEDMutationLockError as exc:
+            return {
+                "success": False,
+                "try_id": try_id,
+                "status": "restoring",
+                "expires_at": None,
+                "remaining_seconds": 0,
+                "restore_message": (
+                    "Another backend worker is already restoring this physical Try."
+                ),
+                "error": str(exc),
+            }
+        try:
+            with led_mutation_scope(
+                self.working_directory.parent,
+                purpose=f"Physical Try restore commands {try_id}",
+            ):
+                return await self._restore_physical_try_locked(
+                    try_id=try_id,
+                    owner_token=owner_token,
+                    reason=reason,
+                )
+        except LEDMutationLockError as exc:
+            return {
+                "success": False,
+                "try_id": try_id,
+                "status": "restore_failed",
+                "expires_at": None,
+                "remaining_seconds": 0,
+                "restore_message": (
+                    "Physical Try restore could not obtain exclusive LEDBlinky "
+                    "command ownership; no restore command was issued."
+                ),
+                "error": str(exc),
+            }
+        finally:
+            restore_lease.release()
+
+    async def _restore_physical_try_locked(
+        self,
+        *,
+        try_id: str,
+        owner_token: str,
+        reason: str,
+    ) -> Dict[str, Any]:
+        """Stop the Try and restore the neutral DEFAULT intent.
+
+        Command 15 reproduces the authoritative DEFAULT intent; it is not an
+        exact hardware snapshot restore, so the response says so explicitly.
+        """
+        async with self._physical_try_restore_lock_instance():
+            try:
+                guard = self.read_physical_try_guard(include_owner=True)
+                if guard is None:
+                    return {
+                        "success": True,
+                        "try_id": try_id,
+                        "status": "restored",
+                        "expires_at": None,
+                        "remaining_seconds": 0,
+                        "restore_message": (
+                            "Physical Try is no longer active; the prior "
+                            "neutral/default restore intent was already handled."
+                        ),
+                    }
+                if (
+                    guard.get("try_id") != try_id
+                    or guard.get("owner_token") != owner_token
+                ):
+                    raise RuntimeError("Physical Try ownership changed")
+                _all_before, canonical_before, foreign_before = (
+                    await asyncio.to_thread(self._process_partitions)
+                )
+                stable_before = (
+                    len(canonical_before) == 1
+                    and not foreign_before
+                    and canonical_before[0].get("pid")
+                    == guard["canonical_pid"]
+                )
+                if not stable_before:
+                    raise RuntimeError(
+                        "canonical LEDBlinky process identity changed before restore"
+                    )
+                registry_path = (
+                    self.working_directory.parent
+                    / "configs/ledblinky/commercial_preferences.json"
+                ).resolve()
+                try:
+                    registry_digest = hashlib.sha256(
+                        registry_path.read_bytes()
+                    ).hexdigest()
+                except OSError as exc:
+                    raise RuntimeError(
+                        "authoritative commercial baseline is unavailable"
+                    ) from exc
+                if registry_digest != guard["baseline_registry_sha256"]:
+                    raise RuntimeError(
+                        "authoritative commercial baseline changed during "
+                        "physical Try"
+                    )
+                controls_path = (
+                    self.working_directory / "LEDBlinkyControls.xml"
+                ).resolve()
+                try:
+                    controls_digest = hashlib.sha256(
+                        controls_path.read_bytes()
+                    ).hexdigest()
+                except OSError as exc:
+                    raise RuntimeError(
+                        "authoritative LEDBlinkyControls.xml is unavailable"
+                    ) from exc
+                if controls_digest != guard["baseline_controls_sha256"]:
+                    raise RuntimeError(
+                        "authoritative LEDBlinkyControls.xml changed during "
+                        "physical Try"
+                    )
+                settings_path = (
+                    self.working_directory / "Settings.ini"
+                ).resolve()
+                try:
+                    settings_digest = hashlib.sha256(
+                        settings_path.read_bytes()
+                    ).hexdigest()
+                except OSError as exc:
+                    raise RuntimeError(
+                        "authoritative Settings.ini is unavailable"
+                    ) from exc
+                if settings_digest != guard["baseline_settings_sha256"]:
+                    raise RuntimeError(
+                        "authoritative Settings.ini changed during physical Try"
+                    )
+                guard = self.update_physical_try_guard(
+                    try_id=try_id,
+                    owner_token=owner_token,
+                    status="restoring",
+                    restore_reason=str(reason or "requested")[:120],
+                )
+                stopped, stop_message = await self._run_cli(
+                    "11",
+                    physical_try_owner=owner_token,
+                )
+                restored, restore_message = await self._run_cli(
+                    "15",
+                    "DEFAULT",
+                    "MAME",
+                    physical_try_owner=owner_token,
+                )
+                _all, canonical, foreign = await asyncio.to_thread(
+                    self._process_partitions
+                )
+                stable_pid = (
+                    len(canonical) == 1
+                    and not foreign
+                    and canonical[0].get("pid") == guard["canonical_pid"]
+                )
+                if not stopped or not restored or not stable_pid:
+                    details = []
+                    if not stopped:
+                        details.append(f"Command 11 failed: {stop_message}")
+                    if not restored:
+                        details.append(
+                            f"Command 15 DEFAULT/MAME failed: {restore_message}"
+                        )
+                    if not stable_pid:
+                        details.append(
+                            "canonical LEDBlinky process identity changed"
+                        )
+                    raise RuntimeError("; ".join(details))
+                self._delete_physical_try_asset(guard)
+                self._remove_physical_try_guard(
+                    try_id=try_id,
+                    owner_token=owner_token,
+                )
+                self._current_game = "DEFAULT"
+                self._current_selection = self._selection_record(
+                    rom="DEFAULT",
+                    emulator="MAME",
+                )
+                self._pending_game = None
+                self._pending_selection = None
+                self._game_lighting_active = False
+                return {
+                    "success": True,
+                    "try_id": try_id,
+                    "status": "restored",
+                    "expires_at": guard["expires_at"],
+                    "remaining_seconds": 0,
+                    "restore_message": (
+                        "Stopped the temporary Try and re-issued the "
+                        "authoritative neutral/default intent via "
+                        "Command 15 DEFAULT/MAME; this is intent-equivalent, "
+                        "not an exact pre-Try hardware snapshot."
+                    ),
+                }
+            except Exception as exc:
+                try:
+                    current = self.read_physical_try_guard(include_owner=True)
+                    if (
+                        current is not None
+                        and current.get("try_id") == try_id
+                        and current.get("owner_token") == owner_token
+                    ):
+                        self.update_physical_try_guard(
+                            try_id=try_id,
+                            owner_token=owner_token,
+                            status="restore_failed",
+                            restore_error=str(exc)[:500],
+                        )
+                except Exception:
+                    logger.exception(
+                        "[BlinkyProcessManager] Could not persist physical Try "
+                        "restore failure"
+                    )
+                logger.error(
+                    "[BlinkyProcessManager] Physical Try restore failed: %s",
+                    exc,
+                )
+                return {
+                    "success": False,
+                    "try_id": try_id,
+                    "status": "restore_failed",
+                    "expires_at": (
+                        guard.get("expires_at")
+                        if isinstance(locals().get("guard"), dict)
+                        else None
+                    ),
+                    "remaining_seconds": 0,
+                    "restore_message": (
+                        "Physical Try cleanup failed closed; the backend cannot "
+                        "claim a neutral/default restore."
+                    ),
+                    "error": str(exc),
+                }
+
+    async def _physical_try_command_allowed(
+        self,
+        *,
+        physical_try_owner: Optional[str],
+        interrupt_physical_try: bool,
+    ) -> tuple[bool, str]:
+        try:
+            guard = self.read_physical_try_guard(include_owner=True)
+        except RuntimeError as exc:
+            return False, str(exc)
+        if guard is None:
+            return True, "OK"
+        if physical_try_owner == guard["owner_token"]:
+            return True, "OK"
+        expires_at = self._physical_try_datetime(
+            guard["expires_at"],
+            label="expires_at",
+        )
+        expired = datetime.now(timezone.utc) >= expires_at
+        if (
+            interrupt_physical_try
+            or expired
+            or guard.get("status") in {"restoring", "restore_failed"}
+        ):
+            result = await self.restore_physical_try(
+                try_id=guard["try_id"],
+                owner_token=guard["owner_token"],
+                reason=(
+                    "game_lifecycle_preemption"
+                    if interrupt_physical_try
+                    else "ttl_reconciliation"
+                ),
+            )
+            if result.get("success"):
+                return True, "OK"
+            return False, str(result.get("restore_message") or "restore failed")
+        return (
+            False,
+            "LEDBlinky command refused while a 15-second physical Try is active",
+        )
+
     async def _ensure_frontend_session(self) -> Dict[str, Any]:
         """Establish the LEDBlinky FE session before game commands.
 
@@ -389,7 +983,208 @@ class BlinkyProcessManager:
     async def _run_cli(
         self,
         *args: str,
-        timeout: float = 5.0
+        timeout: float = 5.0,
+        physical_try_owner: Optional[str] = None,
+        interrupt_physical_try: bool = False,
+        managed_asset_sha256: Optional[str] = None,
+    ) -> tuple[bool, str]:
+        """Serialize the guard check and exact vendor command across workers."""
+
+        command = str(args[0]) if args else "unknown"
+        try:
+            with led_mutation_scope(
+                self.working_directory.parent,
+                purpose=f"LEDBlinky command {command}",
+            ):
+                run_args = args
+                cli_animation: Optional[str] = None
+                log_checkpoint: Optional[
+                    tuple[tuple[int, int], int, bytes]
+                ] = None
+                if managed_asset_sha256 is not None:
+                    try:
+                        cli_animation = self._managed_animation_cli_argument(
+                            command,
+                            managed_asset_sha256,
+                        )
+                        log_checkpoint = self._vendor_log_checkpoint()
+                    except RuntimeError as exc:
+                        logger.warning("[BlinkyProcessManager] %s", exc)
+                        return False, str(exc)
+                    run_args = (cli_animation, *args[1:])
+
+                success, message = await self._run_cli_locked(
+                    *run_args,
+                    timeout=timeout,
+                    physical_try_owner=physical_try_owner,
+                    interrupt_physical_try=interrupt_physical_try,
+                )
+                if success and cli_animation is not None:
+                    vendor_error = await self._new_managed_animation_log_error(
+                        cli_animation,
+                        log_checkpoint,
+                    )
+                    if vendor_error is not None:
+                        logger.warning("[BlinkyProcessManager] %s", vendor_error)
+                        return False, vendor_error
+                return success, message
+        except LEDMutationLockError as exc:
+            message = str(exc)
+            logger.warning("[BlinkyProcessManager] %s", message)
+            return False, message
+
+    def _managed_animation_cli_argument(
+        self,
+        storage_relative_path: str,
+        expected_sha256: str,
+    ) -> str:
+        """Bind one managed storage path to its exact vendor CLI argument."""
+        storage_path = str(storage_relative_path or "")
+        expected_sha256 = str(expected_sha256 or "")
+        if (
+            storage_path != storage_path.strip()
+            or "\\" in storage_path
+            or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None
+        ):
+            raise RuntimeError("Managed animation asset identity is invalid")
+
+        committed = re.fullmatch(
+            r"lwa/ArcadeAssistant/aa_(?P<digest>[0-9a-f]{24})\.lwax",
+            storage_path,
+        )
+        preview = re.fullmatch(
+            r"lwa/ArcadeAssistantPreview/"
+            r"aa_try_[0-9a-f]{32}_(?P<digest>[0-9a-f]{16})\.lwax",
+            storage_path,
+        )
+        matched = committed or preview
+        if matched is None or matched.group("digest") != expected_sha256[
+            : len(matched.group("digest"))
+        ]:
+            raise RuntimeError("Managed animation asset identity is invalid")
+
+        parts = storage_path.split("/")
+        cli_argument = "/".join(parts[1:])
+        lwa_root = (self.working_directory / "lwa").resolve()
+        storage_asset = self.working_directory.joinpath(*parts).resolve()
+        cli_asset = lwa_root.joinpath(*parts[1:]).resolve()
+        try:
+            storage_asset.relative_to(lwa_root)
+        except ValueError as exc:
+            raise RuntimeError(
+                "Managed animation asset escaped the vendor lwa directory"
+            ) from exc
+        if storage_asset != cli_asset:
+            raise RuntimeError(
+                "Managed animation CLI path does not resolve to its verified asset"
+            )
+        try:
+            payload = storage_asset.read_bytes()
+        except OSError as exc:
+            raise RuntimeError("Managed animation asset is unavailable") from exc
+        if hashlib.sha256(payload).hexdigest() != expected_sha256:
+            raise RuntimeError(
+                "Managed animation asset failed readback verification"
+            )
+        return cli_argument
+
+    def _vendor_log_checkpoint(
+        self,
+    ) -> tuple[tuple[int, int], int, bytes]:
+        log_path = self.working_directory / "LEDBlinky.log"
+        try:
+            with log_path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                tail_size = min(stat.st_size, MANAGED_ANIMATION_LOG_TAIL_SIZE)
+                stream.seek(stat.st_size - tail_size)
+                tail = stream.read(tail_size)
+        except OSError as exc:
+            raise RuntimeError(
+                "Managed animation vendor log is unavailable"
+            ) from exc
+        return (stat.st_dev, stat.st_ino), stat.st_size, tail
+
+    def _vendor_log_since(
+        self,
+        checkpoint: tuple[tuple[int, int], int, bytes],
+    ) -> tuple[str, Optional[str]]:
+        log_path = self.working_directory / "LEDBlinky.log"
+        identity_before, size_before, tail_before = checkpoint
+        try:
+            with log_path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                identity_after = (stat.st_dev, stat.st_ino)
+                offset = 0
+                if (
+                    identity_before == identity_after
+                    and stat.st_size >= size_before
+                ):
+                    tail_offset = size_before - len(tail_before)
+                    stream.seek(tail_offset)
+                    if stream.read(len(tail_before)) == tail_before:
+                        offset = size_before
+                new_size = stat.st_size - offset
+                if new_size > MANAGED_ANIMATION_LOG_READ_LIMIT:
+                    return "", (
+                        "LEDBlinky vendor log growth exceeded the managed "
+                        "animation verification limit"
+                    )
+                stream.seek(offset)
+                payload = stream.read(new_size)
+                if len(payload) != new_size:
+                    return "", (
+                        "LEDBlinky vendor log changed during managed animation "
+                        "verification"
+                    )
+        except OSError as exc:
+            return "", f"LEDBlinky vendor log could not be read: {exc}"
+        return payload.decode("utf-8-sig", errors="replace"), None
+
+    async def _new_managed_animation_log_error(
+        self,
+        cli_animation: str,
+        checkpoint: tuple[tuple[int, int], int, bytes],
+    ) -> Optional[str]:
+        expected_asset = cli_animation.replace("\\", "/").casefold()
+        for attempt in range(3):
+            new_text, read_error = self._vendor_log_since(checkpoint)
+            if read_error is not None:
+                return (
+                    "Managed animation semantic verification failed: "
+                    f"{read_error}"
+                )
+            for raw_line in new_text.splitlines():
+                normalized = raw_line.replace("\\", "/").casefold()
+                reported_paths = re.findall(r"\[([^\]]+)\]", normalized)
+                if not any(
+                    path == expected_asset
+                    or path.endswith(f"/{expected_asset}")
+                    for path in reported_paths
+                ):
+                    continue
+                marker = next(
+                    (
+                        candidate
+                        for candidate in MANAGED_ANIMATION_LOG_ERRORS
+                        if candidate in normalized
+                    ),
+                    None,
+                )
+                if marker is not None:
+                    return (
+                        f"LEDBlinky reported '{marker}' for managed animation "
+                        f"'{cli_animation}' despite exit code 0"
+                    )
+            if attempt < 2:
+                await asyncio.sleep(0.05)
+        return None
+
+    async def _run_cli_locked(
+        self,
+        *args: str,
+        timeout: float = 5.0,
+        physical_try_owner: Optional[str] = None,
+        interrupt_physical_try: bool = False,
     ) -> tuple[bool, str]:
         """
         Run LEDBlinky.exe with the given arguments.
@@ -401,6 +1196,14 @@ class BlinkyProcessManager:
         """
         exe_path = self.executable_path
         cwd = self.working_directory
+
+        allowed, guard_message = await self._physical_try_command_allowed(
+            physical_try_owner=physical_try_owner,
+            interrupt_physical_try=interrupt_physical_try,
+        )
+        if not allowed:
+            logger.warning("[BlinkyProcessManager] %s", guard_message)
+            return False, guard_message
         
         if not exe_path.exists():
             error_msg = f"LEDBlinky.exe not found at {exe_path}"
@@ -565,11 +1368,34 @@ class BlinkyProcessManager:
     # =========================================================================
     
     async def system_start(self) -> Dict[str, Any]:
+        """Serialize resident startup/recovery with every other vendor mutation."""
+
+        try:
+            with led_mutation_scope(
+                self.working_directory.parent,
+                purpose="LEDBlinky frontend start",
+            ):
+                return await self._system_start_locked()
+        except LEDMutationLockError as exc:
+            return {
+                "success": False,
+                "event": "system_start",
+                "message": str(exc),
+            }
+
+    async def _system_start_locked(self) -> Dict[str, Any]:
         """
         System/Frontend Start event (Command 1).
         Called when Arcade Assistant loads.
         """
         logger.info("[BlinkyProcessManager] System Start (FE mode)")
+        allowed, guard_message = await self.external_mutation_allowed()
+        if not allowed:
+            return {
+                "success": False,
+                "event": "system_start",
+                "message": guard_message,
+            }
         recovery = None
         _all_processes, canonical, foreign = self._process_partitions()
         if foreign:
@@ -665,8 +1491,33 @@ class BlinkyProcessManager:
         return {"success": success, "event": "system_quit", "message": message}
 
     async def restart_configuration(self) -> Dict[str, Any]:
+        """Serialize the complete stop/reload sequence across backend workers."""
+
+        try:
+            with led_mutation_scope(
+                self.working_directory.parent,
+                purpose="LEDBlinky configuration restart",
+            ):
+                return await self._restart_configuration_locked()
+        except LEDMutationLockError as exc:
+            return {
+                "success": False,
+                "event": "configuration_restart",
+                "message": str(exc),
+                "physical_verified": False,
+            }
+
+    async def _restart_configuration_locked(self) -> Dict[str, Any]:
         """Replace the exact configured vendor resident so files are re-read."""
 
+        allowed, guard_message = await self.external_mutation_allowed()
+        if not allowed:
+            return {
+                "success": False,
+                "event": "configuration_restart",
+                "message": guard_message,
+                "physical_verified": False,
+            }
         before = find_ledblinky_processes()
         matching_before, refused = partition_ledblinky_processes(
             before,
@@ -804,6 +1655,21 @@ class BlinkyProcessManager:
         Game Stop event (Command 4).
         Called when returning from a game to the frontend.
         """
+        guard = self.read_physical_try_guard(include_owner=True)
+        if guard is not None:
+            restored = await self.restore_physical_try(
+                try_id=guard["try_id"],
+                owner_token=guard["owner_token"],
+                reason="game_stop_preemption",
+            )
+            if not restored.get("success"):
+                return {
+                    "success": False,
+                    "event": "game_stop",
+                    "message": restored.get("restore_message"),
+                    "physical_try": restored,
+                }
+
         if not self.has_game_lighting_state():
             self._current_game = None
             self._pending_game = None
@@ -821,7 +1687,10 @@ class BlinkyProcessManager:
         unavailable = await self._session_unavailable("game_stop")
         if unavailable is not None:
             return unavailable
-        success, message = await self._run_cli("4")
+        success, message = await self._run_cli(
+            "4",
+            interrupt_physical_try=True,
+        )
         if success:
             self._current_game = None
             self._pending_game = None
@@ -1055,6 +1924,7 @@ class BlinkyProcessManager:
         rom: str,
         emulator: str = "MAME",
         selection: Optional[Dict[str, Any]] = None,
+        physical_try_owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Immediately light a game's controls with command 15."""
         emulator = self._coerce_emulator(emulator)
@@ -1070,7 +1940,12 @@ class BlinkyProcessManager:
         if unavailable is not None:
             return {**unavailable, "rom": rom, "emulator": emulator, "emulator_lane": emulator}
 
-        success, message = await self._run_cli("15", rom, emulator)
+        success, message = await self._run_cli(
+            "15",
+            rom,
+            emulator,
+            physical_try_owner=physical_try_owner,
+        )
         if success:
             self._current_game = rom
             self._current_selection = self._selection_record(
@@ -1122,7 +1997,11 @@ class BlinkyProcessManager:
         if unavailable is not None:
             return {**unavailable, "rom": rom, "emulator": emulator}
         # Fire immediately with rom and emulator
-        success, message = await self._run_cli(rom, emulator)
+        success, message = await self._run_cli(
+            rom,
+            emulator,
+            interrupt_physical_try=True,
+        )
         
         if success:
             self._current_game = rom
@@ -1154,6 +2033,8 @@ class BlinkyProcessManager:
         single_loop: bool = False,
         no_clear: bool = False,
         cabinet_leds: bool = False,
+        physical_try_owner: Optional[str] = None,
+        managed_asset_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Play an LED animation (.lwax file).
@@ -1171,7 +2052,11 @@ class BlinkyProcessManager:
         if cabinet_leds:
             args.append("C")
         
-        success, message = await self._run_cli(*args)
+        success, message = await self._run_cli(
+            *args,
+            physical_try_owner=physical_try_owner,
+            managed_asset_sha256=managed_asset_sha256,
+        )
         return {
             "success": success,
             "event": "animation_play",
@@ -1183,6 +2068,7 @@ class BlinkyProcessManager:
         self,
         no_clear: bool = False,
         cabinet_leds: bool = False,
+        physical_try_owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Stop the current animation (Command 11).
@@ -1196,8 +2082,30 @@ class BlinkyProcessManager:
             args.append("N")
         if cabinet_leds:
             args.append("C")
-        success, message = await self._run_cli(*args)
+        success, message = await self._run_cli(
+            *args,
+            physical_try_owner=physical_try_owner,
+        )
         return {"success": success, "event": "animation_stop", "message": message}
+
+    async def run_guarded_lifecycle_command(
+        self,
+        *args: str,
+        timeout: float = 5.0,
+    ) -> tuple[bool, str]:
+        """Run a real game lifecycle command after preempting physical Try."""
+        return await self._run_cli(
+            *args,
+            timeout=timeout,
+            interrupt_physical_try=True,
+        )
+
+    async def external_mutation_allowed(self) -> tuple[bool, str]:
+        """Gate durable vendor writes that would change Try restore intent."""
+        return await self._physical_try_command_allowed(
+            physical_try_owner=None,
+            interrupt_physical_try=False,
+        )
 
     async def stop_effects(
         self,

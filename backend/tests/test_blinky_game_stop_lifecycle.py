@@ -75,7 +75,7 @@ async def test_system_start_replaces_primary_that_cannot_accept_handoffs(monkeyp
         lambda: [{"pid": 123, "path": str(manager.executable_path)}],
     )
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(("probe", args))
         return False, blinky_service.command_timeout_message(" ".join(args), timeout)
 
@@ -122,7 +122,7 @@ async def test_configuration_restart_replaces_only_exact_vendor_process(monkeypa
         state["phase"] = "launched"
         return True, "OK"
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         state.setdefault("handoffs", []).append(args)
         return True, "OK"
 
@@ -170,7 +170,7 @@ async def test_configuration_restart_waits_for_a_cold_resident_to_answer(monkeyp
         state["phase"] = "launched"
         return True, "OK"
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         state["handoffs"] += 1
         # LEDBlinky is still reading its configuration for the first two tries.
         if state["handoffs"] < 3:
@@ -216,7 +216,7 @@ async def test_configuration_restart_fails_truthfully_when_no_handoff_is_answere
         state["phase"] = "launched"
         return True, "OK"
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         return False, "Timeout"
 
     monkeypatch.setattr(blinky_service, "find_ledblinky_processes", fake_processes)
@@ -264,7 +264,7 @@ async def test_no_command_is_fired_without_a_resident_to_receive_it(monkeypatch)
             "foreign_processes": [{"pid": 999, "path": "C:/Other/LEDBlinky.exe"}],
         }
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         fired.append(args)
         raise AssertionError("a command must not be sent when no resident is listening")
 
@@ -511,7 +511,7 @@ async def test_game_stop_invokes_command_4_after_game_launch_without_frontend_ru
     manager = _fresh_manager(monkeypatch)
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(args)
         return True, "OK"
 
@@ -536,7 +536,7 @@ async def test_repeated_game_stop_is_idempotent(monkeypatch):
     manager = _fresh_manager(monkeypatch)
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(args)
         return True, "OK"
 
@@ -558,7 +558,7 @@ async def test_game_stop_no_active_game_does_not_run_vendor_command(monkeypatch)
     manager = _fresh_manager(monkeypatch)
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(args)
         return True, "OK"
 
@@ -577,7 +577,7 @@ async def test_stop_effects_sends_all_off_even_when_animation_stop_times_out(mon
     manager = _fresh_manager(monkeypatch)
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(args)
         if args == ("11",):
             return False, blinky_service.command_timeout_message(" ".join(args), timeout)
@@ -610,7 +610,7 @@ async def test_stop_effects_sends_all_off_even_when_animation_stop_times_out(mon
 def _record_all_off(monkeypatch, manager):
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(tuple(args))
         return True, "OK"
 
@@ -699,7 +699,7 @@ async def test_mapped_solid_color_uses_board_qualified_rgb_outputs(monkeypatch):
     manager = _fresh_manager(monkeypatch)
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append((args, timeout))
         return True, "OK"
 
@@ -888,7 +888,7 @@ def _vocab_manager(monkeypatch, tmp_path, controls_xml=CONTROLS_XML):
 def _record_run_cli(monkeypatch, manager):
     calls = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         calls.append(tuple(args))
         return True, "OK"
 
@@ -999,7 +999,7 @@ async def test_game_launch_establishes_frontend_session_first(monkeypatch, tmp_p
     manager = _vocab_manager(monkeypatch, tmp_path)
     order = []
 
-    async def fake_run_cli(*args, timeout=5.0):
+    async def fake_run_cli(*args, timeout=5.0, **_options):
         order.append(("cli", tuple(args)))
         return True, "OK"
 

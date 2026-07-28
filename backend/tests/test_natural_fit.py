@@ -574,6 +574,9 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
 
     monkeypatch.setattr(controller, "NaturalFitService", FakeNaturalFitService)
     class SuccessfulReloadManager:
+        async def external_mutation_allowed(self):
+            return True, "OK"
+
         async def restart_configuration(self):
             return {"success": True, "old_pids": [1], "new_pids": [2]}
 
@@ -618,6 +621,9 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
     assert calls == [("a" * 64, "cabinet-test", "cabinet-test")]
 
     class RejectedReloadManager:
+        async def external_mutation_allowed(self):
+            return True, "OK"
+
         async def restart_configuration(self):
             return {"success": False, "message": "vendor unavailable"}
 
@@ -636,6 +642,9 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
     assert len(calls) == 2
 
     class ThrowingReloadManager:
+        async def external_mutation_allowed(self):
+            return True, "OK"
+
         async def restart_configuration(self):
             raise RuntimeError("restart transport down")
 

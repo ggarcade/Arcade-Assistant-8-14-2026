@@ -438,6 +438,30 @@ export async function getBlinkyDesignPreferences() {
   return await res.json()
 }
 
+export const getBlinkyDesignPhysicalTryStatus = () => requestCabinetWorkflow(
+  `${BLINKY_BASE}/design/physical-try/status`
+)
+
+export const startBlinkyDesignPhysicalTry = ({ draft, durationSeconds = 15 } = {}) => (
+  requestCabinetWorkflow(`${BLINKY_BASE}/design/physical-try/start`, {
+    method: 'POST',
+    scope: 'config',
+    body: {
+      draft,
+      duration_seconds: durationSeconds,
+    },
+  })
+)
+
+export const stopBlinkyDesignPhysicalTry = (tryId) => requestCabinetWorkflow(
+  `${BLINKY_BASE}/design/physical-try/stop`,
+  {
+    method: 'POST',
+    scope: 'config',
+    body: { try_id: tryId },
+  }
+)
+
 export async function previewBlinkyDesignPublication(payload) {
   const res = await fetch(`${BLINKY_BASE}/design/publication/preview`, {
     method: 'POST',

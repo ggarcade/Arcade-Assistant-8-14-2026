@@ -65,6 +65,9 @@ import {
   applyNaturalFit,
   getBlinkyDesignEffectsCatalog,
   getBlinkyDesignPreferences,
+  getBlinkyDesignPhysicalTryStatus,
+  startBlinkyDesignPhysicalTry,
+  stopBlinkyDesignPhysicalTry,
   previewBlinkyDesignPublication,
   applyBlinkyDesignPublication,
 } from '../../services/ledBlinkyClient'
@@ -84,6 +87,7 @@ import {
   reconcileDesignEffectAssignments,
 } from './blinkyLayoutPreference'
 import {
+  BLINKY_TRACKBALL_CONTROL,
   getAvailableBlinkyEffectTargets,
 } from './blinkyControlGeometry'
 import { classifyCommercialInstallState } from './blinkyHardwareStatus'
@@ -154,6 +158,15 @@ const normalizeHardwareSolidColor = (color) => {
 }
 
 const BLINKY_PREVIEW_TTL_SECONDS = 10 * 60
+const BLINKY_DESIGN_PHYSICAL_TRY_SECONDS = 15
+const BLINKY_DESIGN_PHYSICAL_TRY_POLL_MS = 1000
+const EMPTY_BLINKY_DESIGN_PHYSICAL_TRY = Object.freeze({
+  status: 'idle',
+  tryId: null,
+  expiresAt: null,
+  remainingSeconds: 0,
+  error: '',
+})
 const isBlockedArcadePlatform = (platform) => {
   const normalized = String(platform || '').trim().toLowerCase()
   return /\bneo[\s_-]*geo\b/i.test(normalized)
@@ -161,12 +174,115 @@ const isBlockedArcadePlatform = (platform) => {
 }
 
 const blinkyActionError = (error, fallback = 'Blinky action failed.') => {
-  if (error instanceof Error && error.message) return error
-  const detail = error?.detail
+  const payload = error?.payload
+  const detail = error?.detail ?? payload?.detail
   const detailMessage = typeof detail === 'string'
     ? detail
-    : detail?.message || (detail ? JSON.stringify(detail) : '')
-  return new Error(error?.error || error?.message || detailMessage || fallback)
+    : detail?.message
+  const primaryMessage = detailMessage
+    || payload?.error
+    || error?.error
+    || error?.message
+    || payload?.message
+    || (detail ? JSON.stringify(detail) : '')
+    || fallback
+  const restoreMessage = error?.restore_message
+    || payload?.restore_message
+    || detail?.restore_message
+  return new Error(
+    restoreMessage && restoreMessage !== primaryMessage
+      ? `${primaryMessage} Restore: ${restoreMessage}`
+      : primaryMessage
+  )
+}
+
+const blinkyDesignPhysicalTryState = (payload, previous = EMPTY_BLINKY_DESIGN_PHYSICAL_TRY) => {
+  const status = String(payload?.status || '').trim().toLowerCase()
+  const tryId = String(payload?.try_id || previous.tryId || '').trim() || null
+  const expiresAt = String(payload?.expires_at || previous.expiresAt || '').trim() || null
+  const responseRemaining = Number(payload?.remaining_seconds)
+  const expiresAtMs = Date.parse(expiresAt || '')
+  const remainingSeconds = Number.isFinite(responseRemaining)
+    ? Math.max(0, Math.ceil(responseRemaining))
+    : Number.isFinite(expiresAtMs)
+      ? Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000))
+      : 0
+
+  if (status === 'running') {
+    if (!tryId) {
+      return {
+        ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+        status: 'error',
+        error: 'Cabinet Try started without a try ID; its restore state cannot be controlled.',
+      }
+    }
+    return {
+      status: 'running',
+      tryId,
+      expiresAt,
+      remainingSeconds,
+      error: '',
+    }
+  }
+  if (status === 'preparing' || status === 'starting') {
+    if (!tryId) {
+      return {
+        ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+        status: 'error',
+        error: 'Cabinet Try is preparing without a try ID; recheck its status before continuing.',
+      }
+    }
+    return {
+      status: 'starting',
+      tryId,
+      expiresAt,
+      remainingSeconds,
+      error: '',
+    }
+  }
+  if (status === 'restoring') {
+    if (!tryId) {
+      return {
+        ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+        status: 'error',
+        error: 'Cabinet Try is restoring without a try ID; recheck its status before continuing.',
+      }
+    }
+    return {
+      status: 'restoring',
+      tryId,
+      expiresAt,
+      remainingSeconds,
+      error: '',
+    }
+  }
+  if (status === 'restored') {
+    return {
+      ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+      status: 'restored',
+    }
+  }
+  if (status === 'idle') return { ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY }
+  if (status === 'restore_failed') {
+    return {
+      status: 'error',
+      tryId,
+      expiresAt,
+      remainingSeconds,
+      error: blinkyActionError(
+        payload,
+        'The cabinet did not return to neutral DEFAULT.'
+      ).message,
+    }
+  }
+  return {
+    ...previous,
+    status: 'error',
+    tryId,
+    expiresAt,
+    remainingSeconds,
+    error: blinkyActionError(payload, 'Blinky returned an unknown cabinet Try state.').message,
+  }
 }
 
 const normalizeServerDesignPreference = (value) => normalizeDesignProposal({
@@ -340,7 +456,13 @@ const runtimeStateToGame = (runtimeState = {}) => {
   }
 }
 
-const TOP_PANEL_LOGICAL_IDS = new Set(['mouse.left', 'mouse.right', 'aux.1', 'aux.2'])
+const TOP_PANEL_LOGICAL_IDS = new Set([
+  'mouse.left',
+  'mouse.right',
+  'aux.1',
+  'aux.2',
+  BLINKY_TRACKBALL_CONTROL.id,
+])
 
 const buildButtons = (colors, playerCount) => {
   const buttons = {}
@@ -790,6 +912,11 @@ export default function LEDBlinkyPanel() {
   const [serverSavedDesignProposal, setServerSavedDesignProposal] = useState(null)
   const [serverDesignPreferences, setServerDesignPreferences] = useState([])
   const [serverDesignAnimation, setServerDesignAnimation] = useState(null)
+  const [includeTrackball, setIncludeTrackball] = useState(false)
+  const [cabinetTry, setCabinetTry] = useState({
+    ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+    status: 'checking',
+  })
   // What the boards are flatly outputting right now, when that is something
   // other than the design: a solid paint, or dark after a stop. null means the
   // design is what the cabinet is showing, so the design is what we draw.
@@ -956,12 +1083,17 @@ export default function LEDBlinkyPanel() {
         setServerDesignPreferences(serverDesignPreferenceProposals(payload))
         setServerSavedDesignProposal(activeServerDesignPreference(payload))
         setServerDesignAnimation(activeServerDesignAnimation(payload))
+        setIncludeTrackball(
+          Array.isArray(payload?.available_utility_controls)
+          && payload.available_utility_controls.includes(BLINKY_TRACKBALL_CONTROL.id)
+        )
       })
       .catch(() => {
         if (cancelled) return
         setServerDesignPreferences([])
         setServerSavedDesignProposal(null)
         setServerDesignAnimation(null)
+        setIncludeTrackball(false)
       })
 
     return () => {
@@ -971,22 +1103,44 @@ export default function LEDBlinkyPanel() {
 
   // ─── Derived Colors & Buttons ───────────────────────────────────────
   const editorColors = useMemo(() => {
-    if (!panel.design.hasChanges) return panel.resolvedColors
-    return { ...panel.IDLE_COLORS, ...panel.design.customColors }
-  }, [panel.IDLE_COLORS, panel.design.customColors, panel.design.hasChanges, panel.resolvedColors])
+    const colors = panel.design.hasChanges
+      ? { ...panel.IDLE_COLORS, ...panel.design.customColors }
+      : panel.resolvedColors
+    if (includeTrackball) {
+      return {
+        ...colors,
+        [BLINKY_TRACKBALL_CONTROL.id]:
+          colors[BLINKY_TRACKBALL_CONTROL.id] || BLINKY_TRACKBALL_CONTROL.defaultColor,
+      }
+    }
+    return Object.fromEntries(
+      Object.entries(colors).filter(([controlId]) => controlId !== BLINKY_TRACKBALL_CONTROL.id)
+    )
+  }, [
+    includeTrackball,
+    panel.IDLE_COLORS,
+    panel.design.customColors,
+    panel.design.hasChanges,
+    panel.resolvedColors,
+  ])
 
   const compatibleDesignEffectAssignments = useMemo(
-    () => reconcileDesignEffectAssignments(designEffectAssignments, playerCount),
-    [designEffectAssignments, playerCount]
+    () => reconcileDesignEffectAssignments(
+      designEffectAssignments,
+      playerCount,
+      { includeTrackball }
+    ),
+    [designEffectAssignments, includeTrackball, playerCount]
   )
 
   const designRevision = useMemo(
     () => JSON.stringify({
       playerCount,
+      includeTrackball,
       colors: panel.design.customColors,
       effects: compatibleDesignEffectAssignments,
     }),
-    [compatibleDesignEffectAssignments, panel.design.customColors, playerCount]
+    [compatibleDesignEffectAssignments, includeTrackball, panel.design.customColors, playerCount]
   )
   const designDraftReady = Boolean(
     capturedDesignDraft
@@ -1054,10 +1208,11 @@ export default function LEDBlinkyPanel() {
     () => captureBlinkyDesignDraft({
       colors: editorColors,
       effectAssignments: compatibleDesignEffectAssignments,
+      includeTrackball,
       playerCount,
       draftId: 'visible_design_v1',
     }),
-    [compatibleDesignEffectAssignments, editorColors, playerCount]
+    [compatibleDesignEffectAssignments, editorColors, includeTrackball, playerCount]
   )
 
   const mappingPreviewColors = useMemo(
@@ -1090,6 +1245,31 @@ export default function LEDBlinkyPanel() {
       serverSavedDesignProposal,
     ]
   )
+  const cabinetTryDraft = renderState.mode === 'preview-design'
+    ? (designPreviewReady ? previewDesignDraft : null)
+    : renderState.mode === 'design'
+      ? editableDesignDraft
+      : null
+  const cabinetTryReady = Boolean(
+    cabinetTryDraft
+    && (
+      renderState.mode === 'preview-design'
+      || panel.design.hasChanges
+      || designEffectAssignments.length > 0
+    )
+  )
+  const cabinetTryLocksDesign = Boolean(
+    cabinetTry.tryId
+    && ['starting', 'running', 'restoring', 'error'].includes(cabinetTry.status)
+  )
+  const cabinetTryReplacesLiveOutput = Boolean(
+    cabinetTry.tryId
+    || cabinetTry.status === 'restored'
+  )
+
+  useEffect(() => {
+    if (cabinetTryReplacesLiveOutput) setLiveOutputColor(null)
+  }, [cabinetTryReplacesLiveOutput])
 
   const visualizerState = useMemo(
     () => buildBlinkyVisualizerState({
@@ -1124,11 +1304,228 @@ export default function LEDBlinkyPanel() {
     [editorColors, playerCount]
   )
 
+  useEffect(() => {
+    let cancelled = false
+    getBlinkyDesignPhysicalTryStatus()
+      .then((payload) => {
+        if (!cancelled) setCabinetTry(blinkyDesignPhysicalTryState(payload))
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setCabinetTry({
+          ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+          status: 'error',
+          error: blinkyActionError(error, 'Cabinet Try status could not be checked.').message,
+        })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    const shouldPoll = Boolean(
+      cabinetTry.tryId
+      && ['starting', 'running', 'restoring', 'error'].includes(cabinetTry.status)
+    )
+    if (!shouldPoll) return undefined
+    let cancelled = false
+    let timerId = null
+    const poll = async () => {
+      try {
+        const payload = await getBlinkyDesignPhysicalTryStatus()
+        if (!cancelled) setCabinetTry(current => blinkyDesignPhysicalTryState(payload, current))
+      } catch (error) {
+        if (!cancelled) {
+          setCabinetTry(current => ({
+            ...current,
+            status: 'error',
+            error: blinkyActionError(error, 'Cabinet Try status could not be refreshed.').message,
+          }))
+        }
+      }
+      if (!cancelled) {
+        timerId = setTimeout(poll, BLINKY_DESIGN_PHYSICAL_TRY_POLL_MS)
+      }
+    }
+    timerId = setTimeout(poll, BLINKY_DESIGN_PHYSICAL_TRY_POLL_MS)
+    return () => {
+      cancelled = true
+      if (timerId !== null) clearTimeout(timerId)
+    }
+  }, [cabinetTry.status, cabinetTry.tryId])
+
+  const handleStartCabinetTry = useCallback(async () => {
+    if (!cabinetTryReady || !cabinetTryDraft) {
+      showToast('Finish a current design or freeze its screen preview before trying it on the cabinet.', 'error')
+      return
+    }
+
+    setCabinetTry({
+      ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+      status: 'starting',
+    })
+
+    try {
+      const statusPayload = await getBlinkyDesignPhysicalTryStatus()
+      const currentState = blinkyDesignPhysicalTryState(statusPayload)
+      if (
+        currentState.tryId
+        && ['starting', 'running', 'restoring', 'error'].includes(currentState.status)
+      ) {
+        setCabinetTry(currentState)
+        showToast(
+          currentState.status === 'error'
+            ? currentState.error
+            : 'An existing cabinet Try is still active; its Stop control has been restored.',
+          currentState.status === 'error' ? 'error' : 'info'
+        )
+        return
+      }
+      if (!['idle', 'restored'].includes(currentState.status)) {
+        setCabinetTry(currentState)
+        showToast(currentState.error || 'Cabinet Try status must be resolved before starting.', 'error')
+        return
+      }
+    } catch (error) {
+      const message = blinkyActionError(
+        error,
+        'Cabinet Try status could not be confirmed, so no new Try was started.'
+      ).message
+      setCabinetTry({
+        ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+        status: 'error',
+        error: message,
+      })
+      showToast(message, 'error')
+      return
+    }
+
+    try {
+      const payload = await startBlinkyDesignPhysicalTry({
+        draft: cabinetTryDraft,
+        durationSeconds: BLINKY_DESIGN_PHYSICAL_TRY_SECONDS,
+      })
+      const nextState = blinkyDesignPhysicalTryState(payload)
+      if (
+        !nextState.tryId
+        || !['starting', 'running', 'restoring'].includes(nextState.status)
+      ) {
+        const message = nextState.error || 'Cabinet Try did not start.'
+        setCabinetTry({
+          ...nextState,
+          status: 'error',
+          error: message,
+        })
+        showToast(message, 'error')
+        return
+      }
+      setCabinetTry(nextState)
+      showToast(
+        'Cabinet Try started for 15 seconds. It will return to neutral DEFAULT; nothing was published.',
+        'info'
+      )
+    } catch (startError) {
+      const startMessage = blinkyActionError(
+        startError,
+        'Cabinet Try start did not return a clear result.'
+      ).message
+      try {
+        const statusPayload = await getBlinkyDesignPhysicalTryStatus()
+        const recoveredState = blinkyDesignPhysicalTryState(statusPayload)
+        if (
+          recoveredState.tryId
+          && ['starting', 'running', 'restoring'].includes(recoveredState.status)
+        ) {
+          setCabinetTry(recoveredState)
+          showToast(
+            'Cabinet Try start response was unclear, but its active Try and Stop control were recovered.',
+            'warning'
+          )
+          return
+        }
+        if (recoveredState.tryId && recoveredState.status === 'error') {
+          setCabinetTry(recoveredState)
+          showToast(recoveredState.error, 'error')
+          return
+        }
+        setCabinetTry({
+          ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+          status: 'error',
+          error: startMessage,
+        })
+        showToast(startMessage, 'error')
+      } catch {
+        const returnedState = startError?.payload
+          ? blinkyDesignPhysicalTryState(startError.payload)
+          : null
+        const message = returnedState?.tryId
+          ? `${startMessage} Stop remains available for the returned try ID.`
+          : `${startMessage} Its outcome is unknown; recheck cabinet Try status before starting again.`
+        setCabinetTry({
+          ...(returnedState || EMPTY_BLINKY_DESIGN_PHYSICAL_TRY),
+          status: 'error',
+          error: message,
+        })
+        showToast(message, 'error')
+      }
+    }
+  }, [cabinetTryDraft, cabinetTryReady, showToast])
+
+  const handleStopCabinetTry = useCallback(async () => {
+    if (!cabinetTry.tryId) {
+      showToast('Cabinet Try has no active try ID to stop.', 'error')
+      return
+    }
+
+    const tryId = cabinetTry.tryId
+    setCabinetTry(current => ({ ...current, status: 'restoring', error: '' }))
+    try {
+      const payload = await stopBlinkyDesignPhysicalTry(tryId)
+      const nextState = blinkyDesignPhysicalTryState(payload, cabinetTry)
+      if (
+        nextState.tryId
+        && ['starting', 'running', 'restoring'].includes(nextState.status)
+      ) {
+        setCabinetTry({ ...nextState, status: 'restoring' })
+        showToast('Cabinet Try is returning to neutral DEFAULT.', 'info')
+        return
+      }
+      if (nextState.status === 'idle') {
+        const message = payload?.restore_message
+          || 'No matching cabinet Try was active, so no neutral DEFAULT restore is claimed.'
+        setCabinetTry({ ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY })
+        showToast(message, 'warning')
+        return
+      }
+      if (nextState.status !== 'restored') {
+        throw new Error(
+          nextState.error || 'The cabinet did not confirm its return to neutral DEFAULT.'
+        )
+      }
+      setCabinetTry({
+        ...EMPTY_BLINKY_DESIGN_PHYSICAL_TRY,
+        status: 'restored',
+      })
+      showToast('Cabinet returned to neutral DEFAULT. Nothing was published.', 'success')
+    } catch (error) {
+      const message = blinkyActionError(error, 'Cabinet could not be returned to neutral DEFAULT.').message
+      setCabinetTry(current => ({
+        ...current,
+        status: 'error',
+        tryId,
+        error: message,
+      }))
+      showToast(message, 'error')
+    }
+  }, [cabinetTry, showToast])
+
   const handleTryDesign = useCallback(() => {
     try {
       const draft = captureBlinkyDesignDraft({
         colors: editorColors,
         effectAssignments: compatibleDesignEffectAssignments,
+        includeTrackball,
         playerCount,
       })
       setCapturedDesignDraft(null)
@@ -1136,7 +1533,7 @@ export default function LEDBlinkyPanel() {
       setPreviewDesignDraft(draft)
       setPreviewDesignRevision(designRevision)
       showToast(
-        'On-screen preview ready. Cabinet lights were not changed because safe LED rollback is unavailable.',
+        'On-screen preview ready. Cabinet lights were not changed; use Try on cabinet for a 15-second demo that returns to neutral DEFAULT.',
         'info'
       )
     } catch (error) {
@@ -1146,6 +1543,7 @@ export default function LEDBlinkyPanel() {
     compatibleDesignEffectAssignments,
     designRevision,
     editorColors,
+    includeTrackball,
     playerCount,
     showToast,
   ])
@@ -1209,9 +1607,9 @@ export default function LEDBlinkyPanel() {
 
   useEffect(() => {
     setDesignEffectAssignments((current) => (
-      reconcileDesignEffectAssignments(current, playerCount)
+      reconcileDesignEffectAssignments(current, playerCount, { includeTrackball })
     ))
-  }, [playerCount])
+  }, [includeTrackball, playerCount])
 
   const handleApplyDesignEffect = useCallback((effectId, targetId) => {
     try {
@@ -1219,6 +1617,7 @@ export default function LEDBlinkyPanel() {
         effectId,
         targetId,
         playerCount,
+        includeTrackball,
       }))
       setCapturedDesignDraft(null)
       setCapturedDesignRevision(null)
@@ -1227,19 +1626,19 @@ export default function LEDBlinkyPanel() {
     } catch (error) {
       showToast(error?.message || 'That effect could not be attached to this design.', 'error')
     }
-  }, [playerCount, showToast])
+  }, [includeTrackball, playerCount, showToast])
 
   const handlePlayerLayoutChange = useCallback((event) => {
     const nextPlayerCount = Number(event.target.value)
     setDesignEffectAssignments((current) => (
-      reconcileDesignEffectAssignments(current, nextPlayerCount)
+      reconcileDesignEffectAssignments(current, nextPlayerCount, { includeTrackball })
     ))
     setCapturedDesignDraft(null)
     setCapturedDesignRevision(null)
     setPreviewDesignDraft(null)
     setPreviewDesignRevision(null)
     setPlayerCount(nextPlayerCount)
-  }, [])
+  }, [includeTrackball])
 
   const solidColorOptions = useMemo(
     () => HARDWARE_SOLID_COLOR_OPTIONS,
@@ -2943,6 +3342,10 @@ export default function LEDBlinkyPanel() {
               <button
                 className={`led-panel__preset-btn ${panel.mode === 'design' ? 'led-panel__preset-btn--active' : ''}`}
                 onClick={handleDesignToggle}
+                disabled={cabinetTryLocksDesign}
+                title={cabinetTryLocksDesign
+                  ? 'Stop the cabinet Try and confirm neutral DEFAULT before leaving Design.'
+                  : undefined}
               >
                 {panel.mode === 'design' ? 'Exit Design' : 'Design'}
               </button>
@@ -3096,9 +3499,12 @@ export default function LEDBlinkyPanel() {
                 liveOutputColor={liveOutputColor}
                 compact={['design', 'preview-design', 'proposed-design', 'saved-design'].includes(renderState.mode)}
                 blinkingButton={null}
-                onButtonClick={panel.handleButtonClick}
-                onTrackballClick={panel.handleTrackballClick}
-                onAuxiliaryControlClick={panel.handleLogicalButtonClick}
+                onButtonClick={cabinetTryLocksDesign ? undefined : panel.handleButtonClick}
+                onTrackballClick={cabinetTryLocksDesign ? undefined : panel.handleTrackballClick}
+                onAuxiliaryControlClick={
+                  cabinetTryLocksDesign ? undefined : panel.handleLogicalButtonClick
+                }
+                includeTrackball={includeTrackball}
               />
             </div>
           </div>
@@ -3114,7 +3520,10 @@ export default function LEDBlinkyPanel() {
                 colors={panel.design.PALETTE_COLORS}
                 selectedColor={panel.design.selectedColor}
                 onColorSelect={handlePaletteColorSelect}
-                onFillAll={() => panel.design.fillAll(playerCount)}
+                onFillAll={() => {
+                  panel.design.fillAll(playerCount)
+                  if (includeTrackball) panel.design.paintLogicalButton(BLINKY_TRACKBALL_CONTROL.id)
+                }}
                 onClearAll={panel.design.clearAll}
                 onSaveProfile={panel.design.saveProfile}
                 onLoadProfile={panel.design.loadProfile}
@@ -3122,17 +3531,28 @@ export default function LEDBlinkyPanel() {
                 onTryDesign={handleTryDesign}
                 onBackToEditing={handleBackToEditing}
                 onUseWithBlinky={handleUseWithBlinky}
+                onStartCabinetTry={handleStartCabinetTry}
+                onStopCabinetTry={handleStopCabinetTry}
                 profileNames={panel.design.profileNames}
                 activeProfileName={panel.design.activeProfileName}
                 hasChanges={panel.design.hasChanges || designEffectAssignments.length > 0}
                 draftReady={designDraftReady}
                 previewMode={renderState.mode === 'preview-design'}
+                cabinetTryReady={cabinetTryReady}
+                cabinetTryStatus={cabinetTry.status}
+                cabinetTryRemainingSeconds={cabinetTry.remainingSeconds}
+                cabinetTryError={cabinetTry.error}
+                cabinetTryCanStop={Boolean(cabinetTry.tryId)}
+                editingLocked={cabinetTryLocksDesign}
                 effectCatalog={designEffectCatalog}
-                effectTargets={getAvailableBlinkyEffectTargets(playerCount)}
+                effectTargets={getAvailableBlinkyEffectTargets(
+                  playerCount,
+                  { includeTrackball }
+                )}
                 effectAssignments={designEffectAssignments}
                 effectCatalogMessage={designEffectCatalogMessage}
                 onApplyEffect={handleApplyDesignEffect}
-                physicalPreviewMessage="On-screen preview only — cabinet lights were not changed because this LED stack cannot restore the previous lighting state safely."
+                physicalPreviewMessage="On-screen preview only — cabinet lights stay unchanged. Arbitrary prior-state rollback remains unavailable; the separate cabinet Try returns to neutral DEFAULT."
               />
             </fieldset>
           )}

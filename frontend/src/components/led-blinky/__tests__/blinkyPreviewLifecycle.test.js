@@ -194,7 +194,7 @@ test('commercial colors and effects use reviewed publication without a second vi
   assert.match(client, /BLINKY_BASE\}\/design\/publication\/preview/)
   assert.match(client, /BLINKY_BASE\}\/design\/publication\/apply/)
   assert.match(panel, /effectAssignments: compatibleDesignEffectAssignments/)
-  assert.match(panel, /reconcileDesignEffectAssignments\(current, nextPlayerCount\)/)
+  assert.match(panel, /reconcileDesignEffectAssignments\(current, nextPlayerCount, \{ includeTrackball \}\)/)
   assert.match(panel, /onApplyEffect=\{handleApplyDesignEffect\}/)
   assert.match(panel, /preview_token: data\.preview_token/)
   assert.match(panel, /confirmation_token: data\.confirmation_token/)

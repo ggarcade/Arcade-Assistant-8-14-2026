@@ -194,29 +194,36 @@ def test_game_start_recovers_missing_rom_from_launchbox_game_id(tmp_path, monkey
     assert _read_runtime_state(tmp_path)["rom_name"] == "puckman"
 
 
-def test_call_ledblinky_game_start_uses_rom_as_first_argument(tmp_path, monkeypatch):
-    exe = tmp_path / "LEDBlinky.exe"
-    exe.write_text("", encoding="utf-8")
+def test_call_ledblinky_preserves_existing_argument_vector_through_guard(
+    monkeypatch,
+):
     calls = []
 
-    def fake_run(cmd, **kwargs):
-        calls.append((cmd, kwargs))
-        return SimpleNamespace(returncode=0, stderr="")
+    class Manager:
+        async def run_guarded_lifecycle_command(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return True, "OK"
 
-    monkeypatch.setattr(game_lifecycle, "LEDBLINKY_EXE", exe)
-    monkeypatch.setattr(game_lifecycle.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        game_lifecycle.BlinkyProcessManager,
+        "get_instance",
+        classmethod(lambda _cls: Manager()),
+    )
 
     result = asyncio.run(
         game_lifecycle._call_ledblinky(
             "1",
             r"W:\Roms\MAME\puckman.zip",
-            emulator="MAME",
-            platform="Arcade MAME",
         )
     )
 
     assert result == "ok"
-    assert calls[0][0] == [str(exe), "puckman", "MAME"]
+    assert calls == [
+        (
+            ("1", r"W:\Roms\MAME\puckman.zip"),
+            {"timeout": 5.0},
+        )
+    ]
 
 
 def test_game_start_rejects_payload_without_game_name_or_title(tmp_path, monkeypatch):

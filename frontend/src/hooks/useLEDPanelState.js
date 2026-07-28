@@ -18,7 +18,10 @@ import { useLEDCalibrationWizard } from './useLEDCalibrationWizard'
 import { useLEDCalibrationSession } from './useLEDCalibrationSession'
 import useDesignMode from './useDesignMode'
 import { runLEDPattern, listLEDChannelMappings } from '../services/ledBlinkyClient'
-import { BLINKY_UTILITY_CONTROLS } from '../components/led-blinky/blinkyControlGeometry.js'
+import {
+    BLINKY_TRACKBALL_CONTROL,
+    BLINKY_UTILITY_CONTROLS,
+} from '../components/led-blinky/blinkyControlGeometry.js'
 
 // ─── Default idle colors (purple buttons, amber start/coin) ──────────
 const IDLE_COLORS = (() => {
@@ -153,8 +156,10 @@ export default function useLEDPanelState({ showToast }) {
     const handleTrackballClick = useCallback(() => {
         if (mode === 'calibration') {
             wizard.confirmTrackball()
+        } else if (mode === 'design') {
+            design.paintLogicalButton(BLINKY_TRACKBALL_CONTROL.id)
         }
-    }, [mode, wizard])
+    }, [design, mode, wizard])
 
     // ─── Skip port (calibration only) ────────────────────────────────
     const skipPort = useCallback(() => {

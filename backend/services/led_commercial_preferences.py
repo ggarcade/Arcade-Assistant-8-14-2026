@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence
 
 from .led_transaction import LEDTransactionError, transactional_write_set
+from .led_mutation_lock import LEDMutationLockError, led_mutation_scope
 from .led_vendor_control_groups import (
     LEDVendorControlGroupBridge,
     LEDVendorControlGroupError,
@@ -70,12 +71,14 @@ UTILITY_CONTROLS: tuple[str, ...] = (
     "aux.1",
     "aux.2",
 )
+TRACKBALL_CONTROL = "trackball"
 
 UTILITY_LABELS: Dict[str, str] = {
     "mouse.left": "Mouse Left",
     "mouse.right": "Mouse Right",
     "aux.1": "Auxiliary 1",
     "aux.2": "Auxiliary 2",
+    TRACKBALL_CONTROL: "Trackball",
 }
 
 PLAYER_ROWS: Dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {
@@ -224,20 +227,32 @@ def _player_control_ids(player: int) -> list[str]:
     ]
 
 
-def canonical_design_control_ids(player_count: int) -> list[str]:
+def canonical_design_control_ids(
+    player_count: int,
+    *,
+    utility_controls: Sequence[str] = UTILITY_CONTROLS,
+) -> list[str]:
     if player_count not in (2, 4):
         raise CommercialPreferenceError("player_count must be 2 or 4")
     return [
         *(control for player in range(1, player_count + 1) for control in _player_control_ids(player)),
-        *UTILITY_CONTROLS,
+        *utility_controls,
     ]
 
 
-def canonical_effect_target(target_id: str, player_count: int) -> list[str]:
+def canonical_effect_target(
+    target_id: str,
+    player_count: int,
+    *,
+    utility_controls: Sequence[str] = UTILITY_CONTROLS,
+) -> list[str]:
     players = list(range(1, player_count + 1))
     rows = {player: PLAYER_ROWS[player] for player in players}
     targets: Dict[str, list[str]] = {
-        "whole_design": canonical_design_control_ids(player_count),
+        "whole_design": canonical_design_control_ids(
+            player_count,
+            utility_controls=utility_controls,
+        ),
         "top_row": [
             f"p{player}.button{button}"
             for player in players
@@ -248,7 +263,7 @@ def canonical_effect_target(target_id: str, player_count: int) -> list[str]:
             for player in players
             for button in rows[player][1]
         ],
-        "left_utilities": list(UTILITY_CONTROLS),
+        "left_utilities": list(utility_controls),
         "start_coin": [
             control
             for player in players
@@ -382,6 +397,37 @@ class EffectAssignmentValidator:
             raise CommercialPreferenceError("LED channel map has no channels object")
         return candidate
 
+    @classmethod
+    def _available_utility_controls(cls, channels: Mapping[str, Any]) -> list[str]:
+        binding_ids = [
+            f"{TRACKBALL_CONTROL}.{component}"
+            for component in ("red", "green", "blue")
+        ]
+        try:
+            trackball_endpoints = set()
+            for binding_id in binding_ids:
+                endpoint = cls._endpoint(channels.get(binding_id), label=binding_id)
+                trackball_endpoints.add(
+                    (endpoint["device_id"], endpoint["channel"])
+                )
+        except CommercialPreferenceError:
+            trackball_endpoints = set()
+        if len(trackball_endpoints) == 3:
+            for binding_id, raw_binding in channels.items():
+                if binding_id in binding_ids:
+                    continue
+                try:
+                    endpoint = cls._endpoint(raw_binding, label=str(binding_id))
+                except CommercialPreferenceError:
+                    continue
+                if (endpoint["device_id"], endpoint["channel"]) in trackball_endpoints:
+                    trackball_endpoints = set()
+                    break
+        return [
+            *UTILITY_CONTROLS,
+            *([TRACKBALL_CONTROL] if len(trackball_endpoints) == 3 else []),
+        ]
+
     @staticmethod
     def _endpoint(raw: Any, *, label: str) -> Dict[str, int]:
         """Ground one wizard-map binding to a physical LED-Wiz board and port.
@@ -466,17 +512,35 @@ class EffectAssignmentValidator:
         ):
             raise CommercialPreferenceError("players must be ordered and contiguous")
 
-        expected_ids = canonical_design_control_ids(player_count)
-        raw_controls = draft["controls"]
-        if not isinstance(raw_controls, list) or len(raw_controls) != len(expected_ids):
-            raise CommercialPreferenceError(
-                "controls must contain the complete visible cabinet layout"
-            )
         cabinet_mappings = self._mappings(
             controls_mapping,
             label="cabinet controls legend",
         )
         led_channels = self._channels(channel_mapping)
+        available_utilities = self._available_utility_controls(led_channels)
+        legacy_ids = canonical_design_control_ids(player_count)
+        available_ids = canonical_design_control_ids(
+            player_count,
+            utility_controls=available_utilities,
+        )
+        raw_controls = draft["controls"]
+        if not isinstance(raw_controls, list):
+            raise CommercialPreferenceError(
+                "controls must contain the complete visible cabinet layout"
+            )
+        if len(raw_controls) == len(legacy_ids):
+            expected_ids = legacy_ids
+        elif len(raw_controls) == len(available_ids):
+            expected_ids = available_ids
+        else:
+            raise CommercialPreferenceError(
+                "controls must contain the complete visible cabinet layout"
+            )
+        expected_utilities = [
+            control_id
+            for control_id in expected_ids
+            if control_id in UTILITY_LABELS
+        ]
         controls_by_id: Dict[str, Dict[str, Any]] = {}
         for index, raw_control in enumerate(raw_controls):
             control = _strict_object(
@@ -494,7 +558,7 @@ class EffectAssignmentValidator:
             if not isinstance(color, str) or _HEX_RE.fullmatch(color.strip()) is None:
                 raise CommercialPreferenceError(f"Invalid color for {control_id}")
 
-            if control_id in UTILITY_CONTROLS:
+            if control_id in expected_utilities:
                 if (
                     control.get("kind") != "utility"
                     or control.get("player") is not None
@@ -578,31 +642,6 @@ class EffectAssignmentValidator:
                 endpoint_owners[endpoint_key] = binding_id
                 grounded_channels[control_id][component] = endpoint
 
-        trackball_bindings = [
-            led_channels.get(f"trackball.{component}")
-            for component in ("red", "green", "blue")
-        ]
-        if any(binding is not None for binding in trackball_bindings):
-            if not all(binding is not None for binding in trackball_bindings):
-                raise CommercialPreferenceError(
-                    "Grounded trackball RGB binding is incomplete"
-                )
-            grounded_channels["trackball"] = {}
-            for component, raw_binding in zip(
-                ("red", "green", "blue"),
-                trackball_bindings,
-            ):
-                binding_id = f"trackball.{component}"
-                endpoint = self._endpoint(raw_binding, label=binding_id)
-                endpoint_key = (endpoint["device_id"], endpoint["channel"])
-                previous = endpoint_owners.get(endpoint_key)
-                if previous is not None:
-                    raise CommercialPreferenceError(
-                        f"RGB channel {binding_id} aliases {previous}"
-                    )
-                endpoint_owners[endpoint_key] = binding_id
-                grounded_channels["trackball"][component] = endpoint
-
         raw_assignments = draft["effect_assignments"]
         if not isinstance(raw_assignments, list) or len(raw_assignments) > 16:
             raise CommercialPreferenceError(
@@ -650,7 +689,11 @@ class EffectAssignmentValidator:
                 raise CommercialPreferenceError(
                     f"Effect assignment {assignment_id} repeats controls"
                 )
-            canonical_target = canonical_effect_target(target_id, player_count)
+            canonical_target = canonical_effect_target(
+                target_id,
+                player_count,
+                utility_controls=expected_utilities,
+            )
             selected = set(normalized_ids)
             if any(control_id not in canonical_target for control_id in normalized_ids):
                 raise CommercialPreferenceError(
@@ -885,9 +928,17 @@ class GroundedLwaxCompiler:
         self,
         normalized_draft: Mapping[str, Any],
         grounded_channels: Mapping[str, Any],
+        *,
+        physical_try_duration_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         assignments = normalized_draft.get("effect_assignments")
-        if not isinstance(assignments, list) or not assignments:
+        if not isinstance(assignments, list):
+            raise CommercialPreferenceError("Effect assignments must be an array")
+        if physical_try_duration_ms not in {None, 15_000}:
+            raise CommercialPreferenceError(
+                "Physical Try compilation must be exactly 15000 ms"
+            )
+        if not assignments and physical_try_duration_ms != 15_000:
             raise CommercialPreferenceError("At least one effect assignment is required")
 
         timelines: Dict[str, list[_TemplateFrame]] = {}
@@ -903,9 +954,45 @@ class GroundedLwaxCompiler:
             timelines[effect_id] = timeline
             periods[effect_id] = sum(frame.duration_ms for frame in timeline)
 
-        master_period, cycle_counts, ordered_boundaries = (
-            self._composition_schedule(timelines, periods)
-        )
+        if assignments and physical_try_duration_ms is None:
+            master_period, cycle_counts, ordered_boundaries = (
+                self._composition_schedule(timelines, periods)
+            )
+        elif assignments:
+            master_period = physical_try_duration_ms
+            cycle_counts = {
+                effect_id: max(
+                    1,
+                    (master_period + period // 2) // period,
+                )
+                for effect_id, period in periods.items()
+            }
+            ordered_boundaries = self._composition_boundaries(
+                timelines,
+                periods,
+                master_period,
+                cycle_counts,
+            )
+            if len(ordered_boundaries) - 1 > self.MAX_FRAMES:
+                frame_count = min(
+                    self.MAX_FRAMES,
+                    max(
+                        1,
+                        math.ceil(
+                            master_period / self.COMPOSITION_FRAME_MS
+                        ),
+                    ),
+                )
+                ordered_boundaries = [
+                    (index * master_period) // frame_count
+                    for index in range(frame_count + 1)
+                ]
+        else:
+            # ponytail: one complete static frame is the fixed physical-Try
+            # ceiling; a timeline is only warranted when effects exist.
+            master_period = 15_000
+            cycle_counts = {}
+            ordered_boundaries = [0, master_period]
 
         controls = {
             control["control_id"]: control
@@ -948,22 +1035,6 @@ class GroundedLwaxCompiler:
                     port_index = endpoint["channel"] - 1
                     intensities[device_id][port_index] = round(
                         (rgb255[component] / 255) * 48
-                    )
-                    states[device_id][port_index] = 1
-
-            # Trackball is reference-only in the designer but is a grounded
-            # visible cabinet LED. Preserve its established visualizer accent
-            # whenever its controller is part of the compiled animation.
-            trackball = grounded_channels.get("trackball")
-            if isinstance(trackball, Mapping):
-                accent = {"red": 0x0E, "green": 0xA5, "blue": 0xE9}
-                for component, endpoint in trackball.items():
-                    device_id = endpoint["device_id"]
-                    if device_id not in intensities:
-                        continue
-                    port_index = endpoint["channel"] - 1
-                    intensities[device_id][port_index] = round(
-                        (accent[component] / 255) * 48
                     )
                     states[device_id][port_index] = 1
 
@@ -1475,7 +1546,11 @@ class CommercialPreferenceCoordinator:
     LOCK_RELATIVE = Path(".aa/state/led/commercial_preferences.lock")
     RUNTIME_STATE_RELATIVE = Path(".aa/state/led/commercial_runtime.json")
     RUNTIME_LOCK_RELATIVE = Path(".aa/state/led/commercial_runtime.lock")
+    PHYSICAL_TRY_GUARD_RELATIVE = Path(
+        ".aa/state/led/physical_try.guard.json"
+    )
     GENERATED_LWA_RELATIVE = Path("lwa/ArcadeAssistant")
+    PHYSICAL_TRY_LWA_RELATIVE = Path("lwa/ArcadeAssistantPreview")
     PROPOSAL_REQUIRED = {
         "schema_version",
         "preference_id",
@@ -1531,6 +1606,9 @@ class CommercialPreferenceCoordinator:
         self.runtime_lock_path = (
             self.drive_root / self.RUNTIME_LOCK_RELATIVE
         ).resolve()
+        self.physical_try_guard_path = (
+            self.drive_root / self.PHYSICAL_TRY_GUARD_RELATIVE
+        ).resolve()
         for path in (
             self.controls_mapping_path,
             self.channel_mapping_path,
@@ -1539,6 +1617,7 @@ class CommercialPreferenceCoordinator:
             self.lock_path,
             self.runtime_state_path,
             self.runtime_lock_path,
+            self.physical_try_guard_path,
         ):
             try:
                 path.relative_to(self.drive_root)
@@ -1754,6 +1833,13 @@ class CommercialPreferenceCoordinator:
 
     def list_preferences(self) -> Dict[str, Any]:
         _payload, registry = self._load_registry()
+        _channels_payload, channel_mapping = self._read_json_source(
+            self.channel_mapping_path,
+            label="LED channel map",
+        )
+        available_utility_controls = self._validator._available_utility_controls(
+            self._validator._channels(channel_mapping)
+        )
         # The visualizer used to guess how fast a published effect runs, and had
         # no way to know whether it was running at all. Both facts live here.
         live_animation = self._load_runtime_state()["active_animation"]
@@ -1792,8 +1878,356 @@ class CommercialPreferenceCoordinator:
             "active_preference_id": (
                 CommercialPreferenceRegistry.active_preference_id(registry)
             ),
+            "available_utility_controls": available_utility_controls,
             "preferences": records,
         }
+
+    def prepare_physical_try(
+        self,
+        draft: Mapping[str, Any],
+        *,
+        duration_seconds: int,
+    ) -> Dict[str, Any]:
+        """Compile a temporary Try asset without publishing preferences.
+
+        The fixed revision-8 neutral DEFAULT is the only admitted restore
+        intent. This method reads grounding inputs and compiles bytes; it does
+        not write the registry, vendor controls, settings, or channel map.
+        """
+        if (
+            not isinstance(duration_seconds, int)
+            or isinstance(duration_seconds, bool)
+            or duration_seconds != 15
+        ):
+            raise CommercialPreferenceError(
+                "Physical Try duration must be exactly 15 seconds"
+            )
+
+        registry_payload, registry = self._load_registry()
+        preferences = registry.get("preferences")
+        if (
+            registry.get("schema_version") != 1
+            or registry.get("revision") != 8
+            or not isinstance(preferences, dict)
+            or set(preferences) != {"global:global"}
+        ):
+            raise CommercialPreferenceError(
+                "Physical Try requires the authoritative revision-8 global baseline"
+            )
+        baseline = preferences["global:global"]
+        scope = baseline.get("scope") if isinstance(baseline, dict) else None
+        baseline_draft = (
+            baseline.get("draft") if isinstance(baseline, dict) else None
+        )
+        targets = (
+            baseline.get("publication_targets")
+            if isinstance(baseline, dict)
+            else None
+        )
+        has_mame_default = isinstance(targets, list) and any(
+            isinstance(target, dict)
+            and str(target.get("lane") or "").strip().upper() == "MAME"
+            and str(target.get("rom") or "").strip().casefold() == "default"
+            for target in targets
+        )
+        if (
+            baseline.get("preference_id") != "design_global_cabinet_default"
+            or not isinstance(scope, dict)
+            or scope.get("kind") != "global"
+            or scope.get("id") != "global"
+            or not isinstance(baseline_draft, dict)
+            or baseline_draft.get("draft_id")
+            != "cabinet-default-neutral-20260727"
+            or baseline.get("effect_assignments") != []
+            or baseline_draft.get("effect_assignments") != []
+            or baseline.get("compiled_animation") is not None
+            or not has_mame_default
+        ):
+            raise CommercialPreferenceError(
+                "Physical Try baseline is not the authoritative neutral DEFAULT"
+            )
+        if self._load_runtime_state()["active_animation"] is not None:
+            raise CommercialPreferenceError(
+                "Physical Try is unavailable while a managed animation is active"
+            )
+        try:
+            baseline_controls_payload = (
+                self.vendor_root / "LEDBlinkyControls.xml"
+            ).read_bytes()
+            baseline_settings_payload = (
+                self.vendor_root / "Settings.ini"
+            ).read_bytes()
+        except OSError as exc:
+            raise CommercialPreferenceError(
+                "Authoritative LEDBlinkyControls.xml or Settings.ini is unavailable"
+            ) from exc
+        try:
+            settings_text = baseline_settings_payload.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise CommercialPreferenceError(
+                "Authoritative Settings.ini must be UTF-8 text"
+            ) from exc
+        start_coin_values = re.findall(
+            r"(?im)^\s*LightPlayerStartCoin\s*=\s*([^\r\n]+?)\s*$",
+            settings_text,
+        )
+        if start_coin_values != ["1"]:
+            raise CommercialPreferenceError(
+                "Physical Try requires exactly one LightPlayerStartCoin=1 setting"
+            )
+
+        controls_payload, controls_document = self._read_json_source(
+            self.controls_mapping_path,
+            label="Cabinet controls legend",
+        )
+        channels_payload, channels_document = self._read_json_source(
+            self.channel_mapping_path,
+            label="LED channel map",
+        )
+        validated = self._validator.validate(
+            draft,
+            controls_mapping=controls_document,
+            channel_mapping=channels_document,
+        )
+        normalized_draft = validated["draft"]
+        compiled = self._compiler.compile(
+            normalized_draft,
+            validated["grounded_channels"],
+            physical_try_duration_ms=15_000,
+        )
+        return {
+            "schema_version": 1,
+            "duration_seconds": 15,
+            "baseline_revision": 8,
+            "baseline_registry_sha256": _sha256(registry_payload or b""),
+            "baseline_controls_sha256": _sha256(baseline_controls_payload),
+            "baseline_settings_sha256": _sha256(baseline_settings_payload),
+            "controls_mapping_sha256": _sha256(controls_payload),
+            "channel_mapping_sha256": _sha256(channels_payload),
+            "draft_digest": _sha256(_canonical_bytes(normalized_draft)),
+            "draft": normalized_draft,
+            "payload": compiled["payload"],
+            "sha256": compiled["sha256"],
+            "frame_count": compiled["frame_count"],
+            "duration_ms": compiled["duration_ms"],
+            "source_digests": compiled["source_digests"],
+        }
+
+    def physical_try_asset_identity(
+        self,
+        prepared: Mapping[str, Any],
+        *,
+        try_id: str,
+    ) -> Dict[str, Any]:
+        """Return the only managed path allowed for prepared Try bytes."""
+        if re.fullmatch(r"[0-9a-f]{32}", try_id or "") is None:
+            raise CommercialPreferenceError("Physical Try id is invalid")
+        payload = prepared.get("payload")
+        digest = prepared.get("sha256")
+        if (
+            not isinstance(payload, bytes)
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or _sha256(payload) != digest
+        ):
+            raise CommercialPreferenceError("Prepared physical Try asset is invalid")
+
+        filename = f"aa_try_{try_id}_{digest[:16]}.lwax"
+        relative_path = self.PHYSICAL_TRY_LWA_RELATIVE / filename
+        return {
+            "filename": filename,
+            "relative_path": relative_path.as_posix(),
+            "sha256": digest,
+            "frame_count": prepared.get("frame_count"),
+            "duration_ms": prepared.get("duration_ms"),
+        }
+
+    def write_physical_try_asset(
+        self,
+        prepared: Mapping[str, Any],
+        *,
+        try_id: str,
+    ) -> Dict[str, Any]:
+        """Atomically install one temporary managed LWAX under the vendor root."""
+        identity = self.physical_try_asset_identity(prepared, try_id=try_id)
+        payload = prepared["payload"]
+        relative_path = Path(identity["relative_path"])
+        target = (self.vendor_root / relative_path).resolve()
+        preview_root = (
+            self.vendor_root / self.PHYSICAL_TRY_LWA_RELATIVE
+        ).resolve()
+        try:
+            target.relative_to(preview_root)
+        except ValueError as exc:
+            raise CommercialPreferenceError(
+                "Physical Try asset path escaped its managed directory"
+            ) from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing = self._read_optional(target)
+        if existing is not None and existing != payload:
+            raise CommercialPreferenceError(
+                "Physical Try asset collides with different content"
+            )
+        if existing is None:
+            temporary = target.with_name(
+                f".{target.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            )
+            try:
+                handle = os.open(
+                    temporary,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o600,
+                )
+                with os.fdopen(handle, "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            except OSError as exc:
+                raise CommercialPreferenceError(
+                    "Unable to install physical Try asset"
+                ) from exc
+            finally:
+                temporary.unlink(missing_ok=True)
+        return identity
+
+    def verify_physical_try_sources(
+        self,
+        prepared: Mapping[str, Any],
+        *,
+        asset_relative_path: Optional[str] = None,
+    ) -> None:
+        """Prove prepared Try bytes still match every bound source."""
+        required_digests = {
+            "baseline_registry_sha256",
+            "baseline_controls_sha256",
+            "baseline_settings_sha256",
+            "controls_mapping_sha256",
+            "channel_mapping_sha256",
+            "sha256",
+        }
+        if any(
+            not isinstance(prepared.get(field), str)
+            or re.fullmatch(r"[0-9a-f]{64}", prepared[field]) is None
+            for field in required_digests
+        ):
+            raise CommercialPreferenceError(
+                "Physical Try source binding is invalid"
+            )
+
+        registry_payload, registry = self._load_registry()
+        try:
+            controls_payload = (
+                self.vendor_root / "LEDBlinkyControls.xml"
+            ).read_bytes()
+            settings_payload = (
+                self.vendor_root / "Settings.ini"
+            ).read_bytes()
+            controls_mapping_payload = self.controls_mapping_path.read_bytes()
+            channel_mapping_payload = self.channel_mapping_path.read_bytes()
+        except OSError as exc:
+            raise CommercialPreferenceError(
+                "A physical Try source is unavailable"
+            ) from exc
+        current = {
+            "baseline_registry_sha256": _sha256(registry_payload or b""),
+            "baseline_controls_sha256": _sha256(controls_payload),
+            "baseline_settings_sha256": _sha256(settings_payload),
+            "controls_mapping_sha256": _sha256(controls_mapping_payload),
+            "channel_mapping_sha256": _sha256(channel_mapping_payload),
+        }
+        if registry.get("revision") != prepared.get("baseline_revision") or any(
+            current[field] != prepared.get(field)
+            for field in current
+        ):
+            raise CommercialPreferenceError(
+                "A bound physical Try source changed after compilation"
+            )
+
+        source_digests = prepared.get("source_digests")
+        if (
+            not isinstance(source_digests, dict)
+            or set(source_digests) - set(EFFECT_FILES)
+            or any(
+                not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                for digest in source_digests.values()
+            )
+        ):
+            raise CommercialPreferenceError(
+                "Physical Try effect source binding is invalid"
+            )
+        for effect_id, expected_digest in source_digests.items():
+            if self._catalog.source(effect_id).sha256 != expected_digest:
+                raise CommercialPreferenceError(
+                    f"Reviewed effect source changed: {effect_id}"
+                )
+
+        if asset_relative_path is None:
+            return
+        digest = prepared["sha256"]
+        expected_pattern = (
+            r"lwa/ArcadeAssistantPreview/"
+            rf"aa_try_[0-9a-f]{{32}}_{digest[:16]}\.lwax"
+        )
+        if (
+            not isinstance(asset_relative_path, str)
+            or re.fullmatch(expected_pattern, asset_relative_path) is None
+        ):
+            raise CommercialPreferenceError(
+                "Installed physical Try asset identity is invalid"
+            )
+        preview_root = (
+            self.vendor_root / self.PHYSICAL_TRY_LWA_RELATIVE
+        ).resolve()
+        asset_path = (self.vendor_root / asset_relative_path).resolve()
+        try:
+            asset_path.relative_to(preview_root)
+            installed_payload = asset_path.read_bytes()
+        except (ValueError, OSError) as exc:
+            raise CommercialPreferenceError(
+                "Installed physical Try asset is unavailable"
+            ) from exc
+        if _sha256(installed_payload) != digest:
+            raise CommercialPreferenceError(
+                "Installed physical Try asset digest changed"
+            )
+
+    def reserve_physical_try(
+        self,
+        prepared: Mapping[str, Any],
+        *,
+        acquire_guard: Callable[..., Dict[str, Any]],
+        guard_fields: Mapping[str, Any],
+        admission_check: Optional[Callable[[], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Serialize Try guard acquisition against commercial publication."""
+        if not callable(acquire_guard):
+            raise CommercialPreferenceError(
+                "Physical Try guard acquisition is unavailable"
+            )
+        if admission_check is not None and not callable(admission_check):
+            raise CommercialPreferenceError(
+                "Physical Try admission check is unavailable"
+            )
+        try:
+            with led_mutation_scope(
+                self.drive_root,
+                purpose="Physical Try reservation",
+            ):
+                with _ExclusiveFileLock(
+                    self.lock_path,
+                    owner=self._token_factory(),
+                ):
+                    if admission_check is not None:
+                        admission_check()
+                    self.verify_physical_try_sources(prepared)
+                    try:
+                        return acquire_guard(**dict(guard_fields))
+                    except RuntimeError as exc:
+                        raise CommercialPreferenceError(str(exc)) from exc
+        except LEDMutationLockError as exc:
+            raise CommercialPreferenceError(str(exc)) from exc
 
     @staticmethod
     def _scope(raw: Any) -> Dict[str, str]:
@@ -2632,6 +3066,33 @@ class CommercialPreferenceCoordinator:
         idempotency_key: str,
         cabinet_id: str,
     ) -> Dict[str, Any]:
+        """Serialize the full commercial vendor-file transaction with Try."""
+
+        try:
+            with led_mutation_scope(
+                self.drive_root,
+                purpose="Commercial LEDBlinky publication",
+            ):
+                return self._apply_locked(
+                    preview_id,
+                    preview_token,
+                    preview_digest,
+                    confirmation_token,
+                    idempotency_key,
+                    cabinet_id,
+                )
+        except LEDMutationLockError as exc:
+            raise CommercialPreferenceError(str(exc)) from exc
+
+    def _apply_locked(
+        self,
+        preview_id: str,
+        preview_token: str,
+        preview_digest: str,
+        confirmation_token: str,
+        idempotency_key: str,
+        cabinet_id: str,
+    ) -> Dict[str, Any]:
         preview_id = _safe_text(preview_id, label="preview_id", max_length=200)
         preview_digest = _safe_text(
             preview_digest,
@@ -2645,6 +3106,11 @@ class CommercialPreferenceCoordinator:
         cabinet_id = _safe_identifier(cabinet_id, label="cabinet_id")
         lock_owner = self._token_factory()
         with _ExclusiveFileLock(self.lock_path, owner=lock_owner):
+            if self.physical_try_guard_path.exists():
+                raise CommercialPreferenceError(
+                    "Commercial publication is refused while a physical Try "
+                    "owns LEDBlinky"
+                )
             registry_before, _current_registry = self._load_registry()
             journal_current_bytes = self._read_optional(self.journal_path)
             current_journal = self._journal(journal_current_bytes)

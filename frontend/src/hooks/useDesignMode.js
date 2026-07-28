@@ -16,6 +16,7 @@
  */
 import { useState, useCallback, useMemo } from 'react'
 import {
+    BLINKY_TRACKBALL_CONTROL,
     getBlinkyDesignControlIds,
     normalizeBlinkyDesignControlId,
 } from '../components/led-blinky/blinkyControlGeometry.js'
@@ -44,13 +45,21 @@ export const PALETTE_COLORS = [
 const STORAGE_KEY = 'aa_led_design_profiles'
 const LOCAL_DRAFT_SCHEMA_VERSION = 2
 
-const editableColorsOnly = (colors, playerCount = null) => {
+export const editableColorsOnly = (colors, playerCount = null) => {
+    const normalizedEntries = Object.entries(
+        colors && typeof colors === 'object' ? colors : {}
+    ).map(([controlId, color]) => [
+        normalizeBlinkyDesignControlId(controlId),
+        color,
+    ])
+    const includeTrackball = normalizedEntries.some(
+        ([controlId]) => controlId === BLINKY_TRACKBALL_CONTROL.id
+    )
     const allowedControlIds = playerCount
-        ? new Set(getBlinkyDesignControlIds(playerCount))
+        ? new Set(getBlinkyDesignControlIds(playerCount, { includeTrackball }))
         : null
     return Object.fromEntries(
-    Object.entries(colors && typeof colors === 'object' ? colors : {})
-        .map(([controlId, color]) => [normalizeBlinkyDesignControlId(controlId), color])
+        normalizedEntries
         .filter(([controlId]) => controlId && (!allowedControlIds || allowedControlIds.has(controlId)))
     )
 }
@@ -117,7 +126,15 @@ export default function useDesignMode({ showToast }) {
         silent = false,
     } = {}) => {
         const nextColors = editableColorsOnly(colors, playerCount)
-        const normalizedEffects = normalizeDesignEffectAssignments(nextEffects, playerCount) || []
+        const includeTrackball = Object.hasOwn(
+            nextColors,
+            BLINKY_TRACKBALL_CONTROL.id
+        )
+        const normalizedEffects = normalizeDesignEffectAssignments(
+            nextEffects,
+            playerCount,
+            { includeTrackball }
+        ) || []
         setCustomColors(nextColors)
         setEffectAssignments(normalizedEffects)
         setActiveProfileName(name)
@@ -131,10 +148,15 @@ export default function useDesignMode({ showToast }) {
 
     const applyEffect = useCallback((effectId, targetId, playerCount = 4) => {
         try {
+            const includeTrackball = Object.hasOwn(
+                customColors,
+                BLINKY_TRACKBALL_CONTROL.id
+            )
             setEffectAssignments(previous => applyBlinkyDesignEffect(previous, {
                 effectId,
                 targetId,
                 playerCount,
+                includeTrackball,
             }))
             showToast(
                 effectId === 'static'
@@ -145,7 +167,7 @@ export default function useDesignMode({ showToast }) {
         } catch (error) {
             showToast(error?.message || 'The design effect could not be applied.', 'error')
         }
-    }, [showToast])
+    }, [customColors, showToast])
 
     // ─── Fill all buttons with selected color ────────────────────────
     const fillAll = useCallback((playerCount = 4) => {
@@ -193,14 +215,23 @@ export default function useDesignMode({ showToast }) {
             return
         }
         const colors = isVersionedProfile ? profile.colors : profile
+        const editableColors = editableColorsOnly(colors, playerCount)
+        const includeTrackball = Object.hasOwn(
+            editableColors,
+            BLINKY_TRACKBALL_CONTROL.id
+        )
         const effects = isVersionedProfile
-            ? normalizeDesignEffectAssignments(profile.effect_assignments, playerCount)
+            ? normalizeDesignEffectAssignments(
+                profile.effect_assignments,
+                playerCount,
+                { includeTrackball }
+            )
             : []
         if (isVersionedProfile && !effects) {
             showToast(`Local draft "${name}" has invalid effect data`, 'error')
             return
         }
-        setCustomColors(editableColorsOnly(colors, playerCount))
+        setCustomColors(editableColors)
         setEffectAssignments(effects || [])
         setActiveProfileName(name)
         showToast(`Loaded local draft "${name}"`, 'success')

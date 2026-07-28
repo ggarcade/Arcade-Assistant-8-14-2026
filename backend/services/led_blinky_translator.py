@@ -167,6 +167,7 @@ LOGICAL_TO_CONTROL = {
     "mouse.right": "MOUSE_RIGHT",
     "aux.1": "AUX_1",
     "aux.2": "AUX_2",
+    "trackball": "CONTROL_TRACKBALL",
 }
 
 CONTROL_TO_LOGICAL = {v: k for k, v in LOGICAL_TO_CONTROL.items()}
@@ -209,6 +210,7 @@ SPECIAL_VENDOR_LABELS = {
     "mouse.right": "MOUSECODE_1_BUTTON2",
     "aux.1": "CUSTOM1",
     "aux.2": "CUSTOM2",
+    "trackball": "TRACKBALL",
 }
 
 DEFAULT_INPUT_CODES = {

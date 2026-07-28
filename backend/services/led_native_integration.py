@@ -100,7 +100,11 @@ class LEDNativeIntegrationService:
         shutil.copy2(self.controls_xml, backup)
         return backup
 
-    async def launch_controls_editor(self) -> Dict[str, Any]:
+    async def launch_controls_editor(
+        self,
+        *,
+        mutation_lease: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         if not self.controls_editor.exists():
             raise FileNotFoundError(f"LEDBlinkyControlsEditor.exe not found at {self.controls_editor}")
         backup = self._controls_backup()
@@ -109,7 +113,13 @@ class LEDNativeIntegrationService:
             cwd=str(self.ledblinky_root),
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
-        asyncio.create_task(self._monitor_controls_editor(process, backup))
+        asyncio.create_task(
+            self._monitor_controls_editor(
+                process,
+                backup,
+                mutation_lease=mutation_lease,
+            )
+        )
         return {
             "success": True,
             "status": "launched",
@@ -119,31 +129,41 @@ class LEDNativeIntegrationService:
             "message": "Native per-game Controls Editor opened; its XML will be validated after close.",
         }
 
-    async def _monitor_controls_editor(self, process: subprocess.Popen, backup: Optional[Path]) -> None:
-        return_code = await asyncio.to_thread(process.wait)
-        valid = self._xml_valid(self.controls_xml)
-        restored = False
-        if not valid and backup and backup.exists():
-            transactional_write_text(
-                drive_root=self.drive_root,
-                target_path=self.controls_xml,
-                text=backup.read_text(encoding="utf-8"),
-                audit_entry={
-                    "scope": "ledblinky_controls_editor",
-                    "action": "ledblinky_controls_editor_invalid_rollback",
-                    "return_code": return_code,
-                },
-            )
-            restored = True
+    async def _monitor_controls_editor(
+        self,
+        process: subprocess.Popen,
+        backup: Optional[Path],
+        *,
+        mutation_lease: Optional[Any] = None,
+    ) -> None:
+        try:
+            return_code = await asyncio.to_thread(process.wait)
             valid = self._xml_valid(self.controls_xml)
-        audit_log.append_strict({
-            "scope": "ledblinky_controls_editor",
-            "action": "ledblinky_controls_editor_closed",
-            "return_code": return_code,
-            "controls_xml_valid": valid,
-            "restored_backup": restored,
-            "backup_path": str(backup.relative_to(self.drive_root)).replace("\\", "/") if backup else None,
-        }, drive_root=self.drive_root)
+            restored = False
+            if not valid and backup and backup.exists():
+                transactional_write_text(
+                    drive_root=self.drive_root,
+                    target_path=self.controls_xml,
+                    text=backup.read_text(encoding="utf-8"),
+                    audit_entry={
+                        "scope": "ledblinky_controls_editor",
+                        "action": "ledblinky_controls_editor_invalid_rollback",
+                        "return_code": return_code,
+                    },
+                )
+                restored = True
+                valid = self._xml_valid(self.controls_xml)
+            audit_log.append_strict({
+                "scope": "ledblinky_controls_editor",
+                "action": "ledblinky_controls_editor_closed",
+                "return_code": return_code,
+                "controls_xml_valid": valid,
+                "restored_backup": restored,
+                "backup_path": str(backup.relative_to(self.drive_root)).replace("\\", "/") if backup else None,
+            }, drive_root=self.drive_root)
+        finally:
+            if mutation_lease is not None:
+                mutation_lease.release()
 
     def write_status_artifact(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         path = self.drive_root / ".aa" / "state" / "ledblinky" / "native_integration.json"

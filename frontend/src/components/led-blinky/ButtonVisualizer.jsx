@@ -22,6 +22,7 @@ import {
 import {
     BLINKY_EFFECT_TARGETS,
     BLINKY_PLAYER_GEOMETRY,
+    BLINKY_TRACKBALL_CONTROL,
     BLINKY_UTILITY_CONTROLS,
     getBlinkyDesignControlIds,
 } from './blinkyControlGeometry'
@@ -303,35 +304,67 @@ function AuxiliaryControls({
 }
 
 // Central trackball target.
-function Trackball({ onClick, calibrationActive = false, compact = false }) {
+function Trackball({
+    color = BLINKY_TRACKBALL_CONTROL.defaultColor,
+    designControl,
+    designEffect,
+    designMode,
+    onClick,
+    calibrationActive = false,
+    compact = false,
+}) {
     const diameter = compact ? 84 : 120
+    const designDescription = describeDesignControl(designControl, designMode)
+    const effectDescription = designEffect
+        ? `${DESIGN_EFFECT_LABELS.get(designEffect.effectId) || designEffect.effectId} effect`
+        : ''
+    const ariaLabel = [
+        calibrationActive ? 'Trackball calibration target' : BLINKY_TRACKBALL_CONTROL.title,
+        designDescription,
+        effectDescription,
+    ].filter(Boolean).join('. ')
     return (
         <div
+            className={designEffect?.animate
+                ? `led-btn--design-effect led-btn--effect-${designEffect.effectId}`
+                : undefined}
             role={onClick ? 'button' : 'img'}
             tabIndex={onClick ? 0 : undefined}
             onClick={onClick}
             onKeyDown={onClick ? (event) => {
                 if (event.key === 'Enter' || event.key === ' ') onClick()
             } : undefined}
-            aria-label={calibrationActive ? 'Trackball calibration target' : 'Trackball'}
-            data-control-id="trackball"
+            aria-label={ariaLabel}
+            data-control-id={BLINKY_TRACKBALL_CONTROL.id}
+            data-design-state={designControl ? designStateForMode(designMode) : undefined}
+            data-effect-id={designEffect?.effectId || undefined}
+            data-effect-target={designEffect?.targetId || undefined}
             style={{
                 width: diameter,
                 height: diameter,
                 borderRadius: '50%',
-                background: 'radial-gradient(circle at 40% 35%, #1a3a4a, #0a1520)',
-                border: '3px solid #0ea5e9',
-                boxShadow: '0 0 20px #0ea5e940, 0 0 40px #0ea5e920, inset 0 0 20px #0ea5e915',
+                background: `radial-gradient(circle at 40% 35%, ${color}, #0a1520 75%)`,
+                border: `3px solid ${color}`,
+                boxShadow: `0 0 20px ${color}80, 0 0 40px ${color}40, inset 0 0 20px ${color}30`,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 cursor: onClick ? 'pointer' : 'default',
                 outline: calibrationActive ? '3px solid #fbbf24' : 'none',
+                ...(designEffect?.animate
+                    ? {
+                        animationDuration: `${designEffect.durationSeconds}s`,
+                        '--blinky-effect-delay': effectDelay(
+                            designEffect,
+                            designEffect.durationSeconds,
+                        ),
+                    }
+                    : {}),
             }}
         >
             <span
                 style={{
-                    color: '#0ea5e9',
+                    color: '#ffffff',
                     fontSize: compact ? 10 : 14,
                     fontWeight: 700,
                     letterSpacing: 2,
@@ -464,6 +497,7 @@ export default function ButtonVisualizer({
     onButtonClick,         // (player, buttonId) => void
     onTrackballClick,
     onAuxiliaryControlClick,
+    includeTrackball = false,
 }) {
     const designIndex = useMemo(() => {
         if (mode === 'design' || mode === 'preview-design') return buildDesignDraftIndex(designDraft)
@@ -511,6 +545,10 @@ export default function ButtonVisualizer({
             + ` · ${DESIGN_EFFECT_TARGET_LABELS.get(assignment.target_id) || assignment.target_id}`
         ))
         .join('  |  ')
+    const trackballClick = (
+        mode === 'calibration'
+        || (mode === 'design' && includeTrackball)
+    ) ? onTrackballClick : undefined
 
     // Design mode is showing intent, so the boards get no vote there. Every
     // other mode is a claim about the cabinet, so a flat live output wins over
@@ -523,7 +561,8 @@ export default function ButtonVisualizer({
     const resolvedColors = useMemo(() => {
         if (showsLiveOutput) {
             return Object.fromEntries(
-                getBlinkyDesignControlIds(playerCount).map(id => [id, liveOutputColor])
+                getBlinkyDesignControlIds(playerCount, { includeTrackball })
+                    .map(id => [id, liveOutputColor])
             )
         }
         const colors = {}
@@ -541,7 +580,14 @@ export default function ButtonVisualizer({
             }
         })
         return designIndex ? { ...colors, ...designIndex.colors } : colors
-    }, [buttonColors, designIndex, liveOutputColor, playerCount, showsLiveOutput])
+    }, [
+        buttonColors,
+        designIndex,
+        includeTrackball,
+        liveOutputColor,
+        playerCount,
+        showsLiveOutput,
+    ])
 
     return (
         <div
@@ -682,7 +728,11 @@ export default function ButtonVisualizer({
                             onButtonClick={onButtonClick}
                         />
                         <Trackball
-                            onClick={mode === 'calibration' ? onTrackballClick : undefined}
+                            color={resolvedColors[BLINKY_TRACKBALL_CONTROL.id]}
+                            designControl={designIndex?.controls?.[BLINKY_TRACKBALL_CONTROL.id]}
+                            designEffect={designEffects?.[BLINKY_TRACKBALL_CONTROL.id]}
+                            designMode={mode}
+                            onClick={trackballClick}
                             calibrationActive={mode === 'calibration'}
                             compact={compact}
                         />
@@ -714,7 +764,11 @@ export default function ButtonVisualizer({
                 />
                 {!showP3P4 && (
                     <Trackball
-                        onClick={mode === 'calibration' ? onTrackballClick : undefined}
+                        color={resolvedColors[BLINKY_TRACKBALL_CONTROL.id]}
+                        designControl={designIndex?.controls?.[BLINKY_TRACKBALL_CONTROL.id]}
+                        designEffect={designEffects?.[BLINKY_TRACKBALL_CONTROL.id]}
+                        designMode={mode}
+                        onClick={trackballClick}
                         calibrationActive={mode === 'calibration'}
                         compact={compact}
                     />

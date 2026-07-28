@@ -1,5 +1,6 @@
 import {
     BLINKY_UTILITY_CONTROLS,
+    BLINKY_TRACKBALL_CONTROL,
     BLINKY_EFFECT_TARGETS,
     getBlinkyEffectTargetControlIds,
     getBlinkyDesignControlIds,
@@ -73,7 +74,8 @@ const DESIGN_EFFECT_CATALOG_KEYS = [
     'preview_kind',
 ]
 const UTILITY_CONTROLS_BY_ID = new Map(
-    BLINKY_UTILITY_CONTROLS.map(control => [control.id, control])
+    [...BLINKY_UTILITY_CONTROLS, BLINKY_TRACKBALL_CONTROL]
+        .map(control => [control.id, control])
 )
 
 const getLegacyDesignControlIds = (playerCount) => Array.from(
@@ -163,10 +165,14 @@ export const normalizeBlinkyDesignEffectCatalog = (value) => {
     return effects
 }
 
-export const normalizeDesignEffectAssignments = (value, playerCount) => {
+export const normalizeDesignEffectAssignments = (
+    value,
+    playerCount,
+    { includeTrackball = false } = {}
+) => {
     if (!Array.isArray(value) || !isBlinkyPlayerCount(playerCount)) return null
 
-    const canonicalOrder = getBlinkyDesignControlIds(playerCount)
+    const canonicalOrder = getBlinkyDesignControlIds(playerCount, { includeTrackball })
     const canonicalIndex = new Map(canonicalOrder.map((controlId, index) => [controlId, index]))
     const seenAssignmentIds = new Set()
     const seenControlIds = new Set()
@@ -178,7 +184,7 @@ export const normalizeDesignEffectAssignments = (value, playerCount) => {
         const effectId = normalizeText(assignment.effect_id, 64)?.toLowerCase()
         const targetId = normalizeText(assignment.target_id, 64)?.toLowerCase()
         const targetControlIds = new Set(
-            getBlinkyEffectTargetControlIds(targetId, playerCount)
+            getBlinkyEffectTargetControlIds(targetId, playerCount, { includeTrackball })
         )
         if (
             !assignmentId
@@ -239,11 +245,16 @@ export const applyBlinkyDesignEffect = (
         targetId,
         playerCount,
         assignmentId,
+        includeTrackball = false,
     } = {}
 ) => {
-    const current = normalizeDesignEffectAssignments(assignments, playerCount)
+    const current = normalizeDesignEffectAssignments(assignments, playerCount, { includeTrackball })
     if (!current) throw new TypeError('Current Blinky effect assignments are invalid.')
-    const targetControlIds = getBlinkyEffectTargetControlIds(targetId, playerCount)
+    const targetControlIds = getBlinkyEffectTargetControlIds(
+        targetId,
+        playerCount,
+        { includeTrackball }
+    )
     if (targetControlIds.length === 0) {
         throw new TypeError('Choose an effect target available in this player layout.')
     }
@@ -256,7 +267,7 @@ export const applyBlinkyDesignEffect = (
         .filter(assignment => assignment.control_ids.length > 0)
 
     if (effectId === 'static' || effectId === null) {
-        return normalizeDesignEffectAssignments(remaining, playerCount)
+        return normalizeDesignEffectAssignments(remaining, playerCount, { includeTrackball })
     }
     if (!BLINKY_DESIGN_EFFECT_IDS.has(effectId)) {
         throw new TypeError('Choose a supported Blinky design effect.')
@@ -270,7 +281,7 @@ export const applyBlinkyDesignEffect = (
             control_ids: targetControlIds,
         },
     ]
-    const normalized = normalizeDesignEffectAssignments(next, playerCount)
+    const normalized = normalizeDesignEffectAssignments(next, playerCount, { includeTrackball })
     if (!normalized) throw new TypeError('The Blinky effect assignment could not be applied.')
     return normalized
 }
@@ -280,7 +291,11 @@ export const applyBlinkyDesignEffect = (
  * Semantic targets that still exist keep their effect; unavailable player-only
  * targets are dropped. Strict draft/proposal validation remains unchanged.
  */
-export const reconcileDesignEffectAssignments = (assignments, playerCount) => {
+export const reconcileDesignEffectAssignments = (
+    assignments,
+    playerCount,
+    { includeTrackball = false } = {}
+) => {
     if (!Array.isArray(assignments) || !isBlinkyPlayerCount(playerCount)) return []
 
     return assignments.reduce((current, assignment) => {
@@ -290,6 +305,7 @@ export const reconcileDesignEffectAssignments = (assignments, playerCount) => {
                 targetId: assignment?.target_id,
                 playerCount,
                 assignmentId: assignment?.assignment_id,
+                includeTrackball,
             })
         } catch {
             return current
@@ -321,10 +337,14 @@ export const normalizeDesignDraft = (value) => {
         || !value.players.every((player, index) => player === expectedPlayers[index])
     ) return null
 
+    if (!Array.isArray(value.controls)) return null
+    const includeTrackball = !isLegacyDraft && value.controls.some(control => (
+        String(control?.control_id || '').trim().toLowerCase() === BLINKY_TRACKBALL_CONTROL.id
+    ))
     const expectedControlIds = isLegacyDraft
         ? getLegacyDesignControlIds(value.player_count)
-        : getBlinkyDesignControlIds(value.player_count)
-    if (!Array.isArray(value.controls) || value.controls.length !== expectedControlIds.length) return null
+        : getBlinkyDesignControlIds(value.player_count, { includeTrackball })
+    if (value.controls.length !== expectedControlIds.length) return null
 
     const controlsById = new Map()
     for (const control of value.controls) {
@@ -386,7 +406,11 @@ export const normalizeDesignDraft = (value) => {
         }))
         : []
     const effectAssignments = isCurrentDraft
-        ? normalizeDesignEffectAssignments(value.effect_assignments, value.player_count)
+        ? normalizeDesignEffectAssignments(
+            value.effect_assignments,
+            value.player_count,
+            { includeTrackball }
+        )
         : []
     if (!effectAssignments) return null
     return {
@@ -409,6 +433,7 @@ export const normalizeDesignDraft = (value) => {
 export function captureBlinkyDesignDraft({
     colors,
     effectAssignments = [],
+    includeTrackball,
     playerCount,
     legend = {},
     draftId,
@@ -428,7 +453,12 @@ export function captureBlinkyDesignDraft({
         `blinky_design_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
     )
     const players = Array.from({ length: playerCount }, (_, index) => index + 1)
-    const controls = getBlinkyDesignControlIds(playerCount).map((controlId) => {
+    const shouldIncludeTrackball = includeTrackball
+        ?? Boolean(normalizedColors[BLINKY_TRACKBALL_CONTROL.id])
+    const controls = getBlinkyDesignControlIds(
+        playerCount,
+        { includeTrackball: shouldIncludeTrackball }
+    ).map((controlId) => {
         const utilityControl = UTILITY_CONTROLS_BY_ID.get(controlId)
         if (utilityControl) {
             return {
@@ -656,10 +686,9 @@ export function buildBlinkyVisualizerState({
     const requestedPaintedIds = mode === 'design' && Array.isArray(paintedControlIds)
         ? paintedControlIds
         : []
-    const allowedControlIds = new Set(
-        getBlinkyDesignControlIds(normalizedVisibleDraft.player_count)
-    )
-    const normalizedPaintedIds = getBlinkyDesignControlIds(normalizedVisibleDraft.player_count)
+    const visibleControlIds = normalizedVisibleDraft.controls.map(control => control.control_id)
+    const allowedControlIds = new Set(visibleControlIds)
+    const normalizedPaintedIds = visibleControlIds
         .filter(controlId => (
             allowedControlIds.has(controlId)
             && requestedPaintedIds.includes(controlId)

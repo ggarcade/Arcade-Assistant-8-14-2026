@@ -8,9 +8,12 @@ import {
   captureBlinkyDesignDraft,
 } from '../blinkyLayoutPreference.js'
 import {
+  BLINKY_TRACKBALL_CONTROL,
+  getAvailableBlinkyEffectTargets,
   getBlinkyDesignControlIds,
   normalizeBlinkyDesignControlId,
 } from '../blinkyControlGeometry.js'
+import { editableColorsOnly } from '../../../hooks/useDesignMode.js'
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 
@@ -19,11 +22,14 @@ const visualizer = read('../ButtonVisualizer.jsx')
 const palette = read('../ColorPalette.jsx')
 const styles = read('../LEDBlinkyPanel.css')
 const designMode = read('../../../hooks/useDesignMode.js')
+const panelState = read('../../../hooks/useLEDPanelState.js')
 const contextAssembler = read('../blinkyContextAssembler.js')
+const client = read('../../../services/ledBlinkyClient.js')
 
 const frozenUtilityDraft = () => captureBlinkyDesignDraft({
   playerCount: 2,
   draftId: 'try_utility_design',
+  includeTrackball: false,
   colors: {
     'p1.button4': '#010203',
     'mouse.left': '#112233',
@@ -35,16 +41,27 @@ const frozenUtilityDraft = () => captureBlinkyDesignDraft({
   },
 })
 
-test('ML, MR, A1, and A2 use the same editable color path as player buttons', () => {
+test('utility controls use the same editable color path as player buttons', () => {
   assert.deepEqual(
     getBlinkyDesignControlIds(2).slice(-4).map(normalizeBlinkyDesignControlId),
     ['mouse.left', 'mouse.right', 'aux.1', 'aux.2']
   )
-  assert.equal(normalizeBlinkyDesignControlId('trackball'), null)
+  assert.equal(normalizeBlinkyDesignControlId('trackball'), 'trackball')
   assert.equal(normalizeBlinkyDesignControlId('unknown.control'), null)
   assert.match(designMode, /normalizeBlinkyDesignControlId/)
   assert.match(designMode, /paintLogicalButton/)
   assert.match(designMode, /editableColorsOnly/)
+  assert.deepEqual(
+    editableColorsOnly({
+      'p1.button1': '#010203',
+      trackball: '#123456',
+      'unknown.control': '#FFFFFF',
+    }, 2),
+    {
+      'p1.button1': '#010203',
+      trackball: '#123456',
+    }
+  )
   assert.match(
     designMode,
     /fillAll[\s\S]{0,350}getBlinkyDesignControlIds\(playerCount\)\.map\(controlId => \[controlId, selectedColor\]\)/
@@ -105,6 +122,67 @@ test('utility controls survive capture, preview indexing, and proposed/saved vis
       utilityControls
     )
   }
+})
+
+test('Trackball joins new drafts only when the commercial capability is complete', () => {
+  const withoutTrackball = frozenUtilityDraft()
+  const withTrackball = captureBlinkyDesignDraft({
+    playerCount: 2,
+    draftId: 'try_trackball_design',
+    includeTrackball: true,
+    colors: { trackball: '#123456' },
+  })
+  const visualizerState = buildBlinkyVisualizerState({
+    renderState: {
+      mode: 'design',
+      designProposal: null,
+      designDraft: withTrackball,
+    },
+    paintedControlIds: ['trackball'],
+    visibleDraft: withTrackball,
+  })
+
+  assert.equal(withoutTrackball.controls.length, 24)
+  assert.equal(withoutTrackball.controls.some(control => control.control_id === 'trackball'), false)
+  assert.equal(withTrackball.controls.length, 25)
+  assert.deepEqual(withTrackball.controls.at(-1), {
+    control_id: BLINKY_TRACKBALL_CONTROL.id,
+    player: null,
+    kind: 'utility',
+    physical_button: null,
+    legend_label: BLINKY_TRACKBALL_CONTROL.title,
+    color: '#123456',
+  })
+  assert.deepEqual(
+    getBlinkyDesignControlIds(2, { includeTrackball: true }).slice(-5),
+    ['mouse.left', 'mouse.right', 'aux.1', 'aux.2', 'trackball']
+  )
+  assert.equal(
+    getAvailableBlinkyEffectTargets(2)
+      .find(target => target.id === 'left_utilities').label,
+    'ML / MR / A1 / A2'
+  )
+  assert.equal(
+    getAvailableBlinkyEffectTargets(2, { includeTrackball: true })
+      .find(target => target.id === 'left_utilities').label,
+    'ML / MR / A1 / A2 / Trackball'
+  )
+  assert.deepEqual(visualizerState.painted_control_ids, ['trackball'])
+
+  assert.match(panel, /available_utility_controls/)
+  assert.match(panel, /available_utility_controls\.includes\(BLINKY_TRACKBALL_CONTROL\.id\)/)
+  assert.match(panel, /includeTrackball=\{includeTrackball\}/)
+  assert.match(panel, /captureBlinkyDesignDraft\(\{[\s\S]{0,220}includeTrackball/)
+  assert.match(
+    panelState,
+    /mode === 'calibration'[\s\S]{0,120}wizard\.confirmTrackball\(\)[\s\S]{0,120}mode === 'design'[\s\S]{0,120}design\.paintLogicalButton\(BLINKY_TRACKBALL_CONTROL\.id\)/
+  )
+  assert.match(
+    visualizer,
+    /mode === 'calibration'[\s\S]{0,120}mode === 'design' && includeTrackball[\s\S]{0,80}\? onTrackballClick/
+  )
+  assert.doesNotMatch(visualizer, /onAuxiliaryControlClick\(BLINKY_TRACKBALL_CONTROL\.id\)/)
+  assert.match(visualizer, /background: `radial-gradient[\s\S]{0,100}\$\{color\}/)
 })
 
 test('Try is a transient read-only mode with no preference or writable draft', () => {
@@ -184,6 +262,154 @@ test('Try and Try-to-Use remain hardware-free and only Use exposes a writable fr
     designContextAssembler,
     /safeFetch\(|fetch\(|runLED\(|clearLED\(|signalSpeaking|speakAs|ttsClient/i
   )
+})
+
+test('cabinet Try is a separate bounded workflow that restores neutral DEFAULT without publishing', () => {
+  const actionErrorFormatter = panel.match(
+    /const blinkyActionError = \(error,[\s\S]*?\n\}/
+  )?.[0] || ''
+  const screenTryHandler = panel.match(
+    /const handleTryDesign = useCallback\(\(\) => \{[\s\S]*?\n  \}, \[[^\]]+\]\)/
+  )?.[0] || ''
+  const cabinetStartHandler = panel.match(
+    /const handleStartCabinetTry = useCallback\(async \(\) => \{[\s\S]*?\n  \}, \[[^\]]+\]\)/
+  )?.[0] || ''
+  const cabinetStopHandler = panel.match(
+    /const handleStopCabinetTry = useCallback\(async \(\) => \{[\s\S]*?\n  \}, \[[^\]]+\]\)/
+  )?.[0] || ''
+
+  assert.match(palette, /Try on cabinet \\u2014 15s/)
+  assert.match(palette, /Cabinet Try active \\u2014 \$\{cabinetTrySeconds\}s remaining/)
+  assert.match(palette, /Returning to DEFAULT/)
+  assert.match(
+    palette,
+    /cabinetTryStatus === 'error' && cabinetTryCanStop[\s\S]{0,100}'Retry return to DEFAULT'/
+  )
+  assert.match(palette, /role=\{cabinetTryStatus === 'error' \? 'alert' : 'status'\}/)
+  assert.match(palette, /This does not publish the design/)
+  assert.match(
+    panel,
+    /const cabinetTryDraft = renderState\.mode === 'preview-design'[\s\S]{0,180}previewDesignDraft[\s\S]{0,180}editableDesignDraft/
+  )
+  assert.match(panel, /cabinetTryReady=\{cabinetTryReady\}/)
+  assert.match(panel, /cabinetTryCanStop=\{Boolean\(cabinetTry\.tryId\)\}/)
+  assert.match(cabinetStartHandler, /draft: cabinetTryDraft/)
+  assert.match(cabinetStartHandler, /durationSeconds: BLINKY_DESIGN_PHYSICAL_TRY_SECONDS/)
+  assert.match(
+    cabinetStartHandler,
+    /catch \(startError\)[\s\S]*getBlinkyDesignPhysicalTryStatus\(\)[\s\S]*recoveredState/
+  )
+  assert.match(cabinetStartHandler, /startError\?\.payload/)
+  assert.match(
+    actionErrorFormatter,
+    /const primaryMessage = detailMessage[\s\S]{0,180}payload\?\.error[\s\S]{0,80}error\?\.error[\s\S]{0,80}error\?\.message/
+  )
+  assert.match(
+    actionErrorFormatter,
+    /const restoreMessage = error\?\.restore_message[\s\S]{0,160}`\$\{primaryMessage\} Restore: \$\{restoreMessage\}`/
+  )
+  assert.ok(
+    actionErrorFormatter.indexOf('const primaryMessage')
+      < actionErrorFormatter.indexOf('const restoreMessage'),
+    'the semantic Try failure remains primary and restore outcome is cleanup context'
+  )
+  const acceptedStateGuard = cabinetStartHandler.indexOf('!nextState.tryId')
+  const acceptedStateWrite = cabinetStartHandler.indexOf('setCabinetTry(nextState)')
+  const startedToast = cabinetStartHandler.indexOf('Cabinet Try started for 15 seconds.')
+  const rejectedStartCatch = cabinetStartHandler.indexOf('catch (startError)')
+  assert.ok(
+    acceptedStateGuard >= 0
+      && acceptedStateWrite > acceptedStateGuard
+      && startedToast > acceptedStateWrite
+      && rejectedStartCatch > startedToast,
+    'a rejected semantic start cannot reach running state or the started toast'
+  )
+  assert.match(cabinetStopHandler, /stopBlinkyDesignPhysicalTry\(tryId\)/)
+  assert.match(
+    cabinetStopHandler,
+    /nextState\.status === 'idle'[\s\S]*no neutral DEFAULT restore is claimed/
+  )
+  assert.match(panel, /getBlinkyDesignPhysicalTryStatus\(\)/)
+  assert.match(panel, /BLINKY_DESIGN_PHYSICAL_TRY_POLL_MS = 1000/)
+  assert.match(
+    panel,
+    /\['starting', 'running', 'restoring', 'error'\]\.includes\(cabinetTry\.status\)/
+  )
+  assert.match(
+    panel,
+    /status === 'preparing' \|\| status === 'starting'[\s\S]{0,460}status: 'starting'/
+  )
+  assert.match(panel, /status === 'restoring'[\s\S]{0,460}status: 'restoring'/)
+  assert.match(
+    panel,
+    /status === 'restore_failed'[\s\S]{0,120}status: 'error'[\s\S]{0,80}tryId/
+  )
+  assert.match(panel, /restore_message/)
+  assert.doesNotMatch(
+    screenTryHandler,
+    /PhysicalTry|stopLEDEffects|previewBlinkyDesignPublication|applyBlinkyDesignPublication/
+  )
+  assert.doesNotMatch(
+    `${cabinetStartHandler}\n${cabinetStopHandler}`,
+    /previewBlinkyDesignPublication|applyBlinkyDesignPublication|saveBlinkyDesignPreference/
+  )
+
+  assert.match(
+    client,
+    /getBlinkyDesignPhysicalTryStatus[\s\S]{0,160}\/design\/physical-try\/status/
+  )
+  assert.match(
+    client,
+    /startBlinkyDesignPhysicalTry[\s\S]{0,260}\/design\/physical-try\/start[\s\S]{0,180}duration_seconds: durationSeconds/
+  )
+  assert.match(
+    client,
+    /stopBlinkyDesignPhysicalTry[\s\S]{0,220}\/design\/physical-try\/stop[\s\S]{0,160}try_id: tryId/
+  )
+  assert.doesNotMatch(
+    client.match(
+      /startBlinkyDesignPhysicalTry[\s\S]*?stopBlinkyDesignPhysicalTry[\s\S]*?\n\)/
+    )?.[0] || '',
+    /design\/publication|effects\/stop/
+  )
+})
+
+test('an accepted cabinet Try locks design edits and releases stale solid-output claims', () => {
+  assert.match(
+    panel,
+    /const cabinetTryLocksDesign = Boolean\([\s\S]{0,100}cabinetTry\.tryId[\s\S]{0,140}\['starting', 'running', 'restoring', 'error'\]\.includes\(cabinetTry\.status\)/
+  )
+  assert.match(
+    panel,
+    /const cabinetTryReplacesLiveOutput = Boolean\([\s\S]{0,100}cabinetTry\.tryId[\s\S]{0,100}cabinetTry\.status === 'restored'/
+  )
+  assert.match(
+    panel,
+    /if \(cabinetTryReplacesLiveOutput\) setLiveOutputColor\(null\)/
+  )
+  assert.match(
+    panel,
+    /onButtonClick=\{cabinetTryLocksDesign \? undefined : panel\.handleButtonClick\}/
+  )
+  assert.match(
+    panel,
+    /onTrackballClick=\{cabinetTryLocksDesign \? undefined : panel\.handleTrackballClick\}/
+  )
+  assert.match(
+    panel,
+    /cabinetTryLocksDesign \? undefined : panel\.handleLogicalButtonClick/
+  )
+  assert.match(panel, /editingLocked=\{cabinetTryLocksDesign\}/)
+  assert.ok(
+    (palette.match(/disabled=\{editingLocked/g) || []).length >= 8,
+    'palette, effects, and local-draft editing stay disabled while the Try owns the cabinet'
+  )
+
+  const cabinetTryButton = palette.match(
+    /onClick=\{cabinetTryCanStop \? onStopCabinetTry : onStartCabinetTry\}[\s\S]{0,180}disabled=\{cabinetTryBusy \|\| \(!cabinetTryCanStop && !cabinetTryReady\)\}/
+  )?.[0] || ''
+  assert.ok(cabinetTryButton)
+  assert.doesNotMatch(cabinetTryButton, /editingLocked/)
 })
 
 test('the integrated Try review remains compact at the cabinet 1280x720 viewport', () => {
