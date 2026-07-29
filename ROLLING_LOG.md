@@ -10425,3 +10425,29 @@ No live Cemu configuration was applied during this software pass.
   addressing and actual photon colors remain the final hardware acceptance.
 - Full handoff:
   `logs/2026-07-28-ledblinky-design-try-repair.md`.
+
+## 2026-07-28 - LED Blinky Session 1 / 2P-4P Marry Checkpoint
+
+- Replaced the fixed 28-control marry assumption with a proven live-topology
+  contract: PactoTech 2000T selects 2P/28 and PactoTech 4000T selects 4P/48.
+- Preserved the proven 2P order and added only canonical P3/P4 controls. The
+  session freezes topology and fails closed on proof drift, multiple encoders,
+  non-pollable XInput slots, incomplete Chuck pins, incomplete wizard RGB, or
+  physical endpoint aliases anywhere in the legend.
+- Version-2 cabinet bindings now persist and validate player topology and
+  geometry while remaining backward-compatible with existing 2P records.
+- Corrected the live Windows enumeration boundary: Pacto detection remains on
+  the backend request thread where the OS exposes it reliably.
+- Verification is green: 43 focused, 503 broad backend, 68 frontend, Vite
+  production build, Python compilation, live API checks, and independent
+  architecture review.
+- Local checkpoint commit:
+  `0ef613f71cd79a8ea66dd324c9115ba5e322a31f`; no push.
+- Live handoff: LEDBlinky PID 25580 unchanged; backend PIDs 24068/19444;
+  preferences revision 8 neutral with zero effects; authoritative wizard legend
+  unchanged at SHA-256
+  `CEE9EA0E6571E9139F08931A5C94E48D45178B99E3D23837670515A302E4B094`.
+- The listener remains armed at 2P, 0/28, `p1.button1`, cue visible, no error.
+  Next: complete/Finish the 28-control pass, clear `cabinet_binding_missing`,
+  and obtain the post-Try owner photon confirmation. Physical 4P validation
+  waits for an actual 4000T clone.
