@@ -32,6 +32,7 @@ import re
 import subprocess
 import threading
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, Callable, Iterable, List
@@ -2317,21 +2318,85 @@ class BlinkyProcessManager:
         self,
         controller_ids: Optional[Iterable[Any]] = None,
     ) -> Dict[str, Any]:
-        pre_clear = await self.all_off(controller_ids)
-        animation = await self.stop_animation()
-        final_clear = await self.all_off(controller_ids)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5.0
+        mutation_error = None
+
+        with ExitStack() as ownership:
+            while True:
+                try:
+                    ownership.enter_context(
+                        led_mutation_scope(
+                            self.working_directory.parent,
+                            purpose="LEDBlinky effects stop",
+                        )
+                    )
+                    break
+                except LEDMutationLockError as exc:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        mutation_error = (
+                            "Timed out after 5 seconds waiting for the active "
+                            f"LEDBlinky mutation to finish: {exc}"
+                        )
+                        break
+                    await asyncio.sleep(min(0.05, remaining))
+
+            if mutation_error is None:
+                # The command helpers keep their Physical Try checks. Their
+                # nested mutation scopes reuse this task's one lease owner.
+                pre_clear = await self.all_off(controller_ids)
+                animation = await self.stop_animation()
+                final_clear = await self.all_off(controller_ids)
+
+        if mutation_error is not None:
+            boards = self._normalize_controller_ids(controller_ids)
+            pre_clear = {
+                "success": False,
+                "event": "all_off",
+                "message": mutation_error,
+                "controllers": boards,
+            }
+            animation = {
+                "success": False,
+                "event": "animation_stop",
+                "message": mutation_error,
+            }
+            final_clear = {
+                "success": False,
+                "event": "all_off",
+                "message": mutation_error,
+                "controllers": boards,
+            }
+
         cleared = bool(pre_clear.get("success") or final_clear.get("success"))
         warning = None
         if not animation.get("success"):
-            warning = (
-                f"Animation stop reported {animation.get('message') or 'failure'}, "
-                "but all-off was sent to the LED-Wiz outputs."
+            animation_failure = animation.get("message") or "failure"
+            if cleared:
+                warning = (
+                    f"Animation stop reported {animation_failure}, "
+                    "but all-off was sent to the LED-Wiz outputs."
+                )
+            else:
+                warning = f"Animation stop reported {animation_failure}."
+
+        if cleared:
+            message = "Effects stopped and LED outputs cleared."
+        else:
+            pre_clear_failure = pre_clear.get("message") or "unknown failure"
+            final_clear_failure = final_clear.get("message") or "unknown failure"
+            message = (
+                "LED output clear failed "
+                f"(pre-clear: {pre_clear_failure}; "
+                f"final clear: {final_clear_failure})"
             )
+
         return {
             "success": cleared,
             "event": "effects_stop",
             "cleared": cleared,
-            "message": "Effects stopped and LED outputs cleared." if cleared else "Failed to clear LED outputs.",
+            "message": message,
             "warning": warning,
             "pre_clear": pre_clear,
             "animation": animation,

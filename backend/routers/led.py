@@ -9,7 +9,7 @@ import math
 import os
 import re
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional
@@ -21,7 +21,13 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from ..constants.paths import Paths
 from ..services.blinky_service import BlinkyProcessManager, BlinkyService
-from ..services.cabinet_bindings import CabinetBindingError, CabinetBindingStore, MARRY_SEQUENCE
+from ..services.cabinet_bindings import (
+    CabinetBindingError,
+    CabinetBindingStore,
+    MARRY_SEQUENCE,
+    marry_sequence_for_player_mode,
+)
+from ..services.chuck_cabinet_snapshot import build_chuck_cabinet_snapshot
 from ..services.blinky_constitution import (
     BlinkyCapabilityFault,
     reject_voice_write as reject_blinky_voice_write,
@@ -39,6 +45,8 @@ from ..services.led_engine.led_channel_mapping_service import LEDChannelMappingS
 from ..services.led_engine.state import LEDChannelAssignment
 from ..services.led_engine.ws_protocol import InvalidLEDMessage, parse_ws_message
 from ..services.led_game_profiles import LEDGameProfileStore
+from ..services.chuck.input_proof import load_accepted_input_proof
+from ..services.usb_detector import detect_arcade_boards
 from ..services.led_lighting_assignments import (
     LEDLightingAssignmentError,
     LEDLightingAssignmentService,
@@ -67,6 +75,17 @@ WS_REGISTRY_ATTR = "_led_ws_registry"
 _marry_state: Dict[str, Any] = {}
 _marry_latest_event: Optional[Dict[str, Any]] = None
 _marry_event_handler = None
+_marry_event_loop = None
+_marry_event_queue = None
+_marry_worker_task = None
+_marry_input_service = None
+_marry_input_claimed = False
+_marry_lifecycle_lock = asyncio.Lock()
+
+MARRY_INPUT_OWNER = "led-cabinet-marry"
+MARRY_CUE_LOCK_WAIT_SECONDS = 2.0
+MARRY_CUE_ON_SECONDS = 0.2
+MARRY_CUE_OFF_SECONDS = 0.12
 
 
 def _ws_registry(app_state) -> Dict[str, Any]:
@@ -556,6 +575,322 @@ def _cabinet_binding_store(request: Request) -> CabinetBindingStore:
     return CabinetBindingStore(Path(request.app.state.drive_root))
 
 
+def _proof_player_capacity(accepted_proof: Dict[str, Any]) -> int:
+    expected_source = accepted_proof.get("expected_source")
+    if not isinstance(expected_source, dict):
+        raise HTTPException(
+            status_code=409,
+            detail="Accepted cabinet input proof has no authoritative topology.",
+        )
+
+    selected_authority = (
+        expected_source.get("selected_authority")
+        if isinstance(expected_source.get("selected_authority"), dict)
+        else {}
+    )
+    declared_counts: list[int] = []
+    for raw_count in (
+        expected_source.get("players"),
+        selected_authority.get("players_supported"),
+    ):
+        if raw_count is None or str(raw_count).strip() == "":
+            continue
+        try:
+            declared_counts.append(int(raw_count))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Accepted cabinet input proof has an invalid player count: {raw_count!r}",
+            ) from exc
+
+    if not declared_counts:
+        raise HTTPException(
+            status_code=409,
+            detail="Accepted cabinet input proof does not establish a player count.",
+        )
+    if len(set(declared_counts)) != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Accepted cabinet input proof contains contradictory player counts.",
+        )
+
+    player_capacity = declared_counts[0]
+    if player_capacity not in {2, 4}:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cabinet marry supports only a proven two-player or four-player "
+                f"topology, not {player_capacity} players."
+            ),
+        )
+    return player_capacity
+
+
+def _canonical_xinput_interfaces(
+    interfaces: Any,
+    *,
+    source_name: str,
+    player_capacity: int,
+) -> set[str]:
+    """Require one canonical XInput interface for every proven player slot."""
+
+    if not isinstance(interfaces, list) or not interfaces:
+        raise HTTPException(
+            status_code=409,
+            detail=f"The {source_name} does not identify its XInput player slots.",
+        )
+
+    normalized_interfaces = {
+        str(interface).strip().upper()
+        for interface in interfaces
+        if str(interface).strip()
+    }
+    invalid_interfaces = sorted(
+        interface
+        for interface in normalized_interfaces
+        if re.fullmatch(r"IG_\d{2}", interface) is None
+    )
+    if invalid_interfaces:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The {source_name} contains non-canonical XInput interfaces: "
+                f"{invalid_interfaces}"
+            ),
+        )
+    if len(normalized_interfaces) != player_capacity:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The {source_name} exposes {len(normalized_interfaces)} XInput "
+                f"slots for a {player_capacity}-player cabinet."
+            ),
+        )
+    expected_interfaces = {
+        f"IG_{player_index:02d}"
+        for player_index in range(player_capacity)
+    }
+    if normalized_interfaces != expected_interfaces:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"The {source_name} must expose the pollable XInput slots "
+                f"{sorted(expected_interfaces)}, not {sorted(normalized_interfaces)}."
+            ),
+        )
+    return normalized_interfaces
+
+
+def _authoritative_cabinet_count(live_boards: List[Dict[str, Any]]) -> int:
+    """Deduplicate faces of one encoder while rejecting multiple live cabinets."""
+
+    physical_authorities: set[tuple[str, ...]] = set()
+    for index, board in enumerate(live_boards):
+        if (
+            not isinstance(board, dict)
+            or board.get("detected", True) is False
+            or board.get("authority_status") != "cabinet_authoritative"
+        ):
+            continue
+
+        parent_hub = str(board.get("parent_hub") or "").strip().upper()
+        raw_device_ids = tuple(
+            sorted(
+                str(device_id).strip().upper()
+                for device_id in (board.get("raw_device_ids") or [])
+                if str(device_id).strip()
+            )
+        )
+        if parent_hub:
+            identity = ("parent_hub", parent_hub)
+        elif raw_device_ids:
+            identity = ("raw_devices", *raw_device_ids)
+        else:
+            identity = ("candidate", str(index))
+        physical_authorities.add(identity)
+
+    return len(physical_authorities)
+
+
+def _resolve_marry_topology(request: Request) -> Dict[str, Any]:
+    """Bind this session to live cabinet authority and its matching proof."""
+
+    accepted_proof = load_accepted_input_proof(request.app.state.drive_root)
+    if (
+        not isinstance(accepted_proof, dict)
+        or accepted_proof.get("status") != "accepted"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cabinet marry requires an accepted physical input proof "
+                "for the authoritative encoder."
+            ),
+        )
+
+    if str(accepted_proof.get("backend") or "").strip().lower() != "xinput":
+        raise HTTPException(
+            status_code=409,
+            detail="Cabinet marry requires an accepted XInput proof.",
+        )
+
+    try:
+        live_boards = detect_arcade_boards()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cabinet marry could not scan the live encoder topology: {exc}",
+        ) from exc
+    authoritative_count = _authoritative_cabinet_count(live_boards)
+    if authoritative_count != 1:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cabinet marry requires exactly one live cabinet-authoritative "
+                f"encoder, but found {authoritative_count}."
+            ),
+        )
+
+    snapshot = build_chuck_cabinet_snapshot(
+        Path(request.app.state.drive_root),
+        live_boards=live_boards,
+        accepted_proof=accepted_proof,
+    )
+    board = snapshot.get("board")
+    proof_status = snapshot.get("input_proof")
+    topology = snapshot.get("topology")
+    if (
+        not isinstance(board, dict)
+        or board.get("authority_status") != "cabinet_authoritative"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Cabinet marry could not identify one live cabinet-authoritative encoder.",
+        )
+    if (
+        not isinstance(proof_status, dict)
+        or proof_status.get("status") != "ready"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The accepted input proof does not match the live cabinet encoder.",
+        )
+    if not isinstance(topology, dict):
+        raise HTTPException(
+            status_code=409,
+            detail="The live cabinet encoder did not report a usable player topology.",
+        )
+
+    try:
+        live_capacity = int(topology.get("player_capacity") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="The live cabinet encoder reported an invalid player capacity.",
+        ) from exc
+    proof_capacity = _proof_player_capacity(accepted_proof)
+    if live_capacity not in {2, 4}:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The live cabinet must prove exactly two or four players before "
+                "the marry pass can start."
+            ),
+        )
+    if proof_capacity != live_capacity:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Accepted proof describes {proof_capacity} players, but the live "
+                f"cabinet reports {live_capacity}."
+            ),
+        )
+
+    expected_source = accepted_proof["expected_source"]
+    selected_authority = (
+        expected_source.get("selected_authority")
+        if isinstance(expected_source.get("selected_authority"), dict)
+        else {}
+    )
+    proof_registry_id = (
+        selected_authority.get("registry_id")
+        or expected_source.get("registry_id")
+    )
+    live_registry_id = board.get("registry_id")
+    if (
+        proof_registry_id
+        and live_registry_id
+        and proof_registry_id != live_registry_id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Accepted proof belongs to a different cabinet encoder model.",
+        )
+
+    proof_interfaces = _canonical_xinput_interfaces(
+        expected_source.get("xinput_interfaces"),
+        source_name="accepted proof",
+        player_capacity=live_capacity,
+    )
+    live_interfaces = _canonical_xinput_interfaces(
+        board.get("xinput_interfaces"),
+        source_name="live cabinet",
+        player_capacity=live_capacity,
+    )
+    if proof_interfaces != live_interfaces:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The accepted proof and live cabinet expose different XInput "
+                "player slots."
+            ),
+        )
+
+    player_mode = f"{live_capacity}p"
+    return {
+        "accepted_proof": accepted_proof,
+        "player_mode": player_mode,
+        "player_count": live_capacity,
+        "topology_source": snapshot.get("schema_version"),
+        "board_registry_id": live_registry_id,
+    }
+
+
+def _active_marry_sequence() -> tuple[str, ...]:
+    if not _marry_state:
+        return MARRY_SEQUENCE
+
+    player_mode = str(_marry_state.get("player_mode") or "").strip().lower()
+    try:
+        expected_sequence = marry_sequence_for_player_mode(player_mode)
+    except CabinetBindingError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Active cabinet marry topology is invalid: {exc}",
+        ) from exc
+
+    session_sequence = _marry_state.get("control_sequence")
+    normalized_sequence = (
+        tuple(str(control) for control in session_sequence)
+        if isinstance(session_sequence, tuple)
+        else ()
+    )
+    expected_player_count = 4 if player_mode == "4p" else 2
+    try:
+        saved_player_count = int(_marry_state.get("player_count"))
+    except (TypeError, ValueError):
+        saved_player_count = 0
+    if (
+        normalized_sequence != expected_sequence
+        or saved_player_count != expected_player_count
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Active cabinet marry topology changed during the session.",
+        )
+    return normalized_sequence
+
+
 def _reject_blinky_voice_write(request: Request, action: str) -> None:
     try:
         confirmed = str(request.headers.get("x-aa-voice-confirmed") or "").strip().lower() == "true"
@@ -577,70 +912,612 @@ def _marry_event_payload(event: Any) -> Dict[str, Any]:
     }
 
 
-async def _flash_marry_control(request: Request, logical_control: str) -> List[Dict[str, Any]]:
-    is_direction = logical_control.rsplit(".", 1)[-1] in {"up", "down", "left", "right"}
+def _marry_is_direction(logical_control: Optional[str]) -> bool:
+    return bool(
+        logical_control
+        and logical_control.rsplit(".", 1)[-1] in {"up", "down", "left", "right"}
+    )
+
+
+def _marry_control_outputs(
+    request: Request,
+    logical_control: Optional[str],
+) -> Dict[str, Dict[str, Any]]:
+    if not logical_control:
+        return {}
+
+    is_direction = _marry_is_direction(logical_control)
     try:
         outputs = _cabinet_binding_store(request).resolve_led_outputs(logical_control)
     except CabinetBindingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not outputs:
         if is_direction:
-            return []
+            return {}
         raise HTTPException(status_code=422, detail=f"{logical_control} has no calibrated RGB LED channels")
     if set(outputs) != {"red", "green", "blue"}:
         raise HTTPException(status_code=422, detail=f"{logical_control} does not have a complete RGB calibration")
+    return outputs
+
+
+def _marry_mapped_channels(
+    logical_control: str,
+    outputs: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    return {
+        f"{logical_control}.{component}": entry
+        for component, entry in outputs.items()
+    }
+
+
+@asynccontextmanager
+async def _marry_mutation_scope(request: Request, *, purpose: str):
+    """Wait briefly for ordinary LED work, then own one complete marry cue."""
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + MARRY_CUE_LOCK_WAIT_SECONDS
+
+    with ExitStack() as ownership:
+        while True:
+            try:
+                owner = ownership.enter_context(
+                    led_mutation_scope(
+                        Path(request.app.state.drive_root),
+                        purpose=purpose,
+                    )
+                )
+                break
+            except LEDMutationLockError as exc:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Timed out after 2 seconds waiting to show the "
+                            f"cabinet marry cue: {exc}"
+                        ),
+                    ) from exc
+                await asyncio.sleep(min(0.05, remaining))
+
+        yield owner
+
+
+async def _transition_marry_cue(
+    request: Request,
+    *,
+    current_control: Optional[str],
+    next_control: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Clear the old cue, visibly pulse the next control, and leave it lit."""
+
+    current_outputs = _marry_control_outputs(request, current_control)
+    next_outputs = _marry_control_outputs(request, next_control)
+    current_channels = (
+        _marry_mapped_channels(current_control, current_outputs)
+        if current_control and current_outputs
+        else {}
+    )
+    next_channels = (
+        _marry_mapped_channels(next_control, next_outputs)
+        if next_control and next_outputs
+        else {}
+    )
+
     manager = BlinkyProcessManager.get_instance()
-    results = await asyncio.gather(*[
-        manager.flash_port(
-            int(entry["channel"]),
-            intensity=48,
-            duration_ms=900,
-            controller_id=manager.normalize_controller_id(entry["device_id"]),
-        )
-        for entry in outputs.values()
-    ])
+    purpose_control = next_control or current_control or "complete"
+
+    async with _marry_mutation_scope(
+        request,
+        purpose=f"Cabinet marry cue transition for {purpose_control}",
+    ):
+        async def restore_previous_cue() -> None:
+            if next_channels:
+                try:
+                    next_off = await manager.set_mapped_solid_color(
+                        "#000000",
+                        next_channels,
+                    )
+                    if not next_off.get("success"):
+                        logger.error(
+                            "[MarryPass] Rollback could not clear cue for %s",
+                            next_control,
+                        )
+                except Exception:
+                    logger.exception(
+                        "[MarryPass] Rollback raised while clearing cue for %s",
+                        next_control,
+                    )
+
+            if current_channels:
+                try:
+                    current_on = await manager.set_mapped_solid_color(
+                        "#FFFFFF",
+                        current_channels,
+                    )
+                    if not current_on.get("success"):
+                        logger.error(
+                            "[MarryPass] Rollback could not restore cue for %s",
+                            current_control,
+                        )
+                except Exception:
+                    logger.exception(
+                        "[MarryPass] Rollback raised while restoring cue for %s",
+                        current_control,
+                    )
+
+        try:
+            if current_channels:
+                current_off = await manager.set_mapped_solid_color(
+                    "#000000",
+                    current_channels,
+                )
+                if not current_off.get("success"):
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"LEDBlinky could not clear the {current_control} marry cue",
+                    )
+
+            if not next_channels:
+                return []
+
+            cue_on = await manager.set_mapped_solid_color(
+                "#FFFFFF",
+                next_channels,
+            )
+            if not cue_on.get("success"):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"LEDBlinky could not begin the {next_control} marry cue",
+                )
+            await asyncio.sleep(MARRY_CUE_ON_SECONDS)
+
+            cue_off = await manager.set_mapped_solid_color(
+                "#000000",
+                next_channels,
+            )
+            if not cue_off.get("success"):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"LEDBlinky could not pulse the {next_control} marry cue",
+                )
+            await asyncio.sleep(MARRY_CUE_OFF_SECONDS)
+
+            cue_ready = await manager.set_mapped_solid_color(
+                "#FFFFFF",
+                next_channels,
+            )
+            if not cue_ready.get("success"):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"LEDBlinky could not hold the {next_control} marry cue",
+                )
+        except asyncio.CancelledError:
+            await restore_previous_cue()
+            raise
+        except Exception:
+            await restore_previous_cue()
+            raise
+
     flashed = [
-        {"component": component, **entry, "success": bool(result.get("success"))}
-        for (component, entry), result in zip(outputs.items(), results)
+        {
+            "component": component,
+            **entry,
+            "success": True,
+        }
+        for component, entry in next_outputs.items()
     ]
-    failed = [entry["component"] for entry in flashed if not entry["success"]]
-    if failed:
-        raise HTTPException(
-            status_code=502,
-            detail=f"LEDBlinky could not flash {logical_control} RGB components: {', '.join(failed)}",
-        )
     return flashed
 
 
-def _stop_marry_listener(request: Request) -> None:
-    global _marry_event_handler
-    if _marry_event_handler is None:
-        return
+async def _flash_marry_control(
+    request: Request,
+    logical_control: str,
+) -> List[Dict[str, Any]]:
+    return await _transition_marry_cue(
+        request,
+        current_control=None,
+        next_control=logical_control,
+    )
+
+
+def _claim_marry_input_listener(
+    request: Request,
+    *,
+    accepted_proof: Optional[Dict[str, Any]] = None,
+):
+    """Own Chuck's proven cabinet listener for the duration of one marry pass."""
+
+    global _marry_input_claimed, _marry_input_service
+
+    if accepted_proof is None:
+        accepted_proof = load_accepted_input_proof(request.app.state.drive_root)
+    expected_source = (
+        accepted_proof.get("expected_source")
+        if isinstance(accepted_proof, dict)
+        else None
+    )
+    if (
+        not isinstance(accepted_proof, dict)
+        or accepted_proof.get("status") != "accepted"
+        or not isinstance(expected_source, dict)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cabinet marry requires an accepted physical input proof "
+                "for the authoritative encoder."
+            ),
+        )
+
+    from .chuck_hardware import (
+        _start_input_detection_session,
+        _stop_input_detection_session,
+        get_input_detection_service,
+    )
+
+    listener_result = _start_input_detection_session(
+        request,
+        board_type=None,
+        learn_mode=True,
+        expected_payload=expected_source,
+        owner=MARRY_INPUT_OWNER,
+    )
+    _marry_input_claimed = True
+
     try:
-        service = _get_led_input_detection_service(request)
-        service.unregister_handler(_marry_event_handler)
-        service.set_learn_mode(False)
-    except Exception:
-        logger.warning("[MarryPass] Failed to release input listener", exc_info=True)
+        proven_backend = listener_result.get("proven_input_backend")
+        if (
+            not isinstance(proven_backend, dict)
+            or proven_backend.get("status") != "accepted"
+            or proven_backend != accepted_proof
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Cabinet marry could not bind the listener to the same "
+                    "physical input proof validated at session start."
+                ),
+            )
+
+        service = get_input_detection_service(request)
+
+        cabinet_backend = dict(proven_backend)
+        interfaces = (
+            expected_source.get("xinput_interfaces")
+            or expected_source.get("interfaces")
+            or []
+        )
+        try:
+            player_count = int(expected_source.get("players") or 0)
+        except (TypeError, ValueError):
+            player_count = 0
+        interface_count = len(interfaces) if isinstance(interfaces, list) else 0
+        if (
+            str(cabinet_backend.get("backend") or "").lower() == "xinput"
+            and (interface_count > 1 or player_count > 1)
+        ):
+            # One accepted XInput backend can expose one child slot per player.
+            # Keep the proven backend type while the authoritative topology
+            # limits which player indexes belong to this cabinet.
+            cabinet_backend["backend_id"] = None
+        _marry_input_service = service
+        service.set_proven_input_backend(cabinet_backend)
+        return service
+    except Exception as claim_error:
+        try:
+            _stop_input_detection_session(owner=MARRY_INPUT_OWNER)
+        except Exception as cleanup_error:
+            logger.exception(
+                "[MarryPass] Failed to release input ownership after claim error"
+            )
+            raise cleanup_error from claim_error
+        else:
+            _marry_input_claimed = False
+            _marry_input_service = None
+        raise
+
+
+def _stop_marry_listener(request: Request) -> None:
+    global _marry_event_handler, _marry_input_claimed, _marry_input_service
+
+    handler = _marry_event_handler
+    service = _marry_input_service
     _marry_event_handler = None
+
+    unregister_error = None
+    if handler is not None and service is not None:
+        try:
+            service.unregister_handler(handler)
+        except Exception as exc:
+            unregister_error = exc
+            logger.exception("[MarryPass] Failed to unregister the marry handler")
+
+    if _marry_input_claimed:
+        from .chuck_hardware import _stop_input_detection_session
+
+        _stop_input_detection_session(owner=MARRY_INPUT_OWNER)
+        _marry_input_claimed = False
+        _marry_input_service = None
+
+    if unregister_error is not None:
+        raise unregister_error
+
+
+async def _stop_marry_runtime(
+    request: Request,
+    *,
+    clear_cue: bool = True,
+) -> None:
+    global _marry_event_loop, _marry_event_queue, _marry_worker_task
+
+    cleanup_errors = []
+    try:
+        _stop_marry_listener(request)
+    except Exception as exc:
+        cleanup_errors.append(exc)
+        logger.exception("[MarryPass] Failed to release the input listener")
+
+    worker = _marry_worker_task
+    _marry_worker_task = None
+    _marry_event_loop = None
+    _marry_event_queue = None
+    if worker is not None and worker is not asyncio.current_task():
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            cleanup_errors.append(exc)
+            logger.exception("[MarryPass] Marry worker failed during shutdown")
+
+    lit_control = _marry_state.get("lit_control") if _marry_state else None
+    if clear_cue and lit_control:
+        try:
+            await _transition_marry_cue(
+                request,
+                current_control=lit_control,
+                next_control=None,
+            )
+        except Exception as exc:
+            cleanup_errors.append(exc)
+            logger.exception("[MarryPass] Failed to clear the final cabinet cue")
+        else:
+            if _marry_state:
+                _marry_state["lit_control"] = None
+
+    if cleanup_errors:
+        raise cleanup_errors[0]
+
+
+def _same_marry_event(
+    first: Optional[Dict[str, Any]],
+    second: Optional[Dict[str, Any]],
+) -> bool:
+    if not first or not second:
+        return False
+    return (
+        first.get("captured_at") == second.get("captured_at")
+        and first.get("keycode") == second.get("keycode")
+    )
+
+
+async def _advance_marry_capture(
+    request: Request,
+    captured_event: Dict[str, Any],
+    *,
+    session_id: str,
+    expected_index: Optional[int] = None,
+    cue_generation: Optional[int] = None,
+) -> Dict[str, Any]:
+    global _marry_latest_event
+
+    async with _marry_lifecycle_lock:
+        state = _marry_state
+        if not state or state.get("session_id") != session_id:
+            raise HTTPException(status_code=409, detail="Marry pass session changed")
+        if captured_event.get("source_matches_cabinet") is not True:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    captured_event.get("source_warning")
+                    or "Input was not proven to come from the authoritative cabinet encoder"
+                ),
+            )
+
+        index = int(state.get("current_index", 0))
+        sequence = _active_marry_sequence()
+        if index >= len(sequence):
+            return _marry_response(request)
+        if (
+            expected_index is not None
+            and (
+                expected_index != index
+                or cue_generation != int(state.get("cue_generation", 0))
+            )
+        ):
+            return {**_marry_response(request), "ignored_stale_event": True}
+        if not _same_marry_event(_marry_latest_event, captured_event):
+            return {**_marry_response(request), "ignored_stale_event": True}
+
+        logical_control = sequence[index]
+        duplicate = next(
+            (
+                existing
+                for existing, capture in (state.get("captures") or {}).items()
+                if (
+                    capture.get("keycode") == captured_event.get("keycode")
+                    and existing != logical_control
+                )
+            ),
+            None,
+        )
+        if duplicate:
+            state["capture_armed"] = True
+            state["last_error"] = (
+                f"Captured input is already married to {duplicate}"
+            )
+            _marry_latest_event = None
+            raise HTTPException(
+                status_code=409,
+                detail=f"Captured input is already married to {duplicate}",
+            )
+
+        next_index = index + 1
+        next_control = (
+            sequence[next_index]
+            if next_index < len(sequence)
+            else None
+        )
+        current_cue = state.get("lit_control")
+        try:
+            flashed = await _transition_marry_cue(
+                request,
+                current_control=current_cue,
+                next_control=next_control,
+            )
+        except Exception as exc:
+            state["auto_advance_paused"] = True
+            state["capture_armed"] = False
+            state["last_error"] = str(
+                getattr(exc, "detail", None) or exc
+            )
+            raise
+
+        if (
+            _marry_state is not state
+            or state.get("session_id") != session_id
+            or int(state.get("current_index", 0)) != index
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Marry pass session changed during the physical cue transition",
+            )
+
+        state["captures"][logical_control] = dict(captured_event)
+        state["current_index"] = next_index
+        state["lit_control"] = next_control if flashed else None
+        state["last_error"] = None
+        state["auto_advance_paused"] = False
+        state["cue_generation"] = int(state.get("cue_generation", 0)) + 1
+        state["capture_armed"] = next_control is not None
+        if _same_marry_event(_marry_latest_event, captured_event):
+            _marry_latest_event = None
+
+        response = _marry_response(request)
+        response["confirmed_control"] = logical_control
+        response["flashed_outputs"] = flashed
+        if response["status"] == "complete":
+            await _stop_marry_runtime(request, clear_cue=False)
+        return response
+
+
+def _queue_marry_event(
+    session_id: str,
+    captured_event: Dict[str, Any],
+) -> None:
+    global _marry_latest_event
+
+    state = _marry_state
+    if not state or state.get("session_id") != session_id:
+        return
+    index = int(state.get("current_index", 0))
+    if index >= len(_active_marry_sequence()):
+        return
+    if state.get("auto_advance_paused") or not state.get("capture_armed"):
+        return
+    if captured_event.get("source_matches_cabinet") is not True:
+        return
+    if _marry_event_queue is None:
+        return
+
+    queued_event = {
+        "event": dict(captured_event),
+        "expected_index": index,
+        "cue_generation": int(state.get("cue_generation", 0)),
+    }
+    try:
+        _marry_event_queue.put_nowait(queued_event)
+    except asyncio.QueueFull:
+        return
+
+    state["capture_armed"] = False
+    _marry_latest_event = dict(captured_event)
+
+
+async def _marry_event_worker(
+    request: Request,
+    *,
+    session_id: str,
+    event_queue: asyncio.Queue,
+) -> None:
+    while _marry_state and _marry_state.get("session_id") == session_id:
+        queued_event = await event_queue.get()
+        try:
+            if (
+                not _marry_state
+                or _marry_state.get("session_id") != session_id
+                or _marry_state.get("auto_advance_paused")
+            ):
+                continue
+            result = await _advance_marry_capture(
+                request,
+                queued_event["event"],
+                session_id=session_id,
+                expected_index=queued_event["expected_index"],
+                cue_generation=queued_event["cue_generation"],
+            )
+            if result.get("status") == "complete":
+                return
+        except HTTPException as exc:
+            if _marry_state and _marry_state.get("session_id") == session_id:
+                _marry_state["last_error"] = str(exc.detail)
+                if not _marry_state.get("auto_advance_paused"):
+                    _marry_state["capture_armed"] = True
+            logger.warning("[MarryPass] Automatic capture refused: %s", exc.detail)
+        except Exception as exc:
+            if _marry_state and _marry_state.get("session_id") == session_id:
+                _marry_state["last_error"] = str(exc)
+                _marry_state["auto_advance_paused"] = True
+            logger.exception("[MarryPass] Automatic capture failed")
+        finally:
+            event_queue.task_done()
 
 
 def _marry_response(request: Request) -> Dict[str, Any]:
     if not _marry_state:
         return {"status": "not_started", "saved": _cabinet_binding_store(request).status(cabinet_id=_cabinet_device_id(request))}
+    sequence = _active_marry_sequence()
     index = int(_marry_state.get("current_index", 0))
-    complete = index >= len(MARRY_SEQUENCE)
-    control = None if complete else MARRY_SEQUENCE[index]
+    complete = index >= len(sequence)
+    control = None if complete else sequence[index]
     return {
         "status": "complete" if complete else "waiting",
         "current_control": control,
         "current_index": index,
-        "total_controls": len(MARRY_SEQUENCE),
+        "total_controls": len(sequence),
+        "player_mode": _marry_state.get("player_mode"),
+        "player_count": _marry_state.get("player_count"),
+        "topology_source": _marry_state.get("topology_source"),
+        "board_registry_id": _marry_state.get("board_registry_id"),
         "captured_input": _marry_latest_event,
         "captured_count": len(_marry_state.get("captures") or {}),
         "skipped_controls": list(_marry_state.get("skipped") or []),
         "requires_led": bool(control and not any(control.endswith(f".{direction}") for direction in ("up", "down", "left", "right"))),
-        "prompt": None if complete else f"Press the physical {control} control now.",
+        "prompt": (
+            None
+            if complete
+            else (
+                f"Move the physical {control} now. One press records it automatically."
+                if _marry_is_direction(control)
+                else f"Press the lit {control} now. One press records it automatically."
+            )
+        ),
+        "auto_advance": True,
+        "auto_advance_paused": bool(_marry_state.get("auto_advance_paused")),
+        "capture_armed": bool(_marry_state.get("capture_armed")),
+        "cue_visible": bool(control and _marry_state.get("lit_control") == control),
+        "last_error": _marry_state.get("last_error"),
     }
 
 
@@ -655,27 +1532,108 @@ async def marry_start(request: Request, payload: LEDMarryStartPayload) -> Dict[s
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.marry.start")
     global _marry_state, _marry_latest_event, _marry_event_handler
-    _stop_marry_listener(request)
-    flashed = await _flash_marry_control(request, MARRY_SEQUENCE[0])
-    _marry_state = {
-        "cabinet_id": payload.cabinet_id or _cabinet_device_id(request) or None,
-        "current_index": 0,
-        "captures": {},
-        "skipped": [],
-        "started_at": datetime.utcnow().isoformat(),
-    }
-    _marry_latest_event = None
-    service = _get_led_input_detection_service(request)
-    service.set_learn_mode(True)
+    global _marry_event_loop, _marry_event_queue, _marry_worker_task
 
-    def capture(event: Any) -> None:
-        global _marry_latest_event
-        _marry_latest_event = _marry_event_payload(event)
+    topology = _resolve_marry_topology(request)
+    try:
+        sequence = await run_in_threadpool(
+            _cabinet_binding_store(request).validate_marry_scope,
+            topology["player_mode"],
+        )
+    except CabinetBindingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    _marry_event_handler = capture
-    service.register_handler(capture)
-    service.start_listening()
-    return {**_marry_response(request), "flashed_outputs": flashed}
+    async with _marry_lifecycle_lock:
+        await _stop_marry_runtime(request)
+        session_id = uuid4().hex
+        _marry_state = {
+            "session_id": session_id,
+            "cabinet_id": payload.cabinet_id or _cabinet_device_id(request) or None,
+            "current_index": 0,
+            "captures": {},
+            "skipped": [],
+            "player_mode": topology["player_mode"],
+            "player_count": topology["player_count"],
+            "control_sequence": sequence,
+            "topology_source": topology["topology_source"],
+            "board_registry_id": topology["board_registry_id"],
+            "started_at": datetime.utcnow().isoformat(),
+            "lit_control": None,
+            "last_error": None,
+            "auto_advance_paused": False,
+            "capture_armed": False,
+            "cue_generation": 0,
+        }
+        _marry_latest_event = None
+
+        try:
+            service = _claim_marry_input_listener(
+                request,
+                accepted_proof=topology["accepted_proof"],
+            )
+
+            clear_result = await BlinkyProcessManager.get_instance().stop_effects(
+                _mapped_controller_ids(request)
+            )
+            if not clear_result.get("success"):
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        clear_result.get("message")
+                        or "LEDBlinky could not clear existing effects before cabinet marry"
+                    ),
+                )
+
+            _marry_event_loop = asyncio.get_running_loop()
+            _marry_event_queue = asyncio.Queue(maxsize=1)
+            _marry_worker_task = asyncio.create_task(
+                _marry_event_worker(
+                    request,
+                    session_id=session_id,
+                    event_queue=_marry_event_queue,
+                )
+            )
+
+            def capture(event: Any) -> None:
+                captured_event = _marry_event_payload(event)
+                if _marry_event_loop is not None:
+                    _marry_event_loop.call_soon_threadsafe(
+                        _queue_marry_event,
+                        session_id,
+                        captured_event,
+                    )
+
+            _marry_event_handler = capture
+            service.register_handler(capture)
+
+            flashed = await _flash_marry_control(
+                request,
+                sequence[0],
+            )
+            if (
+                not _marry_state
+                or _marry_state.get("session_id") != session_id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Marry pass session changed while showing the first cue",
+                )
+            _marry_state["lit_control"] = sequence[0] if flashed else None
+            _marry_state["capture_armed"] = True
+        except Exception as start_error:
+            try:
+                await _stop_marry_runtime(request)
+            except Exception as cleanup_error:
+                if _marry_state:
+                    _marry_state["last_error"] = str(
+                        getattr(cleanup_error, "detail", None) or cleanup_error
+                    )
+                raise cleanup_error from start_error
+            _marry_state = {}
+            _marry_latest_event = None
+            raise
+
+        return {**_marry_response(request), "flashed_outputs": flashed}
 
 
 @router.post("/marry/confirm")
@@ -687,30 +1645,12 @@ async def marry_confirm(request: Request) -> Dict[str, Any]:
         raise HTTPException(status_code=409, detail="Marry pass has not been started")
     if not _marry_latest_event:
         raise HTTPException(status_code=409, detail="No physical input has been captured for the current control")
-    if _marry_latest_event.get("source_matches_cabinet") is False:
-        raise HTTPException(status_code=409, detail=_marry_latest_event.get("source_warning") or "Input came from a non-authoritative device")
-    index = int(_marry_state.get("current_index", 0))
-    if index >= len(MARRY_SEQUENCE):
-        return _marry_response(request)
-    logical = MARRY_SEQUENCE[index]
-    duplicate = next(
-        (
-            existing
-            for existing, capture in (_marry_state.get("captures") or {}).items()
-            if capture.get("keycode") == _marry_latest_event.get("keycode") and existing != logical
-        ),
-        None,
+    captured_event = dict(_marry_latest_event)
+    return await _advance_marry_capture(
+        request,
+        captured_event,
+        session_id=str(_marry_state.get("session_id") or ""),
     )
-    if duplicate:
-        raise HTTPException(status_code=409, detail=f"Captured input is already married to {duplicate}")
-    _marry_state["captures"][logical] = dict(_marry_latest_event)
-    _marry_state["current_index"] = index + 1
-    _marry_latest_event = None
-    response = _marry_response(request)
-    response["confirmed_control"] = logical
-    if response.get("current_control"):
-        response["flashed_outputs"] = await _flash_marry_control(request, response["current_control"])
-    return response
 
 
 @router.post("/marry/skip")
@@ -718,25 +1658,56 @@ async def marry_skip(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.marry.skip")
     global _marry_latest_event
-    if not _marry_state:
-        raise HTTPException(status_code=409, detail="Marry pass has not been started")
-    index = int(_marry_state.get("current_index", 0))
-    if index < len(MARRY_SEQUENCE):
-        _marry_state["skipped"].append(MARRY_SEQUENCE[index])
-        _marry_state["current_index"] = index + 1
-    _marry_latest_event = None
-    response = _marry_response(request)
-    if response.get("current_control"):
-        response["flashed_outputs"] = await _flash_marry_control(request, response["current_control"])
-    return response
+
+    async with _marry_lifecycle_lock:
+        state = _marry_state
+        if not state:
+            raise HTTPException(status_code=409, detail="Marry pass has not been started")
+
+        sequence = _active_marry_sequence()
+        index = int(state.get("current_index", 0))
+        if index >= len(sequence):
+            return _marry_response(request)
+
+        skipped_control = sequence[index]
+        next_index = index + 1
+        next_control = (
+            sequence[next_index]
+            if next_index < len(sequence)
+            else None
+        )
+        flashed = await _transition_marry_cue(
+            request,
+            current_control=state.get("lit_control"),
+            next_control=next_control,
+        )
+        if _marry_state is not state:
+            raise HTTPException(
+                status_code=409,
+                detail="Marry pass session changed during the physical cue transition",
+            )
+
+        state["skipped"].append(skipped_control)
+        state["current_index"] = next_index
+        state["lit_control"] = next_control if flashed else None
+        state["last_error"] = None
+        state["auto_advance_paused"] = False
+        state["cue_generation"] = int(state.get("cue_generation", 0)) + 1
+        state["capture_armed"] = next_control is not None
+        _marry_latest_event = None
+
+        response = _marry_response(request)
+        response["flashed_outputs"] = flashed
+        if response["status"] == "complete":
+            await _stop_marry_runtime(request, clear_cue=False)
+        return response
 
 
-@router.post("/marry/preview")
-async def marry_preview(request: Request) -> Dict[str, Any]:
-    require_scope(request, "config")
-    _reject_blinky_voice_write(request, "led.marry.preview")
+async def _marry_preview_payload(request: Request) -> Dict[str, Any]:
     if not _marry_state:
         raise HTTPException(status_code=409, detail="Marry pass has not been started")
+    _active_marry_sequence()
+    player_mode = str(_marry_state.get("player_mode") or "").strip().lower()
     try:
         boards = await LEDDeviceDoctorService(
             Path(request.app.state.drive_root)
@@ -748,6 +1719,7 @@ async def marry_preview(request: Request) -> Dict[str, Any]:
             _marry_state.get("captures") or {},
             cabinet_id=_marry_state.get("cabinet_id"),
             calibration_proof=calibration_proof,
+            player_mode=player_mode,
         )
     except CabinetBindingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -760,6 +1732,14 @@ async def marry_preview(request: Request) -> Dict[str, Any]:
     }
 
 
+@router.post("/marry/preview")
+async def marry_preview(request: Request) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.marry.preview")
+    async with _marry_lifecycle_lock:
+        return await _marry_preview_payload(request)
+
+
 @router.post("/marry/finish")
 async def marry_finish(request: Request, payload: LEDMarryFinishPayload) -> Dict[str, Any]:
     require_scope(request, "config")
@@ -767,28 +1747,51 @@ async def marry_finish(request: Request, payload: LEDMarryFinishPayload) -> Dict
     global _marry_state, _marry_latest_event
     if not payload.confirm:
         raise HTTPException(status_code=409, detail="Marry-pass finish requires explicit confirmation")
-    preview = await marry_preview(request)
-    if preview["missing_controls"]:
-        raise HTTPException(status_code=422, detail={"message": "Marry pass is incomplete", "missing_controls": preview["missing_controls"]})
-    result = _cabinet_binding_store(request).save(
-        preview["document"],
-        updated_by=request.headers.get("x-device-id", "unknown"),
-    )
-    _stop_marry_listener(request)
-    _marry_state = {}
-    _marry_latest_event = None
-    return {**result, "next_action": "Preview Chuck cabinet-binding reconciliation."}
+
+    async with _marry_lifecycle_lock:
+        preview = await _marry_preview_payload(request)
+        if preview["missing_controls"]:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "Marry pass is incomplete",
+                    "missing_controls": preview["missing_controls"],
+                },
+            )
+
+        await _stop_marry_runtime(request)
+        result = _cabinet_binding_store(request).save(
+            preview["document"],
+            updated_by=request.headers.get("x-device-id", "unknown"),
+        )
+        _marry_state = {}
+        _marry_latest_event = None
+        return {
+            **result,
+            "next_action": "Preview Chuck cabinet-binding reconciliation.",
+        }
 
 
 @router.post("/marry/cancel")
 async def marry_cancel(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
     global _marry_state, _marry_latest_event
-    discarded = len(_marry_state.get("captures") or {}) if _marry_state else 0
-    _stop_marry_listener(request)
-    _marry_state = {}
-    _marry_latest_event = None
-    return {"status": "cancelled", "discarded_captures": discarded}
+
+    async with _marry_lifecycle_lock:
+        state = _marry_state
+        discarded = len(state.get("captures") or {}) if state else 0
+        try:
+            await _stop_marry_runtime(request)
+        except Exception as exc:
+            if state is _marry_state and state:
+                state["last_error"] = str(
+                    getattr(exc, "detail", None) or exc
+                )
+            raise
+
+        _marry_state = {}
+        _marry_latest_event = None
+        return {"status": "cancelled", "discarded_captures": discarded}
 
 
 async def _led_appliance_readiness_payload(request: Request) -> Dict[str, Any]:
@@ -1512,21 +2515,45 @@ async def run_led_pattern(request: Request, payload: LEDPatternRequest) -> Dict[
     }.get(payload.pattern)
     if animation is None:
         raise HTTPException(status_code=400, detail=f"Unsupported commercial LEDBlinky pattern '{payload.pattern}'")
-    result = await BlinkyProcessManager.get_instance().play_animation(animation)
-    if not result.get("success"):
-        raise HTTPException(status_code=502, detail=result.get("message"))
-    return {"status": "playing", "pattern": payload.pattern, "animation": animation, "authority": "commercial_ledblinky"}
+
+    async with _marry_lifecycle_lock:
+        if _marry_state:
+            return {
+                "status": "suppressed",
+                "pattern": payload.pattern,
+                "authority": "cabinet_marry",
+                "hardware_effects": False,
+                "message": "Speaking-light output is suppressed while cabinet marry owns the LEDs.",
+            }
+        result = await BlinkyProcessManager.get_instance().play_animation(animation)
+        if not result.get("success"):
+            raise HTTPException(status_code=502, detail=result.get("message"))
+        return {
+            "status": "playing",
+            "pattern": payload.pattern,
+            "animation": animation,
+            "authority": "commercial_ledblinky",
+        }
 
 
 @router.post("/pattern/clear")
 async def clear_led_pattern(request: Request) -> Dict[str, Any]:
     require_scope(request, "state")
-    result = await BlinkyProcessManager.get_instance().stop_effects(
-        _mapped_controller_ids(request)
-    )
-    if not result.get("success"):
-        raise HTTPException(status_code=502, detail=result.get("message"))
-    return {"status": "cleared", "authority": "commercial_ledblinky", **result}
+
+    async with _marry_lifecycle_lock:
+        if _marry_state:
+            return {
+                "status": "suppressed",
+                "authority": "cabinet_marry",
+                "hardware_effects": False,
+                "message": "Speaking-light cleanup is suppressed while cabinet marry owns the LEDs.",
+            }
+        result = await BlinkyProcessManager.get_instance().stop_effects(
+            _mapped_controller_ids(request)
+        )
+        if not result.get("success"):
+            raise HTTPException(status_code=502, detail=result.get("message"))
+        return {"status": "cleared", "authority": "commercial_ledblinky", **result}
 
 
 @router.post("/brightness")

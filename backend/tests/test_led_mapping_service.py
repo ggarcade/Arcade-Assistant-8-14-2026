@@ -585,6 +585,9 @@ def test_shared_legend_routes_require_confirmation_and_report_restart(
     )
 
     class FakeManager:
+        async def external_mutation_allowed(self):
+            return True, "OK"
+
         async def restart_configuration(self):
             return {
                 "success": True,

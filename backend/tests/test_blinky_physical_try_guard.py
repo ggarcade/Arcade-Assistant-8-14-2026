@@ -396,6 +396,126 @@ def test_successful_restore_uses_command_11_then_default_and_cleans_up(
     ]
 
 
+def test_restore_final_command_reapplies_complete_revision8_neutral_palette(
+    tmp_path,
+    monkeypatch,
+):
+    manager, guard, _asset = _guarded_manager(tmp_path)
+    commands = []
+    monkeypatch.setattr(
+        manager,
+        "_process_partitions",
+        lambda: ([], [{"pid": guard["canonical_pid"]}], []),
+    )
+
+    async def fake_run_cli(*args, **kwargs):
+        commands.append((args, kwargs))
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    result = asyncio.run(
+        manager.restore_physical_try(
+            try_id=guard["try_id"],
+            owner_token=guard["owner_token"],
+            reason="test",
+        )
+    )
+
+    assert result["status"] == "restored"
+    assert [args[0] for args, _kwargs in commands] == ["11", "15", "14"]
+    assert commands[1][0] == ("15", "DEFAULT", "MAME")
+    assert commands[-1][1] == {
+        "physical_try_owner": guard["owner_token"]
+    }
+
+    raw_writes = commands[-1][0][1].split("|")
+    writes = {}
+    for raw_write in raw_writes:
+        prefix, controller, port, intensity = raw_write.split(",")
+        assert prefix == "LW"
+        endpoint = (int(controller), int(port))
+        assert endpoint not in writes
+        writes[endpoint] = int(intensity)
+    assert len(raw_writes) == len(writes) == 75
+
+    registry_payload, channel_mapping_payload = _neutral_documents()
+    registry = json.loads(registry_payload)
+    channels = json.loads(channel_mapping_payload)["channels"]
+    colors = {
+        control["control_id"]: control["color"]
+        for control in registry["preferences"]["global:global"]["draft"][
+            "controls"
+        ]
+    }
+    expected_control_ids = set(colors) | {"trackball"}
+    assert registry["revision"] == 8
+    assert len(expected_control_ids) == 25
+
+    def mapped_triplet(control_id):
+        return tuple(
+            (
+                channels[f"{control_id}.{component}"]["device_id"],
+                channels[f"{control_id}.{component}"]["channel"],
+            )
+            for component in ("red", "green", "blue")
+        )
+
+    def command_triplet(control_id):
+        return tuple(
+            writes[(int(device_id.rsplit("_", 1)[1]) + 1, port)]
+            for device_id, port in mapped_triplet(control_id)
+        )
+
+    mapped_endpoints = {
+        (int(device_id.rsplit("_", 1)[1]) + 1, port)
+        for control_id in expected_control_ids
+        for device_id, port in mapped_triplet(control_id)
+    }
+    assert len(mapped_endpoints) == 75
+    assert set(writes) == mapped_endpoints
+
+    action_controls = {
+        f"p{player}.button{button}"
+        for player in (1, 2)
+        for button in range(1, 9)
+    }
+    assert {colors[control_id] for control_id in action_controls} == {
+        "#9333EA"
+    }
+    assert {command_triplet(control_id) for control_id in action_controls} == {
+        (28, 10, 44)
+    }
+
+    start_coin_controls = {
+        f"p{player}.{control}"
+        for player in (1, 2)
+        for control in ("start", "coin")
+    }
+    assert {colors[control_id] for control_id in start_coin_controls} == {
+        "#F59E0B"
+    }
+    assert {
+        command_triplet(control_id) for control_id in start_coin_controls
+    } == {(46, 30, 2)}
+
+    assert mapped_triplet("p2.button6") == (
+        ("ledwiz_1", 7),
+        ("ledwiz_1", 8),
+        ("ledwiz_1", 9),
+    )
+    assert mapped_triplet("p2.button8") == (
+        ("ledwiz_1", 10),
+        ("ledwiz_1", 11),
+        ("ledwiz_1", 12),
+    )
+    assert mapped_triplet("trackball") == (
+        ("ledwiz_2", 13),
+        ("ledwiz_2", 14),
+        ("ledwiz_2", 15),
+    )
+    assert command_triplet("trackball") == (3, 31, 44)  # #0EA5E9
+
+
 def test_neutral_overlay_omits_incomplete_trackball_triplet(tmp_path):
     manager = _manager(tmp_path)
     registry_payload, channel_mapping_payload = _neutral_documents()

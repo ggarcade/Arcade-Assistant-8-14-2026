@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
+from .chuck_cabinet_snapshot import required_controls
 from .diffs import compute_diff
 from .led_transaction import transactional_write_text
 
@@ -39,6 +40,78 @@ MARRY_SEQUENCE = tuple(
     + [f"p{player}.{control}" for player in (1, 2) for control in ("start", "coin")]
     + [f"p{player}.{direction}" for player in (1, 2) for direction in ("up", "down", "left", "right")]
 )
+
+
+def marry_sequence_for_player_mode(player_mode: str) -> tuple[str, ...]:
+    """Preserve the proven 2P order and extend it with Chuck's 4P controls."""
+
+    normalized_mode = str(player_mode or "").strip().lower()
+    if normalized_mode not in {"2p", "4p"}:
+        raise CabinetBindingError(
+            f"Cabinet marry requires a proven 2P or 4P topology, not {player_mode!r}"
+        )
+
+    expected_controls = tuple(required_controls(normalized_mode))
+    expected_set = set(expected_controls)
+    two_player_set = set(MARRY_SEQUENCE)
+    if not two_player_set.issubset(expected_set):
+        raise CabinetBindingError(
+            "Controller Chuck's required controls no longer contain the proven 2P marry sequence"
+        )
+
+    remaining_controls = (
+        control for control in expected_controls if control not in two_player_set
+    )
+    sequence = MARRY_SEQUENCE + tuple(remaining_controls)
+    if len(sequence) != len(expected_set) or set(sequence) != expected_set:
+        raise CabinetBindingError(
+            f"Controller Chuck returned an invalid {normalized_mode.upper()} control topology"
+        )
+    return sequence
+
+
+def panel_geometry_for_player_mode(player_mode: str) -> Dict[str, list[list[str]]]:
+    """Return only the player banks physically represented by this cabinet."""
+
+    normalized_mode = str(player_mode or "").strip().lower()
+    marry_sequence_for_player_mode(normalized_mode)
+    geometry = deepcopy(PANEL_GEOMETRY)
+    if normalized_mode == "4p":
+        geometry.update({
+            "p3": [["button1", "button2"], ["button3", "button4"]],
+            "p4": [["button1", "button2"], ["button3", "button4"]],
+        })
+    return geometry
+
+
+def _player_mode_from_document(document: Dict[str, Any]) -> str:
+    """Read a saved topology while keeping older version-2 2P records valid."""
+
+    saved_mode = str(document.get("player_mode") or "").strip().lower()
+    saved_count = document.get("player_count")
+    if saved_count is None and not saved_mode:
+        return "2p"
+
+    if saved_count is not None:
+        try:
+            normalized_count = int(saved_count)
+        except (TypeError, ValueError) as exc:
+            raise CabinetBindingError(
+                f"Cabinet binding has an invalid player count: {saved_count!r}"
+            ) from exc
+        count_mode = {2: "2p", 4: "4p"}.get(normalized_count)
+        if count_mode is None:
+            raise CabinetBindingError(
+                f"Cabinet binding has an unsupported player count: {normalized_count}"
+            )
+        if saved_mode and saved_mode != count_mode:
+            raise CabinetBindingError(
+                "Cabinet binding player mode and player count disagree"
+            )
+        saved_mode = count_mode
+
+    marry_sequence_for_player_mode(saved_mode)
+    return saved_mode
 
 
 def _now_iso() -> str:
@@ -95,6 +168,96 @@ class CabinetBindingStore:
                 }
         return resolved
 
+    def validate_marry_scope(self, player_mode: str) -> tuple[str, ...]:
+        """Prove Chuck inputs and wizard RGB outputs before the first cue."""
+
+        sequence = marry_sequence_for_player_mode(player_mode)
+        mappings = self._read_json(
+            self.controls_path,
+            "Controller mapping",
+        ).get("mappings") or {}
+        missing_input_controls = [
+            logical
+            for logical in sequence
+            if not isinstance(mappings.get(logical), dict)
+            or "pin" not in mappings[logical]
+        ]
+        if missing_input_controls:
+            raise CabinetBindingError(
+                "Controller Chuck is missing required "
+                f"{str(player_mode).upper()} controls: {missing_input_controls}"
+            )
+
+        channels = self._read_json(
+            self.channels_path,
+            "LED channel map",
+        ).get("channels") or {}
+        from .blinky_service import BlinkyProcessManager
+
+        legend_endpoint_owners: Dict[tuple[int, int], list[str]] = {}
+        for channel_key, entry in channels.items():
+            component = str(channel_key).rsplit(".", 1)[-1]
+            if component not in {"red", "green", "blue"}:
+                continue
+            if not isinstance(entry, dict) or not entry.get("device_id"):
+                continue
+            try:
+                channel = int(entry.get("channel"))
+            except (TypeError, ValueError):
+                continue
+            if channel < 1:
+                continue
+            controller_id = BlinkyProcessManager.normalize_controller_id(
+                entry["device_id"]
+            )
+            legend_endpoint_owners.setdefault(
+                (controller_id, channel),
+                [],
+            ).append(str(channel_key))
+
+        incomplete_rgb_controls: list[str] = []
+        aliased_endpoints: Dict[str, list[str]] = {}
+        for logical in sequence:
+            if logical.rsplit(".", 1)[-1] in {"up", "down", "left", "right"}:
+                continue
+            complete_components: set[str] = set()
+            for component in ("red", "green", "blue"):
+                channel_key = f"{logical}.{component}"
+                entry = channels.get(channel_key)
+                if not isinstance(entry, dict):
+                    continue
+                if not entry.get("device_id"):
+                    continue
+                try:
+                    channel = int(entry.get("channel"))
+                except (TypeError, ValueError):
+                    continue
+                if channel < 1:
+                    continue
+
+                complete_components.add(component)
+                controller_id = BlinkyProcessManager.normalize_controller_id(
+                    entry["device_id"]
+                )
+                endpoint = (controller_id, channel)
+                owners = legend_endpoint_owners.get(endpoint) or []
+                if len(owners) > 1:
+                    endpoint_label = f"controller_{controller_id}:{channel}"
+                    aliased_endpoints[endpoint_label] = sorted(set(owners))
+            if complete_components != {"red", "green", "blue"}:
+                incomplete_rgb_controls.append(logical)
+        if incomplete_rgb_controls:
+            raise CabinetBindingError(
+                "The authoritative LED legend is missing complete RGB for "
+                f"{str(player_mode).upper()} controls: {incomplete_rgb_controls}"
+            )
+        if aliased_endpoints:
+            raise CabinetBindingError(
+                "The authoritative LED legend assigns multiple controls to the "
+                f"same RGB endpoints: {aliased_endpoints}"
+            )
+        return sequence
+
     def cabinet_id(self, requested: Optional[str] = None) -> str:
         explicit = str(requested or "").strip()
         if explicit:
@@ -114,7 +277,10 @@ class CabinetBindingStore:
         *,
         cabinet_id: Optional[str] = None,
         calibration_proof: Optional[Dict[str, Any]] = None,
+        player_mode: str = "2p",
     ) -> Dict[str, Any]:
+        normalized_mode = str(player_mode or "").strip().lower()
+        marry_sequence = marry_sequence_for_player_mode(normalized_mode)
         if not isinstance(calibration_proof, dict) or not calibration_proof.get("ready"):
             raise CabinetBindingError(
                 "Operator-confirmed LED calibration proof is required before the marry pass can be saved"
@@ -141,7 +307,7 @@ class CabinetBindingStore:
 
         bindings: Dict[str, Any] = {}
         missing_led_controls: list[str] = []
-        for logical in MARRY_SEQUENCE:
+        for logical in marry_sequence:
             capture = captures.get(logical)
             if not isinstance(capture, dict):
                 continue
@@ -154,13 +320,16 @@ class CabinetBindingStore:
                 "led": {"channels": led_channels},
             }
 
-        missing_inputs = [logical for logical in MARRY_SEQUENCE if logical not in bindings]
+        missing_inputs = [logical for logical in marry_sequence if logical not in bindings]
         shared_sources = shared_legend.get("sources") or {}
 
         return {
             "version": 2,
             "cabinet_id": self.cabinet_id(cabinet_id),
-            "geometry": PANEL_GEOMETRY,
+            "player_mode": normalized_mode,
+            "player_count": 4 if normalized_mode == "4p" else 2,
+            "control_count": len(marry_sequence),
+            "geometry": panel_geometry_for_player_mode(normalized_mode),
             "updated_at": _now_iso(),
             "sources": {
                 "controls_file": CONTROLS_RELATIVE.as_posix(),
@@ -283,7 +452,34 @@ class CabinetBindingStore:
             if not isinstance(controls.get(logical), dict)
             or controls[logical].get("keycode") != (binding.get("input") or {}).get("keycode")
         ]
-        missing = list(document.get("missing_controls") or [])
+        topology_error: Optional[str] = None
+        topology_mode: Optional[str] = None
+        topology_sequence: tuple[str, ...] = ()
+        geometry_match = False
+        control_count_match = False
+        unexpected_controls: list[str] = []
+        try:
+            topology_mode = _player_mode_from_document(document)
+            topology_sequence = marry_sequence_for_player_mode(topology_mode)
+            expected_geometry = panel_geometry_for_player_mode(topology_mode)
+            geometry_match = document.get("geometry") == expected_geometry
+            saved_control_count = document.get("control_count")
+            control_count_match = (
+                saved_control_count is None
+                or int(saved_control_count) == len(topology_sequence)
+            )
+            unexpected_controls = sorted(
+                set(bindings).difference(topology_sequence)
+            )
+        except (CabinetBindingError, TypeError, ValueError) as exc:
+            topology_error = str(exc)
+
+        missing = set(document.get("missing_controls") or [])
+        if topology_sequence:
+            missing.update(
+                logical for logical in topology_sequence if logical not in bindings
+            )
+        missing = sorted(missing)
         version = int(document.get("version") or 1)
         calibration = self._calibration_proof_status(expected_cabinet)
         captured_calibration = (
@@ -337,6 +533,18 @@ class CabinetBindingStore:
 
         blockers: list[str] = []
         blocker_codes: list[str] = []
+        if topology_error:
+            blockers.append(topology_error)
+            blocker_codes.append("cabinet_binding_topology_invalid")
+        if topology_sequence and not geometry_match:
+            blockers.append("Cabinet binding geometry does not match its player topology")
+            blocker_codes.append("cabinet_binding_topology_invalid")
+        if topology_sequence and not control_count_match:
+            blockers.append("Cabinet binding control count does not match its player topology")
+            blocker_codes.append("cabinet_binding_topology_invalid")
+        if unexpected_controls:
+            blockers.append("Cabinet binding contains controls outside its player topology")
+            blocker_codes.append("cabinet_binding_topology_invalid")
         if not cabinet_match:
             blockers.append("Cabinet binding belongs to another cabinet")
             blocker_codes.append("cabinet_identity_mismatch")
@@ -361,6 +569,10 @@ class CabinetBindingStore:
             )
         ready = bool(
             version >= 2
+            and not topology_error
+            and geometry_match
+            and control_count_match
+            and not unexpected_controls
             and cabinet_match
             and led_hash_match
             and not missing
@@ -377,8 +589,15 @@ class CabinetBindingStore:
             "expected_cabinet_id": expected_cabinet,
             "cabinet_match": cabinet_match,
             "led_hash_match": led_hash_match,
+            "player_mode": topology_mode,
+            "player_count": (
+                4 if topology_mode == "4p" else 2 if topology_mode == "2p" else None
+            ),
+            "expected_control_count": len(topology_sequence),
             "binding_count": len(bindings),
             "missing_controls": missing,
+            "unexpected_controls": unexpected_controls,
+            "geometry_match": geometry_match,
             "unreconciled_controls": unreconciled,
             "calibration_proof": calibration,
             "shared_legend": {

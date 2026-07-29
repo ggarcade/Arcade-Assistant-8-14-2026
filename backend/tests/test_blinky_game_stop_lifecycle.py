@@ -597,6 +597,87 @@ async def test_stop_effects_sends_all_off_even_when_animation_stop_times_out(mon
     assert [call[0] for call in calls] == ["14", "11", "14"]
 
 
+async def test_stop_effects_waits_for_one_owner_then_clears_successfully(
+    monkeypatch,
+    tmp_path,
+):
+    import json
+
+    from backend.services import blinky_service
+    from backend.services.led_mutation_lock import (
+        acquire_led_mutation_lease,
+        led_mutation_lock_path,
+    )
+
+    manager = _fresh_manager(monkeypatch)
+    ledblinky_dir = tmp_path / "LEDBlinky"
+    ledblinky_dir.mkdir()
+    executable = ledblinky_dir / "LEDBlinky.exe"
+    executable.write_bytes(b"stub")
+    monkeypatch.setattr(
+        type(manager),
+        "executable_path",
+        property(lambda _self: executable),
+    )
+
+    competing_lease = acquire_led_mutation_lease(
+        tmp_path,
+        purpose="deterministic competing worker",
+    )
+    waits = []
+
+    async def release_after_two_polls(delay):
+        waits.append(delay)
+        if len(waits) == 2:
+            competing_lease.release()
+
+    monkeypatch.setattr(blinky_service.asyncio, "sleep", release_after_two_polls)
+
+    commands = []
+    lock_path = led_mutation_lock_path(tmp_path)
+
+    class FakeProcess:
+        async def communicate(self):
+            self.returncode = 0
+            return b"", b""
+
+    async def fake_spawn(*args, **_options):
+        command = tuple(args[1:])
+        owner = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
+        commands.append((command, owner))
+        return FakeProcess()
+
+    monkeypatch.setattr(
+        blinky_service.asyncio,
+        "create_subprocess_exec",
+        fake_spawn,
+    )
+
+    try:
+        result = await manager.stop_effects()
+    finally:
+        competing_lease.release()
+
+    assert waits == [0.05, 0.05]
+    assert [command[0][0] for command in commands] == ["14", "11", "14"]
+    assert len({owner for _command, owner in commands}) == 1
+    assert not lock_path.exists()
+    assert set(result) == {
+        "success",
+        "event",
+        "cleared",
+        "message",
+        "warning",
+        "pre_clear",
+        "animation",
+        "all_off",
+    }
+    assert result["success"] is True
+    assert result["cleared"] is True
+    assert result["message"] == "Effects stopped and LED outputs cleared."
+    assert "Failed to clear LED outputs." not in result["message"]
+
+
 # =============================================================================
 # All-off reaches every board a paint can reach
 #

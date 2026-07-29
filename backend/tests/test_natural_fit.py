@@ -8,7 +8,12 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from backend.services.cabinet_bindings import CabinetBindingStore, MARRY_SEQUENCE
+from backend.services.cabinet_bindings import (
+    CabinetBindingError,
+    CabinetBindingStore,
+    MARRY_SEQUENCE,
+    marry_sequence_for_player_mode,
+)
 from backend.services.led_blinky_translator import LOGICAL_TO_CONTROL
 from backend.services.mame_config_generator import _convert_captured_to_mame_joycode
 from backend.services.natural_fit import NaturalFitError, NaturalFitService
@@ -20,11 +25,13 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _cabinet(tmp_path: Path) -> Path:
+def _cabinet(tmp_path: Path, player_mode: str = "2p") -> Path:
     root = tmp_path / "drive"
+    marry_sequence = marry_sequence_for_player_mode(player_mode)
+    players = (1, 2, 3, 4) if player_mode == "4p" else (1, 2)
     mappings = {}
     captures = {}
-    for index, logical in enumerate(MARRY_SEQUENCE, start=1):
+    for index, logical in enumerate(marry_sequence, start=1):
         player = int(logical[1]) - 1
         if ".button" in logical:
             keycode = f"WINMM_{player}_BTN_{int(logical.rsplit('button', 1)[1]) - 1}"
@@ -53,6 +60,7 @@ def _cabinet(tmp_path: Path) -> Path:
     controls = {
         "version": "1.0",
         "encoder_mode": "xinput",
+        "player_mode": player_mode,
         "board": {"name": "Test Cabinet", "vid": "1", "pid": "2"},
         "mappings": mappings,
     }
@@ -63,11 +71,11 @@ def _cabinet(tmp_path: Path) -> Path:
             "device_id": f"ledwiz_{player - 1}",
             "channel": ((button - 1) * 3) + component_index,
         }
-        for player in (1, 2)
-        for button in range(1, 9)
+        for player in players
+        for button in range(1, 9 if player <= 2 else 5)
         for component_index, component in enumerate(("red", "green", "blue"), start=1)
     }
-    for player in (1, 2):
+    for player in players:
         for control_index, control in enumerate(("start", "coin"), start=0):
             for component_index, component in enumerate(("red", "green", "blue"), start=1):
                 channel_entries[f"p{player}.{control}.{component}"] = {
@@ -81,7 +89,7 @@ def _cabinet(tmp_path: Path) -> Path:
     profile_ports = []
     input_map_ports = []
     port_number = 1
-    for logical in MARRY_SEQUENCE:
+    for logical in marry_sequence:
         vendor_control = LOGICAL_TO_CONTROL.get(logical)
         if not vendor_control:
             continue
@@ -150,6 +158,7 @@ def _cabinet(tmp_path: Path) -> Path:
             "confirmed_at": "2026-07-25T00:00:00+00:00",
             "fingerprint": calibration_fingerprint,
         },
+        player_mode=player_mode,
     )
     _write(
         root / "config/mappings/cabinet_bindings.json",
@@ -428,6 +437,79 @@ def test_version_one_binding_is_readable_but_not_shared_legend_ready(tmp_path):
     assert "shared_legend_refresh_required" in status["blocker_codes"]
 
 
+def test_four_player_binding_status_requires_all_48_session_controls(tmp_path):
+    root = _cabinet(tmp_path, player_mode="4p")
+    binding_path = root / "config/mappings/cabinet_bindings.json"
+    store = CabinetBindingStore(root)
+
+    ready = store.status()
+
+    assert ready["ready"] is True
+    assert ready["player_mode"] == "4p"
+    assert ready["player_count"] == 4
+    assert ready["expected_control_count"] == 48
+    assert ready["binding_count"] == 48
+
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    binding["bindings"].pop("p4.right")
+    binding["missing_controls"] = []
+    _write(binding_path, json.dumps(binding, indent=2))
+
+    incomplete = store.status()
+
+    assert incomplete["ready"] is False
+    assert incomplete["missing_controls"] == ["p4.right"]
+    assert "cabinet_binding_incomplete" in incomplete["blocker_codes"]
+
+
+def test_four_player_binding_status_rejects_saved_topology_tamper(tmp_path):
+    root = _cabinet(tmp_path, player_mode="4p")
+    binding_path = root / "config/mappings/cabinet_bindings.json"
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    binding["player_count"] = 2
+    _write(binding_path, json.dumps(binding, indent=2))
+
+    status = CabinetBindingStore(root).status()
+
+    assert status["ready"] is False
+    assert "cabinet_binding_topology_invalid" in status["blocker_codes"]
+    assert any("player mode and player count disagree" in item for item in status["blockers"])
+
+
+def test_legacy_version_two_two_player_binding_without_topology_fields_stays_ready(
+    tmp_path,
+):
+    root = _cabinet(tmp_path)
+    binding_path = root / "config/mappings/cabinet_bindings.json"
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    binding.pop("player_mode")
+    binding.pop("player_count")
+    binding.pop("control_count")
+    _write(binding_path, json.dumps(binding, indent=2))
+
+    status = CabinetBindingStore(root).status()
+
+    assert status["ready"] is True
+    assert status["player_mode"] == "2p"
+    assert status["player_count"] == 2
+    assert status["expected_control_count"] == 28
+
+
+def test_marry_scope_rejects_an_aliased_rgb_endpoint(tmp_path):
+    root = _cabinet(tmp_path, player_mode="4p")
+    channels_path = root / "configs/ledblinky/led_channels.json"
+    channels = json.loads(channels_path.read_text(encoding="utf-8"))
+    aliased_endpoint = dict(
+        channels["channels"]["p3.button4.red"]
+    )
+    aliased_endpoint["device_id"] = 3
+    channels["channels"]["trackball.red"] = aliased_endpoint
+    _write(channels_path, json.dumps(channels, indent=2))
+
+    with pytest.raises(CabinetBindingError, match="same RGB endpoints"):
+        CabinetBindingStore(root).validate_marry_scope("4p")
+
+
 def test_missile_preview_blocks_calibration_and_shared_legend_drift(tmp_path):
     root = _cabinet(tmp_path)
     proof_path = root / ".aa/state/ledblinky/calibration_proof.json"
@@ -531,6 +613,262 @@ def test_neo_geo_preset_operator_conflict_blocks_whole_batch(tmp_path):
     assert "<input>" not in (root / "Emulators/MAME/cfg/kof98.cfg").read_text(encoding="utf-8")
 
 
+def test_marry_sequences_preserve_28_control_2p_and_exact_48_control_4p_contracts():
+    two_player = marry_sequence_for_player_mode("2p")
+    four_player = marry_sequence_for_player_mode("4p")
+    outer_player_controls = tuple(
+        f"p{player}.{control}"
+        for player in (3, 4)
+        for control in (
+            "coin",
+            "start",
+            "up",
+            "down",
+            "left",
+            "right",
+            "button1",
+            "button2",
+            "button3",
+            "button4",
+        )
+    )
+
+    assert two_player == MARRY_SEQUENCE
+    assert len(two_player) == 28
+    assert all(not control.startswith(("p3.", "p4.")) for control in two_player)
+
+    assert four_player == two_player + outer_player_controls
+    assert len(four_player) == 48
+    assert "p3.button4" in four_player
+    assert "p4.button4" in four_player
+    assert "p3.button5" not in four_player
+    assert "p4.button5" not in four_player
+
+
+def test_marry_topology_rejects_unpollable_xinput_slot_numbers():
+    with pytest.raises(HTTPException) as exc_info:
+        led._canonical_xinput_interfaces(
+            ["IG_01", "IG_02", "IG_03", "IG_04"],
+            source_name="accepted proof",
+            player_capacity=4,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "pollable xinput slots" in str(exc_info.value.detail).lower()
+
+
+def test_marry_topology_resolves_a_proven_live_four_player_encoder(
+    monkeypatch,
+    tmp_path,
+):
+    accepted_proof = {
+        "status": "accepted",
+        "backend": "xinput",
+        "expected_source": {
+            "players": 4,
+            "registry_id": "pactotech_4000t",
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+            "selected_authority": {
+                "players_supported": 4,
+                "registry_id": "pactotech_4000t",
+            },
+        },
+    }
+    snapshot = {
+        "schema_version": "controller_chuck.cabinet_snapshot.v1",
+        "board": {
+            "authority_status": "cabinet_authoritative",
+            "registry_id": "pactotech_4000t",
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+        },
+        "input_proof": {"status": "ready"},
+        "topology": {"player_capacity": 4},
+    }
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)),
+    )
+    monkeypatch.setattr(
+        led,
+        "load_accepted_input_proof",
+        lambda _drive_root: accepted_proof,
+    )
+    monkeypatch.setattr(
+        led,
+        "detect_arcade_boards",
+        lambda: [snapshot["board"]],
+    )
+    monkeypatch.setattr(
+        led,
+        "build_chuck_cabinet_snapshot",
+        lambda _drive_root, *, live_boards, accepted_proof: snapshot,
+    )
+
+    topology = led._resolve_marry_topology(request)
+
+    assert topology["accepted_proof"] is accepted_proof
+    assert topology["player_mode"] == "4p"
+    assert topology["player_count"] == 4
+    assert topology["board_registry_id"] == "pactotech_4000t"
+
+
+def test_marry_topology_rejects_proof_live_player_count_disagreement(
+    monkeypatch,
+    tmp_path,
+):
+    accepted_proof = {
+        "status": "accepted",
+        "backend": "xinput",
+        "expected_source": {
+            "players": 2,
+            "registry_id": "pactotech_4000t",
+            "xinput_interfaces": ["IG_00", "IG_01"],
+        },
+    }
+    snapshot = {
+        "schema_version": "controller_chuck.cabinet_snapshot.v1",
+        "board": {
+            "authority_status": "cabinet_authoritative",
+            "registry_id": "pactotech_4000t",
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+        },
+        "input_proof": {"status": "ready"},
+        "topology": {"player_capacity": 4},
+    }
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)),
+    )
+    monkeypatch.setattr(
+        led,
+        "load_accepted_input_proof",
+        lambda _drive_root: accepted_proof,
+    )
+    monkeypatch.setattr(
+        led,
+        "detect_arcade_boards",
+        lambda: [snapshot["board"]],
+    )
+    monkeypatch.setattr(
+        led,
+        "build_chuck_cabinet_snapshot",
+        lambda _drive_root, *, live_boards, accepted_proof: snapshot,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        led._resolve_marry_topology(request)
+
+    assert exc_info.value.status_code == 409
+    assert "proof describes 2 players" in str(exc_info.value.detail).lower()
+
+
+def test_marry_topology_rejects_unpollable_live_xinput_slots(
+    monkeypatch,
+    tmp_path,
+):
+    accepted_proof = {
+        "status": "accepted",
+        "backend": "xinput",
+        "expected_source": {
+            "players": 4,
+            "registry_id": "pactotech_4000t",
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+        },
+    }
+    snapshot = {
+        "schema_version": "controller_chuck.cabinet_snapshot.v1",
+        "board": {
+            "authority_status": "cabinet_authoritative",
+            "registry_id": "pactotech_4000t",
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_04"],
+        },
+        "input_proof": {"status": "ready"},
+        "topology": {"player_capacity": 4},
+    }
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)),
+    )
+    monkeypatch.setattr(
+        led,
+        "load_accepted_input_proof",
+        lambda _drive_root: accepted_proof,
+    )
+    monkeypatch.setattr(
+        led,
+        "detect_arcade_boards",
+        lambda: [snapshot["board"]],
+    )
+    monkeypatch.setattr(
+        led,
+        "build_chuck_cabinet_snapshot",
+        lambda _drive_root, *, live_boards, accepted_proof: snapshot,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        led._resolve_marry_topology(request)
+
+    assert exc_info.value.status_code == 409
+    assert "pollable xinput slots" in str(exc_info.value.detail).lower()
+
+
+def test_marry_topology_rejects_multiple_authoritative_encoders(
+    monkeypatch,
+    tmp_path,
+):
+    accepted_proof = {
+        "status": "accepted",
+        "backend": "xinput",
+        "expected_source": {
+            "players": 4,
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+        },
+    }
+    live_boards = [
+        {
+            "authority_status": "cabinet_authoritative",
+            "parent_hub": "hub-a",
+        },
+        {
+            "authority_status": "cabinet_authoritative",
+            "parent_hub": "hub-b",
+        },
+    ]
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path)),
+    )
+    monkeypatch.setattr(
+        led,
+        "load_accepted_input_proof",
+        lambda _drive_root: accepted_proof,
+    )
+    monkeypatch.setattr(led, "detect_arcade_boards", lambda: live_boards)
+
+    with pytest.raises(HTTPException) as exc_info:
+        led._resolve_marry_topology(request)
+
+    assert exc_info.value.status_code == 409
+    assert "found 2" in str(exc_info.value.detail).lower()
+
+
+def test_active_marry_sequence_rejects_a_damaged_four_player_session(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        led,
+        "_marry_state",
+        {
+            "session_id": "damaged-four-player-session",
+            "player_mode": "4p",
+            "player_count": 4,
+            "control_sequence": MARRY_SEQUENCE,
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        led._active_marry_sequence()
+
+    assert exc_info.value.status_code == 409
+    assert "topology changed" in str(exc_info.value.detail).lower()
+
+
 def test_natural_fit_and_cabinet_marry_routes_are_registered():
     controller_routes = {(route.path, frozenset(getattr(route, "methods", None) or [])) for route in controller.router.routes}
     led_routes = {(route.path, frozenset(getattr(route, "methods", None) or [])) for route in led.router.routes}
@@ -555,6 +893,1260 @@ def test_natural_fit_and_cabinet_marry_routes_are_registered():
         ("/marry/cancel", "POST"),
     ):
         assert any(route_path == path and method in methods for route_path, methods in led_routes)
+
+
+@pytest.mark.asyncio
+async def test_marry_rgb_cue_batches_all_components_under_one_owner(
+    monkeypatch,
+    tmp_path,
+):
+    from backend.services.led_mutation_lock import led_mutation_lock_path
+
+    outputs = {
+        "red": {"device_id": "ledwiz_0", "channel": 1},
+        "green": {"device_id": "ledwiz_0", "channel": 2},
+        "blue": {"device_id": "ledwiz_0", "channel": 3},
+    }
+
+    class FakeBindingStore:
+        def resolve_led_outputs(self, logical_control):
+            assert logical_control == "p1.button1"
+            return outputs
+
+    writes = []
+    owners = []
+    lock_path = led_mutation_lock_path(tmp_path)
+
+    class FakeManager:
+        async def set_mapped_solid_color(self, color, channels):
+            lock_document = json.loads(lock_path.read_text(encoding="utf-8"))
+            owners.append(lock_document["owner"])
+            writes.append((color, channels))
+            return {"success": True, "message": "OK"}
+
+    waits = []
+
+    async def record_wait(seconds):
+        waits.append(seconds)
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_cabinet_binding_store", lambda _request: FakeBindingStore())
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+    monkeypatch.setattr(led.asyncio, "sleep", record_wait)
+
+    flashed = await led._flash_marry_control(request, "p1.button1")
+
+    expected_channels = {
+        "p1.button1.red": outputs["red"],
+        "p1.button1.green": outputs["green"],
+        "p1.button1.blue": outputs["blue"],
+    }
+    assert writes == [
+        ("#FFFFFF", expected_channels),
+        ("#000000", expected_channels),
+        ("#FFFFFF", expected_channels),
+    ]
+    assert waits == [
+        led.MARRY_CUE_ON_SECONDS,
+        led.MARRY_CUE_OFF_SECONDS,
+    ]
+    assert len(set(owners)) == 1
+    assert not lock_path.exists()
+    assert [entry["component"] for entry in flashed] == [
+        "red",
+        "green",
+        "blue",
+    ]
+    assert all(entry["success"] for entry in flashed)
+
+
+@pytest.mark.asyncio
+async def test_marry_rgb_cue_waits_for_short_lived_mutation_contention(
+    monkeypatch,
+    tmp_path,
+):
+    from backend.services.led_mutation_lock import (
+        acquire_led_mutation_lease,
+        led_mutation_lock_path,
+    )
+
+    outputs = {
+        "red": {"device_id": "ledwiz_0", "channel": 1},
+        "green": {"device_id": "ledwiz_0", "channel": 2},
+        "blue": {"device_id": "ledwiz_0", "channel": 3},
+    }
+
+    class FakeBindingStore:
+        def resolve_led_outputs(self, logical_control):
+            assert logical_control == "p1.button1"
+            return outputs
+
+    writes = []
+    lock_path = led_mutation_lock_path(tmp_path)
+
+    class FakeManager:
+        async def set_mapped_solid_color(self, color, channels):
+            assert lock_path.exists()
+            writes.append((color, channels))
+            return {"success": True, "message": "OK"}
+
+    blocker = acquire_led_mutation_lease(
+        tmp_path,
+        purpose="short ordinary LED update",
+    )
+    waits = []
+
+    async def release_during_first_retry(seconds):
+        waits.append(seconds)
+        if seconds <= 0.05 and blocker._held:
+            blocker.release()
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_cabinet_binding_store", lambda _request: FakeBindingStore())
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+    monkeypatch.setattr(led.asyncio, "sleep", release_during_first_retry)
+
+    try:
+        flashed = await led._flash_marry_control(request, "p1.button1")
+    finally:
+        blocker.release()
+
+    assert [color for color, _channels in writes] == [
+        "#FFFFFF",
+        "#000000",
+        "#FFFFFF",
+    ]
+    assert waits == [
+        0.05,
+        led.MARRY_CUE_ON_SECONDS,
+        led.MARRY_CUE_OFF_SECONDS,
+    ]
+    assert all(entry["success"] for entry in flashed)
+    assert not lock_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_marry_cue_restores_previous_light_after_vendor_exception(
+    monkeypatch,
+    tmp_path,
+):
+    from backend.services.led_mutation_lock import led_mutation_scope
+
+    current_outputs = {
+        "red": {"device_id": "ledwiz_0", "channel": 1},
+        "green": {"device_id": "ledwiz_0", "channel": 2},
+        "blue": {"device_id": "ledwiz_0", "channel": 3},
+    }
+    next_outputs = {
+        "red": {"device_id": "ledwiz_0", "channel": 4},
+        "green": {"device_id": "ledwiz_0", "channel": 5},
+        "blue": {"device_id": "ledwiz_0", "channel": 6},
+    }
+
+    class FakeBindingStore:
+        def resolve_led_outputs(self, logical_control):
+            if logical_control == MARRY_SEQUENCE[0]:
+                return current_outputs
+            if logical_control == MARRY_SEQUENCE[1]:
+                return next_outputs
+            raise AssertionError(f"Unexpected control: {logical_control}")
+
+    writes = []
+
+    class FakeManager:
+        async def set_mapped_solid_color(self, color, channels):
+            with led_mutation_scope(
+                tmp_path,
+                purpose="nested vendor write",
+            ):
+                writes.append((color, set(channels)))
+                if len(writes) == 2:
+                    raise RuntimeError("vendor write interrupted")
+                return {"success": True}
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(
+        led,
+        "_cabinet_binding_store",
+        lambda _request: FakeBindingStore(),
+    )
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+
+    with pytest.raises(RuntimeError, match="vendor write interrupted"):
+        await led._transition_marry_cue(
+            request,
+            current_control=MARRY_SEQUENCE[0],
+            next_control=MARRY_SEQUENCE[1],
+        )
+
+    assert writes == [
+        (
+            "#000000",
+            {f"{MARRY_SEQUENCE[0]}.{component}" for component in current_outputs},
+        ),
+        (
+            "#FFFFFF",
+            {f"{MARRY_SEQUENCE[1]}.{component}" for component in next_outputs},
+        ),
+        (
+            "#000000",
+            {f"{MARRY_SEQUENCE[1]}.{component}" for component in next_outputs},
+        ),
+        (
+            "#FFFFFF",
+            {f"{MARRY_SEQUENCE[0]}.{component}" for component in current_outputs},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_marry_confirm_does_not_commit_when_next_cue_fails(
+    monkeypatch,
+    tmp_path,
+):
+    captured_event = {
+        "keycode": "XINPUT_0_BTN_0",
+        "input_mode": "xinput",
+        "device_id": 1,
+        "raw_input": {"backend": "xinput", "button": 0},
+        "device_identity": {"name": "Test Controller"},
+        "source_matches_cabinet": True,
+        "source_warning": None,
+        "captured_at": "2026-07-28T23:30:00",
+    }
+    state = {
+        "session_id": "marry-test",
+        "cabinet_id": "cabinet-test",
+        "player_mode": "2p",
+        "player_count": 2,
+        "control_sequence": MARRY_SEQUENCE,
+        "current_index": 0,
+        "captures": {},
+        "skipped": [],
+        "transition_lock": asyncio.Lock(),
+        "lit_control": MARRY_SEQUENCE[0],
+        "last_error": None,
+        "auto_advance_paused": False,
+    }
+    request = SimpleNamespace(
+        headers={"x-scope": "config"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+
+    async def fail_next_cue(_request, *, current_control, next_control):
+        assert current_control == MARRY_SEQUENCE[0]
+        assert next_control == MARRY_SEQUENCE[1]
+        raise HTTPException(status_code=502, detail="next cue failed")
+
+    monkeypatch.setattr(led, "_marry_state", state)
+    monkeypatch.setattr(led, "_marry_latest_event", dict(captured_event))
+    monkeypatch.setattr(led, "_transition_marry_cue", fail_next_cue)
+
+    with pytest.raises(HTTPException, match="next cue failed") as exc_info:
+        await led.marry_confirm(request)
+
+    assert exc_info.value.status_code == 502
+    assert state["current_index"] == 0
+    assert state["captures"] == {}
+    assert led._marry_latest_event == captured_event
+    assert state["auto_advance_paused"] is True
+
+
+@pytest.mark.asyncio
+async def test_marry_input_event_auto_confirms_and_cues_next_immediately(
+    monkeypatch,
+    tmp_path,
+):
+    cue_transitions = []
+    accepted_proof = {
+        "status": "accepted",
+        "expected_source": {
+            "players": 2,
+            "xinput_interfaces": ["IG_00", "IG_01"],
+        },
+    }
+    topology = {
+        "accepted_proof": accepted_proof,
+        "player_mode": "2p",
+        "player_count": 2,
+        "topology_source": "chuck_cabinet_snapshot.v1",
+        "board_registry_id": "pactotech_2000t",
+    }
+
+    class FakeManager:
+        async def stop_effects(self, controller_ids):
+            assert controller_ids == [1]
+            return {"success": True, "message": "Effects stopped."}
+
+    class FakeBindingStore:
+        def validate_marry_scope(self, player_mode):
+            assert player_mode == "2p"
+            return MARRY_SEQUENCE
+
+    class FakeInputService:
+        def __init__(self):
+            self.handler = None
+            self.learn_mode = False
+
+        def set_learn_mode(self, enabled):
+            self.learn_mode = enabled
+
+        def register_handler(self, handler):
+            self.handler = handler
+
+        def unregister_handler(self, handler):
+            assert handler is self.handler
+            self.handler = None
+
+        def start_listening(self):
+            return None
+
+    input_service = FakeInputService()
+
+    async def show_first_cue(_request, logical_control):
+        cue_transitions.append((None, logical_control))
+        return [{"component": "red", "success": True}]
+
+    async def transition_cue(_request, *, current_control, next_control):
+        cue_transitions.append((current_control, next_control))
+        return (
+            [{"component": "red", "success": True}]
+            if next_control
+            else []
+        )
+
+    def claim_input_listener(_request, *, accepted_proof):
+        assert accepted_proof is topology["accepted_proof"]
+        input_service.set_learn_mode(True)
+        return input_service
+
+    def stop_input_listener(_request):
+        if led._marry_event_handler is not None:
+            input_service.unregister_handler(led._marry_event_handler)
+        input_service.set_learn_mode(False)
+        led._marry_event_handler = None
+
+    request = SimpleNamespace(
+        headers={"x-scope": "config", "x-device-id": "cabinet-test"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", {})
+    monkeypatch.setattr(led, "_marry_latest_event", None)
+    monkeypatch.setattr(led, "_marry_event_handler", None)
+    monkeypatch.setattr(led, "_marry_event_loop", None)
+    monkeypatch.setattr(led, "_marry_event_queue", None)
+    monkeypatch.setattr(led, "_marry_worker_task", None)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(
+        led,
+        "_resolve_marry_topology",
+        lambda _request: topology,
+    )
+    monkeypatch.setattr(
+        led,
+        "_cabinet_binding_store",
+        lambda _request: FakeBindingStore(),
+    )
+    monkeypatch.setattr(led, "_mapped_controller_ids", lambda _request: [1])
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+    monkeypatch.setattr(
+        led,
+        "_get_led_input_detection_service",
+        lambda _request: input_service,
+    )
+    monkeypatch.setattr(led, "_claim_marry_input_listener", claim_input_listener)
+    monkeypatch.setattr(led, "_stop_marry_listener", stop_input_listener)
+    monkeypatch.setattr(led, "_flash_marry_control", show_first_cue)
+    monkeypatch.setattr(led, "_transition_marry_cue", transition_cue)
+
+    started = await led.marry_start(
+        request,
+        led.LEDMarryStartPayload(cabinet_id="cabinet-test"),
+    )
+    try:
+        assert started["current_control"] == MARRY_SEQUENCE[0]
+        assert started["cue_visible"] is True
+        assert input_service.handler is not None
+        assert input_service.learn_mode is True
+
+        input_service.handler(
+            SimpleNamespace(
+                keycode="XINPUT_0_BTN_0",
+                input_mode="xinput",
+                device_id=1,
+                raw_input={"backend": "xinput", "button": 0},
+                device_identity={"name": "Test Controller"},
+                source_matches_cabinet=True,
+                source_warning=None,
+            )
+        )
+        for _attempt in range(10):
+            await asyncio.sleep(0)
+            if led._marry_state.get("current_index") == 1:
+                break
+
+        assert led._marry_state["current_index"] == 1
+        assert led._marry_state["captures"][MARRY_SEQUENCE[0]]["keycode"] == "XINPUT_0_BTN_0"
+        assert led._marry_latest_event is None
+        assert cue_transitions == [
+            (None, MARRY_SEQUENCE[0]),
+            (MARRY_SEQUENCE[0], MARRY_SEQUENCE[1]),
+        ]
+    finally:
+        cancelled = await led.marry_cancel(request)
+
+    assert cancelled["status"] == "cancelled"
+    assert input_service.learn_mode is False
+
+
+@pytest.mark.asyncio
+async def test_marry_start_latches_detected_four_player_sequence(
+    monkeypatch,
+    tmp_path,
+):
+    sequence = marry_sequence_for_player_mode("4p")
+    accepted_proof = {
+        "status": "accepted",
+        "expected_source": {
+            "players": 4,
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+        },
+    }
+    topology = {
+        "accepted_proof": accepted_proof,
+        "player_mode": "4p",
+        "player_count": 4,
+        "topology_source": "chuck_cabinet_snapshot.v1",
+        "board_registry_id": "pactotech_4000t",
+    }
+    lifecycle = []
+
+    class FakeBindingStore:
+        def validate_marry_scope(self, player_mode):
+            lifecycle.append(("validate", player_mode))
+            return sequence
+
+    class FakeManager:
+        async def stop_effects(self, controller_ids):
+            lifecycle.append(("stop_effects", controller_ids))
+            return {"success": True, "message": "Effects stopped."}
+
+    class FakeInputService:
+        def __init__(self):
+            self.handler = None
+
+        def register_handler(self, handler):
+            self.handler = handler
+
+        def unregister_handler(self, handler):
+            assert handler is self.handler
+            self.handler = None
+
+    input_service = FakeInputService()
+
+    def claim_input_listener(_request, *, accepted_proof):
+        assert accepted_proof is topology["accepted_proof"]
+        lifecycle.append(("claim", accepted_proof["expected_source"]["players"]))
+        return input_service
+
+    def stop_input_listener(_request):
+        if led._marry_event_handler is not None:
+            input_service.unregister_handler(led._marry_event_handler)
+        led._marry_event_handler = None
+
+    async def show_first_cue(_request, logical_control):
+        lifecycle.append(("flash", logical_control))
+        return [{"component": "red", "success": True}]
+
+    async def clear_final_cue(_request, *, current_control, next_control):
+        assert current_control == sequence[0]
+        assert next_control is None
+        return []
+
+    request = SimpleNamespace(
+        headers={"x-scope": "config", "x-device-id": "cabinet-four-player"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", {})
+    monkeypatch.setattr(led, "_marry_latest_event", None)
+    monkeypatch.setattr(led, "_marry_event_handler", None)
+    monkeypatch.setattr(led, "_marry_event_loop", None)
+    monkeypatch.setattr(led, "_marry_event_queue", None)
+    monkeypatch.setattr(led, "_marry_worker_task", None)
+    monkeypatch.setattr(led, "_marry_input_service", None)
+    monkeypatch.setattr(led, "_marry_input_claimed", False)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(led, "_resolve_marry_topology", lambda _request: topology)
+    monkeypatch.setattr(
+        led,
+        "_cabinet_binding_store",
+        lambda _request: FakeBindingStore(),
+    )
+    monkeypatch.setattr(led, "_mapped_controller_ids", lambda _request: [1, 2])
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+    monkeypatch.setattr(led, "_claim_marry_input_listener", claim_input_listener)
+    monkeypatch.setattr(led, "_stop_marry_listener", stop_input_listener)
+    monkeypatch.setattr(led, "_flash_marry_control", show_first_cue)
+    monkeypatch.setattr(led, "_transition_marry_cue", clear_final_cue)
+
+    started = await led.marry_start(
+        request,
+        led.LEDMarryStartPayload(cabinet_id="cabinet-four-player"),
+    )
+    try:
+        assert started["player_mode"] == "4p"
+        assert started["player_count"] == 4
+        assert started["total_controls"] == 48
+        assert started["current_control"] == sequence[0]
+        assert tuple(led._marry_state["control_sequence"]) == sequence
+        assert led._marry_state["board_registry_id"] == "pactotech_4000t"
+        assert lifecycle == [
+            ("validate", "4p"),
+            ("claim", 4),
+            ("stop_effects", [1, 2]),
+            ("flash", sequence[0]),
+        ]
+    finally:
+        await led.marry_cancel(request)
+
+
+@pytest.mark.asyncio
+async def test_four_player_start_fails_before_led_mutation_without_outer_rgb(
+    monkeypatch,
+    tmp_path,
+):
+    root = _cabinet(tmp_path, player_mode="4p")
+    channels_path = root / "configs/ledblinky/led_channels.json"
+    channels = json.loads(channels_path.read_text(encoding="utf-8"))
+    channels["channels"] = {
+        logical: binding
+        for logical, binding in channels["channels"].items()
+        if not logical.startswith(("p3.", "p4."))
+    }
+    _write(channels_path, json.dumps(channels, indent=2))
+
+    accepted_proof = {
+        "status": "accepted",
+        "expected_source": {
+            "players": 4,
+            "xinput_interfaces": ["IG_00", "IG_01", "IG_02", "IG_03"],
+        },
+    }
+    topology = {
+        "accepted_proof": accepted_proof,
+        "player_mode": "4p",
+        "player_count": 4,
+        "topology_source": "chuck_cabinet_snapshot.v1",
+        "board_registry_id": "pactotech_4000t",
+    }
+    forbidden_calls = []
+
+    class FakeManager:
+        async def stop_effects(self, _controller_ids):
+            forbidden_calls.append("stop_effects")
+            raise AssertionError("RGB preflight must run before LED mutation")
+
+    def claim_input_listener(*_args, **_kwargs):
+        forbidden_calls.append("claim_listener")
+        raise AssertionError("RGB preflight must run before listener ownership")
+
+    async def flash_control(*_args, **_kwargs):
+        forbidden_calls.append("flash_control")
+        raise AssertionError("RGB preflight must run before the first cue")
+
+    request = SimpleNamespace(
+        headers={"x-scope": "config", "x-device-id": "cabinet-four-player"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=root),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", {})
+    monkeypatch.setattr(led, "_marry_latest_event", None)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(led, "_resolve_marry_topology", lambda _request: topology)
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+    monkeypatch.setattr(led, "_claim_marry_input_listener", claim_input_listener)
+    monkeypatch.setattr(led, "_flash_marry_control", flash_control)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await led.marry_start(
+            request,
+            led.LEDMarryStartPayload(cabinet_id="cabinet-four-player"),
+        )
+
+    assert exc_info.value.status_code == 422
+    assert "missing complete RGB for 4P controls" in str(exc_info.value.detail)
+    assert "p3.coin" in str(exc_info.value.detail)
+    assert "p4.button4" in str(exc_info.value.detail)
+    assert forbidden_calls == []
+    assert led._marry_state == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_matches_cabinet", [None, False])
+async def test_marry_capture_requires_authoritative_source_match(
+    monkeypatch,
+    tmp_path,
+    source_matches_cabinet,
+):
+    captured_event = {
+        "keycode": "KEY_SPACE",
+        "source_matches_cabinet": source_matches_cabinet,
+        "source_warning": "Input came from another device.",
+        "captured_at": "2026-07-28T23:45:00",
+    }
+    state = {
+        "session_id": "marry-authority-test",
+        "player_mode": "2p",
+        "player_count": 2,
+        "control_sequence": MARRY_SEQUENCE,
+        "current_index": 0,
+        "captures": {},
+        "skipped": [],
+        "lit_control": MARRY_SEQUENCE[0],
+        "last_error": None,
+        "auto_advance_paused": False,
+        "capture_armed": True,
+        "cue_generation": 0,
+    }
+    event_queue = asyncio.Queue(maxsize=1)
+    transition_calls = []
+
+    async def transition_cue(_request, *, current_control, next_control):
+        transition_calls.append((current_control, next_control))
+        return []
+
+    request = SimpleNamespace(
+        headers={"x-scope": "config"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", state)
+    monkeypatch.setattr(led, "_marry_latest_event", None)
+    monkeypatch.setattr(led, "_marry_event_queue", event_queue)
+    monkeypatch.setattr(led, "_transition_marry_cue", transition_cue)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+
+    led._queue_marry_event("marry-authority-test", captured_event)
+
+    assert event_queue.empty()
+    assert state["capture_armed"] is True
+    assert led._marry_latest_event is None
+
+    led._marry_latest_event = dict(captured_event)
+    with pytest.raises(HTTPException) as exc_info:
+        await led._advance_marry_capture(
+            request,
+            captured_event,
+            session_id="marry-authority-test",
+        )
+
+    assert exc_info.value.status_code == 409
+    assert state["current_index"] == 0
+    assert state["captures"] == {}
+    assert transition_calls == []
+
+
+@pytest.mark.asyncio
+async def test_marry_accepts_only_one_event_per_cue_generation(
+    monkeypatch,
+    tmp_path,
+):
+    first_transition_started = asyncio.Event()
+    release_first_transition = asyncio.Event()
+    transitions = []
+    state = {
+        "session_id": "marry-generation-test",
+        "player_mode": "2p",
+        "player_count": 2,
+        "control_sequence": MARRY_SEQUENCE,
+        "current_index": 0,
+        "captures": {},
+        "skipped": [],
+        "lit_control": MARRY_SEQUENCE[0],
+        "last_error": None,
+        "auto_advance_paused": False,
+        "capture_armed": True,
+        "cue_generation": 0,
+    }
+    event_queue = asyncio.Queue(maxsize=1)
+    request = SimpleNamespace(
+        headers={"x-scope": "config"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+
+    async def transition_cue(_request, *, current_control, next_control):
+        transitions.append((current_control, next_control))
+        if len(transitions) == 1:
+            first_transition_started.set()
+            await release_first_transition.wait()
+        return (
+            [{"component": "red", "success": True}]
+            if next_control
+            else []
+        )
+
+    def event(keycode, captured_at):
+        return {
+            "keycode": keycode,
+            "source_matches_cabinet": True,
+            "source_warning": None,
+            "captured_at": captured_at,
+        }
+
+    monkeypatch.setattr(led, "_marry_state", state)
+    monkeypatch.setattr(led, "_marry_latest_event", None)
+    monkeypatch.setattr(led, "_marry_event_queue", event_queue)
+    monkeypatch.setattr(led, "_transition_marry_cue", transition_cue)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+
+    worker = asyncio.create_task(
+        led._marry_event_worker(
+            request,
+            session_id="marry-generation-test",
+            event_queue=event_queue,
+        )
+    )
+    try:
+        first_event = event("XINPUT_0_A", "2026-07-28T23:46:00")
+        duplicate_backend_event = event(
+            "BTN_0_JS0",
+            "2026-07-28T23:46:00.010",
+        )
+        second_event = event("XINPUT_0_B", "2026-07-28T23:46:01")
+
+        led._queue_marry_event("marry-generation-test", first_event)
+        await first_transition_started.wait()
+        led._queue_marry_event(
+            "marry-generation-test",
+            duplicate_backend_event,
+        )
+
+        assert event_queue.maxsize == 1
+        assert state["capture_armed"] is False
+
+        release_first_transition.set()
+        for _attempt in range(20):
+            await asyncio.sleep(0)
+            if state["current_index"] == 1:
+                break
+
+        assert state["current_index"] == 1
+        assert list(state["captures"]) == [MARRY_SEQUENCE[0]]
+        assert state["captures"][MARRY_SEQUENCE[0]]["keycode"] == "XINPUT_0_A"
+
+        led._queue_marry_event("marry-generation-test", second_event)
+        for _attempt in range(20):
+            await asyncio.sleep(0)
+            if state["current_index"] == 2:
+                break
+
+        assert state["current_index"] == 2
+        assert state["captures"][MARRY_SEQUENCE[1]]["keycode"] == "XINPUT_0_B"
+        assert transitions == [
+            (MARRY_SEQUENCE[0], MARRY_SEQUENCE[1]),
+            (MARRY_SEQUENCE[1], MARRY_SEQUENCE[2]),
+        ]
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+
+@pytest.mark.asyncio
+async def test_marry_cancel_waits_for_inflight_capture_transition(
+    monkeypatch,
+    tmp_path,
+):
+    captured_event = {
+        "keycode": "XINPUT_0_A",
+        "source_matches_cabinet": True,
+        "source_warning": None,
+        "captured_at": "2026-07-28T23:47:00",
+    }
+    state = {
+        "session_id": "marry-cancel-race-test",
+        "player_mode": "2p",
+        "player_count": 2,
+        "control_sequence": MARRY_SEQUENCE,
+        "current_index": 0,
+        "captures": {},
+        "skipped": [],
+        "lit_control": MARRY_SEQUENCE[0],
+        "last_error": None,
+        "auto_advance_paused": False,
+        "capture_armed": False,
+        "cue_generation": 0,
+    }
+    first_transition_started = asyncio.Event()
+    release_first_transition = asyncio.Event()
+    transitions = []
+    request = SimpleNamespace(
+        headers={"x-scope": "config"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+
+    async def transition_cue(_request, *, current_control, next_control):
+        transitions.append((current_control, next_control))
+        if next_control == MARRY_SEQUENCE[1]:
+            first_transition_started.set()
+            await release_first_transition.wait()
+            return [{"component": "red", "success": True}]
+        return []
+
+    monkeypatch.setattr(led, "_marry_state", state)
+    monkeypatch.setattr(led, "_marry_latest_event", dict(captured_event))
+    monkeypatch.setattr(led, "_marry_event_loop", None)
+    monkeypatch.setattr(led, "_marry_event_queue", None)
+    monkeypatch.setattr(led, "_marry_worker_task", None)
+    monkeypatch.setattr(led, "_transition_marry_cue", transition_cue)
+    monkeypatch.setattr(led, "_stop_marry_listener", lambda _request: None)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+
+    capture_task = asyncio.create_task(
+        led._advance_marry_capture(
+            request,
+            captured_event,
+            session_id="marry-cancel-race-test",
+        )
+    )
+    await first_transition_started.wait()
+    cancel_task = asyncio.create_task(led.marry_cancel(request))
+    await asyncio.sleep(0)
+
+    assert cancel_task.done() is False
+
+    release_first_transition.set()
+    capture_result = await capture_task
+    cancel_result = await cancel_task
+
+    assert capture_result["confirmed_control"] == MARRY_SEQUENCE[0]
+    assert cancel_result == {
+        "status": "cancelled",
+        "discarded_captures": 1,
+    }
+    assert transitions == [
+        (MARRY_SEQUENCE[0], MARRY_SEQUENCE[1]),
+        (MARRY_SEQUENCE[1], None),
+    ]
+    assert led._marry_state == {}
+    assert led._marry_latest_event is None
+
+
+@pytest.mark.asyncio
+async def test_marry_cancel_reports_final_cue_clear_failure(
+    monkeypatch,
+    tmp_path,
+):
+    latest_event = {
+        "keycode": "XINPUT_0_A",
+        "source_matches_cabinet": True,
+        "captured_at": "2026-07-28T23:48:00",
+    }
+    state = {
+        "session_id": "marry-clear-failure-test",
+        "player_mode": "2p",
+        "player_count": 2,
+        "control_sequence": MARRY_SEQUENCE,
+        "current_index": 0,
+        "captures": {},
+        "skipped": [],
+        "lit_control": MARRY_SEQUENCE[0],
+        "last_error": None,
+        "auto_advance_paused": False,
+        "capture_armed": True,
+        "cue_generation": 0,
+    }
+    request = SimpleNamespace(
+        headers={"x-scope": "config"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+
+    async def fail_clear(_request, *, current_control, next_control):
+        assert current_control == MARRY_SEQUENCE[0]
+        assert next_control is None
+        raise HTTPException(status_code=502, detail="final cue stayed lit")
+
+    monkeypatch.setattr(led, "_marry_state", state)
+    monkeypatch.setattr(led, "_marry_latest_event", dict(latest_event))
+    monkeypatch.setattr(led, "_marry_event_loop", None)
+    monkeypatch.setattr(led, "_marry_event_queue", None)
+    monkeypatch.setattr(led, "_marry_worker_task", None)
+    monkeypatch.setattr(led, "_transition_marry_cue", fail_clear)
+    monkeypatch.setattr(led, "_stop_marry_listener", lambda _request: None)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+
+    with pytest.raises(HTTPException) as exc_info:
+        await led.marry_cancel(request)
+
+    assert exc_info.value.status_code == 502
+    assert led._marry_state is state
+    assert state["lit_control"] == MARRY_SEQUENCE[0]
+    assert "final cue stayed lit" in state["last_error"]
+    assert led._marry_latest_event == latest_event
+
+
+@pytest.mark.asyncio
+async def test_marry_start_requires_input_proof_before_led_mutation(
+    monkeypatch,
+    tmp_path,
+):
+    manager_calls = []
+
+    class FakeManager:
+        async def stop_effects(self, controller_ids):
+            manager_calls.append(controller_ids)
+            return {"success": True}
+
+    request = SimpleNamespace(
+        headers={"x-scope": "config", "x-device-id": "cabinet-test"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", {})
+    monkeypatch.setattr(led, "_marry_latest_event", None)
+    monkeypatch.setattr(led, "_marry_event_handler", None)
+    monkeypatch.setattr(led, "_marry_event_loop", None)
+    monkeypatch.setattr(led, "_marry_event_queue", None)
+    monkeypatch.setattr(led, "_marry_worker_task", None)
+    monkeypatch.setattr(led, "_marry_input_service", None)
+    monkeypatch.setattr(led, "_marry_input_claimed", False)
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(led, "load_accepted_input_proof", lambda _root: None)
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await led.marry_start(
+            request,
+            led.LEDMarryStartPayload(cabinet_id="cabinet-test"),
+        )
+
+    assert exc_info.value.status_code == 409
+    assert manager_calls == []
+    assert led._marry_state == {}
+
+
+def test_marry_claim_uses_proven_xinput_backend_for_both_player_slots(
+    monkeypatch,
+    tmp_path,
+):
+    from backend.routers import chuck_hardware
+
+    expected_source = {
+        "authority_status": "cabinet_authoritative",
+        "cabinet_authoritative": "automatic_when_topology_matches",
+        "players": 2,
+        "xinput_interfaces": ["IG_00", "IG_01"],
+    }
+    accepted_proof = {
+        "status": "accepted",
+        "backend": "xinput",
+        "backend_id": 0,
+        "expected_source": expected_source,
+    }
+    claimed = []
+    released = []
+
+    class FakeInputService:
+        def __init__(self):
+            self.proven_backend = None
+
+        def set_proven_input_backend(self, proof):
+            self.proven_backend = proof
+
+    input_service = FakeInputService()
+
+    def start_session(
+        _request,
+        *,
+        board_type,
+        learn_mode,
+        expected_payload,
+        owner,
+    ):
+        claimed.append(
+            {
+                "board_type": board_type,
+                "learn_mode": learn_mode,
+                "expected_payload": expected_payload,
+                "owner": owner,
+            }
+        )
+        return {"proven_input_backend": accepted_proof}
+
+    def stop_session(*, owner):
+        released.append(owner)
+        return {"status": "stopped"}
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(
+        led,
+        "load_accepted_input_proof",
+        lambda _root: accepted_proof,
+    )
+    monkeypatch.setattr(
+        chuck_hardware,
+        "_start_input_detection_session",
+        start_session,
+    )
+    monkeypatch.setattr(
+        chuck_hardware,
+        "_stop_input_detection_session",
+        stop_session,
+    )
+    monkeypatch.setattr(
+        chuck_hardware,
+        "get_input_detection_service",
+        lambda _request: input_service,
+    )
+    monkeypatch.setattr(led, "_marry_input_claimed", False)
+    monkeypatch.setattr(led, "_marry_input_service", None)
+    monkeypatch.setattr(led, "_marry_event_handler", None)
+
+    try:
+        claimed_service = led._claim_marry_input_listener(request)
+
+        assert claimed_service is input_service
+        assert claimed == [
+            {
+                "board_type": None,
+                "learn_mode": True,
+                "expected_payload": expected_source,
+                "owner": led.MARRY_INPUT_OWNER,
+            }
+        ]
+        assert input_service.proven_backend["backend"] == "xinput"
+        assert input_service.proven_backend["backend_id"] is None
+    finally:
+        led._stop_marry_listener(request)
+
+    assert released == [led.MARRY_INPUT_OWNER]
+
+
+def test_marry_claim_rejects_a_proof_replaced_after_topology_admission(
+    monkeypatch,
+    tmp_path,
+):
+    from backend.routers import chuck_hardware
+
+    expected_source = {
+        "players": 2,
+        "xinput_interfaces": ["IG_00", "IG_01"],
+    }
+    admitted_proof = {
+        "status": "accepted",
+        "backend": "xinput",
+        "backend_id": 0,
+        "accepted_at": "2026-07-28T20:00:00Z",
+        "expected_source": expected_source,
+    }
+    replacement_proof = {
+        **admitted_proof,
+        "backend_id": 1,
+        "accepted_at": "2026-07-28T20:01:00Z",
+    }
+    released = []
+
+    def start_session(
+        _request,
+        *,
+        board_type,
+        learn_mode,
+        expected_payload,
+        owner,
+    ):
+        return {"proven_input_backend": replacement_proof}
+
+    def stop_session(*, owner):
+        released.append(owner)
+        return {"status": "stopped"}
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(
+        chuck_hardware,
+        "_start_input_detection_session",
+        start_session,
+    )
+    monkeypatch.setattr(
+        chuck_hardware,
+        "_stop_input_detection_session",
+        stop_session,
+    )
+    monkeypatch.setattr(led, "_marry_input_claimed", False)
+    monkeypatch.setattr(led, "_marry_input_service", None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        led._claim_marry_input_listener(
+            request,
+            accepted_proof=admitted_proof,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "same physical input proof" in str(exc_info.value.detail).lower()
+    assert released == [led.MARRY_INPUT_OWNER]
+    assert led._marry_input_claimed is False
+    assert led._marry_input_service is None
+
+
+@pytest.mark.asyncio
+async def test_marry_owns_leds_while_persona_speaks(monkeypatch, tmp_path):
+    calls = []
+
+    class FakeManager:
+        async def play_animation(self, animation):
+            calls.append(("play", animation))
+            return {"success": True}
+
+        async def stop_effects(self, controller_ids):
+            calls.append(("clear", controller_ids))
+            return {"success": True}
+
+    request = SimpleNamespace(
+        headers={"x-scope": "state"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", {"session_id": "active-marry"})
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+
+    started = await led.run_led_pattern(
+        request,
+        led.LEDPatternRequest(pattern="breathe"),
+    )
+    cleared = await led.clear_led_pattern(request)
+
+    assert started["status"] == "suppressed"
+    assert cleared["status"] == "suppressed"
+    assert started["hardware_effects"] is False
+    assert cleared["hardware_effects"] is False
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_speaking_pattern_finishes_before_marry_claims_lifecycle(
+    monkeypatch,
+    tmp_path,
+):
+    pattern_started = asyncio.Event()
+    release_pattern = asyncio.Event()
+    calls = []
+
+    class FakeManager:
+        async def play_animation(self, animation):
+            calls.append(("play", animation))
+            pattern_started.set()
+            await release_pattern.wait()
+            return {"success": True}
+
+        async def stop_effects(self, controller_ids):
+            calls.append(("clear", controller_ids))
+            return {"success": True}
+
+    request = SimpleNamespace(
+        headers={"x-scope": "state"},
+        app=SimpleNamespace(
+            state=SimpleNamespace(drive_root=tmp_path),
+        ),
+    )
+    monkeypatch.setattr(led, "_marry_state", {})
+    monkeypatch.setattr(led, "_marry_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(
+        led.BlinkyProcessManager,
+        "get_instance",
+        lambda: FakeManager(),
+    )
+
+    async def claim_marry_lifecycle():
+        async with led._marry_lifecycle_lock:
+            led._marry_state = {"session_id": "marry-after-pattern"}
+
+    pattern_task = asyncio.create_task(
+        led.run_led_pattern(
+            request,
+            led.LEDPatternRequest(pattern="breathe"),
+        )
+    )
+    await pattern_started.wait()
+
+    marry_task = asyncio.create_task(claim_marry_lifecycle())
+    await asyncio.sleep(0)
+    assert marry_task.done() is False
+
+    release_pattern.set()
+    pattern_result = await pattern_task
+    await marry_task
+    clear_result = await led.clear_led_pattern(request)
+
+    assert pattern_result["status"] == "playing"
+    assert clear_result["status"] == "suppressed"
+    assert calls == [("play", "slowfadeupdown.lwax")]
 
 
 def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
