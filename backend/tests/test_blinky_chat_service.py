@@ -589,6 +589,9 @@ def test_natural_fit_preview_phrasings_are_deterministic_without_provider(monkey
         "Show me a preview of the Neo Geo preset",
         "Could you please preview the Neo Geo Natural Fit preset?",
         "Can I preview the Neo Geo Natural Fit preset?",
+        "I would like the Neo Geo games to be comfort fit.",
+        "Comfort fit the Neo Geo games.",
+        "Make the Neo Geo games comfort fit.",
     ):
         response, client = _chat_from_result(
             monkeypatch,
@@ -638,6 +641,7 @@ def test_natural_fit_status_is_authoritative_and_never_uses_general_applied_coun
         "Were you able to apply the Natural Fit configuration to the Neo Geo games?",
         "Did you apply the Neo Geo preset?",
         "Were the Natural Fit changes applied to the Neo Geo games?",
+        "Is comfort fit applied to the Neo Geo games?",
     ):
         screenshot_response, screenshot_client = _chat_from_result(
             monkeypatch,
@@ -681,6 +685,7 @@ def test_natural_fit_inverse_mutations_are_visibly_blocked(monkeypatch):
         "Revert the Neo Geo Natural Fit preset",
         "Reset the Neo Geo preset",
         "Do not apply the Neo Geo preset",
+        "Don't comfort fit the Neo Geo games",
     ):
         response, _client = _chat_from_result(
             monkeypatch,

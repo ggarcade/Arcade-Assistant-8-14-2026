@@ -855,9 +855,14 @@ def classify_neo_geo_layout_preference_intent(
 
 def _has_explicit_natural_fit_intent(message: str) -> bool:
     text = str(message or "")
+    # "Comfort fit" is the owner's spoken name for the Natural Fit lane; both
+    # names must reach the deterministic classifier even when the AI provider
+    # is unreachable.
     return bool(
         _has_neo_geo_family_signal(text)
-        and re.search(r"\bnatural\s+fit\b|\bpreset\b", text, re.IGNORECASE)
+        and re.search(
+            r"\b(?:natural|comfort)[\s-]*fit\b|\bpreset\b", text, re.IGNORECASE
+        )
     )
 
 
@@ -1795,7 +1800,8 @@ def classify_neo_geo_natural_fit_intent(
         r"\b(?:remove|disable|clear|revert|reset|cancel|undo|deactivate|unapply)\b"
         r"|\bturn\s+off\b"
         r"|\b(?:do\s+not|don't|dont|never)\s+"
-        r"(?:apply|change|configure|map|prepare|preview|remap|set|update|use)\b",
+        r"(?:apply|change|configure|map|prepare|preview|remap|set|update|use"
+        r"|(?:natural|comfort)[\s-]*fit)\b",
         text,
         re.IGNORECASE,
     ):
@@ -1832,6 +1838,19 @@ def classify_neo_geo_natural_fit_intent(
         return "preview"
     if re.search(r"\b(?:i\s+(?:need|want)|let(?:'s| us))\b", text, re.IGNORECASE) and re.search(
         rf"\b{preview_verb}\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return "preview"
+    # The feature name itself is the requested action when the message leads
+    # with it ("Comfort fit the Neo Geo games") or wraps it in desire phrasing
+    # ("I would like the Neo Geo games to be comfort fit") without any of the
+    # remap verbs above.
+    fit_name = r"(?:natural|comfort)[\s-]*fit"
+    if re.match(rf"^\s*(?:please\s+)?{fit_name}\b", text, re.IGNORECASE):
+        return "preview"
+    if re.search(rf"\b{fit_name}\b", text, re.IGNORECASE) and re.search(
+        r"\b(?:i\s+(?:would\s+like|want|need)|i'?d\s+like|make|let(?:'s|\s+us))\b",
         text,
         re.IGNORECASE,
     ):
