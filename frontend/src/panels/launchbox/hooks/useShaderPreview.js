@@ -16,8 +16,9 @@ import { useState, useCallback } from 'react'
  * @param {Function} opts.showToast  – display a toast notification
  * @param {Function} opts.setChatOpen – open the chat sidebar (needed by openShaderPreview)
  * @param {string}   opts.deviceId   – current device ID for API headers
+ * @param {string}   opts.gateway    – gateway origin prefix ('' in production, http://localhost:8787 under Vite)
  */
-export default function useShaderPreview({ addMessage, showToast, setChatOpen, deviceId }) {
+export default function useShaderPreview({ addMessage, showToast, setChatOpen, deviceId, gateway = '' }) {
   // Shader modal state
   const [shaderPreview, setShaderPreview] = useState(null)
   const [shaderModal, setShaderModal] = useState({ open: false, applying: false, error: '', gameId: '', shaderName: '', emulator: '', diff: '', oldConfig: null, newConfig: null })
@@ -52,7 +53,7 @@ export default function useShaderPreview({ addMessage, showToast, setChatOpen, d
     if (!game_id || !shader_name || !emulator) return
     try {
       setShaderModal(prev => ({ ...prev, applying: true, error: '' }))
-      const resp = await fetch('/api/launchbox/shaders/apply', {
+      const resp = await fetch(`${gateway}/api/launchbox/shaders/apply`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -81,7 +82,7 @@ export default function useShaderPreview({ addMessage, showToast, setChatOpen, d
       setShaderPreview(null)
       setPendingShaderApply(null)
     }
-  }, [pendingShaderApply, shaderModal, deviceId, addMessage, showToast, closeShaderPreview])
+  }, [pendingShaderApply, shaderModal, deviceId, gateway, addMessage, showToast, closeShaderPreview])
 
   const removeShaderBinding = useCallback(async () => {
     const { gameId, emulator } = shaderModal
@@ -89,7 +90,7 @@ export default function useShaderPreview({ addMessage, showToast, setChatOpen, d
     try {
       setShaderModal(prev => ({ ...prev, applying: true, error: '' }))
       const qs = emulator ? `?emulator=${encodeURIComponent(emulator)}` : ''
-      const resp = await fetch(`/api/launchbox/shaders/game/${encodeURIComponent(gameId)}${qs}`, {
+      const resp = await fetch(`${gateway}/api/launchbox/shaders/game/${encodeURIComponent(gameId)}${qs}`, {
         method: 'DELETE',
         headers: {
           'x-scope': 'config',
@@ -112,7 +113,7 @@ export default function useShaderPreview({ addMessage, showToast, setChatOpen, d
       setShaderModal(prev => ({ ...prev, applying: false, error: e?.message || String(e) }))
       showToast('Shader remove error')
     }
-  }, [shaderModal, deviceId, addMessage, showToast, closeShaderPreview])
+  }, [shaderModal, deviceId, gateway, addMessage, showToast, closeShaderPreview])
 
   const maybeHandleShaderToolCalls = useCallback((toolCalls, aiText = '') => {
     try {

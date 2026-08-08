@@ -70,7 +70,7 @@ const DEFAULT_LIBRARY_FILTERS = Object.freeze({
   platform: 'All',
   genre: 'All',
   year: 'All',
-  sortBy: 'lastPlayed',
+  sortBy: 'title',
   sortOrder: 'asc',
   searchQuery: '',
 })
@@ -1422,8 +1422,18 @@ export default function LaunchBoxPanel() {
     }
   }, [addMessage, speakAssistantText])
 
+  const announceBlinkyLighting = useCallback((message) => {
+    addAssistantMessage(message, {
+      speak: true,
+      context: 'LED Blinky lighting status'
+    })
+  }, [addAssistantMessage])
+
   // LED Blinky integration - lights up cabinet when hovering games
-  const blinkySelection = useBlinkyGameSelection({ onToast: showToast })
+  const blinkySelection = useBlinkyGameSelection({
+    onToast: showToast,
+    onAnnounce: announceBlinkyLighting
+  })
   // Cross-tab launch lock
   const { lockUntil, isLockActive, acquireLock, releaseLock } = useLaunchLock({
     storageKey: 'launchbox:lock',
@@ -1510,7 +1520,7 @@ export default function LaunchBoxPanel() {
     openShaderPreview,
     removeShaderBinding,
     cancelShaderPreview,
-  } = useShaderPreview({ addMessage, showToast, setChatOpen, deviceId })
+  } = useShaderPreview({ addMessage, showToast, setChatOpen, deviceId, gateway: GATEWAY })
 
   // Profile state (from context or local)
   const { profile: sharedProfile } = useProfileContext() || {}
@@ -1949,8 +1959,8 @@ export default function LaunchBoxPanel() {
     try {
       const res = await fetch(`${GATEWAY}${API_ENDPOINTS.CACHE_REVALIDATE}`, { method: 'POST' })
       const data = await res.json()
-      const after = data && (data.after || {})
-      const size = after && (after.size || 0)
+      // Revalidate returns { parser_rebuild: { total_games }, json_cache: { after: { size } } }.
+      const size = data?.parser_rebuild?.total_games ?? data?.json_cache?.after?.size ?? 0
       showToast(`Library refreshed (${size} items)`) // UX: display count
       // Trigger paginated refetch (avoid loading full library into the browser)
       setCurrentPage(1)
@@ -3278,7 +3288,7 @@ export default function LaunchBoxPanel() {
     ;(async () => {
       let mergedHandoff = urlHandoff
       try {
-        const response = await fetch('/api/local/dewey/handoff/launchbox', {
+        const response = await fetch(`${GATEWAY}/api/local/dewey/handoff/launchbox`, {
           method: 'GET',
           headers: {
             'Content-Type': 'application/json',
@@ -3385,12 +3395,12 @@ export default function LaunchBoxPanel() {
     return games[selectedGameIndex % games.length] || games[0]
   }, [games, selectedGameIndex, libraryResultsStale])
 
-  const cacheLastUpdated = cacheStatus?.last_updated || cacheStatus?.generated_at || cacheStatus?.updated_at || null
+  // /cache/status returns parser.last_loaded_at as Unix seconds (0 = never loaded).
+  const parserLoadedSeconds = Number(cacheStatus?.parser?.last_loaded_at || 0)
+  const cacheLastUpdated = parserLoadedSeconds > 0 ? parserLoadedSeconds * 1000 : null
   const cacheIsStale = useMemo(() => {
     if (!cacheLastUpdated) return false
-    const lastUpdatedTs = new Date(cacheLastUpdated).getTime()
-    if (!Number.isFinite(lastUpdatedTs)) return false
-    return ((Date.now() - lastUpdatedTs) / 1000) > STALE_THRESHOLD_SECS
+    return ((Date.now() - cacheLastUpdated) / 1000) > STALE_THRESHOLD_SECS
   }, [cacheLastUpdated])
 
   const directLaunchText = useMemo(() => {
@@ -3719,7 +3729,6 @@ export default function LaunchBoxPanel() {
                   <select value={sortBy} onChange={handleSortByChange} aria-label="Sort games">
                     <option value="title">Title A-Z</option>
                     <option value="year">Year Newest</option>
-                    <option value="lastPlayed">Recently Played</option>
                   </select>
                   {hasActiveLibraryFilters && (
                     <button
@@ -3887,6 +3896,7 @@ export default function LaunchBoxPanel() {
                   </label>
                   <span className={`lora-status-chip ${cacheIsStale ? 'is-stale' : 'is-fresh'}`}>{cacheIsStale ? 'Cache Stale' : 'Cache Fresh'}</span>
                   <span className="lora-status-chip">{directLaunchText}</span>
+                  <span className="lora-status-chip">LED {blinkySelection.lightingMode.replace('_', ' ').toUpperCase()}</span>
                 </div>
               )}
             </div>
@@ -4061,7 +4071,7 @@ export default function LaunchBoxPanel() {
 
       {/* Toast */}
       {toastMsg && (
-        <div className="lora-toast">{toastMsg}</div>
+        <div className="lora-toast" role="status" aria-live="polite" aria-atomic="true">{toastMsg}</div>
       )}
     </div>
   )
