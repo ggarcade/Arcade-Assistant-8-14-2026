@@ -133,8 +133,12 @@ const BLINKY_PERSISTENT_PREVIEW_CAPABILITIES = new Set([
 const BLINKY_RETIRED_PREVIEW_CAPABILITIES = new Set([
     'led.design.preference.apply',
 ]);
+// The backend stamps action_contract_version 2 on every chat response; a
+// capability joins this map once its card is verified against that contract.
+// Without an entry the base version 1 applies and the card is refused.
 const BLINKY_CAPABILITY_CONTRACT_VERSIONS = new Map([
     ['led.design.commercial.publish', BLINKY_COMMERCIAL_ACTION_CONTRACT_VERSION],
+    ['led.natural_fit.collection.apply', BLINKY_COMMERCIAL_ACTION_CONTRACT_VERSION],
 ]);
 const BLINKY_SUPPORTED_ACTION_CONTRACT_VERSIONS = new Set([
     BLINKY_ACTION_CONTRACT_VERSION,
@@ -237,6 +241,15 @@ const getPersonaTtsOptions = (persona = {}) => {
     if (persona.voiceId) return { voice_id: persona.voiceId };
     return {};
 };
+
+const WIZ_CHAT_SPEECH_OWNER = 'wiz-chat';
+const WIZ_DIAGNOSIS_SPEECH_OWNER = 'wiz-diagnosis';
+const WIZ_COORDINATOR_UNAVAILABLE_MESSAGE = 'Voice guidance is unavailable. Your controller and emulator settings were not affected.';
+const WIZ_COORDINATOR_UNAVAILABLE_OUTCOME = Object.freeze({
+    status: 'provider_failed',
+    code: 'TTS_COORDINATOR_UNAVAILABLE',
+    message: WIZ_COORDINATOR_UNAVAILABLE_MESSAGE,
+});
 
 const normalizeVoiceCommand = (value) => (
     String(value || '')
@@ -433,6 +446,7 @@ export function EngineeringBaySidebar({
     onClose,
     onToggle,
     micHandlers,
+    speechCoordinator,
     onSendRef,
     onDiagnosticModeChange,
     initialMessages = [],
@@ -487,6 +501,136 @@ export function EngineeringBaySidebar({
     const conversationSaveTimerRef = useRef(null);
     const conversationUserIdRef = useRef('guest');
     const profileLoadingRef = useRef(true);
+    const speechTokensRef = useRef(new Map());
+    const activeSidebarSpeechRef = useRef(null);
+    const wizCoordinatorWarningPostedRef = useRef(false);
+
+    const coordinatorSpeakText = speechCoordinator?.speakText;
+    const coordinatorStopSpeaking = speechCoordinator?.stopSpeaking;
+    const wizRequiresCoordinator = persona.id === 'wiz' || persona.voiceProfile === 'wiz';
+
+    const speakSidebarText = useCallback(async (
+        text,
+        {
+            owner = WIZ_CHAT_SPEECH_OWNER,
+            ttsOptions = {},
+        } = {}
+    ) => {
+        const requestToken = Symbol(owner);
+        speechTokensRef.current.set(owner, requestToken);
+        activeSidebarSpeechRef.current = { owner, requestToken };
+        setIsSpeaking(true);
+
+        try {
+            if (wizRequiresCoordinator) {
+                if (typeof coordinatorSpeakText !== 'function') {
+                    if (!wizCoordinatorWarningPostedRef.current) {
+                        wizCoordinatorWarningPostedRef.current = true;
+                        setMessages(prev => [
+                            ...prev,
+                            {
+                                id: `wiz-voice-unavailable-${Date.now()}`,
+                                role: 'system',
+                                content: WIZ_COORDINATOR_UNAVAILABLE_MESSAGE,
+                                timestamp: new Date().toISOString(),
+                            },
+                        ]);
+                    }
+                    return WIZ_COORDINATOR_UNAVAILABLE_OUTCOME;
+                }
+                try {
+                    return await coordinatorSpeakText(String(text || ''), {
+                        owner,
+                        requestToken,
+                    });
+                } catch {
+                    return WIZ_COORDINATOR_UNAVAILABLE_OUTCOME;
+                }
+            }
+            return await speak(text, ttsOptions);
+        } finally {
+            if (speechTokensRef.current.get(owner) === requestToken) {
+                speechTokensRef.current.delete(owner);
+            }
+            const activeSpeech = activeSidebarSpeechRef.current;
+            if (
+                activeSpeech?.owner === owner
+                && activeSpeech?.requestToken === requestToken
+            ) {
+                activeSidebarSpeechRef.current = null;
+                setIsSpeaking(false);
+            }
+        }
+    }, [coordinatorSpeakText, wizRequiresCoordinator]);
+
+    const stopSidebarSpeech = useCallback((owner) => {
+        const requestedOwner = owner ? String(owner) : null;
+
+        if (wizRequiresCoordinator) {
+            if (typeof coordinatorStopSpeaking !== 'function') {
+                if (!requestedOwner) {
+                    speechTokensRef.current.clear();
+                    activeSidebarSpeechRef.current = null;
+                    setIsSpeaking(false);
+                }
+                return false;
+            }
+
+            if (!requestedOwner) {
+                speechTokensRef.current.clear();
+                activeSidebarSpeechRef.current = null;
+                setIsSpeaking(false);
+                try {
+                    return coordinatorStopSpeaking();
+                } catch {
+                    return false;
+                }
+            }
+
+            const requestToken = speechTokensRef.current.get(requestedOwner);
+            if (!requestToken) return false;
+            let stopped = false;
+            try {
+                stopped = coordinatorStopSpeaking(requestedOwner, requestToken) === true;
+            } catch {
+                return false;
+            }
+            if (!stopped) return false;
+            if (speechTokensRef.current.get(requestedOwner) === requestToken) {
+                speechTokensRef.current.delete(requestedOwner);
+            }
+            const activeSpeech = activeSidebarSpeechRef.current;
+            if (
+                activeSpeech?.owner === requestedOwner
+                && activeSpeech?.requestToken === requestToken
+            ) {
+                activeSidebarSpeechRef.current = null;
+                setIsSpeaking(false);
+            }
+            return true;
+        }
+
+        try {
+            stopSpeaking();
+            speechTokensRef.current.clear();
+            activeSidebarSpeechRef.current = null;
+            setIsSpeaking(false);
+            return true;
+        } catch {
+            return false;
+        }
+    }, [coordinatorStopSpeaking, wizRequiresCoordinator]);
+
+    const speakDiagnosisText = useCallback((text, ttsOptions = {}) => (
+        speakSidebarText(text, {
+            owner: WIZ_DIAGNOSIS_SPEECH_OWNER,
+            ttsOptions,
+        })
+    ), [speakSidebarText]);
+
+    const stopDiagnosisSpeech = useCallback(() => (
+        stopSidebarSpeech(WIZ_DIAGNOSIS_SPEECH_OWNER)
+    ), [stopSidebarSpeech]);
 
     useEffect(() => {
         if (!focusComposerSignal) return undefined;
@@ -783,11 +927,23 @@ export function EngineeringBaySidebar({
 
     useEffect(() => {
         if (typeof isOpen !== 'undefined' && !isOpen) {
-            stopSpeaking();
+            if (wizRequiresCoordinator) {
+                stopSidebarSpeech(WIZ_CHAT_SPEECH_OWNER);
+                stopSidebarSpeech(WIZ_DIAGNOSIS_SPEECH_OWNER);
+            } else {
+                stopSidebarSpeech();
+            }
             pendingAutoListenRef.current = false;
             setIsSpeaking(false);
         }
-    }, [isOpen]);
+    }, [isOpen, stopSidebarSpeech, wizRequiresCoordinator]);
+
+    useEffect(() => {
+        if (!wizRequiresCoordinator) return undefined;
+        return () => {
+            stopSidebarSpeech(WIZ_CHAT_SPEECH_OWNER);
+        };
+    }, [stopSidebarSpeech, wizRequiresCoordinator]);
 
     useEffect(() => {
         if (persona.id !== 'blinky' || typeof window === 'undefined') {
@@ -832,8 +988,8 @@ export function EngineeringBaySidebar({
         // diagPermanent is the behavior flag; this component owns whether a
         // user-facing DiagnosisToggle is rendered in the header.
         forcedActive: Boolean(persona.diagPermanent),
-        ttsSpeak: speak,
-        ttsStop: stopSpeaking,
+        ttsSpeak: speakDiagnosisText,
+        ttsStop: stopDiagnosisSpeech,
         onTimeout: handleTimeout,
         // DIAG_GREETING: post the spoken greeting into the visible chat history so
         // the mode transition is explicit to the user, not just spoken over TTS.
@@ -1034,7 +1190,7 @@ export function EngineeringBaySidebar({
             : null;
 
         if (pendingProofRecord && proofObservedResult) {
-            stopSpeaking();
+            stopSidebarSpeech();
             setIsSpeaking(false);
             pendingAutoListenRef.current = false;
             setInput('');
@@ -1071,13 +1227,13 @@ export function EngineeringBaySidebar({
                 if (result?.message) {
                     addMessage(result.message, result.role || 'system');
                     const ttsOpts = getPersonaTtsOptions(persona);
-                    setIsSpeaking(true);
                     try {
-                        await speak(result.message, ttsOpts);
-                    } catch (ttsErr) {
-                        console.warn('[EngineeringBaySidebar] TTS failed:', ttsErr);
-                    } finally {
-                        setIsSpeaking(false);
+                        await speakSidebarText(result.message, {
+                            owner: WIZ_CHAT_SPEECH_OWNER,
+                            ttsOptions: ttsOpts,
+                        });
+                    } catch {
+                        console.warn('[EngineeringBaySidebar] Voice playback unavailable.');
                     }
                 } else {
                     addMessage('OK: LED proof result recorded.', 'system');
@@ -1113,7 +1269,7 @@ export function EngineeringBaySidebar({
             )
         );
         if (isBlinkyPendingCommand) {
-            stopSpeaking();
+            stopSidebarSpeech();
             setIsSpeaking(false);
             pendingAutoListenRef.current = false;
             setInput('');
@@ -1232,7 +1388,7 @@ export function EngineeringBaySidebar({
             setPendingAction(null);
         }
 
-        stopSpeaking();
+        stopSidebarSpeech();
         setIsSpeaking(false);
         pendingAutoListenRef.current = false;
 
@@ -1253,13 +1409,13 @@ export function EngineeringBaySidebar({
                 timestamp: new Date().toISOString(),
             });
             const ttsOpts = getPersonaTtsOptions(persona);
-            setIsSpeaking(true);
             try {
-                await speak(assistantReply, ttsOpts);
-            } catch (ttsErr) {
-                console.warn('[EngineeringBaySidebar] TTS failed:', ttsErr);
-            } finally {
-                setIsSpeaking(false);
+                await speakSidebarText(assistantReply, {
+                    owner: WIZ_CHAT_SPEECH_OWNER,
+                    ttsOptions: ttsOpts,
+                });
+            } catch {
+                console.warn('[EngineeringBaySidebar] Voice playback unavailable.');
             }
             return;
         }
@@ -1501,13 +1657,13 @@ export function EngineeringBaySidebar({
             const ttsOpts = getPersonaTtsOptions(persona);
 
             if (cleanText?.trim() && !suppressCleanTextSpeech && !structuredActionBlockedByExisting) {
-                setIsSpeaking(true);
                 try {
-                    await speak(cleanText, ttsOpts);
-                } catch (ttsErr) {
-                    console.warn('[EngineeringBaySidebar] TTS failed:', ttsErr);
-                } finally {
-                    setIsSpeaking(false);
+                    await speakSidebarText(cleanText, {
+                        owner: WIZ_CHAT_SPEECH_OWNER,
+                        ttsOptions: ttsOpts,
+                    });
+                } catch {
+                    console.warn('[EngineeringBaySidebar] Voice playback unavailable.');
                 }
             }
 
@@ -1516,7 +1672,6 @@ export function EngineeringBaySidebar({
             }
         } catch (err) {
             setLoading(false);
-            setIsSpeaking(false);
             const message = readableActionError(err, `${persona.name} is unreachable.`);
             if (persona.id === 'blinky' && !pendingActionRef.current?.preview) {
                 const failedAction = {
@@ -1561,6 +1716,8 @@ export function EngineeringBaySidebar({
         onCapabilityAction,
         allowTypedPreviewCancel,
         stageBlinkyPreview,
+        speakSidebarText,
+        stopSidebarSpeech,
         pendingAction,
         activeProfileName,
         activeProfileId,
@@ -1858,14 +2015,14 @@ export function EngineeringBaySidebar({
             return;
         }
 
-        ensureQuietBeforeListen(activeMicHandlers, stopSpeaking, `${persona.name || persona.id} voice input`);
+        ensureQuietBeforeListen(activeMicHandlers, stopSidebarSpeech, `${persona.name || persona.id} voice input`);
         setIsSpeaking(false);
         pendingAutoListenRef.current = false;
         Promise.resolve(start()).catch((err) => {
             console.warn('[EngineeringBaySidebar] Failed to start voice input:', err);
             addMessage(`Error: ${err?.message || 'Voice input failed to start.'}`, 'system');
         });
-    }, [activeMicHandlers, addMessage, effectiveStartListening, effectiveToggleListening, persona.id, persona.name]);
+    }, [activeMicHandlers, addMessage, effectiveStartListening, effectiveToggleListening, persona.id, persona.name, stopSidebarSpeech]);
 
     const stopEffectiveMic = useCallback(() => {
         const stop = effectiveStopListening || effectiveToggleListening;
