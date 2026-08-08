@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .cabinet_bindings import CabinetBindingStore
 from .chuck_appliance_mapping import (
     CHUCK_TARGETS,
     ChuckApplianceError,
@@ -375,6 +376,57 @@ def _saved_board_catalog_status(
     }
 
 
+def _cabinet_binding_summary(drive_root: Path) -> Dict[str, Any]:
+    """Read-only marry-evidence summary for the Chuck readiness surface.
+
+    The marry pass and its record belong to the LED Blinky side; Chuck never
+    writes it.  Chuck only reports whether that evidence exists and whether
+    his controls.json still matches what was married.  A missing record is the
+    normal state before the operator runs the physical marry pass, so it must
+    not demote Chuck's own readiness; input_attestation_drift means a Chuck
+    mapping save invalidated a previously saved marry, which is worth a
+    warning.
+    """
+
+    try:
+        status = CabinetBindingStore(drive_root).status()
+    except Exception as exc:
+        return {
+            "state": "unknown",
+            "exists": False,
+            "ready": False,
+            "blocker_codes": [],
+            "summary": f"Cabinet marry evidence could not be read: {exc}",
+        }
+    codes = [str(code) for code in status.get("blocker_codes") or []]
+    exists = bool(status.get("exists"))
+    ready = bool(status.get("ready"))
+    if ready:
+        state = "ready"
+        summary = "Cabinet marry evidence is recorded and matches current controls."
+    elif "input_attestation_drift" in codes:
+        state = "drifted"
+        summary = (
+            "Controller Chuck mapping changed after the marry pass; "
+            "the cabinet marry evidence is stale."
+        )
+    elif not exists:
+        state = "missing"
+        summary = "No cabinet marry evidence has been recorded yet."
+    else:
+        state = "blocked"
+        summary = (status.get("blockers") or ["Cabinet marry evidence is not ready."])[0]
+    return {
+        "state": state,
+        "exists": exists,
+        "ready": ready,
+        "repair_scope": status.get("repair_scope"),
+        "changed_controls": status.get("changed_controls") or [],
+        "blocker_codes": codes,
+        "summary": summary,
+    }
+
+
 def _build_blockers_and_warnings(evidence: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     blockers: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
@@ -484,6 +536,17 @@ def _build_blockers_and_warnings(evidence: Dict[str, Any]) -> Dict[str, List[Dic
             "next_action": "Launch or select a game before saving game-specific control overrides.",
         })
 
+    # Appended last on purpose: marry drift should be visible, but it must not
+    # outrank Chuck's own input warnings in the strip headline or diagnosis.
+    binding = evidence["cabinet_binding"]
+    if "input_attestation_drift" in (binding.get("blocker_codes") or []):
+        warnings.append({
+            "code": "input_attestation_drift",
+            "summary": binding.get("summary"),
+            "evidence": binding,
+            "next_action": "Open LED Blinky's marry pass to re-attest the changed controls.",
+        })
+
     return {"blockers": blockers, "warnings": warnings}
 
 
@@ -558,6 +621,7 @@ def build_chuck_readiness(
         "recent_chuck_errors": [],
         "owner_boundary": OWNER_BOUNDARY,
         "cabinet_snapshot": cabinet_snapshot,
+        "cabinet_binding": _cabinet_binding_summary(drive_root),
     }
 
     issues = _build_blockers_and_warnings(evidence)

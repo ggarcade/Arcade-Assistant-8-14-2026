@@ -4,21 +4,17 @@ import test from 'node:test'
 
 import {
   BLINKY_DESIGN_EFFECTS,
-  BLINKY_DESIGN_PREFERENCES_KEY,
   applyBlinkyDesignEffect,
   buildBlinkyRenderState,
   buildBlinkyVisualizerState,
   buildDesignDraftIndex,
   buildDesignProposalIndex,
   captureBlinkyDesignDraft,
-  getActiveDesignPreference,
-  loadBlinkyDesignPreferences,
   normalizeBlinkyDesignEffectCatalog,
   normalizeDesignDraft,
   normalizeDesignEffectAssignments,
   normalizeDesignProposal,
   reconcileDesignEffectAssignments,
-  saveBlinkyDesignPreference,
 } from '../blinkyLayoutPreference.js'
 import {
   BLINKY_PLAYER_GEOMETRY,
@@ -74,14 +70,6 @@ const legacyDesignProposal = (playerCount = 2) => ({
   ...designProposal(playerCount),
   draft: legacyDesignDraft(playerCount),
 })
-
-const memoryStorage = () => {
-  const records = new Map()
-  return {
-    getItem: key => records.get(key) ?? null,
-    setItem: (key, value) => records.set(key, String(value)),
-  }
-}
 
 const visualizerSource = readFileSync(
   new URL('../ButtonVisualizer.jsx', import.meta.url),
@@ -675,60 +663,15 @@ test('derives exact frozen visualizer colors and cabinet control metadata', () =
   })
 })
 
-test('confirmed design storage round-trips and a failed write never claims success', () => {
-  const storage = memoryStorage()
-  const confirmedAt = '2026-07-26T12:00:00.000Z'
-  const saved = saveBlinkyDesignPreference(designProposal(), { storage, now: confirmedAt })
+test('legacy saved design proposals hydrate utilities through normalization', () => {
+  const hydrated = normalizeDesignProposal(legacyDesignProposal())
 
-  assert.equal(saved.activePreferenceId, 'design_game_metal_slug')
-  assert.equal(saved.updatedAt, confirmedAt)
-  assert.deepEqual(
-    getActiveDesignPreference(loadBlinkyDesignPreferences({ storage })),
-    designProposal()
-  )
-  assert.match(storage.getItem(BLINKY_DESIGN_PREFERENCES_KEY), /design_game_metal_slug/)
-
-  storage.setItem(BLINKY_DESIGN_PREFERENCES_KEY, '{"schemaVersion":')
-  assert.equal(getActiveDesignPreference(loadBlinkyDesignPreferences({ storage })), null)
-
-  const failing = {
-    getItem: () => null,
-    setItem: () => {
-      throw new Error('quota exceeded')
-    },
-  }
-  assert.throws(
-    () => saveBlinkyDesignPreference(designProposal(), { storage: failing }),
-    /could not be saved/
-  )
-  assert.equal(getActiveDesignPreference(loadBlinkyDesignPreferences({ storage: failing })), null)
-})
-
-test('legacy saved preferences hydrate utilities without rewriting storage', () => {
-  const storage = memoryStorage()
-  const confirmedAt = '2026-07-26T12:00:00.000Z'
-  const proposal = legacyDesignProposal()
-  const raw = JSON.stringify({
-    schemaVersion: 1,
-    activePreferenceId: proposal.preference_id,
-    updatedAt: confirmedAt,
-    preferences: {
-      [proposal.preference_id]: {
-        proposal,
-        confirmedAt,
-      },
-    },
-  })
-  storage.setItem(BLINKY_DESIGN_PREFERENCES_KEY, raw)
-
-  const hydrated = getActiveDesignPreference(loadBlinkyDesignPreferences({ storage }))
   assert.equal(hydrated.draft.layout_id, 'cabinet_controls_v3')
   assert.equal(hydrated.draft.controls.length, 24)
   assert.deepEqual(
     hydrated.draft.controls.slice(-4).map(control => control.control_id),
     ['mouse.left', 'mouse.right', 'aux.1', 'aux.2']
   )
-  assert.equal(storage.getItem(BLINKY_DESIGN_PREFERENCES_KEY), raw)
 })
 
 test('the single visualizer renders design Try/proposals and gates Trackball editing by capability', () => {

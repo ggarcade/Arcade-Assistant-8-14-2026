@@ -243,3 +243,53 @@ def test_chuck_diagnosis_returns_one_safe_next_action(tmp_path, monkeypatch):
     assert diagnosis["issue"]["code"] == "board_not_detected"
     assert diagnosis["owner_panel"] == "Chuck"
     assert diagnosis["next_action"]
+
+
+def test_missing_marry_evidence_is_visible_but_does_not_demote_readiness(tmp_path, monkeypatch):
+    write_controls(tmp_path)
+    patch_ready_dependencies(monkeypatch)
+
+    result = service.build_chuck_readiness(tmp_path)
+
+    assert result["status"] == "ready"
+    binding = result["evidence"]["cabinet_binding"]
+    assert binding["state"] == "missing"
+    assert binding["exists"] is False
+    assert not any(
+        item["code"] in {"cabinet_binding_missing", "input_attestation_drift"}
+        for item in result["warnings"]
+    )
+
+
+def test_marry_evidence_drift_surfaces_as_readiness_warning(tmp_path, monkeypatch):
+    write_controls(tmp_path)
+    patch_ready_dependencies(monkeypatch)
+
+    class DriftedBindingStore:
+        def __init__(self, drive_root):
+            self.drive_root = drive_root
+
+        def status(self):
+            return {
+                "exists": True,
+                "ready": False,
+                "repair_scope": "targeted",
+                "changed_controls": ["p1.button3"],
+                "blockers": [
+                    "Controller Chuck mapping no longer matches the married physical controls"
+                ],
+                "blocker_codes": ["input_attestation_drift"],
+            }
+
+    monkeypatch.setattr(service, "CabinetBindingStore", DriftedBindingStore)
+
+    result = service.build_chuck_readiness(tmp_path)
+
+    assert result["status"] == "degraded"
+    assert result["evidence"]["cabinet_binding"]["state"] == "drifted"
+    drift = next(
+        item for item in result["warnings"]
+        if item["code"] == "input_attestation_drift"
+    )
+    assert "marry" in drift["summary"]
+    assert drift["next_action"]

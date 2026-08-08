@@ -10,6 +10,8 @@ const sidebarStyles = read('../../../panels/_kit/EngineeringBaySidebar.css')
 const card = read('../../../panels/controller/ExecutionCard.jsx')
 const panel = read('../LEDBlinkyPanelNew.jsx')
 const panelStyles = read('../LEDBlinkyPanel.css')
+const calibrationWizard = read('../../../hooks/useLEDCalibrationWizard.js')
+const panelState = read('../../../hooks/useLEDPanelState.js')
 const context = read('../blinkyContextAssembler.js')
 const visualizer = read('../ButtonVisualizer.jsx')
 const client = read('../../../services/ledBlinkyClient.js')
@@ -117,12 +119,59 @@ test('Blinky adapters auto-stage reviewable cards and visibly block arcade bulk 
   assert.match(panel, /cabinet_binding_not_ready/)
   assert.match(panel, /type: 'open_natural_fit'/)
   assert.match(panel, /label: 'OPEN NATURAL FIT'/)
-  assert.match(panel, /setActiveTab\('natural-fit'\)/)
+  assert.match(panel, /setCoordinationOpen\(true\)/)
+  assert.match(panel, /Cabinet Coordination/)
   assert.match(panel, /setChatOpen\(false\)/)
   const recoveryHandler = panel.match(/const handleBlinkyPreviewRecovery[\s\S]*?\n  }, \[\]\)/)?.[0] || ''
   assert.doesNotMatch(recoveryHandler, /marry|startCabinet/)
   assert.match(panel, /Unknown logical LED mappings:/)
   assert.match(panel, /Unmapped cabinet controls remain:/)
+})
+
+test('unreleased Cabinet Coordination stays isolated behind its own feature flag', () => {
+  assert.match(panel, /const BLINKY_ADVANCED_TABS_ENABLED = false/)
+  assert.match(panel, /const BLINKY_CABINET_COORDINATION_ENABLED = false/)
+  assert.match(
+    panel,
+    /const BLINKY_COORDINATION_ENABLED = BLINKY_CABINET_COORDINATION_ENABLED/
+  )
+  assert.match(
+    panel,
+    /\.\.\.\(BLINKY_COORDINATION_ENABLED[\s\S]{0,180}Natural Fit status/
+  )
+  assert.match(
+    panel,
+    /\{BLINKY_COORDINATION_ENABLED && \(\s*<div className="led-panel__control-group">[\s\S]{0,500}Cabinet Coordination/
+  )
+  assert.match(
+    panel,
+    /\{BLINKY_COORDINATION_ENABLED && coordinationOpen && \([\s\S]{0,220}<NaturalFitTab/
+  )
+
+  const naturalFitBranch = panel.slice(
+    panel.indexOf("if (capabilityId === 'led.natural_fit.collection.apply')"),
+    panel.indexOf("if (capabilityId === 'led.blinky_export.sync')")
+  )
+  const dispatcherGuard = naturalFitBranch.indexOf('if (!BLINKY_COORDINATION_ENABLED)')
+  assert.notEqual(dispatcherGuard, -1)
+  assert.ok(dispatcherGuard < naturalFitBranch.indexOf('previewNaturalFit({ presetId })'))
+  assert.ok(dispatcherGuard < naturalFitBranch.indexOf('applyNaturalFit('))
+
+  const recoveryHandler = panel.match(/const handleBlinkyPreviewRecovery[\s\S]*?\n  }, \[\]\)/)?.[0] || ''
+  const recoveryGuard = recoveryHandler.indexOf('if (!BLINKY_COORDINATION_ENABLED)')
+  assert.notEqual(recoveryGuard, -1)
+  assert.ok(recoveryGuard < recoveryHandler.indexOf('setCoordinationOpen(true)'))
+
+  const autoExecute = panel.match(/const shouldAutoExecuteBlinkyCapability[\s\S]*?\n  }, \[\]\)/)?.[0] || ''
+  assert.match(
+    autoExecute,
+    /capabilityId === 'led\.natural_fit\.collection\.apply' && !BLINKY_COORDINATION_ENABLED[\s\S]{0,80}return false/
+  )
+
+  assert.match(panel, /onClick=\{handleDesignToggle\}/)
+  assert.match(panel, /onClick=\{handleVisibleCalibrationAction\}/)
+  assert.match(panel, /Replay Voice/)
+  assert.match(panel, /<ButtonVisualizer/)
 })
 
 test('Blinky applies only the reviewed payload and explicit server preview token', () => {
@@ -354,23 +403,182 @@ test('screen layout is view-only outside Design while frozen and authoring layou
     visualizer,
     /mode === 'saved-design' && !designControls\?\.\[key\][\s\S]*?return '#333'/
   )
-  assert.match(visualizer, /getBlinkyDesignControlIds\(playerCount, \{ includeTrackball \}\)/)
+  assert.match(
+    visualizer,
+    /getBlinkyDesignControlIds\(\s*playerCount,\s*\{ includeTrackball: trackballColorEligible \}\s*\)/
+  )
   assert.doesNotMatch(
     visualizer,
-    /getBlinkyDesignControlIds\(layoutPlayerCount, \{ includeTrackball \}\)/
+    /getBlinkyDesignControlIds\(\s*layoutPlayerCount,\s*\{ includeTrackball: trackballColorEligible \}\s*\)/
   )
 })
 
-test('cancelling a focused Blinky design proposal closes its click-blocking chat backdrop', () => {
-  const focusHandler = panel.match(
-    /const handleBlinkyProposalFocus = useCallback\(\(explain\) => \{[\s\S]*?\n  \}, \[\]\)/
-  )?.[0] || ''
+test('open Blinky chat keeps cabinet controls clickable and retains an explicit close control', () => {
+  assert.doesNotMatch(panel, /blinky-sidebar-backdrop/)
+  assert.doesNotMatch(panelStyles, /\.blinky-sidebar-backdrop/)
+  assert.match(panel, /className="blinky-drawer__close"[\s\S]*onClick=\{\(\) => setChatOpen\(false\)\}/)
+  assert.match(panel, /aria-label="Close Blinky chat"/)
+})
 
-  assert.match(focusHandler, /blinkyDesignProposalFocusedRef\.current = true/)
-  assert.match(focusHandler, /const shouldCloseChat = blinkyDesignProposalFocusedRef\.current/)
-  assert.match(focusHandler, /setTimeout\(\(\) => \{[\s\S]*setChatOpen\(false\)/)
-  assert.match(focusHandler, /clearTimeout\(blinkyDesignProposalClearTimerRef\.current\)/)
-  assert.doesNotMatch(sidebar, /onPreviewCancel/)
+test('calibration waits for explicit GUI input and blocks visibly on hardware errors', () => {
+  assert.doesNotMatch(calibrationWizard, /UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS|autoSkipSeconds|advancing automatically/)
+  assert.doesNotMatch(calibrationWizard, /const timer = setTimeout|skipPort\(\)\.catch/)
+  assert.match(calibrationWizard, /CALIBRATION_GUI_GUIDANCE/)
+  assert.match(calibrationWizard, /Do not press a physical cabinet button/)
+  assert.match(calibrationWizard, /setInterval\(refreshStatus, 750\)/)
+  assert.match(calibrationWizard, /setHardwareError\(nextHardwareError\)/)
+  assert.match(calibrationWizard, /setHardwareError\(err\.message\)[\s\S]{0,100}setIsActive\(true\)[\s\S]{0,180}Failed to cancel:/)
+  assert.match(panelState, /catch \{[\s\S]{0,160}Stay on this output[\s\S]{0,160}return[\s\S]{0,160}setMode\('idle'\)/)
+  assert.match(panel, /LOOK at the illuminated cabinet control/)
+  assert.match(panel, /DO NOT press the physical cabinet button/)
+  assert.match(panel, /red → green → blue/)
+  assert.match(panel, /this output will not advance on its own/)
+  assert.match(panel, /role="alert" aria-live="assertive"/)
+  assert.match(panel, /Skip Output/)
+  assert.match(panel, /Boolean\(panel\.wizard\.hardwareError\)[\s\S]{0,120}panel\.wizard\.readyToFinish/)
+  assert.match(panel, /const BLINKY_LEGACY_TABS_MOUNTED = false/)
+})
+
+test('calibration status changes cannot move the cabinet target grid', () => {
+  const visibleCalibrationHandler = panel.slice(
+    panel.indexOf('const handleVisibleCalibrationAction'),
+    panel.indexOf('const handleFinishCalibration')
+  )
+  const calibrationMarkup = panel.slice(
+    panel.indexOf('Calibration Bar (visible during calibration)'),
+    panel.indexOf('ButtonVisualizer (always visible)')
+  )
+
+  assert.match(panel, /\(panelMessage \|\| panel\.mode === 'calibration'\)/)
+  assert.match(panel, /led-panel__ops-banner--calibration-status/)
+  assert.match(panel, /led-panel__calibration-toggle/)
+  assert.match(visibleCalibrationHandler, /if \(panel\.mode === 'calibration'\)[\s\S]*await panel\.wizard\.cancelWizard\(\)[\s\S]*panel\.enterIdle\(\)/)
+  assert.doesNotMatch(visibleCalibrationHandler, /if \(panel\.mode === 'calibration'\)[\s\S]*finishWizard\(\)/)
+  assert.match(panel, /panel\.mode === 'calibration'[\s\S]*\? 'Cancel Calibration'/)
+  assert.match(calibrationMarkup, /led-panel__calibration-footer/)
+  assert.match(calibrationMarkup, /led-panel__calibration-feedback/)
+  assert.match(calibrationMarkup, /panel\.wizard\.voiceWarning[\s\S]*led-panel__calibration-feedback--voice/)
+  assert.match(calibrationMarkup, /panel\.wizard\.hardwareError[\s\S]*led-panel__calibration-feedback--hardware/)
+  assert.match(panelStyles, /\.led-panel__calibration-toggle\s*\{[\s\S]*?inline-size:\s*132px;[\s\S]*?min-inline-size:\s*132px;/)
+  assert.match(panelStyles, /\.led-panel__calibration-feedback\s*\{[\s\S]*?block-size:\s*32px;[\s\S]*?max-block-size:\s*32px;[\s\S]*?overflow-y:\s*auto;/)
+  assert.match(panelStyles, /\.led-panel__ops-banner--calibration-status\s*\{[\s\S]*?block-size:\s*48px;[\s\S]*?max-block-size:\s*48px;[\s\S]*?overflow-y:\s*auto;/)
+})
+
+test('calibration rewind is replay-safe and final persistence requires explicit review', () => {
+  const backHandler = calibrationWizard.slice(
+    calibrationWizard.indexOf('const backOneOutput'),
+    calibrationWizard.indexOf('const previewWizard')
+  )
+  const confirmHandler = calibrationWizard.slice(
+    calibrationWizard.indexOf('const confirmLogicalId'),
+    calibrationWizard.indexOf('const startWizard')
+  )
+  const skipHandler = calibrationWizard.slice(
+    calibrationWizard.indexOf('const skipPort'),
+    calibrationWizard.indexOf('const backOneOutput')
+  )
+  const finishHandler = calibrationWizard.slice(
+    calibrationWizard.indexOf('const finishWizard'),
+    calibrationWizard.indexOf('const cancelWizard')
+  )
+  const calibrationMarkup = panel.slice(
+    panel.indexOf('Calibration Bar (visible during calibration)'),
+    panel.indexOf('ButtonVisualizer (always visible)')
+  )
+  const narrationEffect = panel.slice(
+    panel.indexOf("if (panel.mode !== 'calibration')"),
+    panel.indexOf('// Hidden advanced tabs stay inert')
+  )
+
+  assert.match(calibrationWizard, /const \[readyToFinish, setReadyToFinish\] = useState\(false\)/)
+  assert.match(calibrationWizard, /const \[stepRevision, setStepRevision\] = useState\(0\)/)
+  assert.match(calibrationWizard, /const backInFlightRef = useRef\(false\)/)
+  assert.match(backHandler, /backInFlightRef\.current \|\| !isActive \|\| !token/)
+  assert.match(backHandler, /wizard\/back/)
+  assert.match(backHandler, /token,[\s\S]{0,100}expected_current_port: currentPort,[\s\S]{0,100}expected_ready_to_finish: readyToFinish/)
+  assert.match(backHandler, /setStepRevision\(value => value \+ 1\)/)
+  assert.match(confirmHandler, /data\.status === 'review_ready'/)
+  assert.match(skipHandler, /data\.status === 'review_ready'/)
+  assert.doesNotMatch(confirmHandler, /data\.status === 'complete'/)
+  assert.doesNotMatch(skipHandler, /data\.status === 'complete'/)
+  assert.match(finishHandler, /if \(!readyToFinish\)[\s\S]*Finish & Save becomes available/)
+  assert.match(calibrationMarkup, /Back One Output/)
+  assert.match(calibrationMarkup, /Finish & Save/)
+  assert.match(calibrationMarkup, /currentPort <= 1 && !panel\.wizard\.readyToFinish/)
+  assert.match(calibrationMarkup, /!panel\.wizard\.readyToFinish/)
+  assert.match(panel, /const calibrationInputBlocked = \([\s\S]{0,180}panel\.wizard\.readyToFinish/)
+  assert.match(narrationEffect, /if \(panel\.wizard\.readyToFinish\)[\s\S]{0,220}setCalibrationNarration\(null\)/)
+  assert.match(narrationEffect, /revision-\$\{panel\.wizard\.stepRevision\}:output:/)
+})
+
+test('calibration narration is retryable, session-scoped, and never gates wizard controls', () => {
+  const narrationHandler = panel.slice(
+    panel.indexOf('const speakCalibrationNarration'),
+    panel.indexOf('const handleCalibrationGuidanceMute')
+  )
+  const narrationEffect = panel.slice(
+    panel.indexOf("if (panel.mode !== 'calibration')"),
+    panel.indexOf('// Hidden advanced tabs stay inert')
+  )
+  const skipHandler = calibrationWizard.slice(
+    calibrationWizard.indexOf('const skipPort'),
+    calibrationWizard.indexOf('const previewWizard')
+  )
+  const cancelHandler = calibrationWizard.slice(
+    calibrationWizard.indexOf('const cancelWizard'),
+    calibrationWizard.indexOf('const refreshStatus')
+  )
+
+  assert.match(calibrationWizard, /const \[voiceWarning, setVoiceWarning\] = useState\(''\)/)
+  assert.match(calibrationWizard, /voiceWarning,[\s\S]{0,80}setVoiceWarning,/)
+  assert.match(calibrationWizard, /setVoiceWarning\(''\)[\s\S]{0,80}setToken\(null\)[\s\S]*?wizard\/start/)
+  assert.match(calibrationWizard, /wizard\/finish[\s\S]{0,160}setToken\(null\)/)
+  assert.match(calibrationWizard, /wizard\/cancel[\s\S]{0,400}setToken\(null\)/)
+  assert.doesNotMatch(panel, /setVoiceWarning\?\./)
+  assert.match(panel, /pendingNarrationKeyRef/)
+  assert.match(panel, /successfulNarrationKeysRef/)
+  assert.match(panel, /failedNarrationKeysRef/)
+  assert.match(panel, /calibrationNarrationPhaseRef/)
+  assert.match(narrationHandler, /pendingNarrationKeyRef\.current === key/)
+  assert.match(narrationHandler, /successfulNarrationKeysRef\.current\.has\(key\)/)
+  assert.match(narrationHandler, /failedNarrationKeysRef\.current\.has\(key\)/)
+  assert.ok(
+    narrationHandler.indexOf('successfulNarrationKeysRef.current.add(key)')
+      > narrationHandler.indexOf('return speakAsBlinky')
+  )
+  assert.match(narrationHandler, /manageSpeakingSignal: false/)
+  assert.match(
+    narrationHandler,
+    /calibrationNarrationAttemptRef\.current !== attempt[\s\S]*activeCalibrationNarrationRef\.current\?\.key !== key[\s\S]*successfulNarrationKeysRef\.current\.add\(key\)/
+  )
+  assert.equal((narrationHandler.match(/calibrationNarrationAttemptRef\.current !== attempt/g) || []).length, 2)
+  assert.equal((narrationHandler.match(/activeCalibrationNarrationRef\.current\?\.key !== key/g) || []).length, 2)
+  assert.match(narrationHandler, /if \(!narration \|\| calibrationGuidanceMuted\) return Promise\.resolve\(\)/)
+  assert.doesNotMatch(narrationHandler, /setHardwareError|LEDHardware|runLED|PhysicalTry/)
+  assert.match(narrationHandler, /setVoiceWarning\(warning\)/)
+  assert.match(narrationHandler, /Voice guidance is unavailable\. Your controller and lighting state was not affected\./)
+  assert.match(narrationEffect, /calibrationNarrationWasActiveRef\.current = false[\s\S]*resetCalibrationNarration\(true\)/)
+  assert.match(narrationEffect, /calibrationNarrationWasActiveRef\.current = true[\s\S]*resetCalibrationNarration\(\)/)
+  assert.match(narrationEffect, /sessionIdentity = panel\.wizard\.token \|\| `local-\$\{session\}`/)
+  assert.match(narrationEffect, /hardwareError !== hardwareError[\s\S]*sequence \+= 1/)
+  assert.match(narrationEffect, /hardware-error:/)
+  assert.match(narrationEffect, /Calibration started\. Output 1/)
+  assert.match(narrationEffect, /Click the on-screen control that matches the illuminated cabinet control/)
+  assert.equal((narrationEffect.match(/For RGB, repeat/g) || []).length, 1)
+  assert.match(panel, /Mute Guidance/)
+  assert.match(panel, /Replay Voice/)
+  assert.match(panel, /Stop Speaking/)
+  assert.match(panel, /const stopCalibrationNarrationAttempt[\s\S]{0,180}calibrationNarrationAttemptRef\.current \+= 1[\s\S]{0,120}pendingNarrationKeyRef\.current = ''[\s\S]{0,120}stopBlinkySpeaking\(\)/)
+  assert.match(panel, /if \(nextMuted\) stopCalibrationNarrationAttempt\(\)/)
+  assert.match(panel, /const handleStopCalibrationVoice[\s\S]{0,120}stopCalibrationNarrationAttempt\(\)/)
+  assert.match(panel, /useEffect\(\(\) => \(\) => \{[\s\S]{0,220}calibrationNarrationAttemptRef\.current \+= 1[\s\S]{0,160}stopBlinkySpeaking\(\)/)
+  assert.match(panel, /setCalibrationGuidanceMuted\(false\)/)
+  assert.match(panel, /disabled=\{!calibrationNarration \|\| calibrationGuidanceMuted\}/)
+  assert.match(panel, /panel\.wizard\.voiceWarning[\s\S]{0,180}role="alert" aria-live="polite"/)
+  assert.match(panel, /role="alert" aria-live="assertive"/)
+  assert.match(panel, /const calibrationInputBlocked = \([\s\S]{0,100}panel\.mode === 'calibration'[\s\S]{0,100}Boolean\(panel\.wizard\.hardwareError\)/)
+  assert.doesNotMatch(skipHandler, /voiceWarning|Guidance|Narration/)
+  assert.doesNotMatch(cancelHandler, /if \([^)]*voice/)
 })
 
 test('speaking glow failures are visible and never use the custom shim path', () => {

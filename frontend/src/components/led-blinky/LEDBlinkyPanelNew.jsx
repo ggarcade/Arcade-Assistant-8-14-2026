@@ -9,6 +9,7 @@ import useGemSpeech from '../../hooks/useGemSpeech'
 import ButtonVisualizer from './ButtonVisualizer'
 import UserProfileSelector, { getLEDUserProfile } from './UserProfileSelector'
 import ColorPalette from './ColorPalette'
+import NaturalFitTab from './NaturalFitTab'
 // Chat sidebar
 import { EngineeringBaySidebar, ENGINEERING_BAY_EMPTY_CHAT_PLACEHOLDER, deriveMicHandlersPhase } from '../../panels/_kit/EngineeringBaySidebar'
 import '../../panels/_kit/EngineeringBaySidebar.css'
@@ -61,6 +62,7 @@ import {
   getLEDPlatformSchemes,
   previewLEDPlatformScheme,
   applyLEDPlatformScheme,
+  getNaturalFitStatus,
   previewNaturalFit,
   applyNaturalFit,
   getBlinkyDesignEffectsCatalog,
@@ -93,6 +95,12 @@ import {
 import { classifyCommercialInstallState } from './blinkyHardwareStatus'
 import './LEDBlinkyPanel.css'
 
+const BLINKY_ADVANCED_TABS_ENABLED = false
+// Deliberately independent of the advanced tabs: flipping this one flag mounts
+// the Cabinet Coordination surface (NaturalFitTab) without resurrecting them.
+const BLINKY_CABINET_COORDINATION_ENABLED = false
+const BLINKY_COORDINATION_ENABLED = BLINKY_CABINET_COORDINATION_ENABLED
+
 /** Blinky persona config for EngineeringBaySidebar */
 const BLINKY_PERSONA = {
   id: 'blinky',
@@ -113,7 +121,9 @@ const BLINKY_PERSONA = {
     { id: 'dark-button', label: 'Why is button 5 dark?', prompt: 'Why is button 5 dark?' },
     { id: 'playbook', label: 'Run technician playbook', prompt: 'Run the technician playbook.' },
     { id: 'remember', label: 'Remember this game', prompt: 'Remember this lighting for the current game.' },
-    { id: 'natural-fit', label: 'Natural Fit status', prompt: 'Show me Natural Fit status.' },
+    ...(BLINKY_COORDINATION_ENABLED
+      ? [{ id: 'natural-fit', label: 'Natural Fit status', prompt: 'Show me Natural Fit status.' }]
+      : []),
   ],
 }
 
@@ -697,18 +707,27 @@ const summarizePreview = (preview) => ({
 
 // Clone-prep needs the full Blinky surface visible, but runtime truth still
 // comes from the backend connection state so simulation cannot be hidden.
-const BLINKY_ADVANCED_TABS_ENABLED = false
 const BLINKY_HARDWARE_VALIDATION_ENABLED = false
 const BLINKY_LEGACY_TABS_MOUNTED = false
 
 const TABS = [
-  { id: 'natural-fit', label: 'Natural Fit' },
+  ...(BLINKY_COORDINATION_ENABLED ? [{ id: 'natural-fit', label: 'Natural Fit' }] : []),
   { id: 'profiles',    label: '🎮 Game Profiles' },
   { id: 'realtime',    label: '⚡ Real-time' },
   { id: 'hardware',    label: '🔧 Hardware' },
   { id: 'layout',      label: '📐 LED Layout' },
   { id: 'calibration', label: '🎯 Calibration' },
 ]
+
+// One-sentence marry-evidence status for the live ops banner, derived from the
+// cabinet binding block of GET /natural-fit/status. Visible even while the
+// Cabinet Coordination surface itself is dark.
+const CABINET_EVIDENCE_SENTENCES = {
+  ready: 'ready',
+  missing: 'not created',
+  repairable: 'repair available',
+  unavailable: 'status unavailable',
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 //  WiringWizard bridge component for the V1 output-first calibration flow.
@@ -723,9 +742,9 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         </div>
         <p style={{ color: '#9ca3af', fontSize: '13px', margin: 0, lineHeight: 1.6 }}>
           Start calibration from the controls above to begin the guided LED orientation wizard.
-          The wizard blinks each LED output in sequence. Click the matching control on the GUI panel map to record it.
-          For an RGB button, click that same GUI control three times as its red, green, and blue channels flash.
-          When the trackball lights, click the Trackball target three times in the same RGB order.
+          Look at the illuminated cabinet control, then click the matching on-screen control to record it.
+          Do not press a physical cabinet button. For RGB, repeat the same on-screen click as the control
+          illuminates red, then green, then blue.
         </p>
       </div>
     )
@@ -737,16 +756,21 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         <span>🎯</span><span>Wiring Wizard Active</span>
       </div>
       <div style={{ color: '#d1d5db', fontSize: '14px', marginBottom: '12px' }}>
-        Board {wizardState.currentBoardIndex || '?'} port {wizardState.currentLocalPort || '?'} is flashing.
-        Click its matching control on the GUI panel map.
+        LOOK at the illuminated control on board {wizardState.currentBoardIndex || '?'}, port {wizardState.currentLocalPort || '?'}.
+        CLICK its matching on-screen control.
       </div>
       <div style={{ color: '#9ca3af', fontSize: '12px', marginBottom: '10px' }}>
-        GUI selection mode is active. Controller input is intentionally kept separate from LED calibration.
-        RGB buttons are recorded in red, green, then blue order by clicking the same GUI control three times.
+        DO NOT press the physical cabinet button. Cabinet input is intentionally kept separate from LED calibration.
+        For RGB, repeat the same on-screen click as the control illuminates red → green → blue.
       </div>
       <div style={{ color: '#fbbf24', fontSize: '12px', marginBottom: '12px', fontWeight: 600 }}>
-        No light? This output will auto-skip in {wizardState.autoSkipSeconds ?? 15} seconds.
+        This output will wait for your on-screen click. If no light is visible, use Skip Port explicitly.
       </div>
+      {wizardState.hardwareError && (
+        <div role="alert" aria-live="assertive" style={{ marginBottom: '12px', color: '#fca5a5', fontSize: '12px', fontWeight: 700 }}>
+          Hardware error: {wizardState.hardwareError}
+        </div>
+      )}
       {wizardState.inputSourceWarning && (
         <div style={{ marginBottom: '12px', color: '#fca5a5', fontSize: '12px' }}>
           {wizardState.inputSourceWarning}
@@ -770,10 +794,10 @@ function WiringWizardBridge({ wizardState, numPlayers, onMapButton, onComplete, 
         {wizardState.mappedCount || 0} mapped · {wizardState.skippedCount || 0} skipped
       </div>
       <div style={{ display: 'flex', gap: '8px' }}>
-        <button className="led-panel__preset-btn" onClick={() => onMapButton?.('skip')}>Skip Port</button>
+        <button className="led-panel__preset-btn" onClick={() => onMapButton?.('skip')} disabled={Boolean(wizardState.hardwareError)}>Skip Port</button>
         <button className="led-panel__preset-btn" onClick={onCancel}>Cancel</button>
         {(wizardState.mappedCount || 0) > 0 && (
-          <button className="led-panel__preset-btn led-panel__preset-btn--active" onClick={onComplete}>Finish & Save</button>
+          <button className="led-panel__preset-btn led-panel__preset-btn--active" onClick={onComplete} disabled={Boolean(wizardState.hardwareError)}>Finish & Save</button>
         )}
       </div>
     </div>
@@ -822,13 +846,23 @@ export default function LEDBlinkyPanel() {
   const [isRememberingGameDesign, setIsRememberingGameDesign] = useState(false)
   const [rememberGamePreview, setRememberGamePreview] = useState(null)
   const [isTesting, setIsTesting] = useState(false)
-  const lastSpokenPort = useRef(0)
+  const calibrationNarrationSessionRef = useRef(0)
+  const calibrationNarrationAttemptRef = useRef(0)
+  const calibrationNarrationWasActiveRef = useRef(false)
+  const activeCalibrationNarrationRef = useRef(null)
+  const pendingNarrationKeyRef = useRef('')
+  const successfulNarrationKeysRef = useRef(new Set())
+  const failedNarrationKeysRef = useRef(new Set())
+  const calibrationNarrationPhaseRef = useRef({ hardwareError: '', sequence: 0 })
+  const [calibrationNarration, setCalibrationNarration] = useState(null)
+  const [calibrationGuidanceMuted, setCalibrationGuidanceMuted] = useState(false)
   const brightnessInitialized = useRef(false)
 
   // ─── Tab State ──────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState(
     BLINKY_ADVANCED_TABS_ENABLED ? 'realtime' : (BLINKY_HARDWARE_VALIDATION_ENABLED ? 'hardware' : null)
   )
+  const [coordinationOpen, setCoordinationOpen] = useState(false)
 
   // ─── Chat Drawer State ──────────────────────────────────────────────
   const [chatOpen, setChatOpen] = useState(false)
@@ -1066,8 +1100,29 @@ export default function LEDBlinkyPanel() {
     setRememberGamePreview(null)
   }, [activeProfileId, gameBindings.selectedGame?.id])
 
+  const [cabinetEvidenceState, setCabinetEvidenceState] = useState(null)
+
   useEffect(() => {
     let cancelled = false
+
+    getNaturalFitStatus()
+      .then((payload) => {
+        if (cancelled) return
+        const binding = payload?.cabinet_bindings
+        if (!binding || typeof binding !== 'object') {
+          setCabinetEvidenceState('unavailable')
+        } else if (binding.ready) {
+          setCabinetEvidenceState('ready')
+        } else if (binding.exists === false) {
+          setCabinetEvidenceState('missing')
+        } else {
+          setCabinetEvidenceState('repairable')
+        }
+      })
+      .catch(() => {
+        if (cancelled) return
+        setCabinetEvidenceState('unavailable')
+      })
 
     getBlinkyDesignEffectsCatalog()
       .then((payload) => {
@@ -1114,13 +1169,7 @@ export default function LEDBlinkyPanel() {
     const colors = panel.design.hasChanges
       ? { ...panel.IDLE_COLORS, ...panel.design.customColors }
       : panel.resolvedColors
-    if (includeTrackball) {
-      return {
-        ...colors,
-        [BLINKY_TRACKBALL_CONTROL.id]:
-          colors[BLINKY_TRACKBALL_CONTROL.id] || BLINKY_TRACKBALL_CONTROL.defaultColor,
-      }
-    }
+    if (includeTrackball) return colors
     return Object.fromEntries(
       Object.entries(colors).filter(([controlId]) => controlId !== BLINKY_TRACKBALL_CONTROL.id)
     )
@@ -1131,6 +1180,25 @@ export default function LEDBlinkyPanel() {
     panel.design.hasChanges,
     panel.resolvedColors,
   ])
+
+  const currentButtons = useMemo(
+    () => buildButtons(editorColors, playerCount),
+    [editorColors, playerCount]
+  )
+
+  const runtimeVisibleColors = useMemo(() => {
+    if (includeTrackball) return panel.resolvedColors
+    return Object.fromEntries(
+      Object.entries(panel.resolvedColors).filter(
+        ([controlId]) => controlId !== BLINKY_TRACKBALL_CONTROL.id
+      )
+    )
+  }, [includeTrackball, panel.resolvedColors])
+
+  const runtimeVisibleButtons = useMemo(
+    () => buildButtons(runtimeVisibleColors, playerCount),
+    [playerCount, runtimeVisibleColors]
+  )
 
   const compatibleDesignEffectAssignments = useMemo(
     () => reconcileDesignEffectAssignments(
@@ -1224,8 +1292,8 @@ export default function LEDBlinkyPanel() {
   )
 
   const mappingPreviewColors = useMemo(
-    () => colorsFromButtons(buildButtonsFromForm(mappingForm)),
-    [mappingForm]
+    () => colorsFromButtons(runtimeVisibleButtons),
+    [runtimeVisibleButtons]
   )
 
   const idleVisualizerDraft = useMemo(
@@ -1278,6 +1346,10 @@ export default function LEDBlinkyPanel() {
     cabinetTry.tryId
     && ['starting', 'running', 'restoring', 'error'].includes(cabinetTry.status)
   )
+  const calibrationInputBlocked = (
+    panel.mode === 'calibration'
+    && (Boolean(panel.wizard.hardwareError) || panel.wizard.readyToFinish)
+  )
   const cabinetTryReplacesLiveOutput = Boolean(
     cabinetTry.tryId
     || cabinetTry.status === 'restored'
@@ -1314,11 +1386,6 @@ export default function LEDBlinkyPanel() {
     if (renderState.mode === 'design' || renderState.mode === 'preview-design') return editorColors
     return mappingPreviewColors
   }, [editorColors, mappingPreviewColors, renderState.mode])
-
-  const currentButtons = useMemo(
-    () => buildButtons(editorColors, playerCount),
-    [editorColors, playerCount]
-  )
 
   useEffect(() => {
     let cancelled = false
@@ -1842,8 +1909,9 @@ export default function LEDBlinkyPanel() {
     mappedCount: panel.wizard.mappedCount,
     skippedCount: panel.wizard.skippedCount,
     progressPercent: panel.wizard.progressPercent,
-    autoSkipSeconds: panel.wizard.autoSkipSeconds,
     isLoading: panel.wizard.isLoading,
+    hardwareError: panel.wizard.hardwareError,
+    guidance: panel.wizard.guidance,
     inputListenerActive: panel.wizard.inputListenerActive,
     inputListenerMessage: panel.wizard.inputListenerMessage,
     inputSourceWarning: panel.wizard.inputSourceWarning,
@@ -1870,11 +1938,25 @@ export default function LEDBlinkyPanel() {
 
   const handleVisibleCalibrationAction = useCallback(async () => {
     if (panel.mode === 'calibration') {
-      await panel.toggleCalibration()
+      try {
+        await panel.wizard.cancelWizard()
+        panel.enterIdle()
+      } catch {
+        // cancelWizard already reports the clear failure; stay in calibration.
+      }
       return
     }
     setActiveTab('calibration')
     await panel.toggleCalibration()
+  }, [panel])
+
+  const handleFinishCalibration = useCallback(async () => {
+    try {
+      const result = await panel.wizard.finishWizard()
+      if (result?.status === 'complete') panel.enterIdle()
+    } catch {
+      // finishWizard keeps the review and reports either rollback or recovery state.
+    }
   }, [panel])
 
   const launchNativeInputMapTool = useCallback(async () => {
@@ -2762,6 +2844,9 @@ export default function LEDBlinkyPanel() {
       }
     }
     if (capabilityId === 'led.natural_fit.collection.apply') {
+      if (!BLINKY_COORDINATION_ENABLED) {
+        throw new Error('Cabinet Coordination is not enabled in this cabinet build.')
+      }
       const presetId = payload?.preset_id || payload?.presetId
       if (actionName === 'preview') {
         const data = await previewNaturalFit({ presetId })
@@ -2916,10 +3001,10 @@ export default function LEDBlinkyPanel() {
     if (recoveryAction?.type !== 'open_natural_fit') {
       throw new Error('Unsupported Blinky recovery workflow.')
     }
-    if (!BLINKY_ADVANCED_TABS_ENABLED) {
-      throw new Error('The Natural Fit workflow is not enabled in this cabinet build.')
+    if (!BLINKY_COORDINATION_ENABLED) {
+      throw new Error('Cabinet Coordination is not enabled in this cabinet build.')
     }
-    setActiveTab('natural-fit')
+    setCoordinationOpen(true)
     setChatOpen(false)
   }, [])
 
@@ -2927,6 +3012,9 @@ export default function LEDBlinkyPanel() {
     if (action?.type !== 'blinky_capability_action') return false
     const capabilityId = String(action?.capabilityId || '').trim()
     const actionName = String(action?.action || '').trim().toLowerCase()
+    if (capabilityId === 'led.natural_fit.collection.apply' && !BLINKY_COORDINATION_ENABLED) {
+      return false
+    }
     const previewSafe = new Set([
       'led.profile.apply',
       'led.channel.apply',
@@ -3264,28 +3352,163 @@ export default function LEDBlinkyPanel() {
     return () => clearTimeout(timer)
   }, [brightness])
 
+  const resetCalibrationNarration = useCallback((stopCurrent = false) => {
+    calibrationNarrationSessionRef.current += 1
+    calibrationNarrationAttemptRef.current += 1
+    activeCalibrationNarrationRef.current = null
+    pendingNarrationKeyRef.current = ''
+    successfulNarrationKeysRef.current.clear()
+    failedNarrationKeysRef.current.clear()
+    calibrationNarrationPhaseRef.current = { hardwareError: '', sequence: 0 }
+    setCalibrationNarration(null)
+    setCalibrationGuidanceMuted(false)
+    panel.wizard.setVoiceWarning('')
+    if (stopCurrent) stopBlinkySpeaking()
+  }, [panel.wizard.setVoiceWarning])
+
+  const speakCalibrationNarration = useCallback((narration, { manual = false } = {}) => {
+    if (!narration || calibrationGuidanceMuted) return Promise.resolve()
+
+    const { key, text } = narration
+    if (!manual && (
+      pendingNarrationKeyRef.current === key
+      || successfulNarrationKeysRef.current.has(key)
+      || failedNarrationKeysRef.current.has(key)
+    )) {
+      return Promise.resolve()
+    }
+
+    const attempt = calibrationNarrationAttemptRef.current + 1
+    calibrationNarrationAttemptRef.current = attempt
+    pendingNarrationKeyRef.current = key
+    if (manual) {
+      successfulNarrationKeysRef.current.delete(key)
+      failedNarrationKeysRef.current.delete(key)
+    }
+    panel.wizard.setVoiceWarning('')
+
+    return speakAsBlinky(text, {
+      allowRapidRepeat: true,
+      manageSpeakingSignal: false,
+    })
+      .then(() => {
+        if (calibrationNarrationAttemptRef.current !== attempt) return
+        if (activeCalibrationNarrationRef.current?.key !== key) return
+        pendingNarrationKeyRef.current = ''
+        successfulNarrationKeysRef.current.add(key)
+        failedNarrationKeysRef.current.delete(key)
+        panel.wizard.setVoiceWarning('')
+      })
+      .catch((error) => {
+        if (calibrationNarrationAttemptRef.current !== attempt) return
+        if (activeCalibrationNarrationRef.current?.key !== key) return
+        pendingNarrationKeyRef.current = ''
+        failedNarrationKeysRef.current.add(key)
+        const warning = `Voice guidance is unavailable. Your controller and lighting state was not affected. ${error?.message || 'Blinky speech playback failed.'}`
+        panel.wizard.setVoiceWarning(warning)
+        showToast(warning, 'warning')
+      })
+  }, [calibrationGuidanceMuted, panel.wizard.setVoiceWarning, showToast])
+
+  const stopCalibrationNarrationAttempt = useCallback(() => {
+    calibrationNarrationAttemptRef.current += 1
+    pendingNarrationKeyRef.current = ''
+    stopBlinkySpeaking()
+  }, [])
+
+  const handleCalibrationGuidanceMute = useCallback(() => {
+    const nextMuted = !calibrationGuidanceMuted
+    setCalibrationGuidanceMuted(nextMuted)
+    if (nextMuted) stopCalibrationNarrationAttempt()
+  }, [calibrationGuidanceMuted, stopCalibrationNarrationAttempt])
+
+  const handleReplayCalibrationVoice = useCallback(() => {
+    void speakCalibrationNarration(activeCalibrationNarrationRef.current, { manual: true })
+  }, [speakCalibrationNarration])
+
+  const handleStopCalibrationVoice = useCallback(() => {
+    stopCalibrationNarrationAttempt()
+  }, [stopCalibrationNarrationAttempt])
+
+  useEffect(() => () => {
+    calibrationNarrationSessionRef.current += 1
+    calibrationNarrationAttemptRef.current += 1
+    pendingNarrationKeyRef.current = ''
+    stopBlinkySpeaking()
+  }, [])
+
   useEffect(() => {
     if (panel.mode !== 'calibration') {
-      lastSpokenPort.current = 0
+      if (calibrationNarrationWasActiveRef.current) {
+        calibrationNarrationWasActiveRef.current = false
+        resetCalibrationNarration(true)
+      }
       return
     }
+
+    if (!calibrationNarrationWasActiveRef.current) {
+      calibrationNarrationWasActiveRef.current = true
+      resetCalibrationNarration()
+    }
+
+    if (panel.wizard.readyToFinish) {
+      if (activeCalibrationNarrationRef.current) stopCalibrationNarrationAttempt()
+      activeCalibrationNarrationRef.current = null
+      setCalibrationNarration(null)
+      return
+    }
+
+    const session = calibrationNarrationSessionRef.current
+    const sessionIdentity = panel.wizard.token || `local-${session}`
     const port = panel.wizard.currentPort
-    if (port && port !== lastSpokenPort.current) {
-      lastSpokenPort.current = port
+    if (!port) return
+
+    const hardwareError = panel.wizard.hardwareError || ''
+    if (calibrationNarrationPhaseRef.current.hardwareError !== hardwareError) {
+      calibrationNarrationPhaseRef.current.hardwareError = hardwareError
+      calibrationNarrationPhaseRef.current.sequence += 1
+    }
+    const phase = calibrationNarrationPhaseRef.current.sequence
+
+    let narration
+    if (hardwareError) {
+      narration = {
+        key: `${sessionIdentity}:${session}:phase-${phase}:hardware-error:${port}:${hardwareError}`,
+        text: `Calibration hardware error on output ${port}. The wizard reported: ${hardwareError}. The output did not advance. Do not press a physical cabinet button. Use Cancel Calibration, inspect the LED hardware, and restart.`
+      }
+    } else {
       const boardPhrase = panel.wizard.boardCount > 1
         ? ` LED-Wiz board ${panel.wizard.currentBoardIndex}, port ${panel.wizard.currentLocalPort}.`
         : ''
-      speakAsBlinky(
-        port === 1
-          ? `Calibration started. Output 1. Total outputs: ${panel.wizard.totalPorts}.${boardPhrase} Find the flashing cabinet control, then click that control on the GUI panel map. If the trackball lights, click Trackball. If no light appears, I will advance automatically after fifteen seconds.`
-          : `Output ${port}. Total outputs: ${panel.wizard.totalPorts}.${boardPhrase} Find the flashing cabinet control, then click that control on the GUI panel map. If the trackball lights, click Trackball. If no light appears, I will advance automatically after fifteen seconds.`,
-        { allowRapidRepeat: true }
-      ).catch((error) => {
-        panel.wizard.setVoiceWarning?.(`Voice guidance unavailable: ${error.message}`)
-        showToast(`Voice guidance unavailable: ${error.message}`, 'warning')
-      })
+      narration = {
+        key: `${sessionIdentity}:${session}:phase-${phase}:revision-${panel.wizard.stepRevision}:output:${port}:${panel.wizard.currentDeviceId}:${panel.wizard.currentLocalPort}`,
+        text: port === 1
+          ? `Calibration started. Output 1 of ${panel.wizard.totalPorts}.${boardPhrase} Look at the illuminated cabinet control. Do not press the physical cabinet button. Click the matching on-screen control. For RGB, repeat when it illuminates red, then green, then blue. If no light is visible, use Skip Output; this output will not advance on its own.`
+          : `Output ${port} of ${panel.wizard.totalPorts}.${boardPhrase} Click the on-screen control that matches the illuminated cabinet control. If no light is visible, use Skip Output.`
+      }
     }
-  }, [panel.mode, panel.wizard.boardCount, panel.wizard.currentBoardIndex, panel.wizard.currentLocalPort, panel.wizard.currentPort, panel.wizard.totalPorts, showToast])
+
+    if (activeCalibrationNarrationRef.current?.key !== narration.key) {
+      activeCalibrationNarrationRef.current = narration
+      setCalibrationNarration(narration)
+    }
+    void speakCalibrationNarration(narration)
+  }, [
+    panel.mode,
+    panel.wizard.boardCount,
+    panel.wizard.currentBoardIndex,
+    panel.wizard.currentDeviceId,
+    panel.wizard.currentLocalPort,
+    panel.wizard.currentPort,
+    panel.wizard.hardwareError,
+    panel.wizard.readyToFinish,
+    panel.wizard.stepRevision,
+    panel.wizard.token,
+    panel.wizard.totalPorts,
+    resetCalibrationNarration,
+    speakCalibrationNarration,
+    stopCalibrationNarrationAttempt
+  ])
 
   // Hidden advanced tabs stay inert by default; channel data only loads when
   // the deferred tab surface is explicitly enabled and active.
@@ -3334,14 +3557,23 @@ export default function LEDBlinkyPanel() {
           </div>
 
           {/* ─── Toast Banner ──────────────────────────────── */}
-          {panelMessage && (
-            <div className={`led-panel__ops-banner led-panel__ops-banner--${panelMessage.type || 'info'}`}>
-              {panelMessage.message}
+          {(panelMessage || panel.mode === 'calibration') && (
+            <div
+              className={`led-panel__ops-banner led-panel__ops-banner--${panelMessage?.type || 'info'} ${panel.mode === 'calibration' ? 'led-panel__ops-banner--calibration-status' : ''}`}
+              aria-live="polite"
+              aria-atomic="true"
+            >
+              {panelMessage?.message || <span aria-hidden="true">&nbsp;</span>}
             </div>
           )}
 
           <div className="led-panel__ops-banner led-panel__ops-banner--info" style={{ borderColor: hardwareSummary.color }}>
             <strong>{hardwareSummary.label}:</strong> {hardwareSummary.detail}
+            {cabinetEvidenceState && (
+              <span className="led-panel__cabinet-evidence">
+                {' '}Cabinet evidence: {CABINET_EVIDENCE_SENTENCES[cabinetEvidenceState] || 'status unavailable'}.
+              </span>
+            )}
           </div>
 
           {/* ─── Controls Row ─────────────────────────────── */}
@@ -3382,11 +3614,15 @@ export default function LEDBlinkyPanel() {
               <>
             <div className="led-panel__control-group">
               <button
-                className={`led-panel__preset-btn ${panel.mode === 'calibration' ? 'led-panel__preset-btn--active' : ''}`}
+                className={`led-panel__preset-btn led-panel__calibration-toggle ${panel.mode === 'calibration' ? 'led-panel__preset-btn--active' : ''}`}
                 onClick={handleVisibleCalibrationAction}
                 disabled={panel.wizard.isLoading || isLaunchingInputMap}
               >
-                {panel.wizard.isLoading || isLaunchingInputMap ? 'Working...' : panel.mode === 'calibration' ? 'Stop Calibration' : 'Calibrate'}
+                {panel.wizard.isLoading || isLaunchingInputMap
+                  ? 'Working...'
+                  : panel.mode === 'calibration'
+                    ? 'Cancel Calibration'
+                    : 'Calibrate'}
               </button>
             </div>
             <div className="led-panel__control-group">
@@ -3408,6 +3644,17 @@ export default function LEDBlinkyPanel() {
                 {isLaunchingInputMap ? 'Opening Tool...' : 'Vendor Input Map'}
               </button>
             </div>
+            {BLINKY_COORDINATION_ENABLED && (
+              <div className="led-panel__control-group">
+                <button
+                  className={`led-panel__preset-btn ${coordinationOpen ? 'led-panel__preset-btn--active' : ''}`}
+                  onClick={() => setCoordinationOpen((current) => !current)}
+                  aria-expanded={coordinationOpen}
+                >
+                  Cabinet Coordination
+                </button>
+              </div>
+            )}
             <div className="led-panel__control-group">
               <span className="led-panel__control-label">Effect:</span>
               <select
@@ -3494,8 +3741,10 @@ export default function LEDBlinkyPanel() {
             <div className="led-panel__calibration-bar">
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, width: '100%' }}>
                 <span className="led-panel__calibration-text">
-                  Output {panel.wizard.currentPort} of {panel.wizard.totalPorts}
-                  {panel.wizard.boardCount > 1 && ` | Board ${panel.wizard.currentBoardIndex}, port ${panel.wizard.currentLocalPort}`}
+                  {panel.wizard.readyToFinish
+                    ? `Review ready — ${panel.wizard.totalPorts} outputs recorded`
+                    : `Output ${panel.wizard.currentPort} of ${panel.wizard.totalPorts}`}
+                  {!panel.wizard.readyToFinish && panel.wizard.boardCount > 1 && ` | Board ${panel.wizard.currentBoardIndex}, port ${panel.wizard.currentLocalPort}`}
                 </span>
                 <div className="led-panel__calibration-progress" style={{ flex: 1 }}>
                   <div
@@ -3508,8 +3757,99 @@ export default function LEDBlinkyPanel() {
                 </span>
               </div>
               <div style={{ marginTop: 8, fontSize: 11, opacity: 0.82 }}>
-                GUI selection mode: find the flashing cabinet control, then click its matching control below.
-                {' '}No selection advances automatically in {panel.wizard.autoSkipSeconds ?? 15}s.
+                {panel.wizard.readyToFinish
+                  ? 'Review is ready. Nothing has been saved yet; go back to correct an output or finish explicitly.'
+                  : 'LOOK at the illuminated cabinet control. CLICK its matching on-screen control below. DO NOT press the physical cabinet button. RGB repeats red → green → blue.'}
+              </div>
+              <div style={{ marginTop: 6, fontSize: 11, color: '#fbbf24', fontWeight: 600 }}>
+                {panel.wizard.readyToFinish
+                  ? 'Finish & Save is the only action that writes the wizard legend and generated InputMap.'
+                  : 'This output waits for you. If no light is visible, use Skip Output explicitly.'}
+              </div>
+              <div
+                aria-label="Calibration voice guidance"
+                style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}
+              >
+                <button
+                  type="button"
+                  className="led-panel__preset-btn"
+                  onClick={handleCalibrationGuidanceMute}
+                >
+                  {calibrationGuidanceMuted ? 'Unmute Guidance' : 'Mute Guidance'}
+                </button>
+                <button
+                  type="button"
+                  className="led-panel__preset-btn"
+                  onClick={handleReplayCalibrationVoice}
+                  disabled={!calibrationNarration || calibrationGuidanceMuted}
+                >
+                  Replay Voice
+                </button>
+                <button
+                  type="button"
+                  className="led-panel__preset-btn"
+                  onClick={handleStopCalibrationVoice}
+                >
+                  Stop Speaking
+                </button>
+              </div>
+              <div className="led-panel__calibration-footer">
+                <button
+                  type="button"
+                  className="led-panel__preset-btn"
+                  onClick={panel.wizard.backOneOutput}
+                  disabled={
+                    panel.wizard.isLoading
+                    || Boolean(panel.wizard.hardwareError)
+                    || (panel.wizard.currentPort <= 1 && !panel.wizard.readyToFinish)
+                  }
+                >
+                  Back One Output
+                </button>
+                <button
+                  type="button"
+                  className="led-panel__preset-btn"
+                  onClick={panel.skipPort}
+                  disabled={
+                    panel.wizard.isLoading
+                    || Boolean(panel.wizard.hardwareError)
+                    || panel.wizard.readyToFinish
+                  }
+                >
+                  Skip Output
+                </button>
+                <button
+                  type="button"
+                  className="led-panel__preset-btn led-panel__preset-btn--active"
+                  onClick={handleFinishCalibration}
+                  disabled={
+                    panel.wizard.isLoading
+                    || Boolean(panel.wizard.hardwareError)
+                    || !panel.wizard.readyToFinish
+                  }
+                >
+                  Finish & Save
+                </button>
+                <div className="led-panel__calibration-feedback">
+                  {panel.wizard.voiceWarning && (
+                    <div className="led-panel__calibration-feedback--voice" role="alert" aria-live="polite">
+                      {panel.wizard.voiceWarning}
+                    </div>
+                  )}
+                  {panel.wizard.hardwareError && (
+                    <div className="led-panel__calibration-feedback--hardware" role="alert" aria-live="assertive">
+                      Hardware error — output {panel.wizard.currentPort} did not advance: {panel.wizard.hardwareError}
+                    </div>
+                  )}
+                  {!panel.wizard.hardwareError && panel.wizard.error && (
+                    <div className="led-panel__calibration-feedback--hardware" role="alert" aria-live="assertive">
+                      {panel.wizard.error}
+                    </div>
+                  )}
+                  {!panel.wizard.voiceWarning && !panel.wizard.hardwareError && !panel.wizard.error && (
+                    <span>{panel.wizard.readyToFinish ? 'Review ready — no files have changed.' : ' '}</span>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -3528,10 +3868,10 @@ export default function LEDBlinkyPanel() {
                 liveOutputColor={liveOutputColor}
                 compact={['design', 'preview-design', 'proposed-design', 'saved-design'].includes(renderState.mode)}
                 blinkingButton={null}
-                onButtonClick={cabinetTryLocksDesign ? undefined : panel.handleButtonClick}
-                onTrackballClick={cabinetTryLocksDesign ? undefined : panel.handleTrackballClick}
+                onButtonClick={cabinetTryLocksDesign || calibrationInputBlocked ? undefined : panel.handleButtonClick}
+                onTrackballClick={cabinetTryLocksDesign || calibrationInputBlocked ? undefined : panel.handleTrackballClick}
                 onAuxiliaryControlClick={
-                  cabinetTryLocksDesign ? undefined : panel.handleLogicalButtonClick
+                  cabinetTryLocksDesign || calibrationInputBlocked ? undefined : panel.handleLogicalButtonClick
                 }
                 includeTrackball={includeTrackball}
               />
@@ -3587,6 +3927,23 @@ export default function LEDBlinkyPanel() {
           )}
 
           {/* ─── Tab Bar ──────────────────────────────────── */}
+          {BLINKY_COORDINATION_ENABLED && coordinationOpen && (
+            <div className="led-panel__tab-content led-panel__tab-content--advanced">
+              <NaturalFitTab
+                showToast={showToast}
+                onClose={() => setCoordinationOpen(false)}
+                onOpenCalibration={() => {
+                  setCoordinationOpen(false)
+                  handleVisibleCalibrationAction()
+                }}
+                onSpeak={(text) => speakAsBlinky(text, { allowRapidRepeat: true })}
+                designerButtons={currentButtons}
+                cabinetPlayerCount={playerCount}
+                resolveTargetGame={resolveDesignTargetGame}
+              />
+            </div>
+          )}
+
           <div className="led-panel__tab-bar">
             <button
               className={`led-panel__chat-toggle${chatOpen ? ' led-panel__chat-toggle--open' : ''}`}
@@ -3788,7 +4145,7 @@ export default function LEDBlinkyPanel() {
             )}
 
             {/* Design Tab (inline) */}
-            {BLINKY_ADVANCED_TABS_ENABLED && activeTab === 'natural-fit' && (
+            {BLINKY_COORDINATION_ENABLED && activeTab === 'natural-fit' && (
               <NaturalFitTab
                 showToast={showToast}
                 onOpenCalibration={() => setActiveTab('calibration')}
@@ -3798,11 +4155,7 @@ export default function LEDBlinkyPanel() {
           </div>
           )}
 
-          {/* ─── Chat Drawer Overlay ─────────────────────── */}
-          <div
-            className={`blinky-sidebar-backdrop${chatOpen ? ' blinky-sidebar-backdrop--visible' : ''}`}
-            onClick={() => setChatOpen(false)}
-          />
+          {/* ─── Chat Drawer ─────────────────────────────── */}
           <div className={`blinky-drawer${chatOpen ? ' blinky-drawer--open' : ''}`}>
             <button
               className="blinky-drawer__close"

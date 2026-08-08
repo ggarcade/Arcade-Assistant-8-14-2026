@@ -10,6 +10,17 @@ const STATUS_LABELS = {
   needs_setup: 'Needs Setup',
 };
 
+// Marry evidence (cabinet_bindings.json) is owned by the LED Blinky side; the
+// strip only reports its state. "Drifted" means a Chuck mapping change
+// invalidated a previously recorded marry.
+const MARRY_STATE_LABELS = {
+  ready: 'Attested',
+  missing: 'Not created',
+  drifted: 'Drifted',
+  blocked: 'Blocked',
+  unknown: 'Unknown',
+};
+
 function labelForStatus(status) {
   return STATUS_LABELS[status] || 'Unknown';
 }
@@ -84,6 +95,8 @@ export default function ChuckReadinessStrip({ headers, refreshKey = 0 }) {
 
   const status = readiness?.status || (error ? 'blocked' : 'unknown');
   const controlProof = readiness?.evidence?.control_proof?.verdict || 'Not measured';
+  const marryEvidence = readiness?.evidence?.cabinet_binding || null;
+  const marryLabel = MARRY_STATE_LABELS[marryEvidence?.state] || MARRY_STATE_LABELS.unknown;
   const issue = diagnosis?.issue || null;
   const issueEvidence = useMemo(() => evidenceLine(issue?.evidence), [issue]);
 
@@ -127,6 +140,10 @@ export default function ChuckReadinessStrip({ headers, refreshKey = 0 }) {
           <div>
             <dt>Owner</dt>
             <dd>{readiness?.owner_panel || 'Chuck'}</dd>
+          </div>
+          <div>
+            <dt>Marry</dt>
+            <dd title={marryEvidence?.summary || undefined}>{marryLabel}</dd>
           </div>
         </dl>
         {readiness?.next_action && (

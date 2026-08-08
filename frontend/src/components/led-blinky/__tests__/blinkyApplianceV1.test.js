@@ -24,6 +24,21 @@ test('Blinky cold-load does not write the default brightness to hardware', () =>
   )
 })
 
+test('Blinky retains only authoritative Trackball colors in the visible projection', () => {
+  const panel = read('../LEDBlinkyPanelNew.jsx')
+  const editorColors = panel.match(
+    /const editorColors = useMemo\(\(\) => \{[\s\S]*?\n  \}, \[[\s\S]*?\n  \]\)/
+  )?.[0] || ''
+
+  assert.ok(editorColors)
+  assert.match(editorColors, /if \(includeTrackball\) return colors/)
+  assert.match(
+    editorColors,
+    /Object\.entries\(colors\)\.filter\(\(\[controlId\]\) => controlId !== BLINKY_TRACKBALL_CONTROL\.id\)/
+  )
+  assert.doesNotMatch(editorColors, /BLINKY_TRACKBALL_CONTROL\.defaultColor/)
+})
+
 test('LED orientation wizard uses GUI selection without controller input capture', () => {
   const hook = read('../../../hooks/useLEDCalibrationWizard.js')
   const panel = read('../LEDBlinkyPanelNew.jsx')
@@ -32,16 +47,17 @@ test('LED orientation wizard uses GUI selection without controller input capture
   const preview = read('../ArcadePanelPreview.jsx')
 
   const combined = `${hook}\n${panel}\n${calibrationTab}\n${visualizer}\n${preview}`
-  assert.match(combined, /click the matching control on the GUI panel map/i)
+  assert.match(combined, /click (?:its )?matching on-screen control/i)
   assert.match(combined, /intentionally does not capture controller input/i)
   assert.doesNotMatch(combined, /\/api\/local\/controller\/input\/start/)
   assert.doesNotMatch(combined, /\/api\/local\/controller\/input\/latest/)
   assert.match(panel, /\}, \[panel\.loadChannelMappings\]\)/)
-  assert.match(hook, /UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS = 15/)
-  assert.match(combined, /auto-skip in/i)
+  assert.doesNotMatch(hook, /UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS|autoSkipSeconds|advancing automatically/)
+  assert.match(hook, /CALIBRATION_GUI_GUIDANCE/)
+  assert.match(panel, /This output waits for you[\s\S]*use Skip Output explicitly/)
   assert.match(combined, /confirmTrackball/)
   assert.match(combined, /onTrackballClick/)
-  assert.match(combined, /click the Trackball target three times/i)
+  assert.match(panel, /RGB repeats red → green → blue/)
   assert.match(combined, /TOP_PANEL_CONTROLS/)
   assert.match(combined, /mouse\.left/)
   assert.match(combined, /mouse\.right/)
@@ -125,7 +141,10 @@ test('the visualizer draws what the boards are really outputting, not just the d
   // which are showing intent rather than the cabinet.
   assert.match(visualizer, /showsLiveOutput/)
   assert.match(visualizer, /mode !== 'design'[\s\S]{0,80}mode !== 'preview-design'/)
-  assert.match(visualizer, /getBlinkyDesignControlIds\(playerCount, \{ includeTrackball \}\)[\s\S]{0,80}\.map\(id => \[id, liveOutputColor\]\)/)
+  assert.match(
+    visualizer,
+    /getBlinkyDesignControlIds\(\s*playerCount,\s*\{ includeTrackball: trackballColorEligible \}\s*\)[\s\S]{0,80}\.map\(id => \[id, liveOutputColor\]\)/
+  )
 })
 
 test('Stop All Effects stays reachable and clears every mapped board', () => {
@@ -372,15 +391,36 @@ test('Blinky connects calibration, cabinet proof, and native per-game editing', 
   assert.match(router, /native-integration\/configure/)
 })
 
-test('Blinky exposes cabinet marry, Chuck reconciliation, and Natural Fit as explicit confirmed stages', () => {
+test('Blinky retains cabinet coordination contracts behind the disabled rollout gate', () => {
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const naturalFit = read('../NaturalFitTab.jsx')
   const client = read('../../../services/ledBlinkyClient.js')
 
-  assert.match(panel, /id: 'natural-fit'/)
-  assert.match(panel, /<NaturalFitTab[\s\S]*showToast=\{showToast\}/)
+  assert.match(panel, /const BLINKY_CABINET_COORDINATION_ENABLED = false/)
+  assert.match(
+    panel,
+    /const BLINKY_COORDINATION_ENABLED = BLINKY_CABINET_COORDINATION_ENABLED/
+  )
+  assert.match(panel, /Cabinet Coordination/)
+  assert.match(panel, /coordinationOpen/)
+  assert.match(
+    panel,
+    /\{BLINKY_COORDINATION_ENABLED && coordinationOpen && \([\s\S]*?<NaturalFitTab[\s\S]*?showToast=\{showToast\}/
+  )
+  assert.match(
+    panel,
+    /\{BLINKY_COORDINATION_ENABLED && activeTab === 'natural-fit' && \([\s\S]*?<NaturalFitTab/
+  )
+  assert.equal((panel.match(/<NaturalFitTab/g) || []).length, 2)
+  assert.match(panel, /designerButtons=\{currentButtons\}/)
+  assert.match(panel, /resolveTargetGame=\{resolveDesignTargetGame\}/)
   assert.match(client, /\/marry\/start/)
-  assert.match(client, /cabinet-bindings\/preview/)
+  assert.match(client, /targeted_repair: Boolean\(targetedRepair\)/)
+  assert.match(client, /const COORDINATION_BASE = '\/api\/local\/cabinet-coordination'/)
+  assert.match(client, /\$\{COORDINATION_BASE\}\/layout\/preview/)
+  assert.match(client, /\$\{COORDINATION_BASE\}\/layout\/apply/)
+  assert.match(client, /\$\{COORDINATION_BASE\}\/layout\/revert/)
+  assert.doesNotMatch(client, /cabinet-bindings\/(?:preview|apply)/)
   assert.match(client, /natural-fit\/apply/)
   assert.match(client, /\$\{BLINKY_BASE\}\/shared-legend\/status/)
   assert.match(client, /\$\{BLINKY_BASE\}\/shared-legend\/preview/)
@@ -388,15 +428,19 @@ test('Blinky exposes cabinet marry, Chuck reconciliation, and Natural Fit as exp
   assert.match(client, /const BLINKY_BASE = '\/api\/local\/blinky'/)
   assert.doesNotMatch(client, /\/api\/local\/led\/blinky\/shared-legend/)
   assert.doesNotMatch(client, /\$\{BASE\}\/blinky\/shared-legend/)
-  assert.match(naturalFit, /Run the existing LED calibration first/)
-  assert.match(naturalFit, /Preview Reconciliation/)
-  assert.match(naturalFit, /Confirm Transactional Apply/)
-  assert.match(naturalFit, /Missile Command comfort fit: 5\/6\/8/)
-  assert.match(naturalFit, /Preview Shared Legend Repair/)
-  assert.match(naturalFit, /Restore Classic for One Game/)
-  assert.match(naturalFit, /Neo Geo MVS 4\/5\/6\/8 preset/)
-  assert.match(naturalFit, /Refresh the preserved Neo Geo preview/)
-  assert.match(naturalFit, /only supported Neo Geo bulk layout is the server-owned 4\/5\/6\/8 preset/)
+  assert.match(naturalFit, /Controller Chuck remains the input authority/)
+  assert.match(naturalFit, /LED Blinky remains the lighting authority/)
+  assert.match(naturalFit, /Use Current Designer/)
+  assert.match(naturalFit, /Lighting Only/)
+  assert.match(naturalFit, /Gameplay \+ Lighting/)
+  assert.match(naturalFit, /Preview Owner-Separated Changes/)
+  assert.match(naturalFit, /Repair Only Changed Controls/)
+  assert.match(naturalFit, /aria-live="polite"/)
+  assert.match(naturalFit, /onSpeak/)
+  assert.match(naturalFit, /Neo Geo 4\/5\/6\/8/)
+  assert.match(naturalFit, /Missile Command 5\/6\/8/)
+  assert.match(naturalFit, /Confirm Exact Apply/)
+  assert.doesNotMatch(naturalFit, /controls\.json Update|Preview Reconciliation/)
   assert.match(naturalFit, /window\.confirm/)
 })
 
