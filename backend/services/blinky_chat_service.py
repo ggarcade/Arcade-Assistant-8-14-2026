@@ -101,7 +101,7 @@ _PERSISTENT_CHANGE_VERBS_RE = re.compile(
 _PERSISTENT_CHANGE_TARGETS_RE = re.compile(
     r"\b(?:arrangement|button|buttons|cabinet\s+default|channel|color|colors|"
     r"default|effect|effects|global|layout|led|leds|light|lights|lighting|mapping|"
-    r"natural\s+fit|neo[\s_-]*geo|platform|preset|profile|row|scheme|settings)\b",
+    r"(?:natural|comfort)[\s-]*fit|neo[\s_-]*geo|platform|preset|profile|row|scheme|settings)\b",
     re.IGNORECASE,
 )
 _PERSISTENT_CONFIRMATION_RE = re.compile(
@@ -855,14 +855,25 @@ def classify_neo_geo_layout_preference_intent(
 
 def _has_explicit_natural_fit_intent(message: str) -> bool:
     text = str(message or "")
-    # "Comfort fit" is the owner's spoken name for the Natural Fit lane; both
-    # names must reach the deterministic classifier even when the AI provider
-    # is unreachable.
+    # "Comfort fit" is the owner's spoken name for the Natural Fit lane. The
+    # program name alone is enough to enter the lane: voice capture often
+    # truncates the subject ("...a natural fit for the"), and the only
+    # chat-exposed Natural Fit capability is the Neo Geo preset. A bare
+    # "preset" still needs the Neo Geo family words so other presets stay out.
     return bool(
-        _has_neo_geo_family_signal(text)
-        and re.search(
-            r"\b(?:natural|comfort)[\s-]*fit\b|\bpreset\b", text, re.IGNORECASE
+        re.search(r"\b(?:natural|comfort)[\s-]*fit\b", text, re.IGNORECASE)
+        or (
+            _has_neo_geo_family_signal(text)
+            and re.search(r"\bpreset\b", text, re.IGNORECASE)
         )
+    )
+
+
+def _mentions_comfort_fit_program(message: str) -> bool:
+    text = str(message or "")
+    return bool(
+        re.search(r"\b(?:natural|comfort)[\s-]*fit\b", text, re.IGNORECASE)
+        or _has_neo_geo_family_signal(text)
     )
 
 
@@ -1759,14 +1770,61 @@ def _hydrate_design_preference_payload(
     return validated.model_dump(), None
 
 
+# Voice capture on the cabinet often prepends a wake word or filler token;
+# the classifier reads the sentence that remains after stripping it.
+_NATURAL_FIT_VOICE_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok|okay|uh|um|so|yo|alright|all\s+right)[,!\s]+)*"
+    r"(?:blinky[,!\s]+)?",
+    re.IGNORECASE,
+)
+# Shader/bezel/BIOS/frontend vocabulary marks other panels' business; the
+# preset only writes MAME cfgs and LED profiles, so those requests never
+# belong to this lane even when they mention Neo Geo.
+_NATURAL_FIT_FOREIGN_DOMAIN_RE = re.compile(
+    r"\b(?:shader|bezel|overlay|(?:uni)?bios|core|playlist|retroarch|launchbox|"
+    r"crosshair|scanlines?|marquee|high\s+scores?|scorekeeper|vicky|voice|"
+    r"gunner|wizard|dewey|lora|chuck)\b",
+    re.IGNORECASE,
+)
+# Games the Neo Geo preset can never cover (sparse classics, trackball
+# titles including common misspellings, and policy-locked fighting games).
+_NON_NEO_GEO_TITLE_RE = re.compile(
+    r"\b(?:missiles?|missle|galaga|galaxian|pac[\s-]?man|donkey\s+kong|frogger|"
+    r"dig\s*dug|centipede|asteroids|defender|joust|robotron|space\s+invaders|"
+    r"street\s+fighter|mortal\s+kombat|tekken|killer\s+instinct)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_neo_geo_natural_fit_intent(
     message: str,
 ) -> Literal["status", "preview", "inverse", "none"]:
     """Classify only the server-owned Neo Geo 4/5/6/8 Natural Fit lane."""
 
-    text = str(message or "").strip()
-    if not _has_explicit_natural_fit_intent(text):
+    raw = str(message or "").strip()
+    if not _has_explicit_natural_fit_intent(raw):
         return "none"
+    text = _NATURAL_FIT_VOICE_PREFIX_RE.sub("", raw)
+    fit_name = r"(?:natural|comfort)[\s-]*fit"
+    if _NATURAL_FIT_FOREIGN_DOMAIN_RE.search(text):
+        return "none"
+    if _NON_NEO_GEO_TITLE_RE.search(text) and not _has_neo_geo_family_signal(text):
+        # The chat lane carries only the Neo Geo preset; a request naming a
+        # different game must not produce a mislabeled Neo Geo card.
+        return "none"
+    if (
+        re.match(r"^\s*(?:is|are|was|were|do|does|did|has|have)\b", text, re.IGNORECASE)
+        and re.search(rf"\b{fit_name}\b", text, re.IGNORECASE)
+        and re.search(
+            r"\b(?:on|off|running|going|live|working|active|enabled|applied|"
+            r"set\s+up|turned\s+(?:on|off))\b",
+            text,
+            re.IGNORECASE,
+        )
+    ):
+        # "Is comfort fit on?" style questions are state reads, even when
+        # they contain the word "off".
+        return "status"
     status_signal = bool(
         re.search(
             r"\b(?:status|active|enabled|ready|readiness|available|applied|"
@@ -1797,11 +1855,20 @@ def classify_neo_geo_natural_fit_intent(
         and re.search(r"\b(?:apply|applied|configure|configured)\b", text, re.IGNORECASE)
     )
     if re.search(
-        r"\b(?:remove|disable|clear|revert|reset|cancel|undo|deactivate|unapply)\b"
-        r"|\bturn\s+off\b"
-        r"|\b(?:do\s+not|don't|dont|never)\s+"
-        r"(?:apply|change|configure|map|prepare|preview|remap|set|update|use"
-        r"|(?:natural|comfort)[\s-]*fit)\b",
+        rf"\b(?:remove|disable|clear|revert|reset|cancel|undo|deactivate|unapply)\b"
+        rf"|\bturn\s+off\b"
+        rf"|\b(?:get\s+rid\s+of|shut\s+(?:off|down)|switch\s+off|take\s+off)\b"
+        rf"|\b(?:kill|drop|ditch|scrap)\s+(?:the\s+)?{fit_name}\b"
+        rf"|\b(?:turn|take|switch|shut)\s+(?:the\s+|that\s+|this\s+)?"
+        rf"(?:{fit_name}|it|that|this|them|everything)\s+(?:back\s+)?(?:off|down)\b"
+        rf"|\b{fit_name}\s+(?:back\s+)?off\b"
+        rf"|\bput\s+(?:it|that|this|them|everything|things)\s+back\b"
+        rf"|\bno\s+more\s+(?:the\s+)?{fit_name}\b"
+        rf"|\bdone\s+with\s+(?:the\s+)?{fit_name}\b"
+        rf"|\bgo\s+back\s+to\s+normal\b"
+        rf"|\b(?:do\s+not|don't|dont|never)\s+"
+        rf"(?:apply|change|configure|map|prepare|preview|remap|set|update|use"
+        rf"|{fit_name})\b",
         text,
         re.IGNORECASE,
     ):
@@ -1813,6 +1880,14 @@ def classify_neo_geo_natural_fit_intent(
         or historical_applied
     ):
         return "status"
+    if re.search(
+        r"\b(?:but\s+not|except|excluding|without|leave\s+out|skip)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        # The preset is all-or-nothing over the server-side Neo Geo catalog;
+        # never emit a card that would silently ignore a spoken carve-out.
+        return "none"
     preview_verb = (
         r"(?:apply|change|configure|map|prepare|preview|remap|set|stage|update|use)"
     )
@@ -1843,18 +1918,67 @@ def classify_neo_geo_natural_fit_intent(
     ):
         return "preview"
     # The feature name itself is the requested action when the message leads
-    # with it ("Comfort fit the Neo Geo games") or wraps it in desire phrasing
-    # ("I would like the Neo Geo games to be comfort fit") without any of the
-    # remap verbs above.
-    fit_name = r"(?:natural|comfort)[\s-]*fit"
-    if re.match(rf"^\s*(?:please\s+)?{fit_name}\b", text, re.IGNORECASE):
-        return "preview"
-    if re.search(rf"\b{fit_name}\b", text, re.IGNORECASE) and re.search(
-        r"\b(?:i\s+(?:would\s+like|want|need)|i'?d\s+like|make|let(?:'s|\s+us))\b",
+    # with it, follows a modal ("can you comfort fit..."), an activation verb
+    # ("turn on comfort fit"), desire phrasing ("I would like ... comfort
+    # fit"), or a casual go-signal ("do the comfort fit thing"). Questions
+    # about the program ("why would i want a natural fit?") stay out.
+    asks_about_it = re.match(
+        r"^\s*(?:why|what|how|should|who|when|where)\b", text, re.IGNORECASE
+    )
+    names_the_program = re.search(rf"\b{fit_name}\b", text, re.IGNORECASE)
+    # A sentence that LEADS with the fit name is an imperative only when the
+    # name is the whole request or is followed by an object-ish word; leads
+    # like "comfort fit needs to go" must not read as apply requests.
+    if re.match(
+        rf"^\s*(?:please\s+)?{fit_name}\s*[.!]*\s*$",
+        text,
+        re.IGNORECASE,
+    ) or re.match(
+        rf"^\s*(?:please\s+)?{fit_name}\s+"
+        rf"(?:the|my|our|all|both|every(?:thing)?|it|them|these|those|"
+        rf"please|now|on|for|to|neo|mvs|aes|games?|p[12]|players?)\b",
         text,
         re.IGNORECASE,
     ):
         return "preview"
+    if re.match(
+        rf"^\s*(?:can|could|would|will)\s+(?:you|we|i)\s+(?:please\s+)?"
+        rf"(?:get\s+)?(?:the\s+)?{fit_name}",
+        text,
+        re.IGNORECASE,
+    ):
+        return "preview"
+    if names_the_program and not asks_about_it:
+        if re.search(
+            r"\b(?:turn(?:ing)?\s+on|enable|enabling|activate|activating|"
+            r"start(?:ing)?|run(?:ning)?|fire\s+up|switch(?:ing)?\s+(?:to|on)|"
+            r"apply(?:ing)?)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return "preview"
+        # put/throw/slap count as activation only in a "... the fit on" shape;
+        # a bare "put" would wrongly preview reverts like "put it back".
+        if re.search(
+            rf"\b(?:put(?:ting)?|throw(?:ing)?|slap(?:ping)?)\s+(?:the\s+)?{fit_name}\s+on\b"
+            rf"|\b(?:put(?:ting)?|throw(?:ing)?|slap(?:ping)?)\s+on\s+(?:the\s+)?{fit_name}\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return "preview"
+        if re.search(
+            r"\b(?:(?:i|we)\s+(?:would\s+like|want|need)|(?:i|we)'?d\s+like|"
+            r"make|let'?s|let\s+us)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return "preview"
+        if re.search(
+            rf"\b(?:do|give\s+me|gimme|go\s+ahead\s+with|get)\s+(?:the\s+)?{fit_name}\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return "preview"
     if (
         re.search(rf"\b{preview_verb}\b", text, re.IGNORECASE)
         and not _ADVISORY_CHANGE_RE.match(text)
@@ -2619,7 +2743,18 @@ def _history_content(turn: Dict[str, Any], *, diagnosis_mode: bool) -> str:
     return f"[turn-context {json.dumps(metadata, default=str, separators=(',', ':'))}] {content}"
 
 
-def _provider_failure_fallback_reply() -> str:
+def _provider_failure_fallback_reply(message: str = "") -> str:
+    # The persona must stay aware of the comfort-fit program even with the AI
+    # provider down: that lane is deterministic and never needed the provider.
+    if _mentions_comfort_fit_program(message):
+        return (
+            "Blinky's AI provider is unavailable, but the comfort-fit program "
+            "does not need it. The server-owned Natural Fit preset puts Neo Geo "
+            "A/B/C/D four-across on buttons 4/5/6/8 with red, yellow, green, "
+            "and blue lighting. Say 'comfort fit the Neo Geo games' to get the "
+            "preview card, or open Cabinet Coordination to run the marry pass "
+            "that unlocks Apply."
+        )
     return (
         "Blinky's AI provider is unavailable right now, so I'm using local readiness. "
         "Status: degraded. Software checks can continue, but physical LED proof still "
@@ -2942,7 +3077,7 @@ def chat_with_blinky(
             type(exc).__name__,
         )
         response = {
-            "reply": _provider_failure_fallback_reply(),
+            "reply": _provider_failure_fallback_reply(message),
             "provider": "local",
             "model": "provider-unavailable",
             "cabinet_id": resolved_cabinet_id,
@@ -2951,9 +3086,20 @@ def chat_with_blinky(
             "sessionAudience": audience,
         }
         if _looks_like_persistent_change_request(message):
+            if _mentions_comfort_fit_program(message):
+                blocked_detail = (
+                    "Comfort-fit previews do not need the AI provider. Say "
+                    "'comfort fit the Neo Geo games' or open Cabinet "
+                    "Coordination to preview the Neo Geo 4/5/6/8 preset."
+                )
+            else:
+                blocked_detail = (
+                    "Blinky's AI provider is unavailable, so no preview or "
+                    "apply was attempted."
+                )
             response["action_error"] = _action_error(
                 "provider_unavailable",
-                "Blinky's AI provider is unavailable, so no preview or apply was attempted.",
+                blocked_detail,
             )
         return response
 

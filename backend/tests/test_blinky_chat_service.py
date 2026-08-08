@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 from types import SimpleNamespace
 
+import requests
+
 from backend.routers import blinky_chat as blinky_chat_router
 from backend.services import blinky_chat_service
 from backend.services.blinky_chat_service import _extract_reply
@@ -592,6 +594,7 @@ def test_natural_fit_preview_phrasings_are_deterministic_without_provider(monkey
         "I would like the Neo Geo games to be comfort fit.",
         "Comfort fit the Neo Geo games.",
         "Make the Neo Geo games comfort fit.",
+        "I need to make a natural fit for the",
     ):
         response, client = _chat_from_result(
             monkeypatch,
@@ -676,6 +679,142 @@ def test_natural_fit_read_only_and_negative_turns_do_not_synthesize_preview(
         )
 
         assert "action_request" not in response, message
+
+
+def test_comfort_fit_wording_reaches_the_lane_without_naming_neo_geo():
+    classify = blinky_chat_service.classify_neo_geo_natural_fit_intent
+
+    for phrasing in (
+        "I need to make a natural fit for the",
+        "I would like the games to be comfort fit.",
+        "Comfort fit please",
+        "turn on comfort fit",
+        "enable comfort fit",
+        "put comfort fit on",
+        "can you comfort fit the neo geo games",
+        "can we get comfort fit going",
+        "hey blinky comfort fit the games",
+        "okay comfort fit the neo geo stuff",
+        "lets do comfort fit",
+        "we want comfort fit",
+        "would you mind applying comfort fit",
+        "do the comfort fit thing",
+        "give me the comfort fit",
+        "gimme the comfort fit",
+        "fire up the comfort fit",
+        "throw the comfort fit on",
+    ):
+        assert classify(phrasing) == "preview", phrasing
+
+    for phrasing in (
+        "comfort fit off",
+        "turn comfort fit off",
+        "turn comfort fit back off",
+        "take comfort fit off",
+        "get rid of comfort fit",
+        "shut off comfort fit",
+        "shut down comfort fit",
+        "kill the comfort fit",
+        "comfort fit sucks take it off",
+        "put it back the way it was before comfort fit",
+        "no more comfort fit",
+    ):
+        assert classify(phrasing) == "inverse", phrasing
+
+    for phrasing in (
+        "is comfort fit on?",
+        "is natural fit currently running",
+        "do we have comfort fit on right now",
+    ):
+        assert classify(phrasing) == "status", phrasing
+
+    for phrasing in (
+        "Make Missile Command comfort fit",
+        "comfort fit missiles",
+        "natural fit missle command",
+        "make galaga a natural fit",
+        "comfort fit street fighter",
+        "use the neo geo shader preset in retroarch",
+        "use the neo geo preset for the gunner crosshair",
+        "set the neo geo preset marquee image",
+        "chuck set up street fighter and neo geo natural fit is next",
+        "comfort fit neo geo but not metal slug",
+        "comfort fit needs to go",
+        "why would i want a natural fit?",
+        "What is comfort fit?",
+    ):
+        assert classify(phrasing) == "none", phrasing
+
+
+class _FailingAIClient:
+    cabinet_id = "cabinet-test"
+
+    def __init__(self):
+        self.calls = []
+
+    def call_ai(self, **kwargs):
+        self.calls.append(kwargs)
+        raise requests.RequestException("proxy unreachable")
+
+
+def _chat_from_provider_failure(monkeypatch, *, message):
+    client = _FailingAIClient()
+    monkeypatch.setattr(blinky_chat_service, "SecureAIClient", lambda: client)
+    monkeypatch.setattr(blinky_chat_service, "route_for_text", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        blinky_chat_service,
+        "detect_direct_template",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        blinky_chat_service,
+        "_build_system_prompt",
+        lambda **kwargs: "blinky prompt",
+    )
+    response = blinky_chat_service.chat_with_blinky(
+        message=message,
+        history=[],
+        cabinet_id="cabinet-test",
+        layout_controls_mapping=_complete_layout_controls_mapping(),
+    )
+    return response, client
+
+
+def test_provider_failure_fallback_knows_the_comfort_fit_program(monkeypatch):
+    response, client = _chat_from_provider_failure(
+        monkeypatch,
+        message="Turn the neo geo buttons blue",
+    )
+
+    assert len(client.calls) == 1
+    assert response["model"] == "provider-unavailable"
+    assert "comfort-fit program" in response["reply"]
+    assert "4/5/6/8" in response["reply"]
+    assert "Device Doctor" not in response["reply"]
+    assert response["action_error"]["code"] == "provider_unavailable"
+    assert "comfort fit" in response["action_error"]["message"].lower()
+
+
+def test_provider_failure_fallback_answers_comfort_fit_questions(monkeypatch):
+    response, _client = _chat_from_provider_failure(
+        monkeypatch,
+        message="What is comfort fit?",
+    )
+
+    assert response["model"] == "provider-unavailable"
+    assert "comfort-fit program" in response["reply"]
+    assert "Cabinet Coordination" in response["reply"]
+
+
+def test_provider_failure_fallback_stays_generic_without_program_wording(monkeypatch):
+    response, _client = _chat_from_provider_failure(
+        monkeypatch,
+        message="Why are my marquee lights flickering?",
+    )
+
+    assert response["model"] == "provider-unavailable"
+    assert "Device Doctor" in response["reply"]
+    assert "comfort-fit program" not in response["reply"]
 
 
 def test_natural_fit_inverse_mutations_are_visibly_blocked(monkeypatch):

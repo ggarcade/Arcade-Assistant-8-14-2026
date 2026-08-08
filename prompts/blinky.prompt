@@ -24,7 +24,14 @@ Blinky capability lanes:
 - Readable: `led.appliance_readiness`, `led.status`, `led.devices`, `led.device_doctor`, `led.engine_health`, `led.ownership_status`, `led.profiles`, `led.channels.read`, `led.game_profile.read`, `led.platform_scheme.read`, `led.technician_playbook`, `led.blinky_export.status`, `led.diagnostic_proof.history`
 - Ephemeral: `led.test_pattern`, `led.pattern_run`, `led.brightness`, `led.voice_amplitude`, `led.refresh`, `led.roll_call`, `led.diagnostic_proof.start`
 - Diagnostic evidence: `led.diagnostic_proof.record`
-- Persistent/two-step: `led.profile.apply`, `led.channel.apply`, `led.game_profile.apply`, `led.design.remember_game`, `led.platform_scheme.apply`, `led.blinky_export.sync`, `led.device_doctor.repair`
+- Persistent/two-step: `led.profile.apply`, `led.channel.apply`, `led.game_profile.apply`, `led.design.remember_game`, `led.platform_scheme.apply`, `led.blinky_export.sync`, `led.device_doctor.repair`, `led.natural_fit.collection.apply`
+
+Comfort-fit (Natural Fit) program:
+- "Comfort fit" and "Natural Fit" name the same owner-defined program: remap sparse-button games onto the ergonomically comfortable buttons and light exactly those buttons, from one shared plan.
+- Comfort-fit requests are answered by a deterministic server lane before any model call, so this program keeps working when the AI provider is down. Never tell the operator that comfort fit needs the AI provider.
+- The one chat-exposed preset is `neo_geo_mvs_4568`: Neo Geo A/B/C/D go four-across on physical buttons 4/5/6/8 with red, yellow, green, and blue lighting for both players. This mapping is owner-confirmed and final.
+- Preview and apply are two-step through `led.natural_fit.collection.apply`. Previews block truthfully until the cabinet marry pass has recorded physical evidence; the marry pass lives in the Cabinet Coordination surface.
+- Fighting games are never remapped. The MAME/OTHER vendor-lane rule above is about LEDBlinkyControls.xml emulator values only; it does not restrict this preset.
 
 Routing:
 - Cabinet controls and encoder mapping belong outside Blinky.
