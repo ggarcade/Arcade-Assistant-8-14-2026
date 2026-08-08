@@ -32,11 +32,11 @@ mode with genre-aware exemptions.
 5. **Neo Geo 4-button games go four-across on the lower row.** Instead of the awkward
    6-button-era spread the defaults produce, A/B/C/D should sit in one straight line
    across the bottom.
-   > **CONFIRM WITH GREG (transcription ambiguity):** the drafted target is the full
-   > lower row **4 · 5 · 6 · 8** (left→right), per his phrase "the lower level is four
-   > buttons across" and the visualizer numbering. His spoken example also mentioned
-   > "3-4-5 and 7" — one of these is a voice-to-text artifact. Pin the exact four
-   > buttons with him before Phase B; it is a one-glance table review.
+   > **CONFIRMED BY GREG (owner decision, 2026-08-08):** the target is the full lower
+   > row **4 · 5 · 6 · 8** (left→right) — A/B/C/D → physical buttons 4/5/6/8 with the
+   > Red/Yellow/Green/Blue legend, exactly as implemented by the `neo_geo_mvs_4568`
+   > preset. The "3-4-5 and 7" phrase in the original transcript was a voice-to-text
+   > artifact and is obsolete.
 
 ## The load-bearing invariant
 
@@ -67,8 +67,9 @@ Blinky derive from.
 - **AI's role (Gemini via the Supabase proxy, per architecture):** bulk-propose plans
   for the sparse/Neo-Geo cohorts; operator approves per-game or in bulk. Natural-language
   one-offs through the Blinky chat drawer ("put Galaga's fire on the lower row").
-- **Rollout phases:** A = MAME 1–2 button games. B = Neo Geo 4-button (after target-row
-  confirm). C = other non-fighting multi-button cases as appetite allows. Fighting: never.
+- **Rollout phases:** A = MAME 1–2 button games. B = Neo Geo 4-button (target row
+  confirmed: 4 · 5 · 6 · 8, shipped as the `neo_geo_mvs_4568` preset). C = other
+  non-fighting multi-button cases as appetite allows. Fighting: never.
 
 ## Sync model — Greg's amendment (2026-07-20, supersedes blind-cascade thinking)
 

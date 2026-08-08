@@ -1,19 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  applyCabinetBindingReconciliation,
+  applyCabinetLayoutIntent,
   applyNaturalFit,
   applySharedLegend,
   cancelLEDCabinetMarry,
   confirmLEDCabinetMarryInput,
   finishLEDCabinetMarry,
+  getCabinetCoordinationStatus,
   getLEDCabinetMarryStatus,
   getNaturalFitStatus,
   getSharedLegendStatus,
-  previewCabinetBindingReconciliation,
+  previewCabinetLayoutIntent,
   previewLEDCabinetMarry,
   previewNaturalFit,
   previewSharedLegend,
-  revertNaturalFit,
+  revertCabinetLayoutReceipt,
   skipLEDCabinetMarryInput,
   startLEDCabinetMarry,
 } from '../../services/ledBlinkyClient'
@@ -24,11 +25,8 @@ const card = {
   borderRadius: 12,
   border: '1px solid rgba(147, 51, 234, 0.45)',
 }
-
 const muted = { color: '#9ca3af', fontSize: 13, lineHeight: 1.55 }
-const input = {
-  width: '100%',
-  boxSizing: 'border-box',
+const inputStyle = {
   padding: '9px 11px',
   color: '#e5e7eb',
   background: '#111827',
@@ -39,44 +37,103 @@ const input = {
 const errorText = (error) => {
   const detail = error?.payload?.detail
   if (typeof detail === 'string') return detail
-  if (detail?.message) {
-    const missing = Array.isArray(detail.missing_controls) ? ` Missing: ${detail.missing_controls.join(', ')}` : ''
-    return `${detail.message}${missing}`
-  }
+  if (detail?.message) return detail.message
   return error?.message || error?.error || 'Operation failed'
 }
 
-const prettyControl = (value) => String(value || '').replace('.', ' ').replace('button', 'button ')
+const prettyControl = (value) => String(value || '')
+  .replace(/^p(\d+)\./i, 'Player $1 ')
+  .replace('button', 'button ')
 
-export default function NaturalFitTab({ showToast, onOpenCalibration }) {
+const logicalAction = (control) => {
+  const match = /^p([1-4])\.(button([1-8])|start|coin)$/i.exec(control)
+  if (!match) return null
+  const player = Number(match[1])
+  if (match[2].startsWith('button')) return `P${player}_BUTTON${match[3]}`
+  return `${match[2].toUpperCase()}${player}`
+}
+
+const actionPlayer = (action) => Number(
+  /^P([1-4])_/.exec(action)?.[1]
+  || /([1-4])$/.exec(action)?.[1]
+  || 1
+)
+
+const defaultAssignments = (players) => {
+  const rows = []
+  for (let player = 1; player <= players; player += 1) {
+    for (let button = 1; button <= 4; button += 1) {
+      rows.push({
+        action: `P${player}_BUTTON${button}`,
+        control: `p${player}.button${button}`,
+        color: '',
+        voice: `Player ${player} button ${button}`,
+      })
+    }
+  }
+  return rows
+}
+
+const safeIntentId = (value) => String(value || 'layout')
+  .toLowerCase()
+  .replace(/[^a-z0-9._-]+/g, '-')
+  .replace(/^-+|-+$/g, '')
+  .slice(0, 80) || 'layout'
+
+export default function NaturalFitTab({
+  showToast,
+  onOpenCalibration,
+  onClose,
+  onSpeak,
+  designerButtons = {},
+  cabinetPlayerCount = 2,
+  resolveTargetGame,
+}) {
+  const initialPlayerCount = cabinetPlayerCount >= 4 ? 4 : 2
   const [naturalStatus, setNaturalStatus] = useState(null)
   const [marryStatus, setMarryStatus] = useState(null)
   const [marryPreview, setMarryPreview] = useState(null)
-  const [reconcilePreview, setReconcilePreview] = useState(null)
-  const [naturalPreview, setNaturalPreview] = useState(null)
   const [sharedLegendStatus, setSharedLegendStatus] = useState(null)
   const [sharedLegendPreview, setSharedLegendPreview] = useState(null)
-  const [romText, setRomText] = useState('')
-  const [overrideText, setOverrideText] = useState('{}')
-  const [revertRom, setRevertRom] = useState('')
+  const [coordinationStatus, setCoordinationStatus] = useState(null)
+  const [coordinationPreview, setCoordinationPreview] = useState(null)
+  const [lastReceiptId, setLastReceiptId] = useState('')
+  const [rom, setRom] = useState('')
+  const [mode, setMode] = useState('lighting_only')
+  const [playerCount, setPlayerCount] = useState(initialPlayerCount)
+  const [assignments, setAssignments] = useState(
+    () => defaultAssignments(initialPlayerCount)
+  )
   const [busy, setBusy] = useState('')
   const [lastError, setLastError] = useState('')
+  const [announcement, setAnnouncement] = useState('')
+
+  const announce = useCallback((message, spokenMessage = message) => {
+    setAnnouncement(message)
+    if (spokenMessage && onSpeak) {
+      Promise.resolve(onSpeak(spokenMessage)).catch((error) => {
+        showToast?.(`Voice guidance unavailable: ${error.message}`, 'warning')
+      })
+    }
+  }, [onSpeak, showToast])
 
   const refresh = useCallback(async ({ quiet = false } = {}) => {
     try {
-      const [natural, marry, sharedLegend] = await Promise.all([
+      const [natural, marry, sharedLegend, coordination] = await Promise.all([
         getNaturalFitStatus(),
         getLEDCabinetMarryStatus(),
         getSharedLegendStatus(),
+        getCabinetCoordinationStatus(),
       ])
       setNaturalStatus(natural)
       setMarryStatus(marry)
       setSharedLegendStatus(sharedLegend)
+      setCoordinationStatus(coordination)
       setLastError('')
     } catch (error) {
       const message = errorText(error)
       setLastError(message)
-      if (!quiet) showToast?.(`Natural Fit status failed: ${message}`, 'error')
+      if (!quiet) showToast?.(`Cabinet coordination status failed: ${message}`, 'error')
     }
   }, [showToast])
 
@@ -101,111 +158,81 @@ export default function NaturalFitTab({ showToast, onOpenCalibration }) {
     setLastError('')
     try {
       const result = await work()
-      if (successMessage) showToast?.(successMessage, 'success')
+      const readable = result?.display_text || successMessage
+      const audible = result?.spoken_text || readable
+      if (readable) {
+        showToast?.(readable, 'success')
+        announce(readable, audible)
+      }
       return result
     } catch (error) {
       const message = errorText(error)
       setLastError(message)
       showToast?.(`${label} failed: ${message}`, 'error')
+      announce(`${label} failed. ${message}`)
       return null
     } finally {
       setBusy('')
     }
-  }, [showToast])
+  }, [announce, showToast])
 
-  const startMarry = async () => {
-    const result = await operate('Start cabinet marry pass', startLEDCabinetMarry, 'Cabinet marry pass started. Press the prompted physical control.')
+  const saved = marryStatus?.saved || naturalStatus?.cabinet_bindings
+  const calibrationReady = Boolean(saved?.calibration_proof?.ready)
+  const capture = marryStatus?.captured_input
+  const isSessionActive = ['waiting', 'complete'].includes(marryStatus?.status)
+  const targetedRepairReady = (
+    saved?.repair_scope === 'targeted'
+    && Array.isArray(saved?.changed_controls)
+    && saved.changed_controls.length > 0
+  )
+
+  const startMarry = async (targetedRepair = false) => {
+    const result = await operate(
+      targetedRepair ? 'Start targeted cabinet repair' : 'Start full cabinet marry pass',
+      () => startLEDCabinetMarry({ targetedRepair }),
+      targetedRepair
+        ? 'Targeted repair started. Press only the listed physical controls.'
+        : 'Cabinet marry pass started. Press the prompted physical control.'
+    )
     if (result) {
       setMarryStatus(result)
       setMarryPreview(null)
-      setReconcilePreview(null)
     }
-  }
-
-  const confirmCapture = async () => {
-    const result = await operate('Confirm physical input', confirmLEDCabinetMarryInput, 'Physical input confirmed.')
-    if (result) setMarryStatus(result)
-  }
-
-  const skipCapture = async () => {
-    const result = await operate('Skip physical input', skipLEDCabinetMarryInput, 'Control skipped; the pass cannot finish until it is captured.')
-    if (result) setMarryStatus(result)
   }
 
   const inspectMarry = async () => {
-    const result = await operate('Preview cabinet marry pass', previewLEDCabinetMarry)
-    if (result) {
-      setMarryPreview(result)
-      showToast?.(
-        result.ready_to_finish ? 'Cabinet marry proof is complete and ready to save.' : `Cabinet marry proof is incomplete: ${result.missing_controls?.join(', ') || 'unknown controls'}`,
-        result.ready_to_finish ? 'success' : 'error',
-      )
-    }
+    const result = await operate(
+      'Preview cabinet evidence',
+      previewLEDCabinetMarry,
+      'Cabinet evidence previewed.'
+    )
+    if (result) setMarryPreview(result)
   }
 
   const finishMarry = async () => {
-    if (!window.confirm('Save this cabinet marry proof? This does not change emulator configs.')) return
-    const result = await operate('Save cabinet marry proof', finishLEDCabinetMarry, 'Cabinet marry proof saved. Preview Chuck reconciliation next.')
+    if (!window.confirm('Save this cabinet evidence? Controller Chuck and LED Blinky calibration remain unchanged.')) return
+    const result = await operate('Save cabinet evidence', finishLEDCabinetMarry, 'Cabinet evidence saved.')
     if (result) {
       setMarryPreview(null)
-      await refresh({ quiet: true })
-    }
-  }
-
-  const cancelMarry = async () => {
-    const result = await operate('Cancel cabinet marry pass', cancelLEDCabinetMarry, 'Cabinet marry pass cancelled without saving.')
-    if (result) {
-      setMarryStatus(result)
-      setMarryPreview(null)
-    }
-  }
-
-  const inspectReconciliation = async () => {
-    const result = await operate('Preview Chuck reconciliation', previewCabinetBindingReconciliation)
-    if (result) {
-      setReconcilePreview(result)
-      showToast?.(
-        result.blockers?.length ? `Reconciliation is blocked: ${result.blockers.join('; ')}` : 'Chuck reconciliation preview is ready.',
-        result.blockers?.length ? 'error' : 'success',
-      )
-    }
-  }
-
-  const applyReconciliation = async () => {
-    if (!window.confirm('Apply this captured input proof to Chuck controls.json? Emulator configs remain unchanged.')) return
-    const result = await operate(
-      'Apply Chuck reconciliation',
-      () => applyCabinetBindingReconciliation(reconcilePreview.preview_id),
-      'Chuck controls.json reconciled. Emulator configs were not changed.',
-    )
-    if (result) {
-      setReconcilePreview(null)
       await refresh({ quiet: true })
     }
   }
 
   const inspectSharedLegend = async () => {
     const result = await operate(
-      'Preview Shared Legend Repair',
+      'Preview shared legend repair',
       previewSharedLegend,
+      'Shared legend preview complete.'
     )
-    if (result) {
-      setSharedLegendPreview(result)
-      showToast?.(
-        result.has_changes
-          ? `Shared Legend Repair is ready for ${result.mismatch_count || 0} mismatch(es).`
-          : 'Shared Legend is already synchronized.',
-        'success',
-      )
-    }
+    if (result) setSharedLegendPreview(result)
   }
 
   const commitSharedLegend = async () => {
-    if (!window.confirm('Apply this Shared Legend Repair and restart only the verified LEDBlinky resident?')) return
+    if (!window.confirm('Apply this reviewed shared-legend repair and restart only the verified LEDBlinky resident?')) return
     const result = await operate(
-      'Apply Shared Legend Repair',
+      'Apply shared legend repair',
       () => applySharedLegend(sharedLegendPreview.preview_id),
-      'Shared Legend Repair applied with readback and a deterministic LEDBlinky restart.',
+      'Shared legend repaired and verified.'
     )
     if (result) {
       setSharedLegendPreview(null)
@@ -213,290 +240,302 @@ export default function NaturalFitTab({ showToast, onOpenCalibration }) {
     }
   }
 
-  const requestedRoms = useMemo(() => romText
-    .split(/[\s,]+/)
-    .map((value) => value.trim().toLowerCase())
-    .filter(Boolean), [romText])
+  const updateAssignment = (index, field, value) => {
+    setAssignments((current) => current.map((row, rowIndex) => (
+      rowIndex === index ? { ...row, [field]: value } : row
+    )))
+    setCoordinationPreview(null)
+  }
 
-  const inspectNaturalFit = async () => {
-    let overrides
+  const changePlayerCount = (value) => {
+    const next = Number(value)
+    setPlayerCount(next)
+    setAssignments(defaultAssignments(next))
+    setCoordinationPreview(null)
+  }
+
+  const usableAssignments = useMemo(
+    () => assignments.filter((row) => row.action && row.control),
+    [assignments]
+  )
+
+  const buildIntent = () => {
+    const normalizedRom = String(rom || '').trim().toLowerCase()
+    if (!normalizedRom) throw new Error('Choose a ROM before previewing the layout.')
+    return {
+      schema_version: 'cabinet_layout_intent.v1',
+      intent_id: safeIntentId(`${normalizedRom}-${mode}`),
+      mode,
+      player_count: playerCount,
+      scope: { platform: 'Arcade', roms: [normalizedRom] },
+      assignments: usableAssignments,
+    }
+  }
+
+  const useCurrentDesigner = async () => {
+    await operate('Read current designer layout', async () => {
+      const game = await resolveTargetGame?.()
+      const targetRom = game?.rom_name || game?.rom
+      if (!targetRom) throw new Error('The selected game has no ROM name.')
+      const rows = Object.entries(designerButtons)
+        .map(([control, value]) => ({
+          action: logicalAction(control),
+          control: String(control).toLowerCase(),
+          color: typeof value === 'string' ? value : value?.color || '',
+          voice: prettyControl(control),
+        }))
+        .filter((row) => row.action)
+        .filter((row) => actionPlayer(row.action) <= playerCount)
+        .filter((row) => !/^P[34]_BUTTON([5-8])$/.test(row.action))
+      if (!rows.length) throw new Error('The designer has no portable player controls.')
+      setRom(String(targetRom).toLowerCase())
+      setMode('lighting_only')
+      setAssignments(rows)
+      setCoordinationPreview(null)
+      return {
+        display_text: `Loaded ${rows.length} logical controls from the current designer for ${targetRom}.`,
+        spoken_text: `Designer layout loaded for ${game?.title || targetRom}.`,
+      }
+    })
+  }
+
+  const previewCoordination = async () => {
+    let intent
     try {
-      overrides = JSON.parse(overrideText || '{}')
+      intent = buildIntent()
     } catch (error) {
-      setLastError(`Operator overrides are not valid JSON: ${error.message}`)
-      showToast?.('Natural Fit preview failed: operator overrides are not valid JSON.', 'error')
+      setLastError(error.message)
+      announce(error.message)
       return
     }
     const result = await operate(
-      'Preview Natural Fit',
-      () => previewNaturalFit({ roms: requestedRoms, overrides }),
+      'Preview cabinet layout',
+      () => previewCabinetLayoutIntent(intent)
     )
-    if (result) {
-      setNaturalPreview(result)
-      showToast?.(
-        result.ready ? `Natural Fit preview is ready for ${result.summary?.planned || 0} game(s).` : `Natural Fit preview is blocked: ${result.blockers?.join('; ') || 'no eligible games'}`,
-        result.ready ? 'success' : 'error',
-      )
-    }
+    if (result) setCoordinationPreview(result)
   }
 
-  const inspectMissileFit = async () => {
+  const applyCoordination = async () => {
+    if (!coordinationPreview?.ready) return
+    if (!window.confirm('Apply this exact reviewed layout to the owner-separated Chuck and Blinky files?')) return
     const result = await operate(
-      'Preview Missile Command 5/6/8',
-      () => previewNaturalFit({ presetId: 'missile_command_568' }),
+      'Apply cabinet layout',
+      () => applyCabinetLayoutIntent({
+        previewId: coordinationPreview.preview_id,
+        previewDigest: coordinationPreview.preview_digest,
+        idempotencyKey: `ui-${coordinationPreview.preview_digest}`,
+      })
     )
     if (result) {
-      setNaturalPreview(result)
-      showToast?.(
-        result.ready
-          ? 'Missile Command 5/6/8 preview is ready.'
-          : `Missile Command preview is blocked: ${result.blockers?.join('; ') || 'readiness evidence is incomplete'}`,
-        result.ready ? 'success' : 'error',
-      )
-    }
-  }
-
-  const commitNaturalFit = async () => {
-    if (!window.confirm(`Apply Natural Fit to ${naturalPreview?.summary?.planned || 0} game(s)? Backups, readback, and strict audit are required.`)) return
-    const result = await operate(
-      'Apply Natural Fit',
-      () => applyNaturalFit(naturalPreview.preview_id),
-      'Natural Fit applied transactionally and LEDBlinky reload was requested.',
-    )
-    if (result) {
-      setNaturalPreview(null)
+      setLastReceiptId(result.receipt_id || '')
+      setCoordinationPreview(null)
       await refresh({ quiet: true })
     }
   }
 
-  const revertFit = async (scope) => {
-    const rom = String(revertRom || '').trim().toLowerCase()
-    if (scope === 'game' && !rom) {
-      showToast?.('Enter a ROM name before reverting one game.', 'error')
-      return
-    }
-    if (!window.confirm(`Revert Natural Fit ${scope === 'all' ? 'for every managed game' : `for ${rom}`}? External edits are protected and will cause a fail-loud refusal.`)) return
+  const revertCoordination = async () => {
+    if (!lastReceiptId || !window.confirm('Revert the exact last layout receipt?')) return
     const result = await operate(
-      'Revert Natural Fit',
-      () => revertNaturalFit({ scope, rom: scope === 'game' ? rom : null }),
-      'Natural Fit-managed changes were reverted transactionally.',
+      'Revert cabinet layout',
+      () => revertCabinetLayoutReceipt(lastReceiptId)
     )
     if (result) {
-      setNaturalPreview(null)
+      setLastReceiptId('')
       await refresh({ quiet: true })
     }
   }
 
-  const saved = marryStatus?.saved || naturalStatus?.cabinet_bindings
-  const neoGeoPreset = naturalStatus?.presets?.neo_geo_mvs_4568
-  const missilePreset = naturalStatus?.presets?.missile_command_568
-  const calibrationReady = Boolean(saved?.calibration_proof?.ready)
-  const capture = marryStatus?.captured_input
-  const isSessionActive = ['waiting', 'complete'].includes(marryStatus?.status)
+  const previewPreset = async (presetId, label) => {
+    const result = await operate(`Preview ${label}`, () => previewNaturalFit({ presetId }))
+    if (!result?.ready || !window.confirm(`Apply the reviewed ${label} preset?`)) return
+    await operate(`Apply ${label}`, () => applyNaturalFit(result.preview_id), `${label} applied transactionally.`)
+    await refresh({ quiet: true })
+  }
 
   return (
     <div style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 18 }}>
+      <div aria-live="polite" aria-atomic="true" style={{ ...muted, minHeight: 20 }}>{announcement}</div>
       {lastError && (
-        <div role="alert" style={{ padding: 12, borderRadius: 8, color: '#fecaca', background: 'rgba(127, 29, 29, .35)', border: '1px solid #ef4444' }}>
-          {lastError}
-        </div>
+        <div role="alert" style={{ padding: 12, borderRadius: 8, color: '#fecaca', background: 'rgba(127, 29, 29, .35)', border: '1px solid #ef4444' }}>{lastError}</div>
       )}
 
-      <section style={{ ...card, borderColor: missilePreset?.ready ? 'rgba(34, 197, 94, .55)' : 'rgba(245, 158, 11, .55)' }}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>Missile Command comfort fit: 5/6/8</h2>
-        <p style={muted}>
-          {missilePreset?.matching_game_count ?? 0} installed canonical ROM(s) match the three-button trackball evidence. This preset moves both players&apos; three fire actions and matching red lights to physical buttons 5, 6, and 8; the trackball mapping is left unchanged.
-        </p>
-        {!missilePreset?.ready && Array.isArray(missilePreset?.blockers) && missilePreset.blockers.length > 0 && (
-          <div role="status" style={{ ...muted, color: '#fbbf24', marginBottom: 10 }}>
-            {missilePreset.blockers.join('; ')}
+      <section style={card}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <div>
+            <h2 style={{ color: '#c4b5fd', fontSize: 19, margin: '0 0 8px' }}>Cabinet Coordination</h2>
+            <p style={muted}>
+              Controller Chuck remains the input authority. LED Blinky remains the lighting authority.
+              This layer carries only portable logical game intent between them.
+            </p>
           </div>
-        )}
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <button
-            className="led-panel__preset-btn"
-            disabled={Boolean(busy)}
-            onClick={inspectMissileFit}
-          >
-            {busy === 'Preview Missile Command 5/6/8' ? 'Previewing...' : 'Preview Missile Command 5/6/8'}
-          </button>
-          {naturalPreview?.preset_id === 'missile_command_568' && naturalPreview?.ready && (
-            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitNaturalFit}>Confirm Missile 5/6/8 Apply</button>
-          )}
+          <button className="led-panel__preset-btn" onClick={onClose}>Close</button>
         </div>
-      </section>
-
-      <section style={{ ...card, borderColor: neoGeoPreset?.ready ? 'rgba(34, 197, 94, .55)' : 'rgba(245, 158, 11, .55)' }}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>Neo Geo MVS 4/5/6/8 preset</h2>
-        <p style={muted}>
-          {neoGeoPreset?.matching_game_count ?? 0} installed game(s) match. Preset readiness: {neoGeoPreset?.ready ? 'ready for a fresh Blinky preview' : 'blocked'}.
-        </p>
-        {!neoGeoPreset?.ready && Array.isArray(neoGeoPreset?.blockers) && neoGeoPreset.blockers.length > 0 && (
-          <div role="status" style={{ ...muted, color: '#fbbf24', marginBottom: 10 }}>
-            {neoGeoPreset.blockers.join('; ')}
+        <div role="status" style={{ ...muted, color: coordinationStatus?.ready ? '#86efac' : '#fbbf24' }}>
+          {coordinationStatus?.display_text || 'Checking cabinet coordination...'}
+          {' '}Topology: {coordinationStatus?.player_mode?.toUpperCase() || 'unproven'}.
+          {coordinationStatus?.recovery_required ? ' Interrupted transaction recovery is required.' : ''}
+        </div>
+        {coordinationStatus?.chuck_lane_capabilities && (
+          <div style={{ ...muted, marginTop: 10 }}>
+            <strong style={{ color: '#ddd6fe' }}>End-to-end lanes:</strong>
+            {' '}MAME supported;
+            {' '}MAME Gamepad and Supermodel deferred until their neutral per-game adapters are proven;
+            {' '}Model 2 blocked until its native binary control format has hardware proof.
           </div>
         )}
-        <ol style={{ ...muted, margin: 0, paddingLeft: 20 }}>
-          <li>Capture and save complete, operator-confirmed LED calibration proof.</li>
-          <li>Capture every physical input, preview the marry proof, and explicitly save it.</li>
-          <li>Preview and explicitly apply Chuck reconciliation.</li>
-          <li>Preview Shared Legend Repair and apply it only if a semantic mismatch is reported.</li>
-          <li>Refresh the preserved Neo Geo preview.</li>
-        </ol>
       </section>
 
       <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>1. Confirm LED calibration</h2>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>1. Prove this cabinet</h2>
         <p style={muted}>
-          Complete the output-first wizard and save the operator-observed proof before marrying inputs. This control opens the existing calibration surface; it does not start flashing outputs automatically.
+          Calibration proves the LED board. The marry pass attests those lights to Controller Chuck&apos;s
+          already-working inputs. Neither pass rewrites the other board&apos;s calibration.
         </p>
-        <div style={{ ...muted, color: calibrationReady ? '#86efac' : '#fbbf24', marginBottom: 12 }}>
-          Calibration proof: {calibrationReady ? 'current and operator-confirmed' : 'required'}
+        <div style={{ ...muted, marginBottom: 10 }}>
+          LED calibration: {calibrationReady ? 'confirmed' : 'required'}.
+          {' '}Cabinet evidence: {saved?.ready ? 'ready' : saved?.repair_scope || 'not created'}.
         </div>
-        <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => onOpenCalibration?.()}>
-          Open Calibration
-        </button>
-      </section>
-
-      <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>2. Marry this cabinet</h2>
-        <p style={muted}>
-          Run the existing LED calibration first. This pass then pairs each proven RGB control with the physical input on this cabinet. It never writes emulator configs.
-        </p>
-        <div style={{ ...muted, color: saved?.ready ? '#86efac' : '#fbbf24', marginBottom: 12 }}>
-          Saved proof: {saved?.exists ? `${saved.binding_count || 0} controls; ${saved.ready ? 'ready' : 'reconciliation required'}` : 'not created'}
-        </div>
+        {targetedRepairReady && (
+          <div style={{ ...muted, color: '#fbbf24', marginBottom: 10 }}>
+            Targeted repair available: {saved.changed_controls.map(prettyControl).join(', ')}.
+          </div>
+        )}
         {!isSessionActive ? (
-          <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={!calibrationReady || Boolean(busy)} onClick={startMarry}>
-            {busy === 'Start cabinet marry pass' ? 'Starting...' : 'Start Cabinet Marry Pass'}
-          </button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button className="led-panel__preset-btn" onClick={onOpenCalibration}>Open LED Calibration</button>
+            {targetedRepairReady && (
+              <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={() => startMarry(true)}>Repair Only Changed Controls</button>
+            )}
+            <button className="led-panel__preset-btn" disabled={!calibrationReady || Boolean(busy)} onClick={() => startMarry(false)}>Start Full Cabinet Marry</button>
+          </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <strong style={{ color: '#f5f3ff' }}>
-              {marryStatus.status === 'complete'
-                ? 'All prompts visited. Preview before saving.'
-                : `Now press: ${prettyControl(marryStatus.current_control)}`}
+              {marryStatus.status === 'complete' ? 'All required controls captured. Preview before saving.' : `Now press: ${prettyControl(marryStatus.current_control)}`}
             </strong>
             <span style={muted}>{marryStatus.prompt}</span>
-            {marryStatus.requires_led && (
-              <span style={{ ...muted, color: '#93c5fd' }}>The calibrated RGB channels flash when this prompt appears. Confirm only the physical input whose light you saw.</span>
-            )}
+            <span style={muted}>
+              {marryStatus.repair_mode === 'targeted' ? `${marryStatus.total_controls} changed control(s) in this repair.` : `${marryStatus.total_controls} controls in the full pass.`}
+            </span>
             {capture && (
-              <div style={{ padding: 10, borderRadius: 8, background: '#111827', color: capture.source_matches_cabinet === false ? '#fca5a5' : '#86efac', fontSize: 12 }}>
-                Captured {capture.keycode} from {capture.device_identity?.name || capture.device_id || 'unknown device'}
-                {capture.source_warning ? ` - ${capture.source_warning}` : ''}
+              <div style={{ ...muted, color: capture.source_matches_cabinet === false ? '#fca5a5' : '#86efac' }}>
+                Heard {capture.keycode} from {capture.device_identity?.name || capture.device_id || 'the proven cabinet encoder'}.
               </div>
             )}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               {marryStatus.status === 'waiting' && (
                 <>
-                  <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={!capture || Boolean(busy)} onClick={confirmCapture}>Confirm Captured Input</button>
-                  <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={skipCapture}>Skip</button>
+                  <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={!capture || Boolean(busy)} onClick={async () => {
+                    const result = await operate('Confirm physical input', confirmLEDCabinetMarryInput, 'Physical input confirmed.')
+                    if (result) setMarryStatus(result)
+                  }}>Confirm Heard Input</button>
+                  <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={async () => {
+                    const result = await operate('Skip physical input', skipLEDCabinetMarryInput, 'Control skipped.')
+                    if (result) setMarryStatus(result)
+                  }}>Skip</button>
                 </>
               )}
-              <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectMarry}>Preview Proof</button>
-              <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={cancelMarry}>Cancel</button>
+              <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectMarry}>Preview Evidence</button>
+              <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={async () => {
+                const result = await operate('Cancel cabinet marry', cancelLEDCabinetMarry, 'Cabinet marry cancelled without saving.')
+                if (result) setMarryStatus(result)
+              }}>Cancel</button>
+              {marryPreview?.ready_to_finish && (
+                <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={finishMarry}>Confirm and Save Evidence</button>
+              )}
             </div>
-            {marryPreview && (
-              <div style={muted}>
-                Captured: {marryPreview.binding_count || 0}. Missing: {marryPreview.missing_controls?.join(', ') || 'none'}.
-                {marryPreview.ready_to_finish && (
-                  <button style={{ marginLeft: 10 }} className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={finishMarry}>Confirm & Save Proof</button>
-                )}
+          </div>
+        )}
+      </section>
+
+      <section style={card}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>2. Verify the shared legend</h2>
+        <p style={muted}>
+          This compares LEDBlinky&apos;s physical port names with Chuck&apos;s active controller profile.
+          It never writes Controller Chuck&apos;s controls.json.
+        </p>
+        <div style={{ ...muted, color: sharedLegendStatus?.ready ? '#86efac' : '#fbbf24', marginBottom: 10 }}>
+          {sharedLegendStatus?.ready ? 'Shared legend synchronized.' : sharedLegendStatus?.status || 'Not checked.'}
+        </div>
+        <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectSharedLegend}>Preview Shared Legend</button>
+        {sharedLegendPreview?.has_changes && (
+          <button style={{ marginLeft: 8 }} className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitSharedLegend}>Confirm Shared Legend Repair</button>
+        )}
+      </section>
+
+      <section style={card}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>3. Build one portable game layout</h2>
+        <p style={muted}>
+          Lighting Only changes LEDBlinky&apos;s game lighting. Gameplay + Lighting also compiles a per-game
+          MAME override from Chuck&apos;s current inputs. Base calibration files never change.
+        </p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={useCurrentDesigner}>Use Current Designer</button>
+          <input aria-label="ROM name" style={{ ...inputStyle, minWidth: 180 }} value={rom} onChange={(event) => {
+            setRom(event.target.value)
+            setCoordinationPreview(null)
+          }} placeholder="ROM name, for example galaga" />
+          <select aria-label="Coordination mode" style={inputStyle} value={mode} onChange={(event) => {
+            setMode(event.target.value)
+            setCoordinationPreview(null)
+          }}>
+            <option value="lighting_only">Lighting Only</option>
+            <option value="gameplay_and_lighting">Gameplay + Lighting</option>
+          </select>
+          <select aria-label="Player count" style={inputStyle} value={playerCount} onChange={(event) => changePlayerCount(event.target.value)}>
+            <option value={1}>1 Player</option>
+            <option value={2}>2 Players</option>
+            {cabinetPlayerCount >= 4 && <option value={3}>3 Players</option>}
+            {cabinetPlayerCount >= 4 && <option value={4}>4 Players</option>}
+          </select>
+        </div>
+        <div style={{ display: 'grid', gap: 8, maxHeight: 330, overflow: 'auto' }}>
+          {usableAssignments.map((row, index) => {
+            const player = actionPlayer(row.action)
+            const maxButton = player <= 2 ? 8 : 4
+            return (
+              <div key={row.action} style={{ display: 'grid', gridTemplateColumns: 'minmax(140px, 1fr) minmax(170px, 1fr) 90px', gap: 8, alignItems: 'center' }}>
+                <span style={muted}>{row.action.replaceAll('_', ' ')}</span>
+                <select aria-label={`${row.action} physical control`} style={inputStyle} value={row.control} onChange={(event) => updateAssignment(index, 'control', event.target.value)}>
+                  {Array.from({ length: maxButton }, (_, buttonIndex) => {
+                    const control = `p${player}.button${buttonIndex + 1}`
+                    return <option key={control} value={control}>{prettyControl(control)}</option>
+                  })}
+                </select>
+                <input aria-label={`${row.action} color`} style={{ ...inputStyle, width: 90 }} value={row.color} onChange={(event) => updateAssignment(index, 'color', event.target.value)} placeholder="Color" />
               </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>3. Reconcile with Chuck</h2>
-        <p style={muted}>Preview the exact controls.json changes, then confirm them. Configure All remains a separate explicit step.</p>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <button className="led-panel__preset-btn" disabled={!saved?.exists || Boolean(busy)} onClick={inspectReconciliation}>Preview Reconciliation</button>
-          {reconcilePreview && !reconcilePreview.blockers?.length && (
-            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={applyReconciliation}>Confirm controls.json Update</button>
-          )}
+            )
+          })}
         </div>
-        {reconcilePreview && (
-          <pre style={{ marginTop: 12, padding: 10, maxHeight: 220, overflow: 'auto', color: reconcilePreview.blockers?.length ? '#fca5a5' : '#d1d5db', background: '#050505', borderRadius: 8, fontSize: 11 }}>
-            {reconcilePreview.blockers?.length ? reconcilePreview.blockers.join('\n') : reconcilePreview.diff || JSON.stringify(reconcilePreview, null, 2)}
-          </pre>
-        )}
-      </section>
-
-      <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>4. Shared Legend Repair</h2>
-        <p style={muted}>
-          Compare LEDBlinky&apos;s physical ports and controller-file setting with Chuck&apos;s active MAME profile. Apply is available only for a reviewed mismatch and restarts only the exact configured LEDBlinky executable.
-        </p>
-        <div style={{ ...muted, color: sharedLegendStatus?.ready ? '#86efac' : '#fbbf24', marginBottom: 12 }}>
-          Current status: {sharedLegendStatus?.ready ? 'synchronized' : sharedLegendStatus?.status || 'not checked'}
-          {sharedLegendStatus?.mismatch_count ? `; ${sharedLegendStatus.mismatch_count} mismatch(es)` : ''}
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectSharedLegend}>Preview Shared Legend Repair</button>
-          {sharedLegendPreview?.ready && sharedLegendPreview?.has_changes && (
-            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitSharedLegend}>Confirm Shared Legend Repair</button>
-          )}
-        </div>
-        {sharedLegendPreview && (
-          <pre style={{ marginTop: 12, padding: 10, maxHeight: 220, overflow: 'auto', color: sharedLegendPreview.blockers?.length ? '#fca5a5' : '#d1d5db', background: '#050505', borderRadius: 8, fontSize: 11 }}>
-            {JSON.stringify({
-              status: sharedLegendPreview.status,
-              mismatch_count: sharedLegendPreview.mismatch_count,
-              targets: sharedLegendPreview.targets,
-              blockers: sharedLegendPreview.blockers,
-            }, null, 2)}
-          </pre>
-        )}
-      </section>
-
-      <section style={card}>
-        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>5. Natural Fit preview and apply</h2>
-        <p style={muted}>
-          General Natural Fit still covers installed one- and two-button MAME games. The only supported Neo Geo bulk layout is the server-owned 4/5/6/8 preset shown above; other fighting and Neo Geo rules remain locked. Use the preserved Blinky card to preview that preset after cabinet proof and reconciliation. Commercial LEDBlinky remains the lighting authority.
-        </p>
-        <div style={{ ...muted, marginBottom: 12 }}>
-          Managed games: {naturalStatus?.applied_count ?? 0}. Cabinet proof: {naturalStatus?.cabinet_bindings?.ready ? 'ready' : 'not ready'}.
-        </div>
-        <label style={{ ...muted, display: 'block', marginBottom: 5 }}>ROMs (comma/space separated; blank previews all eligible installed games)</label>
-        <input style={input} value={romText} onChange={(event) => setRomText(event.target.value)} placeholder="galaga, digdug" />
-        <label style={{ ...muted, display: 'block', margin: '12px 0 5px' }}>Optional per-game overrides (JSON)</label>
-        <textarea
-          style={{ ...input, minHeight: 80, fontFamily: 'monospace' }}
-          value={overrideText}
-          onChange={(event) => setOverrideText(event.target.value)}
-          spellCheck={false}
-          placeholder={'{"galaga":{"P1_BUTTON1":"p1.button6"}}'}
-        />
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={inspectNaturalFit}>Preview Natural Fit</button>
-          {naturalPreview?.ready && naturalPreview?.preset_id !== 'missile_command_568' && (
-            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={commitNaturalFit}>Confirm Transactional Apply</button>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={previewCoordination}>Preview Owner-Separated Changes</button>
+          {coordinationPreview?.ready && (
+            <button className="led-panel__preset-btn led-panel__preset-btn--active" disabled={Boolean(busy)} onClick={applyCoordination}>Confirm Exact Apply</button>
           )}
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => refresh()}>Refresh Status</button>
+          {lastReceiptId && (
+            <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={revertCoordination}>Revert Last Receipt</button>
+          )}
         </div>
-        {naturalPreview && (
-          <div style={{ marginTop: 12 }}>
-            <div style={{ ...muted, color: naturalPreview.ready ? '#86efac' : '#fca5a5' }}>
-              Planned {naturalPreview.summary?.planned || 0}; locked {naturalPreview.summary?.locked || 0}; files {naturalPreview.summary?.files || 0}.
-              {naturalPreview.blockers?.length ? ` Blockers: ${naturalPreview.blockers.join('; ')}` : ''}
-            </div>
-            <pre style={{ padding: 10, maxHeight: 260, overflow: 'auto', color: '#d1d5db', background: '#050505', borderRadius: 8, fontSize: 11 }}>
-              {JSON.stringify({ plans: naturalPreview.plans, locked: naturalPreview.locked, targets: naturalPreview.targets }, null, 2)}
-            </pre>
+        {coordinationPreview && (
+          <div role="status" style={{ ...muted, marginTop: 10, color: coordinationPreview.ready ? '#86efac' : '#fca5a5' }}>
+            {coordinationPreview.display_text}
+            {' '}Chuck files: {coordinationPreview.changes_by_owner?.controller_chuck?.length || 0}.
+            {' '}Blinky files: {coordinationPreview.changes_by_owner?.led_blinky?.length || 0}.
+            {coordinationPreview.blockers?.length ? ` Blockers: ${coordinationPreview.blockers.join('; ')}` : ''}
           </div>
         )}
       </section>
 
-      <section style={{ ...card, borderColor: 'rgba(239, 68, 68, .45)' }}>
-        <h2 style={{ color: '#fca5a5', fontSize: 17, margin: '0 0 10px' }}>Restore Classic</h2>
-        <p style={muted}>Only exact Natural Fit-managed XML subtrees are removed. Any external edit causes a fail-loud refusal.</p>
-        <input style={input} value={revertRom} onChange={(event) => setRevertRom(event.target.value)} placeholder="ROM for one-game revert" />
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => revertFit('game')}>Restore Classic for One Game</button>
-          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => revertFit('all')}>Restore Classic for All Managed Games</button>
+      <section style={card}>
+        <h2 style={{ color: '#c4b5fd', fontSize: 17, margin: '0 0 10px' }}>Proven appliance presets</h2>
+        <p style={muted}>
+          These server-owned layouts use the same evidence gates and transactional activation.
+          {' '}Neo Geo MVS places A/B/C/D four-across on the lower row — buttons 4, 5, 6, and 8
+          with the red, yellow, green, and blue legend, for both players.
+        </p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => previewPreset('neo_geo_mvs_4568', 'Neo Geo 4/5/6/8')}>Preview Neo Geo 4/5/6/8</button>
+          <button className="led-panel__preset-btn" disabled={Boolean(busy)} onClick={() => previewPreset('missile_command_568', 'Missile Command 5/6/8')}>Preview Missile Command 5/6/8</button>
         </div>
       </section>
     </div>

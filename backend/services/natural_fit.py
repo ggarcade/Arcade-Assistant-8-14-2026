@@ -210,7 +210,7 @@ class NaturalFitService:
                 blocker_codes.append("cabinet_binding_missing")
             elif not binding.get("ready"):
                 blockers.extend(binding.get("blockers") or [
-                    "Cabinet marry proof is stale, incomplete, or unreconciled"
+                    "Cabinet marry proof is stale, incomplete, or untrusted"
                 ])
                 blocker_codes.extend(binding.get("blocker_codes") or [
                     "cabinet_binding_not_ready"
@@ -681,7 +681,9 @@ class NaturalFitService:
                 locked.append({**game, "reason": "canonical_fighting_layout"})
                 continue
             if is_neo_geo:
-                locked.append({**game, "reason": "neo_geo_deferred"})
+                # Neo Geo titles belong to the owner-confirmed neo_geo_mvs_4568
+                # preset lane, not the generic sparse-button planner.
+                locked.append({**game, "reason": "neo_geo_preset_lane"})
                 continue
             controls = [control for control in machine.get("controls") or [] if control.get("player") in (1, 2)]
             button_count = max([control.get("buttons", 0) for control in controls] or [0])
@@ -719,17 +721,29 @@ class NaturalFitService:
         return plans, locked
 
     @staticmethod
-    def _mame_input(plan: Dict[str, Any], bindings: Dict[str, Any], encoder_mode: str) -> str:
+    def _mame_input(
+        plan: Dict[str, Any],
+        mappings: Dict[str, Any],
+        encoder_mode: str,
+    ) -> str:
         lines = ["<input>"]
         for logical, physical in sorted(plan["moves"].items()):
-            binding = bindings.get(physical) or {}
-            captured = binding.get("input") if isinstance(binding, dict) else None
-            if not isinstance(captured, dict) or not captured.get("keycode"):
-                raise NaturalFitError(f"{plan['rom']}: {physical} has no married input capture")
+            mapping = mappings.get(physical)
+            if not isinstance(mapping, dict) or not mapping.get("keycode"):
+                raise NaturalFitError(
+                    f"{plan['rom']}: Controller Chuck has no authoritative input for {physical}"
+                )
+            if mapping.get("source_matches_cabinet") is False:
+                raise NaturalFitError(
+                    f"{plan['rom']}: Controller Chuck marks {physical} as a non-cabinet input"
+                )
             if encoder_mode == "keyboard":
-                code = _get_keycode_for_control(physical, {"keycode": captured["keycode"]})
+                code = _get_keycode_for_control(physical, mapping)
             else:
-                code = _convert_captured_to_mame_joycode(captured["keycode"], physical)
+                code = _convert_captured_to_mame_joycode(
+                    str(mapping["keycode"]),
+                    physical,
+                )
             lines.extend([
                 f'  <port type="{_xml_escape(logical)}">',
                 f'    <newseq type="standard">{_xml_escape(code)}</newseq>',
@@ -835,7 +849,6 @@ class NaturalFitService:
         preset_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         binding_store = CabinetBindingStore(self.drive_root)
-        binding_doc = None if preset_id else binding_store.load()
         plans, locked = self._build_plans(roms=roms, overrides=overrides, preset_id=preset_id)
         current_cabinet_id = binding_store.cabinet_id(cabinet_id)
         binding_status = binding_store.status(cabinet_id=current_cabinet_id)
@@ -846,8 +859,10 @@ class NaturalFitService:
             blockers.append("Cabinet marry-pass evidence is stale or belongs to another cabinet")
         if binding_status.get("missing_controls"):
             blockers.append("Cabinet marry pass is incomplete")
-        if binding_status.get("unreconciled_controls"):
-            blockers.append("Cabinet marry pass must be reconciled through Chuck before Natural Fit can apply")
+        if binding_status.get("input_attestation_mismatches"):
+            blockers.append(
+                "Controller Chuck changed after the marry pass; re-attest the affected controls"
+            )
         if binding_status.get("exists") and not (
             binding_status.get("calibration_proof") or {}
         ).get("ready"):
@@ -923,11 +938,14 @@ class NaturalFitService:
                 "ready": False,
             }
 
-        if binding_doc is None:
-            binding_doc = binding_store.load()
         store = self._read_store()
         applied = store.get("applied") or {}
         controls = json.loads(_read_text_exact(self.drive_root / "config" / "mappings" / "controls.json"))
+        mappings = (
+            controls.get("mappings")
+            if isinstance(controls.get("mappings"), dict)
+            else {}
+        )
         encoder_mode = str(controls.get("encoder_mode") or "xinput").lower()
         vendor_text = _read_text_exact(self.vendor_controls)
         vendor_updated = vendor_text
@@ -938,7 +956,7 @@ class NaturalFitService:
             rom = plan["rom"]
             prior = applied.get(rom) if isinstance(applied.get(rom), dict) else {}
             try:
-                input_snippet = self._mame_input(plan, binding_doc.get("bindings") or {}, encoder_mode)
+                input_snippet = self._mame_input(plan, mappings, encoder_mode)
                 cfg_path = self._cfg_path(plan)
                 if cfg_path.exists():
                     cfg_text = _read_text_exact(cfg_path)
@@ -975,10 +993,10 @@ class NaturalFitService:
 
         next_store = deepcopy(store)
         next_store.update({
-            "version": 1,
+            "version": 2,
             "enabled": bool(plans),
             "updated_at": _now_iso(),
-            "cabinet_id": binding_doc.get("cabinet_id"),
+            "cabinet_id": current_cabinet_id,
             "phase": preset_id or "mame_sparse_1_2_button",
         })
         next_store["plans"] = {**(store.get("plans") or {}), **{plan["rom"]: plan for plan in plans}}
@@ -1123,15 +1141,52 @@ class NaturalFitService:
                     "Natural Fit preset preview is stale because catalog, input, LED, or source data changed"
                 )
         if not binding_store.status(cabinet_id=current_cabinet_id).get("ready"):
-            raise NaturalFitError("Cabinet marry proof is stale or unreconciled")
+            raise NaturalFitError("Cabinet marry proof is stale or untrusted")
         process_names = _process_names()
         if process_names is None:
             raise NaturalFitError("Unable to verify that MAME and LEDBlinky Controls Editor are closed")
         if "ledblinkycontrolseditor.exe" in process_names or "mame.exe" in process_names:
             raise NaturalFitError("Close MAME and LEDBlinky Controls Editor before applying Natural Fit")
         result = self._commit(preview["writes"], action="natural_fit_apply", updated_by=updated_by)
+        preview["applied_at"] = time.time()
+        return {
+            "status": "applied",
+            "plans_applied": len(preview["plans"]),
+            "transaction_receipt": preview_id,
+            **result,
+        }
+
+    def finalize_applied_preview(self, preview_id: str) -> None:
+        preview = _PREVIEWS.get(preview_id)
+        if preview and preview.get("applied_at"):
+            _PREVIEWS.pop(preview_id, None)
+
+    def rollback_applied_preview(
+        self,
+        preview_id: str,
+        *,
+        updated_by: str,
+    ) -> Dict[str, Any]:
+        preview = _PREVIEWS.get(preview_id)
+        if not preview or not preview.get("applied_at"):
+            raise NaturalFitError(
+                "Natural Fit activation rollback receipt is missing or was not applied"
+            )
+        reverse_writes = [
+            {
+                **write,
+                "before": write["after"],
+                "after": write["before"],
+            }
+            for write in reversed(preview["writes"])
+        ]
+        result = self._commit(
+            reverse_writes,
+            action="natural_fit_activation_rollback",
+            updated_by=updated_by,
+        )
         _PREVIEWS.pop(preview_id, None)
-        return {"status": "applied", "plans_applied": len(preview["plans"]), **result}
+        return {"status": "rolled_back", **result}
 
     def revert(
         self,
