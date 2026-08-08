@@ -391,12 +391,12 @@ test('Blinky connects calibration, cabinet proof, and native per-game editing', 
   assert.match(router, /native-integration\/configure/)
 })
 
-test('Blinky retains cabinet coordination contracts behind the disabled rollout gate', () => {
+test('Blinky keeps cabinet coordination contracts behind the enabled coordination flag', () => {
   const panel = read('../LEDBlinkyPanelNew.jsx')
   const naturalFit = read('../NaturalFitTab.jsx')
   const client = read('../../../services/ledBlinkyClient.js')
 
-  assert.match(panel, /const BLINKY_CABINET_COORDINATION_ENABLED = false/)
+  assert.match(panel, /const BLINKY_CABINET_COORDINATION_ENABLED = true/)
   assert.match(
     panel,
     /const BLINKY_COORDINATION_ENABLED = BLINKY_CABINET_COORDINATION_ENABLED/

@@ -128,9 +128,9 @@ test('Blinky adapters auto-stage reviewable cards and visibly block arcade bulk 
   assert.match(panel, /Unmapped cabinet controls remain:/)
 })
 
-test('unreleased Cabinet Coordination stays isolated behind its own feature flag', () => {
+test('Cabinet Coordination is released behind its own flag while advanced tabs stay dark', () => {
   assert.match(panel, /const BLINKY_ADVANCED_TABS_ENABLED = false/)
-  assert.match(panel, /const BLINKY_CABINET_COORDINATION_ENABLED = false/)
+  assert.match(panel, /const BLINKY_CABINET_COORDINATION_ENABLED = true/)
   assert.match(
     panel,
     /const BLINKY_COORDINATION_ENABLED = BLINKY_CABINET_COORDINATION_ENABLED/

@@ -98,7 +98,7 @@ import './LEDBlinkyPanel.css'
 const BLINKY_ADVANCED_TABS_ENABLED = false
 // Deliberately independent of the advanced tabs: flipping this one flag mounts
 // the Cabinet Coordination surface (NaturalFitTab) without resurrecting them.
-const BLINKY_CABINET_COORDINATION_ENABLED = false
+const BLINKY_CABINET_COORDINATION_ENABLED = true
 const BLINKY_COORDINATION_ENABLED = BLINKY_CABINET_COORDINATION_ENABLED
 
 /** Blinky persona config for EngineeringBaySidebar */
