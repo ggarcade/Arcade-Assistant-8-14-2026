@@ -21,8 +21,7 @@ TerminalCommandStatus = Literal["completed", "failed"]
 class AgentConfig(BaseModel):
     """Validated runtime configuration used by the fleet daemon."""
 
-    fleet_api_url: str = Field(..., min_length=1)
-    fleet_api_key: str = Field(..., min_length=1)
+    supabase_url: str = Field(..., min_length=1)
     device_id_path: Path
     poll_interval_seconds: int = Field(30, ge=1)
     log_file_path: Path

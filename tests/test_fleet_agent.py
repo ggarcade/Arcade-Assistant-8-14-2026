@@ -29,8 +29,7 @@ def _config(tmp_path: Path) -> AgentConfig:
     device_id_path.parent.mkdir(parents=True, exist_ok=True)
     device_id_path.write_text("cabinet-test\n", encoding="utf-8")
     return AgentConfig(
-        fleet_api_url="http://fleet.local",
-        fleet_api_key="secret",
+        supabase_url="https://example.supabase.co",
         device_id_path=device_id_path,
         log_file_path=tmp_path / "logs" / "fleet_agent.log",
         project_root=tmp_path,
@@ -67,23 +66,24 @@ class _PanelConfigClient:
         )
 
 
-def test_load_config_requires_fleet_api_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify missing Fleet API URL fails before the daemon starts polling."""
+def test_load_config_no_longer_requires_fleet_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scoped-token agent starts without FLEET_API_URL / FLEET_API_KEY."""
     monkeypatch.delenv("FLEET_API_URL", raising=False)
-    monkeypatch.setenv("FLEET_API_KEY", "secret")
-    with pytest.raises(SystemExit) as exc_info:
-        load_config(tmp_path)
-    assert "FLEET_API_URL is missing" in str(exc_info.value)
+    monkeypatch.delenv("FLEET_API_KEY", raising=False)
+    monkeypatch.setenv("AA_DRIVE_ROOT", str(tmp_path))
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    loaded_config = load_config(tmp_path)
+    assert loaded_config.supabase_url == "https://example.supabase.co"
 
 
 def test_load_config_parses_env_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify config values come from environment variables and resolve local paths."""
-    monkeypatch.setenv("FLEET_API_URL", "http://fleet.local/")
-    monkeypatch.setenv("FLEET_API_KEY", "secret")
+    monkeypatch.setenv("AA_DRIVE_ROOT", str(tmp_path))
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co/")
     monkeypatch.setenv("AA_DEVICE_ID_PATH", ".aa/device_id.txt")
     monkeypatch.setenv("FLEET_POLL_INTERVAL", "12")
     loaded_config = load_config(tmp_path)
-    assert loaded_config.fleet_api_url == "http://fleet.local"
+    assert loaded_config.supabase_url == "https://example.supabase.co"
     assert loaded_config.poll_interval_seconds == 12
     assert loaded_config.device_id_path == tmp_path / ".aa" / "device_id.txt"
 
@@ -97,14 +97,22 @@ def test_client_poll_commands_handles_connection_error(
     config = _config(tmp_path)
     client = FleetApiClient(config)
 
-    def failing_request(*_args: Any, **_kwargs: Any) -> httpx.Response:
+    import backend.services.supabase_proxy_auth as proxy_auth
+
+    monkeypatch.setattr(
+        proxy_auth,
+        "build_supabase_proxy_headers",
+        lambda extra=None: {"apikey": "k", "x-device-id": "d", "x-device-token": "t", **(extra or {})},
+    )
+
+    def failing_post(*_args: Any, **_kwargs: Any) -> httpx.Response:
         """Raise a connection error because the client should retry then return safely."""
         raise httpx.ConnectError("network unavailable")
 
-    monkeypatch.setattr(httpx, "request", failing_request)
+    monkeypatch.setattr(httpx, "post", failing_post)
     caplog.set_level(logging.WARNING)
     assert client.poll_commands("cabinet-test") == []
-    assert "Fleet API unreachable" in caplog.text
+    assert "cabinet-commands unreachable" in caplog.text
 
 
 def test_ping_returns_system_info(tmp_path: Path) -> None:

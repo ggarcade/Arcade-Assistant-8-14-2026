@@ -107,8 +107,60 @@ def _derive_drive_root(device_id_path: Path, project_root: Path) -> Path:
     return project_root
 
 
+def _load_scoped_credentials(drive_root: Path, device_id_path: Path) -> None:
+    """Inject the scoped device token + Supabase URL/key into the environment.
+
+    Mirrors backend startup: load the DPAPI vault so the proxy headers can be
+    built from ``AA_DEVICE_TOKEN``, and ensure ``AA_DEVICE_ID`` is present for the
+    ``x-device-id`` header. Best-effort — a cabinet that is not yet enrolled has
+    no vault and simply fails closed on the next poll (no crash).
+    """
+    os.environ.setdefault("AA_DRIVE_ROOT", str(drive_root))
+    try:
+        from secrets_loader import load_secrets
+
+        load_secrets(Path(drive_root) / ".aa" / "credentials.dat")
+    except Exception as exc:  # noqa: BLE001 - unenrolled cabinets fail closed later
+        logger.warning("Fleet Agent could not load the scoped credential vault: %s", type(exc).__name__)
+
+    if not os.getenv("AA_DEVICE_ID", "").strip():
+        try:
+            device_id = device_id_path.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            device_id = ""
+        if device_id:
+            os.environ["AA_DEVICE_ID"] = device_id
+
+
+def _resolve_supabase_url() -> str:
+    """Resolve the Supabase project URL from env, then the committed public config."""
+    url = os.getenv("SUPABASE_URL", "").strip()
+    if not url:
+        try:
+            from backend.constants.cloud_public import get_public_supabase_url
+
+            url = get_public_supabase_url()
+        except Exception:  # noqa: BLE001
+            url = ""
+    if not url:
+        error_message = (
+            "Fleet Agent cannot start because SUPABASE_URL is not resolvable "
+            "(set it in .env or ship it in backend/constants/cloud_public.py)."
+        )
+        logger.error(error_message)
+        raise SystemExit(error_message)
+    return url.rstrip("/")
+
+
 def load_config(project_root: Optional[Path] = None) -> AgentConfig:
-    """Build and validate the complete Fleet Agent runtime configuration."""
+    """Build and validate the complete Fleet Agent runtime configuration.
+
+    Uses the SAME scoped-token model as the backend heartbeat path: the DPAPI
+    credential vault supplies ``AA_DEVICE_TOKEN`` / ``SUPABASE_URL`` /
+    ``SUPABASE_PUBLISHABLE_KEY`` and the agent talks to the ``cabinet-commands``
+    Edge Function with its device token. No ``FLEET_API_URL`` / ``FLEET_API_KEY``
+    and no service-role key are required on the cabinet.
+    """
     resolved_project_root = project_root or Path(__file__).resolve().parents[1]
     load_environment_file(resolved_project_root)
 
@@ -122,9 +174,10 @@ def load_config(project_root: Optional[Path] = None) -> AgentConfig:
     )
     drive_root = _derive_drive_root(device_id_path, resolved_project_root)
 
+    _load_scoped_credentials(drive_root, device_id_path)
+
     return AgentConfig(
-        fleet_api_url=_required_environment_value("FLEET_API_URL").rstrip("/"),
-        fleet_api_key=_required_environment_value("FLEET_API_KEY"),
+        supabase_url=_resolve_supabase_url(),
         device_id_path=device_id_path,
         poll_interval_seconds=_positive_integer_environment_value("FLEET_POLL_INTERVAL", 30),
         log_file_path=log_file_path,
