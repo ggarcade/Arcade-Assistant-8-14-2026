@@ -120,7 +120,7 @@ def run_polling_loop(
     logger.info(
         "Fleet Agent started for cabinet %s, polling %s every %ss",
         cabinet_id,
-        config.fleet_api_url,
+        config.supabase_url,
         config.poll_interval_seconds,
     )
 
