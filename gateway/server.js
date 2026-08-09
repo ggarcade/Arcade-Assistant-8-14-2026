@@ -179,6 +179,7 @@ async function createServer(options = {}) {
     app.use('/api/supabase', supabaseRoutes);
     app.use('/api/local/dewey/search', deweySearchRoutes);
     app.use('/api/local', localProxyRoutes);
+    app.use('/api/enrollment', localProxyRoutes);
     app.use('/api/console_wizard', consoleWizardProxyRoutes);
     app.use('/api/console', consoleProxyRoutes);
     app.use('/api/voice', ttsRoutes);

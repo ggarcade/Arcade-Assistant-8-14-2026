@@ -4,6 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import App from './App.jsx'
 import ErrorBoundary from './components/ErrorBoundary'
 import StartupGate from './components/StartupGate'
+import EnrollmentGate from './components/EnrollmentGate'
 import './index.css'
 import { ProfileProvider } from './context/ProfileContext.jsx'
 
@@ -65,7 +66,9 @@ ReactDOM.createRoot(document.getElementById('root')).render(
       <ErrorBoundary>
         <ProfileProvider>
           <StartupGate>
-            <App />
+            <EnrollmentGate>
+              <App />
+            </EnrollmentGate>
           </StartupGate>
         </ProfileProvider>
       </ErrorBoundary>

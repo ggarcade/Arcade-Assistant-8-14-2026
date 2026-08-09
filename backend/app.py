@@ -388,6 +388,7 @@ from backend.routers import game_lifecycle
 print("DEBUG: Importing doc_diagnostics router...")
 print("DEBUG: Importing engineering_bay router...")
 from backend.routers import engineering_bay
+from backend.routers import enrollment as enrollment_router
 print("DEBUG: Importing tts router...")
 from backend.routers import tts as tts_router
 from backend.routers import blinky as blinky_patterns
@@ -952,6 +953,7 @@ except Exception as _mw_err:
 
 # Include routers
 app.include_router(health.router, prefix="/health", tags=["health"])
+app.include_router(enrollment_router.router, prefix="/api/enrollment", tags=["enrollment"])
 app.include_router(config_ops.router, prefix="/config", tags=["config"])
 app.include_router(session_log.router, prefix="/docs/session_log", tags=["docs"])
 app.include_router(frontend_log.router, prefix="/frontend", tags=["frontend"])

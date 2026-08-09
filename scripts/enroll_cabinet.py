@@ -75,10 +75,20 @@ def _resolve_cloud_credentials(
     supabase_url: Optional[str],
     publishable_key: Optional[str],
 ) -> tuple[str, str]:
-    """Resolve the redeem endpoint URL + client-safe key from flags then env."""
+    """Resolve the redeem endpoint URL + client-safe key.
+
+    Precedence: explicit flag -> committed public config -> env. This lets a
+    clean / vault-less cabinet redeem without a per-clone ``.env`` (which can
+    carry a stale key). ``get_supabase_proxy_key`` applies the same layering for
+    the publishable key.
+    """
     import os
 
-    url = (supabase_url or os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    from backend.constants.cloud_public import get_public_supabase_url
+
+    url = (
+        supabase_url or os.getenv("SUPABASE_URL") or get_public_supabase_url() or ""
+    ).strip().rstrip("/")
     key = (publishable_key or get_supabase_proxy_key()).strip()
     if not url.startswith("https://"):
         raise EnrollmentError(

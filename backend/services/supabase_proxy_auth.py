@@ -10,7 +10,24 @@ def has_configured_value(value: Optional[str]) -> bool:
 
 
 def get_supabase_proxy_key() -> str:
-    return os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY") or ""
+    """Resolve the client-safe publishable apikey for cabinet->cloud calls.
+
+    Precedence: an explicitly configured env publishable key (dev / test /
+    deliberate override) -> the committed public config (durable, cannot drift
+    per-clone) -> the legacy anon key as a last-resort fallback.
+    """
+    env_publishable = os.getenv("SUPABASE_PUBLISHABLE_KEY")
+    if has_configured_value(env_publishable):
+        return env_publishable.strip()
+    try:
+        from backend.constants.cloud_public import get_public_publishable_key
+
+        committed = get_public_publishable_key()
+        if committed:
+            return committed
+    except Exception:  # noqa: BLE001 - committed config is a best-effort fallback
+        pass
+    return os.getenv("SUPABASE_ANON_KEY") or ""
 
 
 def get_device_token() -> str:
