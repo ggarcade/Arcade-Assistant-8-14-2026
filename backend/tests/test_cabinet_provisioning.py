@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import socket
 import uuid
 from pathlib import Path
 
@@ -44,7 +45,9 @@ def test_initialize_app_state_bootstraps_identity_and_controls(tmp_path, monkeyp
 
     cabinet_manifest = json.loads(cabinet_manifest_path.read_text(encoding='utf-8'))
     assert cabinet_manifest['device_id'] == device_id
-    assert cabinet_manifest['device_name'] == 'Arcade Cabinet'
+    # A bootstrapped clone adopts its live machine hostname, never the shared
+    # clone-default placeholder (which would collide across cabinets).
+    assert cabinet_manifest['device_name'] == (socket.gethostname().strip() or 'Arcade Cabinet')
     assert cabinet_manifest['device_serial'] == 'UNPROVISIONED'
     assert cabinet_manifest['mac_address'] == 'aa:bb:cc:dd:ee:ff'
 

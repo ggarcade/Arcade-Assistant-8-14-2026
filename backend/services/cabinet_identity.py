@@ -20,6 +20,7 @@ KNOWLEDGE_BASE_RELATIVE = Path(".aa/state/knowledge_base")
 PROJECT_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 PLACEHOLDER_DEVICE_ID = "00000000-0000-0000-0000-000000000001"
 UNPROVISIONED_DEVICE_ID = "generate-a-uuid-on-first-boot"
+CLONE_DEFAULT_DEVICE_NAME = "Arcade Cabinet"
 
 
 @dataclass
@@ -77,13 +78,25 @@ def _detect_mac_address() -> str:
         return ""
 
 
+def _is_placeholder_device_name(name: Optional[str]) -> bool:
+    """Return True for a blank name or the clone-default placeholder.
+
+    Cloned drives ship DEVICE_NAME (and the manifest device_name) set to the
+    clone default, so trusting it verbatim makes every cabinet report the same
+    name and inherit the donor's identity in the Fleet Console. Treating it as
+    "unset" lets resolution fall through to the live machine hostname.
+    """
+    value = (name or "").strip()
+    return not value or value.casefold() == CLONE_DEFAULT_DEVICE_NAME.casefold()
+
+
 def _default_device_name(env: Optional[Dict[str, str]] = None) -> str:
     env = env or os.environ
     configured = (env.get("DEVICE_NAME") or "").strip()
-    if configured:
+    if configured and not _is_placeholder_device_name(configured):
         return configured
     hostname = _hostname_fallback()
-    return hostname or "Arcade Cabinet"
+    return hostname or CLONE_DEFAULT_DEVICE_NAME
 
 
 def _default_device_serial(env: Optional[Dict[str, str]] = None) -> str:
@@ -319,11 +332,16 @@ def load_cabinet_identity(
         if device_id:
             source = "env"
 
-    device_name = str(
+    manifest_device_name = str(
         manifest_payload.get("device_name")
         or manifest_payload.get("name")
-        or _default_device_name(env)
-    ).strip() or "Arcade Cabinet"
+        or ""
+    ).strip()
+    device_name = (
+        manifest_device_name
+        if not _is_placeholder_device_name(manifest_device_name)
+        else _default_device_name(env)
+    )
     device_serial = str(
         manifest_payload.get("device_serial")
         or manifest_payload.get("serial")
