@@ -80,6 +80,10 @@ from ..services.mame_hot_swap import (
 from ..services.controller_shared import log_controller_change, reject_voice_write
 from ..services.chuck_transaction import ChuckTransactionError, transactional_write_set
 from ..services.cabinet_bindings import CabinetBindingError, CabinetBindingStore
+from ..services.cabinet_coordination import (
+    CabinetCoordinationError,
+    CabinetCoordinationService,
+)
 from ..services.blinky_constitution import (
     BlinkyCapabilityFault,
     reject_voice_write as reject_blinky_voice_write,
@@ -431,13 +435,257 @@ class NaturalFitRevertRequest(BaseModel):
     confirmed: bool = False
 
 
+class CoordinationPreviewRequest(BaseModel):
+    intent: Dict[str, Any]
+
+
+class CoordinationApplyRequest(BaseModel):
+    preview_id: str = Field(..., min_length=64, max_length=64)
+    preview_digest: str = Field(..., min_length=64, max_length=64)
+    idempotency_key: str = Field(..., min_length=1, max_length=200)
+    confirmed: bool = False
+
+
+class CoordinationRevertRequest(BaseModel):
+    receipt_id: str = Field(..., min_length=48, max_length=48)
+    confirmed: bool = False
+
+
+@router.get("/cabinet-coordination/status")
+async def cabinet_coordination_status(request: Request) -> Dict[str, Any]:
+    require_scope(request, "state")
+    try:
+        return await run_in_threadpool(
+            CabinetCoordinationService(
+                Path(request.app.state.drive_root)
+            ).status,
+            cabinet_id=os.getenv("AA_DEVICE_ID")
+            or request.headers.get("x-device-id"),
+        )
+    except (CabinetCoordinationError, CabinetBindingError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/cabinet-coordination/layout/preview")
+async def cabinet_coordination_preview(
+    request: Request,
+    payload: CoordinationPreviewRequest,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    try:
+        return await run_in_threadpool(
+            CabinetCoordinationService(
+                Path(request.app.state.drive_root)
+            ).create_preview,
+            intent=payload.intent,
+            cabinet_id=os.getenv("AA_DEVICE_ID")
+            or request.headers.get("x-device-id"),
+        )
+    except (
+        CabinetCoordinationError,
+        CabinetBindingError,
+        NaturalFitError,
+        OSError,
+        ET.ParseError,
+    ) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/cabinet-coordination/layout/apply")
+async def cabinet_coordination_apply(
+    request: Request,
+    payload: CoordinationApplyRequest,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail="Cabinet coordination apply requires explicit confirmation",
+        )
+    try:
+        voice_confirmed = (
+            str(request.headers.get("x-aa-voice-confirmed") or "")
+            .strip()
+            .lower()
+            == "true"
+        )
+        reject_blinky_voice_write(
+            request.headers.get("x-turn-mode"),
+            "Cabinet coordination apply",
+            confirmed=voice_confirmed,
+        )
+    except BlinkyCapabilityFault as fault:
+        raise HTTPException(
+            status_code=fault.status_code,
+            detail=fault.message,
+        ) from fault
+
+    service = CabinetCoordinationService(
+        Path(request.app.state.drive_root)
+    )
+    updated_by = request.headers.get("x-device-id", "unknown")
+    try:
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="Cabinet coordination apply",
+        ) as manager:
+            result = await run_in_threadpool(
+                service.apply_files,
+                payload.preview_id,
+                preview_digest=payload.preview_digest,
+                idempotency_key=payload.idempotency_key,
+                updated_by=updated_by,
+                cabinet_id=os.getenv("AA_DEVICE_ID")
+                or request.headers.get("x-device-id"),
+            )
+            if result.get("status") == "already_applied":
+                return {
+                    **result,
+                    "physical_verified": False,
+                    "display_text": "This reviewed layout was already applied exactly once.",
+                    "spoken_text": "This layout was already applied.",
+                }
+            try:
+                activation = await manager.restart_configuration()
+            except Exception as exc:
+                activation = {
+                    "success": False,
+                    "message": f"LEDBlinky configuration restart failed: {exc}",
+                }
+            if not activation.get("success"):
+                rollback = await run_in_threadpool(
+                    service.rollback_activation,
+                    payload.preview_id,
+                    updated_by=updated_by,
+                )
+                try:
+                    restored_runtime = await manager.restart_configuration()
+                except Exception as exc:
+                    restored_runtime = {
+                        "success": False,
+                        "message": f"LEDBlinky restoration restart failed: {exc}",
+                    }
+                raise HTTPException(
+                    status_code=502,
+                    detail={
+                        "message": (
+                            "LEDBlinky activation failed. Controller Chuck, "
+                            "LED Blinky, and coordinator files were restored."
+                        ),
+                        "activation": activation,
+                        "rollback": rollback,
+                        "restored_runtime": restored_runtime,
+                    },
+                )
+            finalized = await run_in_threadpool(
+                service.finalize_activation,
+                payload.preview_id,
+            )
+            return {
+                **result,
+                **finalized,
+                "ledblinky_restart": activation,
+                "physical_verified": False,
+                "physical_confirmation_required": True,
+                "display_text": (
+                    "Layout applied and LEDBlinky restarted. Use Cabinet Try "
+                    "and confirm the physical lights."
+                ),
+                "spoken_text": (
+                    "Layout applied. Please run Cabinet Try and confirm the lights."
+                ),
+            }
+    except (CabinetCoordinationError, NaturalFitError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/cabinet-coordination/layout/revert")
+async def cabinet_coordination_revert(
+    request: Request,
+    payload: CoordinationRevertRequest,
+) -> Dict[str, Any]:
+    require_scope(request, "config")
+    reject_voice_write(request, "cabinet coordination revert")
+    _ensure_writes_allowed(request)
+    if not payload.confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail="Cabinet coordination revert requires explicit confirmation",
+        )
+    service = CabinetCoordinationService(
+        Path(request.app.state.drive_root)
+    )
+    try:
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="Cabinet coordination revert",
+        ) as manager:
+            result = await run_in_threadpool(
+                service.revert_files,
+                payload.receipt_id,
+                updated_by=request.headers.get("x-device-id", "unknown"),
+                cabinet_id=os.getenv("AA_DEVICE_ID")
+                or request.headers.get("x-device-id"),
+            )
+            try:
+                activation = await manager.restart_configuration()
+            except Exception as exc:
+                activation = {
+                    "success": False,
+                    "message": f"LEDBlinky configuration restart failed: {exc}",
+                }
+            if not activation.get("success"):
+                rollback = await run_in_threadpool(
+                    service.rollback_revert,
+                    payload.receipt_id,
+                    updated_by=request.headers.get("x-device-id", "unknown"),
+                )
+                try:
+                    restored_runtime = await manager.restart_configuration()
+                except Exception as exc:
+                    restored_runtime = {
+                        "success": False,
+                        "message": f"LEDBlinky restoration restart failed: {exc}",
+                    }
+                raise HTTPException(
+                    status_code=502,
+                    detail={
+                        "message": (
+                            "LEDBlinky could not activate the revert. The exact "
+                            "coordinated files were restored."
+                        ),
+                        "activation": activation,
+                        "rollback": rollback,
+                        "restored_runtime": restored_runtime,
+                        "receipt_id": payload.receipt_id,
+                    },
+                )
+            finalized = await run_in_threadpool(
+                service.finalize_revert,
+                payload.receipt_id,
+            )
+            return {
+                **result,
+                **finalized,
+                "ledblinky_restart": activation,
+                "display_text": "The exact coordinated layout receipt was reverted.",
+                "spoken_text": "The layout was reverted.",
+            }
+    except (CabinetCoordinationError, NaturalFitError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/cabinet-bindings/preview")
 async def preview_cabinet_binding_reconciliation(request: Request) -> Dict[str, Any]:
     require_scope(request, "config")
-    try:
-        return CabinetBindingStore(Path(request.app.state.drive_root)).reconciliation_preview()
-    except CabinetBindingError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    raise HTTPException(
+        status_code=410,
+        detail=(
+            "Cabinet binding reconciliation is retired. Bindings verify "
+            "Controller Chuck and never rewrite controls.json."
+        ),
+    )
 
 
 @router.post("/cabinet-bindings/apply")
@@ -448,15 +696,14 @@ async def apply_cabinet_binding_reconciliation(
     require_scope(request, "config")
     reject_voice_write(request, "cabinet binding reconciliation")
     _ensure_writes_allowed(request)
-    if not payload.confirmed:
-        raise HTTPException(status_code=409, detail="Cabinet binding reconciliation requires explicit confirmation")
-    try:
-        return CabinetBindingStore(Path(request.app.state.drive_root)).apply_reconciliation(
-            payload.preview_id,
-            updated_by=request.headers.get("x-device-id", "unknown"),
-        )
-    except CabinetBindingError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    del payload
+    raise HTTPException(
+        status_code=410,
+        detail=(
+            "Cabinet binding reconciliation is retired. Re-run Controller "
+            "Chuck calibration for input changes, then re-attest the cabinet."
+        ),
+    )
 
 
 @router.get("/natural-fit/status")
@@ -509,10 +756,12 @@ async def natural_fit_apply(request: Request, payload: NaturalFitApplyRequest) -
             request,
             action="Natural Fit apply",
         ) as manager:
+            service = NaturalFitService(Path(request.app.state.drive_root))
+            updated_by = request.headers.get("x-device-id", "unknown")
             result = await run_in_threadpool(
-                NaturalFitService(Path(request.app.state.drive_root)).apply,
+                service.apply,
                 payload.preview_id,
-                updated_by=request.headers.get("x-device-id", "unknown"),
+                updated_by=updated_by,
                 cabinet_id=os.getenv("AA_DEVICE_ID") or request.headers.get("x-device-id"),
             )
             try:
@@ -528,12 +777,33 @@ async def natural_fit_apply(request: Request, payload: NaturalFitApplyRequest) -
             result["ledblinky_restart"] = restart
             result["physical_verified"] = False
             if not restart.get("success"):
-                result["warning"] = (
-                    "The Natural Fit configuration was applied and read back, but "
-                    "commercial LEDBlinky did not restart cleanly: "
-                    + str(restart.get("message") or "unknown restart failure")
-                    + ". Physical output is not verified."
+                rollback = await run_in_threadpool(
+                    service.rollback_applied_preview,
+                    payload.preview_id,
+                    updated_by=updated_by,
                 )
+                try:
+                    restored_runtime = await manager.restart_configuration()
+                except Exception as exc:
+                    restored_runtime = {
+                        "success": False,
+                        "message": f"LEDBlinky restoration restart failed: {exc}",
+                    }
+                raise HTTPException(
+                    status_code=502,
+                    detail={
+                        "message": (
+                            "LEDBlinky activation failed. The coordinated file "
+                            "transaction was rolled back to the exact preview baseline."
+                        ),
+                        "activation": restart,
+                        "rollback": rollback,
+                        "restored_runtime": restored_runtime,
+                    },
+                )
+            finalize = getattr(service, "finalize_applied_preview", None)
+            if callable(finalize):
+                finalize(payload.preview_id)
             return result
     except NaturalFitError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
