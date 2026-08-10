@@ -176,6 +176,8 @@ class BlinkyProcessManager:
         self._last_selection: Optional[Dict[str, Any]] = None
         self._next_selection: Optional[Dict[str, Any]] = None
         self._game_lighting_active = False
+        self._lighting_mode = "default"
+        self._last_restore_error: Optional[str] = None
         self._last_command: Optional[str] = None
         self._last_command_at: Optional[str] = None
         self._is_running = False
@@ -831,47 +833,14 @@ class BlinkyProcessManager:
                     status="restoring",
                     restore_reason=str(reason or "requested")[:120],
                 )
-                stopped, stop_message = await self._run_cli(
-                    "11",
+                transaction = await self._neutral_default_restore_transaction(
+                    stop_command="11",
+                    neutral_overlay=neutral_overlay,
+                    expected_pid=guard["canonical_pid"],
                     physical_try_owner=owner_token,
                 )
-                restored, restore_message = await self._run_cli(
-                    "15",
-                    "DEFAULT",
-                    "MAME",
-                    physical_try_owner=owner_token,
-                )
-                overlaid, overlay_message = await self._run_cli(
-                    "14",
-                    neutral_overlay["commands"],
-                    physical_try_owner=owner_token,
-                )
-                _all, canonical, foreign = await asyncio.to_thread(
-                    self._process_partitions
-                )
-                stable_pid = (
-                    len(canonical) == 1
-                    and not foreign
-                    and canonical[0].get("pid") == guard["canonical_pid"]
-                )
-                if not stopped or not restored or not overlaid or not stable_pid:
-                    details = []
-                    if not stopped:
-                        details.append(f"Command 11 failed: {stop_message}")
-                    if not restored:
-                        details.append(
-                            f"Command 15 DEFAULT/MAME failed: {restore_message}"
-                        )
-                    if not overlaid:
-                        details.append(
-                            "Wizard-legend neutral overlay failed: "
-                            f"{overlay_message}"
-                        )
-                    if not stable_pid:
-                        details.append(
-                            "canonical LEDBlinky process identity changed"
-                        )
-                    raise RuntimeError("; ".join(details))
+                if not transaction["success"]:
+                    raise RuntimeError(transaction["message"])
                 self._delete_physical_try_asset(guard)
                 self._remove_physical_try_guard(
                     try_id=try_id,
@@ -885,6 +854,7 @@ class BlinkyProcessManager:
                 self._pending_game = None
                 self._pending_selection = None
                 self._game_lighting_active = False
+                self._record_lighting_success("default")
                 return {
                     "success": True,
                     "try_id": try_id,
@@ -900,6 +870,7 @@ class BlinkyProcessManager:
                     ),
                 }
             except Exception as exc:
+                self._record_restore_failure(str(exc))
                 try:
                     current = self.read_physical_try_guard(include_owner=True)
                     if (
@@ -1037,10 +1008,13 @@ class BlinkyProcessManager:
         physical_try_owner: Optional[str] = None,
         interrupt_physical_try: bool = False,
         managed_asset_sha256: Optional[str] = None,
+        dispatch_state: Optional[Dict[str, bool]] = None,
     ) -> tuple[bool, str]:
         """Serialize the guard check and exact vendor command across workers."""
 
         command = str(args[0]) if args else "unknown"
+        if dispatch_state is not None:
+            dispatch_state["command_dispatched"] = False
         try:
             with led_mutation_scope(
                 self.working_directory.parent,
@@ -1068,6 +1042,7 @@ class BlinkyProcessManager:
                     timeout=timeout,
                     physical_try_owner=physical_try_owner,
                     interrupt_physical_try=interrupt_physical_try,
+                    dispatch_state=dispatch_state,
                 )
                 if success and cli_animation is not None:
                     vendor_error = await self._new_managed_animation_log_error(
@@ -1140,7 +1115,7 @@ class BlinkyProcessManager:
 
     def _vendor_log_checkpoint(
         self,
-    ) -> tuple[tuple[int, int], int, bytes]:
+    ) -> Optional[tuple[tuple[int, int], int, bytes]]:
         log_path = self.working_directory / "LEDBlinky.log"
         try:
             with log_path.open("rb") as stream:
@@ -1148,6 +1123,8 @@ class BlinkyProcessManager:
                 tail_size = min(stat.st_size, MANAGED_ANIMATION_LOG_TAIL_SIZE)
                 stream.seek(stat.st_size - tail_size)
                 tail = stream.read(tail_size)
+        except FileNotFoundError:
+            return None
         except OSError as exc:
             raise RuntimeError(
                 "Managed animation vendor log is unavailable"
@@ -1156,23 +1133,24 @@ class BlinkyProcessManager:
 
     def _vendor_log_since(
         self,
-        checkpoint: tuple[tuple[int, int], int, bytes],
+        checkpoint: Optional[tuple[tuple[int, int], int, bytes]],
     ) -> tuple[str, Optional[str]]:
         log_path = self.working_directory / "LEDBlinky.log"
-        identity_before, size_before, tail_before = checkpoint
         try:
             with log_path.open("rb") as stream:
                 stat = os.fstat(stream.fileno())
-                identity_after = (stat.st_dev, stat.st_ino)
                 offset = 0
-                if (
-                    identity_before == identity_after
-                    and stat.st_size >= size_before
-                ):
-                    tail_offset = size_before - len(tail_before)
-                    stream.seek(tail_offset)
-                    if stream.read(len(tail_before)) == tail_before:
-                        offset = size_before
+                if checkpoint is not None:
+                    identity_before, size_before, tail_before = checkpoint
+                    identity_after = (stat.st_dev, stat.st_ino)
+                    if (
+                        identity_before == identity_after
+                        and stat.st_size >= size_before
+                    ):
+                        tail_offset = size_before - len(tail_before)
+                        stream.seek(tail_offset)
+                        if stream.read(len(tail_before)) == tail_before:
+                            offset = size_before
                 new_size = stat.st_size - offset
                 if new_size > MANAGED_ANIMATION_LOG_READ_LIMIT:
                     return "", (
@@ -1186,6 +1164,10 @@ class BlinkyProcessManager:
                         "LEDBlinky vendor log changed during managed animation "
                         "verification"
                     )
+        except FileNotFoundError:
+            if checkpoint is None:
+                return "", None
+            return "", "LEDBlinky vendor log disappeared during verification"
         except OSError as exc:
             return "", f"LEDBlinky vendor log could not be read: {exc}"
         return payload.decode("utf-8-sig", errors="replace"), None
@@ -1193,7 +1175,7 @@ class BlinkyProcessManager:
     async def _new_managed_animation_log_error(
         self,
         cli_animation: str,
-        checkpoint: tuple[tuple[int, int], int, bytes],
+        checkpoint: Optional[tuple[tuple[int, int], int, bytes]],
     ) -> Optional[str]:
         expected_asset = cli_animation.replace("\\", "/").casefold()
         for attempt in range(3):
@@ -1235,6 +1217,7 @@ class BlinkyProcessManager:
         timeout: float = 5.0,
         physical_try_owner: Optional[str] = None,
         interrupt_physical_try: bool = False,
+        dispatch_state: Optional[Dict[str, bool]] = None,
     ) -> tuple[bool, str]:
         """
         Run LEDBlinky.exe with the given arguments.
@@ -1264,7 +1247,8 @@ class BlinkyProcessManager:
         self._last_command = " ".join(str(part) for part in cmd)
         self._last_command_at = datetime.now(timezone.utc).isoformat()
         logger.debug(f"[BlinkyProcessManager] Running: {' '.join(cmd)} (cwd={cwd})")
-        
+
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -1272,6 +1256,8 @@ class BlinkyProcessManager:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(cwd)  # CRITICAL: Set working directory
             )
+            if dispatch_state is not None:
+                dispatch_state["command_dispatched"] = True
             
             stdout, stderr = await asyncio.wait_for(
                 process.communicate(),
@@ -1285,7 +1271,12 @@ class BlinkyProcessManager:
                 error = stderr.decode() if stderr else f"Exit code {process.returncode}"
                 logger.warning(f"[BlinkyProcessManager] Command failed: {error}")
                 return False, error
-                
+
+        except asyncio.CancelledError:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
         except asyncio.TimeoutError:
             # A secondary LEDBlinky command should always hand off to the
             # resident primary instance and exit.  Do not leave a timed-out
@@ -1700,11 +1691,118 @@ class BlinkyProcessManager:
             "physical_verified": False,
         }
     
-    async def game_stop(self) -> Dict[str, Any]:
+    async def _neutral_default_restore_transaction(
+        self,
+        *,
+        stop_command: Optional[str],
+        neutral_overlay: Dict[str, Any],
+        expected_pid: int,
+        physical_try_owner: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run the complete neutral DEFAULT restore without short-circuiting.
+
+        The caller owns the cabinet-wide mutation scope. Every required
+        command is still attempted after an earlier command failure so the
+        cabinet gets every available opportunity to return to neutral.
         """
-        Game Stop event (Command 4).
-        Called when returning from a game to the frontend.
+        command_options = (
+            {"physical_try_owner": physical_try_owner}
+            if physical_try_owner is not None
+            else {"interrupt_physical_try": True}
+        )
+        command_steps = []
+        if stop_command is not None:
+            command_steps.append(("stop", (stop_command,)))
+        command_steps.extend(
+            (
+                ("default", ("15", "DEFAULT", "MAME")),
+                ("overlay", ("14", neutral_overlay["commands"])),
+            )
+        )
+        results: Dict[str, Dict[str, Any]] = {}
+        for name, command in command_steps:
+            success, message = await self._run_cli(
+                *command,
+                **command_options,
+            )
+            results[name] = {
+                "success": success,
+                "message": message,
+                "command": command[0],
+            }
+
+        _all, canonical, foreign = await asyncio.to_thread(
+            self._process_partitions
+        )
+        stable_pid = (
+            len(canonical) == 1
+            and not foreign
+            and canonical[0].get("pid") == expected_pid
+        )
+        success = all(result["success"] for result in results.values())
+        success = success and stable_pid
+        if success:
+            message = (
+                "LEDBlinky returned to DEFAULT/MAME and the complete neutral "
+                "overlay was applied."
+            )
+        else:
+            details = []
+            if stop_command is not None and not results["stop"]["success"]:
+                details.append(
+                    f"Command {stop_command} failed: "
+                    f"{results['stop']['message']}"
+                )
+            if not results["default"]["success"]:
+                details.append(
+                    "Command 15 DEFAULT/MAME failed: "
+                    f"{results['default']['message']}"
+                )
+            if not results["overlay"]["success"]:
+                details.append(
+                    "Wizard-legend neutral overlay failed: "
+                    f"{results['overlay']['message']}"
+                )
+            if not stable_pid:
+                details.append("canonical LEDBlinky process identity changed")
+            message = "; ".join(details)
+        return {
+            "success": success,
+            "message": message,
+            "commands": results,
+            "canonical_pid_stable": stable_pid,
+        }
+
+    async def game_stop(
+        self,
+        reason: str = "game_exit",
+    ) -> Dict[str, Any]:
         """
+        Return cabinet lighting to the neutral DEFAULT intent.
+
+        A real game exit first sends Command 4. Clearing a frontend selection
+        is only valid outside a running game and skips Command 4.
+        """
+        if reason not in {"game_exit", "selection_clear"}:
+            raise ValueError(f"Unsupported game-stop reason: {reason}")
+
+        if reason == "selection_clear" and self._game_lighting_active:
+            message = (
+                "Selection lighting cannot be cleared while game lighting is "
+                "running."
+            )
+            return {
+                "success": False,
+                "event": "game_stop",
+                "message": message,
+                "reason": reason,
+                "lighting_mode": self._derived_lighting_mode(),
+                "restore_state": "rejected",
+                "restore_message": message,
+                "restore_control_count": None,
+                "control_count": None,
+            }
+
         guard = self.read_physical_try_guard(include_owner=True)
         if guard is not None:
             restored = await self.restore_physical_try(
@@ -1713,41 +1811,165 @@ class BlinkyProcessManager:
                 reason="game_stop_preemption",
             )
             if not restored.get("success"):
+                restore_message = str(
+                    restored.get("restore_message") or "restore failed"
+                )
+                self._record_restore_failure(
+                    str(restored.get("error") or restore_message)
+                )
                 return {
                     "success": False,
                     "event": "game_stop",
-                    "message": restored.get("restore_message"),
+                    "message": restore_message,
+                    "reason": reason,
+                    "lighting_mode": self._derived_lighting_mode(),
+                    "restore_state": "restore_failed",
+                    "restore_message": restore_message,
+                    "restore_control_count": None,
+                    "control_count": None,
                     "physical_try": restored,
                 }
 
         if not self.has_game_lighting_state():
-            self._current_game = None
-            self._pending_game = None
-            self._current_selection = None
-            self._pending_selection = None
-            self._game_lighting_active = False
+            message = "No active game lighting"
             return {
                 "success": True,
                 "event": "game_stop",
-                "message": "No active game lighting",
+                "message": message,
                 "noop": True,
+                "reason": reason,
+                "lighting_mode": self._derived_lighting_mode(),
+                "restore_state": "noop",
+                "restore_message": message,
+                "restore_control_count": None,
+                "control_count": None,
             }
 
         logger.info("[BlinkyProcessManager] Game Stop")
+        if self._debounce_task and not self._debounce_task.done():
+            self._debounce_task.cancel()
+            try:
+                await self._debounce_task
+            except asyncio.CancelledError:
+                pass
+
         unavailable = await self._session_unavailable("game_stop")
         if unavailable is not None:
-            return unavailable
-        success, message = await self._run_cli(
-            "4",
-            interrupt_physical_try=True,
-        )
-        if success:
+            restore_message = str(
+                unavailable.get("message") or "LEDBlinky session unavailable"
+            )
+            self._record_restore_failure(restore_message)
+            return {
+                **unavailable,
+                "event": "game_stop",
+                "reason": reason,
+                "lighting_mode": self._derived_lighting_mode(),
+                "restore_state": "restore_failed",
+                "restore_message": restore_message,
+                "restore_control_count": None,
+                "control_count": None,
+            }
+
+        neutral_overlay: Optional[Dict[str, Any]] = None
+        try:
+            with led_mutation_scope(
+                self.working_directory.parent,
+                purpose="Game stop neutral DEFAULT restore",
+            ):
+                _all, canonical, foreign = await asyncio.to_thread(
+                    self._process_partitions
+                )
+                if len(canonical) != 1 or foreign:
+                    raise RuntimeError(
+                        "canonical LEDBlinky process identity is not stable "
+                        "before game stop"
+                    )
+                expected_pid = canonical[0].get("pid")
+                if not isinstance(expected_pid, int):
+                    raise RuntimeError(
+                        "canonical LEDBlinky process identity is invalid"
+                    )
+
+                registry_path = (
+                    self.working_directory.parent
+                    / "configs/ledblinky/commercial_preferences.json"
+                ).resolve()
+                channel_mapping_path = (
+                    self.working_directory.parent
+                    / "configs/ledblinky/led_channels.json"
+                ).resolve()
+                try:
+                    registry_payload = registry_path.read_bytes()
+                    channel_mapping_payload = channel_mapping_path.read_bytes()
+                except OSError as exc:
+                    raise RuntimeError(
+                        "authoritative neutral DEFAULT sources are unavailable"
+                    ) from exc
+                neutral_overlay = self._physical_try_neutral_overlay(
+                    registry_payload,
+                    channel_mapping_payload,
+                )
+                transaction = (
+                    await self._neutral_default_restore_transaction(
+                        stop_command=(
+                            "4" if reason == "game_exit" else None
+                        ),
+                        neutral_overlay=neutral_overlay,
+                        expected_pid=expected_pid,
+                    )
+                )
+        except (LEDMutationLockError, RuntimeError) as exc:
+            restore_message = str(exc)
+            self._record_restore_failure(restore_message)
+            logger.error(
+                "[BlinkyProcessManager] Game stop neutral restore failed: %s",
+                exc,
+            )
+            return {
+                "success": False,
+                "event": "game_stop",
+                "message": restore_message,
+                "reason": reason,
+                "lighting_mode": self._derived_lighting_mode(),
+                "restore_state": "restore_failed",
+                "restore_message": restore_message,
+                "restore_control_count": (
+                    neutral_overlay["control_count"]
+                    if neutral_overlay is not None
+                    else None
+                ),
+                "control_count": (
+                    neutral_overlay["control_count"]
+                    if neutral_overlay is not None
+                    else None
+                ),
+            }
+
+        if transaction["success"]:
             self._current_game = None
             self._pending_game = None
             self._current_selection = None
             self._pending_selection = None
             self._game_lighting_active = False
-        return {"success": success, "event": "game_stop", "message": message}
+            self._record_lighting_success("default")
+            restore_state = "restored"
+        else:
+            self._record_restore_failure(transaction["message"])
+            restore_state = "restore_failed"
+        return {
+            **transaction,
+            "event": "game_stop",
+            "reason": reason,
+            "lighting_mode": self._derived_lighting_mode(),
+            "restore_state": restore_state,
+            "restore_message": transaction["message"],
+            "restore_control_count": neutral_overlay["control_count"],
+            "control_count": neutral_overlay["control_count"],
+            "neutral_overlay": {
+                "control_count": neutral_overlay["control_count"],
+                "mapped_outputs": neutral_overlay["mapped_outputs"],
+            },
+        }
     
     async def all_off(
         self,
@@ -2122,6 +2344,11 @@ class BlinkyProcessManager:
                         or self._selection_record(rom=rom, emulator=emulator)
                     )
                     self._last_selection = dict(self._current_selection)
+                    self._record_lighting_success(
+                        "default"
+                        if self._is_default_selection(rom)
+                        else "preview"
+                    )
                     
         except asyncio.CancelledError:
             logger.debug("[BlinkyProcessManager] Debounce cancelled (user still scrolling)")
@@ -2161,6 +2388,11 @@ class BlinkyProcessManager:
                 selection=selection_context,
             )
             self._last_selection = dict(self._current_selection)
+            self._record_lighting_success(
+                "default"
+                if self._is_default_selection(rom)
+                else "preview"
+            )
 
         return {
             "success": success,
@@ -2221,6 +2453,7 @@ class BlinkyProcessManager:
             self._last_selection = dict(self._current_selection)
             self._pending_selection = None
             self._game_lighting_active = True
+            self._record_lighting_success("running")
         
         return {
             "success": success,
@@ -2247,9 +2480,16 @@ class BlinkyProcessManager:
         Play an LED animation (.lwax file).
         """
         logger.info(f"[BlinkyProcessManager] Play animation: {animation_name}")
+        dispatch_state = (
+            {"command_dispatched": False}
+            if managed_asset_sha256 is not None
+            else None
+        )
         unavailable = await self._session_unavailable("animation_play")
         if unavailable is not None:
-            return unavailable
+            if dispatch_state is None:
+                return unavailable
+            return {**unavailable, **dispatch_state}
 
         args = [animation_name]
         if single_loop:
@@ -2263,13 +2503,17 @@ class BlinkyProcessManager:
             *args,
             physical_try_owner=physical_try_owner,
             managed_asset_sha256=managed_asset_sha256,
+            dispatch_state=dispatch_state,
         )
-        return {
+        result = {
             "success": success,
             "event": "animation_play",
             "animation": animation_name,
             "message": message
         }
+        if dispatch_state is not None:
+            result.update(dispatch_state)
+        return result
     
     async def stop_animation(
         self,
@@ -2492,6 +2736,41 @@ class BlinkyProcessManager:
     def note_selection(self, selection: Dict[str, Any]) -> None:
         """Attach resolved metadata to the next unchanged lifecycle call."""
         self._next_selection = dict(selection or {})
+
+    @staticmethod
+    def _is_default_selection(value: Any) -> bool:
+        return str(value or "").strip().casefold() == "default"
+
+    def _derived_lighting_mode(self) -> str:
+        """Return live mode while keeping restore failures sticky."""
+        if self._lighting_mode == "restore_failed":
+            return "restore_failed"
+        if self._game_lighting_active:
+            mode = "running"
+        elif (
+            self._pending_game is not None
+            and not self._is_default_selection(self._pending_game[0])
+        ) or (
+            self._current_game is not None
+            and not self._is_default_selection(self._current_game)
+        ):
+            mode = "preview"
+        else:
+            mode = "default"
+        self._lighting_mode = mode
+        return mode
+
+    def _record_lighting_success(self, mode: str) -> None:
+        """Persist a confirmed lighting mode and clear stale restore errors."""
+        if mode not in {"default", "preview", "running"}:
+            raise ValueError(f"Unsupported lighting mode: {mode}")
+        self._lighting_mode = mode
+        self._last_restore_error = None
+
+    def _record_restore_failure(self, error: Any) -> None:
+        """Keep an incomplete restore visible until a later success."""
+        self._lighting_mode = "restore_failed"
+        self._last_restore_error = str(error or "restore failed")[:1000]
     
     def get_status(self) -> Dict[str, Any]:
         """Get current manager status including config migration info."""
@@ -2520,6 +2799,8 @@ class BlinkyProcessManager:
             "current_selection": self._current_selection,
             "last_selection": self._last_selection,
             "game_lighting_active": self._game_lighting_active,
+            "lighting_mode": self._derived_lighting_mode(),
+            "last_restore_error": self._last_restore_error,
             "has_pending_selection": self._pending_game is not None,
             "pending_selection": self._pending_game[0] if self._pending_game else None,
             "pending_selection_record": self._pending_selection,
@@ -2531,7 +2812,19 @@ class BlinkyProcessManager:
         }
 
     def has_game_lighting_state(self) -> bool:
-        return bool(self._game_lighting_active or self._current_game or self._pending_game)
+        current_preview = (
+            self._current_game is not None
+            and not self._is_default_selection(self._current_game)
+        )
+        pending_preview = (
+            self._pending_game is not None
+            and not self._is_default_selection(self._pending_game[0])
+        )
+        return bool(
+            self._game_lighting_active
+            or current_preview
+            or pending_preview
+        )
 
 
 # =============================================================================
@@ -2559,6 +2852,23 @@ class BlinkyService:
     @classmethod
     def is_available(cls) -> bool:
         return cls._manager().is_available
+
+    @classmethod
+    def normalize_controller_id(cls, raw_device_id: Any, fallback_id: int = 1) -> int:
+        return BlinkyProcessManager.normalize_controller_id(raw_device_id, fallback_id)
+
+    @classmethod
+    async def set_port(
+        cls,
+        port: int,
+        intensity: int = 48,
+        controller_id: Optional[int] = None,
+    ) -> dict:
+        return await cls._manager().set_port(
+            port,
+            intensity,
+            controller_id=controller_id,
+        )
     
     @classmethod
     async def flash_port(

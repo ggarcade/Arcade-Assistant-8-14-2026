@@ -14,6 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from xml.dom import minidom
+from xml.parsers import expat
 from datetime import datetime
 
 from backend.constants.drive_root import get_drive_root, get_ledblinky_root
@@ -258,7 +259,7 @@ _SHARED_LEGEND_PREVIEWS: Dict[str, Dict[str, Any]] = {}
 _INPUT_CODE_TAG_RE = re.compile(r"<port\b[^>]*\binputCodes=\"[^\"]*\"[^>]*/?>", re.IGNORECASE)
 _ATTRIBUTE_RE_TEMPLATE = r'\b{attribute}="([^"]*)"'
 _MAME_CABINET_CONTROL_RE = re.compile(
-    r"^(?:P[12]_BUTTON[1-8]|START[12]|COIN[12])$",
+    r"^(?:P[12]_BUTTON[1-8]|P[34]_BUTTON[1-4]|START[1-4]|COIN[1-4])$",
     re.IGNORECASE,
 )
 _MAME_INPUT_TOKEN_RE = re.compile(r"^(?:JOYCODE|KEYCODE|MOUSECODE)_[A-Z0-9_]+$")
@@ -270,6 +271,69 @@ class SharedLegendError(RuntimeError):
 
 def _sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+def _xml_semantic_events(payload: bytes) -> tuple[tuple[Any, ...], ...]:
+    """Return ordered XML events, ignoring formatting whitespace and root generatedAt."""
+
+    events: list[tuple[Any, ...]] = []
+    root_seen = False
+
+    def append_text(value: str) -> None:
+        if not value:
+            return
+        if events and events[-1][0] == "text":
+            events[-1] = ("text", events[-1][1] + value)
+        else:
+            events.append(("text", value))
+
+    def start_element(name: str, attributes: Dict[str, str]) -> None:
+        nonlocal root_seen
+        is_root = not root_seen
+        root_seen = True
+        events.append((
+            "start",
+            name,
+            tuple(sorted(
+                (attribute, value)
+                for attribute, value in attributes.items()
+                if not (is_root and attribute == "generatedAt")
+            )),
+        ))
+
+    def reject_doctype(*_declaration: Any) -> None:
+        raise ValueError("LEDBlinkyInputMap.xml must not contain a DTD")
+
+    parser = expat.ParserCreate()
+    parser.XmlDeclHandler = lambda version, encoding, standalone: events.append((
+        "xml-declaration",
+        version,
+        encoding,
+        standalone,
+    ))
+    parser.StartDoctypeDeclHandler = reject_doctype
+    parser.StartElementHandler = start_element
+    parser.EndElementHandler = lambda name: events.append(("end", name))
+    parser.CharacterDataHandler = append_text
+    parser.CommentHandler = lambda value: events.append(("comment", value))
+    parser.ProcessingInstructionHandler = (
+        lambda target, value: events.append(("pi", target, value))
+    )
+    parser.Parse(payload, True)
+    return tuple(
+        event
+        for event in events
+        if event[0] != "text" or event[1].strip()
+    )
+
+
+def _input_maps_semantically_equal(existing: bytes, candidate: bytes) -> bool:
+    """Compare complete XML event streams except for the volatile root timestamp."""
+
+    try:
+        return _xml_semantic_events(existing) == _xml_semantic_events(candidate)
+    except (expat.ExpatError, TypeError, ValueError):
+        return False
 
 
 def _decode_utf8(payload: bytes, *, label: str) -> tuple[str, bool]:
@@ -568,7 +632,7 @@ class LEDBlinkyTranslator:
             sequences[control] = code
         if not sequences:
             raise SharedLegendError(
-                f"Active MAME controller profile contains no P1/P2 cabinet controls: {profile_path}"
+                f"Active MAME controller profile contains no P1-P4 cabinet controls: {profile_path}"
             )
         duplicates: Dict[str, list[str]] = {}
         for control, code in sequences.items():
@@ -589,7 +653,7 @@ class LEDBlinkyTranslator:
         cls,
         drive_root: Optional[Path] = None,
     ) -> Optional[Dict[str, str]]:
-        """Return accepted binding codes, or None when bootstrap must use Chuck."""
+        """Return v3 attestation codes, or None when no trusted attestation exists."""
 
         root = cls._drive_root(drive_root)
         binding_path = root / "config" / "mappings" / "cabinet_bindings.json"
@@ -599,7 +663,11 @@ class LEDBlinkyTranslator:
             document = json.loads(binding_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SharedLegendError(f"Cabinet binding record is unreadable: {exc}") from exc
-        if not isinstance(document, dict) or int(document.get("version") or 0) < 2:
+        if (
+            not isinstance(document, dict)
+            or int(document.get("version") or 0) < 3
+            or document.get("schema_version") != "cabinet_binding.v3"
+        ):
             return None
         if document.get("missing_controls"):
             raise SharedLegendError("Cabinet binding record is incomplete")
@@ -647,14 +715,16 @@ class LEDBlinkyTranslator:
         cls,
         drive_root: Optional[Path] = None,
     ) -> tuple[Dict[str, str], Dict[str, Any]]:
-        """Resolve accepted cabinet codes, falling back to the active Chuck profile."""
+        """Resolve codes from Chuck and use cabinet bindings only as evidence."""
 
         root = cls._drive_root(drive_root)
         controller = cls.resolve_active_mame_controller_profile(root)
         controller_sequences = cls._load_controller_sequences(controller["profile_path"])
         binding_sequences = cls._load_binding_sequences(root)
+        attestation = "missing"
         if binding_sequences is not None:
             missing = sorted(set(controller_sequences) - set(binding_sequences))
+            unexpected = sorted(set(binding_sequences) - set(controller_sequences))
             conflicts = {
                 control: {
                     "binding": binding_sequences[control],
@@ -663,18 +733,16 @@ class LEDBlinkyTranslator:
                 for control in sorted(set(binding_sequences) & set(controller_sequences))
                 if binding_sequences[control] != controller_sequences[control]
             }
-            if missing or conflicts:
+            if missing or unexpected or conflicts:
                 raise SharedLegendError(
-                    "Accepted cabinet binding does not agree with the active Chuck controller "
-                    f"profile; missing={missing}, conflicts={conflicts}"
+                    "Cabinet binding attestation does not agree with the active Chuck "
+                    f"controller profile; missing={missing}, unexpected={unexpected}, "
+                    f"conflicts={conflicts}"
                 )
-            sequences = binding_sequences
-            source = "cabinet_binding"
-        else:
-            sequences = controller_sequences
-            source = "active_chuck_controller_profile"
-        return sequences, {
-            "input_code_source": source,
+            attestation = "matched"
+        return controller_sequences, {
+            "input_code_source": "active_chuck_controller_profile",
+            "binding_attestation": attestation,
             **{
                 key: str(value) if isinstance(value, Path) else value
                 for key, value in controller.items()
@@ -945,23 +1013,45 @@ class LEDBlinkyTranslator:
         # Remove extra blank lines from pretty print
         lines = [line for line in xml_str.split("\n") if line.strip()]
         xml_str = "\n".join(lines) + "\n"
-        
-        try:
-            transaction = transactional_write_text(
-                drive_root=root_path,
-                target_path=xml_path,
-                text=xml_str,
-                audit_entry={
-                    "scope": "ledblinky_input_map",
-                    "action": "ledblinky_input_map_export",
-                    "source_file": str(cls.SOURCE_RELATIVE_PATH).replace("\\", "/"),
-                    "exported_count": exported_count,
-                },
-            )
-        except Exception as exc:
-            return {"success": False, "error": f"Failed to write XML transactionally: {exc}"}
 
-        logger.info("[Translator] Exported %s mappings to %s", exported_count, xml_path)
+        semantically_unchanged = False
+        if xml_path.exists():
+            try:
+                semantically_unchanged = _input_maps_semantically_equal(
+                    xml_path.read_bytes(),
+                    xml_str.encode("utf-8"),
+                )
+            except OSError:
+                semantically_unchanged = False
+
+        if semantically_unchanged:
+            transaction = {
+                "backup_path": None,
+                "readback_verified": True,
+                "audit_log_written": False,
+            }
+            logger.info(
+                "[Translator] Preserved byte-identical existing XML for %s mappings at %s",
+                exported_count,
+                xml_path,
+            )
+        else:
+            try:
+                transaction = transactional_write_text(
+                    drive_root=root_path,
+                    target_path=xml_path,
+                    text=xml_str,
+                    audit_entry={
+                        "scope": "ledblinky_input_map",
+                        "action": "ledblinky_input_map_export",
+                        "source_file": str(cls.SOURCE_RELATIVE_PATH).replace("\\", "/"),
+                        "exported_count": exported_count,
+                    },
+                )
+            except Exception as exc:
+                return {"success": False, "error": f"Failed to write XML transactionally: {exc}"}
+
+            logger.info("[Translator] Exported %s mappings to %s", exported_count, xml_path)
         result: Dict[str, Any] = {
             "success": True,
             "mappings_count": len(entries),
@@ -975,6 +1065,8 @@ class LEDBlinkyTranslator:
             "audit_log_written": transaction.get("audit_log_written", False),
             "shared_legend_source": shared_source,
         }
+        if semantically_unchanged:
+            result["status"] = "no_changes"
         
         if unknown_ids:
             result["warnings"] = {"unknown_logical_ids": unknown_ids}
