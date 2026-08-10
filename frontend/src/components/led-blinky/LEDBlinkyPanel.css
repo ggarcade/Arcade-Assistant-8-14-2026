@@ -382,6 +382,49 @@
     border-radius: 10px;
 }
 
+.led-panel__calibration-toggle {
+    box-sizing: border-box;
+    inline-size: 132px;
+    min-inline-size: 132px;
+    white-space: nowrap;
+}
+
+.led-panel__calibration-footer {
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    min-width: 0;
+    margin-top: 8px;
+}
+
+.led-panel__calibration-feedback {
+    box-sizing: border-box;
+    flex: 1 1 auto;
+    min-width: 0;
+    block-size: 32px;
+    min-block-size: 32px;
+    max-block-size: 32px;
+    padding: 2px 6px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    scrollbar-gutter: stable;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.25;
+}
+
+.led-panel__calibration-feedback--voice {
+    color: #fbbf24;
+}
+
+.led-panel__calibration-feedback--hardware {
+    color: #fca5a5;
+}
+
+.led-panel__calibration-feedback > [role='alert'] + [role='alert'] {
+    margin-top: 2px;
+}
+
 .led-panel__calibration-progress {
     flex: 1;
     height: 6px;
@@ -1191,6 +1234,16 @@
     line-height: 1.5;
 }
 
+.led-panel__ops-banner--calibration-status {
+    box-sizing: border-box;
+    block-size: 48px;
+    min-block-size: 48px;
+    max-block-size: 48px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    scrollbar-gutter: stable;
+}
+
 .led-panel__ops-banner--success {
     border-color: rgba(34, 197, 94, 0.55);
     background: rgba(20, 83, 45, 0.32);
@@ -1433,22 +1486,6 @@
  * BLINKY CHAT DRAWER — wraps EngineeringBaySidebar for slide-in/out behavior
  * Drawer shell for the Blinky chat sidebar.
  * ══════════════════════════════════════════════════════════════════════════════ */
-
-/* ── Backdrop overlay ──────────────────────────────────────────────────────── */
-.blinky-sidebar-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.45);
-    z-index: 899;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.3s ease;
-}
-
-.blinky-sidebar-backdrop--visible {
-    opacity: 1;
-    pointer-events: auto;
-}
 
 /* ── Drawer shell ──────────────────────────────────────────────────────────── */
 .blinky-drawer {

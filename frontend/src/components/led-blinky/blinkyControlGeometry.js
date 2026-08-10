@@ -1,5 +1,10 @@
 const freezeRows = (rows) => Object.freeze(rows.map(row => Object.freeze([...row])))
 
+export const resolveBlinkyControlColor = (colors, controlId) => {
+    const color = colors?.[controlId]
+    return typeof color === 'string' && color.trim() ? color : '#333'
+}
+
 export const BLINKY_UTILITY_CONTROLS = Object.freeze([
     Object.freeze({
         id: 'mouse.left',

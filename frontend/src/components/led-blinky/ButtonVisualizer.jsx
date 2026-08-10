@@ -25,6 +25,7 @@ import {
     BLINKY_TRACKBALL_CONTROL,
     BLINKY_UTILITY_CONTROLS,
     getBlinkyDesignControlIds,
+    resolveBlinkyControlColor,
 } from './blinkyControlGeometry'
 
 // ─── Button Layout Definitions ───────────────────────────────────────
@@ -284,7 +285,7 @@ function AuxiliaryControls({
             {BLINKY_UTILITY_CONTROLS.map(control => (
                 <LEDButton
                     key={control.id}
-                    color={buttonColors[control.id] || control.defaultColor}
+                    color={resolveBlinkyControlColor(buttonColors, control.id)}
                     label={control.label}
                     title={control.title}
                     ariaLabel={`Top panel ${control.title}`}
@@ -305,7 +306,7 @@ function AuxiliaryControls({
 
 // Central trackball target.
 function Trackball({
-    color = BLINKY_TRACKBALL_CONTROL.defaultColor,
+    color,
     designControl,
     designEffect,
     designMode,
@@ -400,7 +401,7 @@ function PlayerGroup({
     const getColor = (buttonId) => {
         const key = `p${player}.${buttonId}`
         if (mode === 'saved-design' && !designControls?.[key]) return '#333'
-        return buttonColors[key] || '#333'
+        return resolveBlinkyControlColor(buttonColors, key)
     }
 
     const isBlinking = (buttonId) => {
@@ -554,6 +555,13 @@ export default function ButtonVisualizer({
         mode === 'calibration'
         || (mode === 'design' && includeTrackball)
     ) ? onTrackballClick : undefined
+    const trackballColorEligible = (
+        includeTrackball
+        || (
+            mode === 'calibration'
+            && blinkingButton === BLINKY_TRACKBALL_CONTROL.id
+        )
+    )
 
     // Design mode is showing intent, so the boards get no vote there. Every
     // other mode is a claim about the cabinet, so a flat live output wins over
@@ -566,7 +574,10 @@ export default function ButtonVisualizer({
     const resolvedColors = useMemo(() => {
         if (showsLiveOutput) {
             return Object.fromEntries(
-                getBlinkyDesignControlIds(playerCount, { includeTrackball })
+                getBlinkyDesignControlIds(
+                    playerCount,
+                    { includeTrackball: trackballColorEligible }
+                )
                     .map(id => [id, liveOutputColor])
             )
         }
@@ -588,11 +599,15 @@ export default function ButtonVisualizer({
     }, [
         buttonColors,
         designIndex,
-        includeTrackball,
         liveOutputColor,
         playerCount,
         showsLiveOutput,
+        trackballColorEligible,
     ])
+    const trackballColor = resolveBlinkyControlColor(
+        trackballColorEligible ? resolvedColors : {},
+        BLINKY_TRACKBALL_CONTROL.id
+    )
 
     return (
         <div
@@ -733,7 +748,7 @@ export default function ButtonVisualizer({
                             onButtonClick={onButtonClick}
                         />
                         <Trackball
-                            color={resolvedColors[BLINKY_TRACKBALL_CONTROL.id]}
+                            color={trackballColor}
                             designControl={designIndex?.controls?.[BLINKY_TRACKBALL_CONTROL.id]}
                             designEffect={designEffects?.[BLINKY_TRACKBALL_CONTROL.id]}
                             designMode={mode}
@@ -769,7 +784,7 @@ export default function ButtonVisualizer({
                 />
                 {!showP3P4 && (
                     <Trackball
-                        color={resolvedColors[BLINKY_TRACKBALL_CONTROL.id]}
+                        color={trackballColor}
                         designControl={designIndex?.controls?.[BLINKY_TRACKBALL_CONTROL.id]}
                         designEffect={designEffects?.[BLINKY_TRACKBALL_CONTROL.id]}
                         designMode={mode}

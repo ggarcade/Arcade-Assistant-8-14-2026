@@ -58,7 +58,34 @@ test('mapping conversion stays sparse and rejects controls outside the color gri
 
 test('LEDBlinkyPanel uses the shared mapping bridge and one visible preview surface', () => {
   assert.match(panel, /buildButtonsFromForm,[\s\S]*buildFormFromButtons,[\s\S]*extractButtonsFromPayload/)
-  assert.match(panel, /colorsFromButtons\(buildButtonsFromForm\(mappingForm\)\)/)
+  assert.match(
+    panel,
+    /const colors = panel\.design\.hasChanges[\s\S]{0,100}\? \{ \.\.\.panel\.IDLE_COLORS, \.\.\.panel\.design\.customColors \}[\s\S]{0,60}: panel\.resolvedColors/
+  )
+  assert.match(
+    panel,
+    /const currentButtons = useMemo\([\s\S]{0,120}buildButtons\(editorColors, playerCount\)/
+  )
+  assert.match(
+    panel,
+    /const runtimeVisibleColors = useMemo\([\s\S]{0,300}panel\.resolvedColors[\s\S]{0,300}\[includeTrackball, panel\.resolvedColors\]/
+  )
+  assert.match(
+    panel,
+    /const runtimeVisibleButtons = useMemo\([\s\S]{0,120}buildButtons\(runtimeVisibleColors, playerCount\)/
+  )
+  assert.match(
+    panel,
+    /const mappingPreviewColors = useMemo\([\s\S]{0,120}colorsFromButtons\(runtimeVisibleButtons\)[\s\S]{0,80}\[runtimeVisibleButtons\]/
+  )
+  assert.ok(
+    panel.indexOf('const runtimeVisibleButtons = useMemo(')
+      < panel.indexOf('const mappingPreviewColors = useMemo('),
+    'the authoritative runtime button set must exist before the visible idle preview is derived'
+  )
+  assert.doesNotMatch(panel, /colorsFromButtons\(buildButtonsFromForm\(mappingForm\)\)/)
+  assert.match(panel, /setMappingForm\(buildFormFromButtons\(currentButtons\)\)/)
+  assert.match(panel, /designerButtons=\{currentButtons\}/)
   assert.match(
     panel,
     /renderState\.mode === 'design' \|\| renderState\.mode === 'preview-design'\) return editorColors/

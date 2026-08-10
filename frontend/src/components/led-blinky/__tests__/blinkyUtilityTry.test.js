@@ -12,6 +12,7 @@ import {
   getAvailableBlinkyEffectTargets,
   getBlinkyDesignControlIds,
   normalizeBlinkyDesignControlId,
+  resolveBlinkyControlColor,
 } from '../blinkyControlGeometry.js'
 import { editableColorsOnly } from '../../../hooks/useDesignMode.js'
 
@@ -39,6 +40,29 @@ const frozenUtilityDraft = () => captureBlinkyDesignDraft({
     trackball: '#FFFFFF',
     'unknown.control': '#FFFFFF',
   },
+})
+
+test('authoritative control colors stay exact and missing controls stay dark', () => {
+  const authoritativeColors = {
+    'p1.start': '#100001',
+    'p1.coin': '#100002',
+    'p2.button7': '#200007',
+    'p2.button8': '#200008',
+    'aux.1': '#A10001',
+    'aux.2': '#A20002',
+    'mouse.left': '#1E0001',
+    'mouse.right': '#1E0002',
+    trackball: '#700001',
+  }
+
+  for (const [controlId, color] of Object.entries(authoritativeColors)) {
+    assert.equal(resolveBlinkyControlColor(authoritativeColors, controlId), color)
+  }
+  for (const controlId of Object.keys(authoritativeColors)) {
+    assert.equal(resolveBlinkyControlColor({}, controlId), '#333')
+  }
+  assert.equal(resolveBlinkyControlColor({ trackball: '' }, 'trackball'), '#333')
+  assert.equal(resolveBlinkyControlColor({ 'aux.1': '   ' }, 'aux.1'), '#333')
 })
 
 test('utility controls use the same editable color path as player buttons', () => {
@@ -82,6 +106,15 @@ test('utility controls use the same editable color path as player buttons', () =
   )
   assert.match(visualizer, /designControl\.legendLabel[\s\S]{0,80}designControl\.color/)
   assert.match(visualizer, /aria-label=\{completeAriaLabel\}/)
+  assert.match(
+    visualizer,
+    /color=\{resolveBlinkyControlColor\(buttonColors, control\.id\)\}/
+  )
+  assert.match(
+    visualizer,
+    /return resolveBlinkyControlColor\(buttonColors, key\)/
+  )
+  assert.doesNotMatch(visualizer, /control\.defaultColor/)
 })
 
 test('utility controls survive capture, preview indexing, and proposed/saved visual modes', () => {
@@ -183,6 +216,23 @@ test('Trackball joins new drafts only when the commercial capability is complete
   )
   assert.doesNotMatch(visualizer, /onAuxiliaryControlClick\(BLINKY_TRACKBALL_CONTROL\.id\)/)
   assert.match(visualizer, /background: `radial-gradient[\s\S]{0,100}\$\{color\}/)
+  assert.match(
+    visualizer,
+    /const trackballColorEligible = \([\s\S]{0,180}includeTrackball[\s\S]{0,180}mode === 'calibration'[\s\S]{0,120}blinkingButton === BLINKY_TRACKBALL_CONTROL\.id/
+  )
+  assert.match(
+    visualizer,
+    /const trackballColor = resolveBlinkyControlColor\([\s\S]{0,100}trackballColorEligible \? resolvedColors : \{\}[\s\S]{0,80}BLINKY_TRACKBALL_CONTROL\.id/
+  )
+  assert.match(
+    visualizer,
+    /getBlinkyDesignControlIds\([\s\S]{0,80}playerCount,[\s\S]{0,80}\{ includeTrackball: trackballColorEligible \}/
+  )
+  assert.equal((visualizer.match(/color=\{trackballColor\}/g) || []).length, 2)
+  assert.doesNotMatch(
+    visualizer,
+    /color\s*=\s*BLINKY_TRACKBALL_CONTROL\.defaultColor/
+  )
 })
 
 test('Try is a transient read-only mode with no preference or writable draft', () => {
@@ -374,7 +424,7 @@ test('cabinet Try is a separate bounded workflow that restores neutral DEFAULT w
   )
 })
 
-test('an accepted cabinet Try locks design edits and releases stale solid-output claims', () => {
+test('cabinet Try and calibration errors lock only the inputs they own', () => {
   assert.match(
     panel,
     /const cabinetTryLocksDesign = Boolean\([\s\S]{0,100}cabinetTry\.tryId[\s\S]{0,140}\['starting', 'running', 'restoring', 'error'\]\.includes\(cabinetTry\.status\)/
@@ -389,15 +439,23 @@ test('an accepted cabinet Try locks design edits and releases stale solid-output
   )
   assert.match(
     panel,
-    /onButtonClick=\{cabinetTryLocksDesign \? undefined : panel\.handleButtonClick\}/
+    /const calibrationInputBlocked = \([\s\S]{0,80}panel\.mode === 'calibration'[\s\S]{0,80}Boolean\(panel\.wizard\.hardwareError\)/
   )
   assert.match(
     panel,
-    /onTrackballClick=\{cabinetTryLocksDesign \? undefined : panel\.handleTrackballClick\}/
+    /onButtonClick=\{cabinetTryLocksDesign \|\| calibrationInputBlocked \? undefined : panel\.handleButtonClick\}/
   )
   assert.match(
     panel,
-    /cabinetTryLocksDesign \? undefined : panel\.handleLogicalButtonClick/
+    /onTrackballClick=\{cabinetTryLocksDesign \|\| calibrationInputBlocked \? undefined : panel\.handleTrackballClick\}/
+  )
+  assert.match(
+    panel,
+    /cabinetTryLocksDesign \|\| calibrationInputBlocked \? undefined : panel\.handleLogicalButtonClick/
+  )
+  assert.doesNotMatch(
+    panel,
+    /cabinetTryLocksDesign \|\| panel\.wizard\.hardwareError/
   )
   assert.match(panel, /editingLocked=\{cabinetTryLocksDesign\}/)
   assert.ok(
