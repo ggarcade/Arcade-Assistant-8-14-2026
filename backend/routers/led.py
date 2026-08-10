@@ -12,7 +12,7 @@ import secrets
 from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -403,6 +403,7 @@ class LEDDiagnosticProofResultPayload(BaseModel):
 
 class LEDMarryStartPayload(BaseModel):
     cabinet_id: Optional[str] = Field(default=None, max_length=160)
+    targeted_repair: bool = False
 
 
 class LEDMarryFinishPayload(BaseModel):
@@ -880,10 +881,22 @@ def _active_marry_sequence() -> tuple[str, ...]:
         saved_player_count = int(_marry_state.get("player_count"))
     except (TypeError, ValueError):
         saved_player_count = 0
-    if (
-        normalized_sequence != expected_sequence
-        or saved_player_count != expected_player_count
-    ):
+    repair_mode = str(_marry_state.get("repair_mode") or "full").strip().lower()
+    sequence_is_valid = normalized_sequence == expected_sequence
+    if repair_mode == "targeted":
+        expected_order = {
+            control: index for index, control in enumerate(expected_sequence)
+        }
+        sequence_is_valid = bool(normalized_sequence) and all(
+            control in expected_order for control in normalized_sequence
+        )
+        sequence_is_valid = sequence_is_valid and len(set(normalized_sequence)) == len(
+            normalized_sequence
+        )
+        sequence_is_valid = sequence_is_valid and tuple(
+            sorted(normalized_sequence, key=expected_order.get)
+        ) == normalized_sequence
+    if not sequence_is_valid or saved_player_count != expected_player_count:
         raise HTTPException(
             status_code=409,
             detail="Active cabinet marry topology changed during the session.",
@@ -1498,6 +1511,12 @@ def _marry_response(request: Request) -> Dict[str, Any]:
         "total_controls": len(sequence),
         "player_mode": _marry_state.get("player_mode"),
         "player_count": _marry_state.get("player_count"),
+        "repair_mode": _marry_state.get("repair_mode", "full"),
+        "target_controls": list(_marry_state.get("target_controls") or sequence),
+        "full_control_count": _marry_state.get(
+            "full_control_count",
+            len(sequence),
+        ),
         "topology_source": _marry_state.get("topology_source"),
         "board_registry_id": _marry_state.get("board_registry_id"),
         "captured_input": _marry_latest_event,
@@ -1536,9 +1555,30 @@ async def marry_start(request: Request, payload: LEDMarryStartPayload) -> Dict[s
 
     topology = _resolve_marry_topology(request)
     try:
-        sequence = await run_in_threadpool(
+        full_sequence = await run_in_threadpool(
             _cabinet_binding_store(request).validate_marry_scope,
             topology["player_mode"],
+        )
+        repair_plan = (
+            await run_in_threadpool(
+                _cabinet_binding_store(request).targeted_repair_plan,
+                cabinet_id=payload.cabinet_id
+                or _cabinet_device_id(request)
+                or None,
+                player_mode=topology["player_mode"],
+            )
+            if payload.targeted_repair
+            else None
+        )
+        sequence = (
+            tuple(repair_plan["control_sequence"])
+            if repair_plan
+            else full_sequence
+        )
+        prefilled_captures = (
+            dict(repair_plan["prefilled_captures"])
+            if repair_plan
+            else {}
         )
     except CabinetBindingError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1550,11 +1590,14 @@ async def marry_start(request: Request, payload: LEDMarryStartPayload) -> Dict[s
             "session_id": session_id,
             "cabinet_id": payload.cabinet_id or _cabinet_device_id(request) or None,
             "current_index": 0,
-            "captures": {},
+            "captures": prefilled_captures,
             "skipped": [],
             "player_mode": topology["player_mode"],
             "player_count": topology["player_count"],
             "control_sequence": sequence,
+            "repair_mode": "targeted" if repair_plan else "full",
+            "target_controls": sequence,
+            "full_control_count": len(full_sequence),
             "topology_source": topology["topology_source"],
             "board_registry_id": topology["board_registry_id"],
             "started_at": datetime.utcnow().isoformat(),
@@ -1768,7 +1811,15 @@ async def marry_finish(request: Request, payload: LEDMarryFinishPayload) -> Dict
         _marry_latest_event = None
         return {
             **result,
-            "next_action": "Preview Chuck cabinet-binding reconciliation.",
+            "display_text": (
+                "Cabinet evidence was saved without changing Controller Chuck "
+                "or LED Blinky calibration."
+            ),
+            "spoken_text": "Cabinet evidence saved.",
+            "next_action": (
+                "Review Cabinet Coordination status, then preview a portable "
+                "layout intent."
+            ),
         }
 
 
@@ -2525,15 +2576,27 @@ async def run_led_pattern(request: Request, payload: LEDPatternRequest) -> Dict[
                 "hardware_effects": False,
                 "message": "Speaking-light output is suppressed while cabinet marry owns the LEDs.",
             }
-        result = await BlinkyProcessManager.get_instance().play_animation(animation)
-        if not result.get("success"):
-            raise HTTPException(status_code=502, detail=result.get("message"))
-        return {
-            "status": "playing",
-            "pattern": payload.pattern,
-            "animation": animation,
-            "authority": "commercial_ledblinky",
-        }
+        try:
+            with led_mutation_scope(
+                Path(request.app.state.drive_root),
+                purpose="Speaking-light pattern run",
+            ):
+                if LEDCalibrationService.get_status().is_active:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Speaking-light output is unavailable while LED calibration is active.",
+                    )
+                result = await BlinkyProcessManager.get_instance().play_animation(animation)
+                if not result.get("success"):
+                    raise HTTPException(status_code=502, detail=result.get("message"))
+                return {
+                    "status": "playing",
+                    "pattern": payload.pattern,
+                    "animation": animation,
+                    "authority": "commercial_ledblinky",
+                }
+        except LEDMutationLockError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/pattern/clear")
@@ -2548,12 +2611,24 @@ async def clear_led_pattern(request: Request) -> Dict[str, Any]:
                 "hardware_effects": False,
                 "message": "Speaking-light cleanup is suppressed while cabinet marry owns the LEDs.",
             }
-        result = await BlinkyProcessManager.get_instance().stop_effects(
-            _mapped_controller_ids(request)
-        )
-        if not result.get("success"):
-            raise HTTPException(status_code=502, detail=result.get("message"))
-        return {"status": "cleared", "authority": "commercial_ledblinky", **result}
+        try:
+            with led_mutation_scope(
+                Path(request.app.state.drive_root),
+                purpose="Speaking-light pattern clear",
+            ):
+                if LEDCalibrationService.get_status().is_active:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Speaking-light cleanup is unavailable while LED calibration is active.",
+                    )
+                result = await BlinkyProcessManager.get_instance().stop_effects(
+                    _mapped_controller_ids(request)
+                )
+                if not result.get("success"):
+                    raise HTTPException(status_code=502, detail=result.get("message"))
+                return {"status": "cleared", "authority": "commercial_ledblinky", **result}
+        except LEDMutationLockError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/brightness")
@@ -4798,37 +4873,50 @@ async def start_blinky_physical_try(
         )
         started_at = datetime.now(timezone.utc)
         expires_at = started_at + timedelta(seconds=PHYSICAL_TRY_SECONDS)
-        guard = await run_in_threadpool(
-            coordinator.reserve_physical_try,
-            prepared,
-            acquire_guard=manager.acquire_physical_try_guard,
-            admission_check=lambda: _physical_try_admission(
-                request,
-                manager.get_status(),
-            ),
-            guard_fields={
-                "try_id": try_id,
-                "owner_token": owner_token,
-                "canonical_pid": canonical_pid,
-                "asset_relative_path": asset["relative_path"],
-                "asset_sha256": asset["sha256"],
-                "baseline_revision": prepared["baseline_revision"],
-                "baseline_registry_sha256": prepared[
-                    "baseline_registry_sha256"
-                ],
-                "baseline_controls_sha256": prepared[
-                    "baseline_controls_sha256"
-                ],
-                "baseline_settings_sha256": prepared[
-                    "baseline_settings_sha256"
-                ],
-                "baseline_channel_mapping_sha256": prepared[
-                    "channel_mapping_sha256"
-                ],
-                "started_at": started_at,
-                "expires_at": expires_at,
-            },
-        )
+        try:
+            guard = await run_in_threadpool(
+                coordinator.reserve_physical_try,
+                prepared,
+                acquire_guard=manager.acquire_physical_try_guard,
+                admission_check=lambda: _physical_try_admission(
+                    request,
+                    manager.get_status(),
+                ),
+                guard_fields={
+                    "try_id": try_id,
+                    "owner_token": owner_token,
+                    "canonical_pid": canonical_pid,
+                    "asset_relative_path": asset["relative_path"],
+                    "asset_sha256": asset["sha256"],
+                    "baseline_revision": prepared["baseline_revision"],
+                    "baseline_registry_sha256": prepared[
+                        "baseline_registry_sha256"
+                    ],
+                    "baseline_controls_sha256": prepared[
+                        "baseline_controls_sha256"
+                    ],
+                    "baseline_settings_sha256": prepared[
+                        "baseline_settings_sha256"
+                    ],
+                    "baseline_channel_mapping_sha256": prepared[
+                        "channel_mapping_sha256"
+                    ],
+                    "started_at": started_at,
+                    "expires_at": expires_at,
+                },
+            )
+        except asyncio.CancelledError:
+            try:
+                await run_in_threadpool(
+                    manager.abandon_physical_try_preparation,
+                    try_id=try_id,
+                    owner_token=owner_token,
+                )
+            except Exception:
+                logger.exception(
+                    "Could not abandon cancelled physical Try reservation"
+                )
+            raise
     except (CommercialPreferenceError, RuntimeError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -4838,6 +4926,18 @@ async def start_blinky_physical_try(
             prepared,
             try_id=try_id,
         )
+    except asyncio.CancelledError:
+        try:
+            await run_in_threadpool(
+                manager.abandon_physical_try_preparation,
+                try_id=try_id,
+                owner_token=owner_token,
+            )
+        except Exception:
+            logger.exception(
+                "Could not abandon cancelled physical Try asset installation"
+            )
+        raise
     except Exception as exc:
         try:
             await run_in_threadpool(
@@ -4856,7 +4956,8 @@ async def start_blinky_physical_try(
         )
         raise HTTPException(status_code=503, detail=detail) from exc
 
-    hardware_attempted = False
+    command_dispatched = False
+    playback_entered = False
     try:
         with led_mutation_scope(
             Path(request.app.state.drive_root),
@@ -4880,13 +4981,14 @@ async def start_blinky_physical_try(
                 prepared,
                 asset_relative_path=asset["relative_path"],
             )
-            hardware_attempted = True
+            playback_entered = True
             played = await manager.play_animation(
                 asset["relative_path"],
                 single_loop=True,
                 physical_try_owner=owner_token,
                 managed_asset_sha256=asset["sha256"],
             )
+            command_dispatched = bool(played.get("command_dispatched"))
             if not played.get("success"):
                 raise RuntimeError(
                     played.get("message")
@@ -4904,8 +5006,25 @@ async def start_blinky_physical_try(
                 owner_token=owner_token,
                 status="running",
             )
+    except asyncio.CancelledError:
+        try:
+            if playback_entered:
+                await manager.restore_physical_try(
+                    try_id=try_id,
+                    owner_token=owner_token,
+                    reason="start_cancelled",
+                )
+            else:
+                await run_in_threadpool(
+                    manager.abandon_physical_try_preparation,
+                    try_id=try_id,
+                    owner_token=owner_token,
+                )
+        except Exception:
+            logger.exception("Could not clean up cancelled physical Try start")
+        raise
     except Exception as exc:
-        if hardware_attempted:
+        if command_dispatched:
             cleanup = await manager.restore_physical_try(
                 try_id=try_id,
                 owner_token=owner_token,
@@ -5948,14 +6067,17 @@ async def blinky_game_launch(request: Request, payload: GameSelectionPayload) ->
 
 
 @router.post("/blinky/game-stop")
-async def blinky_game_stop(request: Request) -> Dict[str, Any]:
+async def blinky_game_stop(
+    request: Request,
+    reason: Literal["game_exit", "selection_clear"] = Query("game_exit"),
+) -> Dict[str, Any]:
     """
     Game stop event (Command 4).
     Called when returning from a game to the frontend.
     """
     require_scope(request, "config")
     manager = BlinkyProcessManager.get_instance()
-    return await manager.game_stop()
+    return await manager.game_stop(reason=reason)
 
 
 @router.post("/blinky/animation/play")
@@ -6333,6 +6455,14 @@ class WizardConfirmPayload(BaseModel):
     description: str = Field(default="", max_length=120)
 
 
+class WizardBackPayload(BaseModel):
+    """Session-bound cursor required to make Back replay-safe."""
+
+    token: str = Field(..., min_length=1, max_length=128)
+    expected_current_port: int = Field(..., ge=1, le=256)
+    expected_ready_to_finish: bool
+
+
 def _rgb_output_count_for_players(player_count: int) -> int:
     players = max(2, min(int(player_count), 4))
     logical_controls = sum(10 if player <= 2 else 6 for player in range(1, players + 1))
@@ -6416,27 +6546,32 @@ async def calibrate_wizard_confirm(request: Request, payload: WizardConfirmPaylo
     _reject_blinky_voice_write(request, "led.calibration.confirm")
     
     try:
-        confirmed_port = LEDCalibrationService.get_status().current_port
-        session = await LEDCalibrationService.confirm_mapping(
-            logical_id=payload.logical_id,
-            description=payload.description,
-            request=request,
-        )
-        status = LEDCalibrationService.get_status()
-        confirmed_entry = session.mappings.get(str(confirmed_port))
-        return {
-            "status": "confirmed" if session.is_active else "complete",
-            "mapped": payload.logical_id,
-            "color_component": confirmed_entry.color_component if confirmed_entry else None,
-            "current_port": session.current_port,
-            "mapped_count": len(session.mappings),
-            "is_active": session.is_active,
-            "current_device_id": status.current_device_id,
-            "current_local_port": status.current_local_port,
-            "current_board_index": status.current_board_index,
-            "board_count": status.board_count,
-            "duplicate_reassignments": list(session.duplicate_reassignments),
-        }
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="LED calibration confirm",
+        ):
+            confirmed_port = LEDCalibrationService.get_status().current_port
+            session = await LEDCalibrationService.confirm_mapping(
+                logical_id=payload.logical_id,
+                description=payload.description,
+                request=request,
+            )
+            status = LEDCalibrationService.get_status()
+            confirmed_entry = session.mappings.get(str(confirmed_port))
+            return {
+                "status": "review_ready" if status.ready_to_finish else "confirmed",
+                "mapped": payload.logical_id,
+                "color_component": confirmed_entry.color_component if confirmed_entry else None,
+                "current_port": session.current_port,
+                "mapped_count": len(session.mappings),
+                "is_active": session.is_active,
+                "ready_to_finish": status.ready_to_finish,
+                "current_device_id": status.current_device_id,
+                "current_local_port": status.current_local_port,
+                "current_board_index": status.current_board_index,
+                "board_count": status.board_count,
+                "duplicate_reassignments": list(session.duplicate_reassignments),
+            }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -6450,20 +6585,62 @@ async def calibrate_wizard_skip(request: Request) -> Dict[str, Any]:
     _reject_blinky_voice_write(request, "led.calibration.skip")
     
     try:
-        session = await LEDCalibrationService.skip_port(request=request)
-        status = LEDCalibrationService.get_status()
-        return {
-            "status": "skipped" if session.is_active else "complete",
-            "current_port": session.current_port,
-            "skipped_count": len(session.skipped_ports),
-            "is_active": session.is_active,
-            "current_device_id": status.current_device_id,
-            "current_local_port": status.current_local_port,
-            "current_board_index": status.current_board_index,
-            "board_count": status.board_count,
-        }
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="LED calibration skip",
+        ):
+            session = await LEDCalibrationService.skip_port(request=request)
+            status = LEDCalibrationService.get_status()
+            return {
+                "status": "review_ready" if status.ready_to_finish else "skipped",
+                "current_port": session.current_port,
+                "skipped_count": len(session.skipped_ports),
+                "is_active": session.is_active,
+                "ready_to_finish": status.ready_to_finish,
+                "current_device_id": status.current_device_id,
+                "current_local_port": status.current_local_port,
+                "current_board_index": status.current_board_index,
+                "board_count": status.board_count,
+            }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/calibrate/wizard/back")
+async def calibrate_wizard_back(
+    request: Request,
+    payload: WizardBackPayload,
+) -> Dict[str, Any]:
+    """Discard the latest in-memory answer and pulse that output again."""
+
+    require_scope(request, "config")
+    _reject_blinky_voice_write(request, "led.calibration.back")
+
+    try:
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="LED calibration back one output",
+        ):
+            session = await LEDCalibrationService.back_one_output(
+                token=payload.token,
+                expected_current_port=payload.expected_current_port,
+                expected_ready_to_finish=payload.expected_ready_to_finish,
+            )
+            status = LEDCalibrationService.get_status()
+            return {
+                "status": "back",
+                "current_port": session.current_port,
+                "mapped_count": len(session.mappings),
+                "skipped_count": len(session.skipped_ports),
+                "is_active": session.is_active,
+                "ready_to_finish": status.ready_to_finish,
+                "current_device_id": status.current_device_id,
+                "current_local_port": status.current_local_port,
+                "current_board_index": status.current_board_index,
+                "board_count": status.board_count,
+            }
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.post("/calibrate/wizard/preview")
@@ -6481,13 +6658,18 @@ async def calibrate_wizard_finish(request: Request) -> Dict[str, Any]:
     """
     require_scope(request, "config")
     _reject_blinky_voice_write(request, "led.calibration.finish")
-    async with _exclusive_ledblinky_mutation(
-        request,
-        action="LED calibration finish",
-    ):
-        result = await LEDCalibrationService.finish(request=request)
-        logger.info(f"[Calibration] Wizard finished: {result}")
-        return result
+    try:
+        async with _exclusive_ledblinky_mutation(
+            request,
+            action="LED calibration finish",
+        ):
+            result = await LEDCalibrationService.finish(request=request)
+            logger.info(f"[Calibration] Wizard finished: {result}")
+            return result
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/calibrate/wizard/cancel")

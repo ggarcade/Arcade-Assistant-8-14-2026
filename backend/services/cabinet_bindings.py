@@ -1,9 +1,9 @@
-"""Per-cabinet physical input and LED binding record.
+"""Per-cabinet evidence joining Controller Chuck and LED Blinky.
 
-The LED calibration file remains the output authority and Controller Chuck's
-``controls.json`` remains the input authority.  This service records the
-operator-observed join between them and provides an explicit Chuck-owned
-reconciliation step; it never cascades writes to emulator configs.
+Controller Chuck's ``controls.json`` remains the input authority and the LED
+wizard's ``led_channels.json`` remains the output authority.  This service
+records the operator-observed relationship between those authorities.  A
+binding is evidence only: it must never rewrite either calibration source.
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
+from .cabinet_identity import is_placeholder_device_id, load_cabinet_identity
 from .chuck_cabinet_snapshot import required_controls
-from .diffs import compute_diff
 from .led_transaction import transactional_write_text
 
 
@@ -28,7 +28,10 @@ STORE_RELATIVE = Path("config") / "mappings" / "cabinet_bindings.json"
 CONTROLS_RELATIVE = Path("config") / "mappings" / "controls.json"
 LED_CHANNELS_RELATIVE = Path("configs") / "ledblinky" / "led_channels.json"
 CALIBRATION_PROOF_RELATIVE = Path(".aa") / "state" / "ledblinky" / "calibration_proof.json"
+INPUT_PROOF_RELATIVE = Path("state") / "controller" / "input_proof.json"
 INPUT_MAP_RELATIVE = Path("LEDBlinky") / "LEDBlinkyInputMap.xml"
+BINDING_VERSION = 3
+BINDING_SCHEMA = "cabinet_binding.v3"
 
 PANEL_GEOMETRY = {
     "p1": [["button1", "button2", "button3", "button7"], ["button4", "button5", "button6", "button8"]],
@@ -130,6 +133,12 @@ def _canonical_json(payload: Dict[str, Any]) -> str:
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
 
+def _canonical_digest(payload: Any) -> str:
+    return _hash_bytes(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+
+
 class CabinetBindingStore:
     def __init__(self, drive_root: Path) -> None:
         self.drive_root = Path(drive_root)
@@ -137,6 +146,7 @@ class CabinetBindingStore:
         self.controls_path = self.drive_root / CONTROLS_RELATIVE
         self.channels_path = self.drive_root / LED_CHANNELS_RELATIVE
         self.calibration_proof_path = self.drive_root / CALIBRATION_PROOF_RELATIVE
+        self.input_proof_path = self.drive_root / INPUT_PROOF_RELATIVE
         self.input_map_path = self.drive_root / INPUT_MAP_RELATIVE
 
     def _read_json(self, path: Path, label: str) -> Dict[str, Any]:
@@ -258,18 +268,99 @@ class CabinetBindingStore:
             )
         return sequence
 
+    def targeted_repair_plan(
+        self,
+        *,
+        cabinet_id: Optional[str] = None,
+        player_mode: str,
+    ) -> Dict[str, Any]:
+        """Return only isolated controls that need fresh physical attestation."""
+
+        status = self.status(cabinet_id=cabinet_id)
+        if status.get("repair_scope") != "targeted":
+            raise CabinetBindingError(
+                "Targeted marry repair is available only for isolated control drift"
+            )
+        saved_mode = str(status.get("player_mode") or "").strip().lower()
+        requested_mode = str(player_mode or "").strip().lower()
+        if saved_mode != requested_mode:
+            raise CabinetBindingError(
+                "Targeted marry repair cannot cross a cabinet topology change"
+            )
+        allowed_codes = {"input_attestation_drift", "led_attestation_drift"}
+        unsupported_codes = set(status.get("blocker_codes") or []) - allowed_codes
+        if unsupported_codes:
+            raise CabinetBindingError(
+                "Targeted marry repair cannot repair these proof gates: "
+                + ", ".join(sorted(unsupported_codes))
+            )
+        full_sequence = marry_sequence_for_player_mode(saved_mode)
+        changed = set(status.get("changed_controls") or [])
+        target_sequence = tuple(
+            control for control in full_sequence if control in changed
+        )
+        if not target_sequence:
+            raise CabinetBindingError(
+                "Targeted marry repair has no isolated controls to re-attest"
+            )
+        document = self.load()
+        bindings = document.get("bindings") or {}
+        captures: Dict[str, Dict[str, Any]] = {}
+        for logical in full_sequence:
+            if logical in changed:
+                continue
+            record = bindings.get(logical)
+            captured = record.get("input") if isinstance(record, dict) else None
+            if not isinstance(captured, dict):
+                raise CabinetBindingError(
+                    f"Targeted marry repair cannot reuse missing evidence for {logical}"
+                )
+            captures[logical] = deepcopy(captured)
+        return {
+            "repair_mode": "targeted",
+            "player_mode": saved_mode,
+            "control_sequence": target_sequence,
+            "prefilled_captures": captures,
+            "changed_controls": list(target_sequence),
+            "full_control_count": len(full_sequence),
+        }
+
     def cabinet_id(self, requested: Optional[str] = None) -> str:
         explicit = str(requested or "").strip()
-        if explicit:
-            return explicit
-        controls = self._read_json(self.controls_path, "Controller mapping")
-        board = controls.get("board") if isinstance(controls.get("board"), dict) else {}
-        identity = {
-            "name": board.get("name"),
-            "vid": board.get("vid"),
-            "pid": board.get("pid"),
-        }
-        return f"cabinet-{_hash_bytes(json.dumps(identity, sort_keys=True).encode('utf-8'))[:16]}"
+        local_identity = load_cabinet_identity(
+            self.drive_root,
+            # ``load_cabinet_identity`` treats an empty dict as "use
+            # os.environ". A non-empty private mapping keeps a donor process
+            # identity from authorizing an unprovisioned clone.
+            env={"AA_IDENTITY_LOCAL_ONLY": "1"},
+        ).device_id
+        if is_placeholder_device_id(local_identity):
+            raise CabinetBindingError(
+                "Cabinet coordination requires a provisioned UUID in "
+                ".aa/device_id.txt; board model and VID/PID are not cabinet identity"
+            )
+        if explicit and (
+            is_placeholder_device_id(explicit)
+            or explicit.lower() != local_identity.lower()
+        ):
+            raise CabinetBindingError(
+                "Requested cabinet identity does not match the provisioned drive identity"
+            )
+        return local_identity.lower()
+
+    def _input_proof(self) -> Dict[str, Any]:
+        proof = self._read_json(
+            self.input_proof_path,
+            "Controller Chuck input proof",
+        )
+        if (
+            proof.get("schema_version") != "controller_input_proof.v1"
+            or proof.get("status") != "accepted"
+        ):
+            raise CabinetBindingError(
+                "Controller Chuck input proof is not accepted for this cabinet"
+            )
+        return proof
 
     def build_document(
         self,
@@ -295,6 +386,16 @@ class CabinetBindingStore:
             )
         if not captures:
             raise CabinetBindingError("No marry-pass captures are available")
+        controls_document = self._read_json(
+            self.controls_path,
+            "Controller mapping",
+        )
+        controls_mappings = (
+            controls_document.get("mappings")
+            if isinstance(controls_document.get("mappings"), dict)
+            else {}
+        )
+        input_proof = self._input_proof()
         duplicate_codes: Dict[str, list[str]] = {}
         for logical, capture in captures.items():
             code = str(capture.get("keycode") or "").strip()
@@ -317,14 +418,28 @@ class CabinetBindingStore:
                 missing_led_controls.append(logical)
             bindings[logical] = {
                 "input": deepcopy(capture),
-                "led": {"channels": led_channels},
+                "input_authority": {
+                    "mapping": deepcopy(controls_mappings.get(logical) or {}),
+                    "mapping_sha256": _canonical_digest(
+                        controls_mappings.get(logical) or {}
+                    ),
+                },
+                "led": {
+                    "channels": led_channels,
+                    "channels_sha256": _canonical_digest(led_channels),
+                },
+                "verification": {
+                    "status": "matched",
+                    "verified_at": _now_iso(),
+                },
             }
 
         missing_inputs = [logical for logical in marry_sequence if logical not in bindings]
         shared_sources = shared_legend.get("sources") or {}
 
         return {
-            "version": 2,
+            "schema_version": BINDING_SCHEMA,
+            "version": BINDING_VERSION,
             "cabinet_id": self.cabinet_id(cabinet_id),
             "player_mode": normalized_mode,
             "player_count": 4 if normalized_mode == "4p" else 2,
@@ -334,6 +449,21 @@ class CabinetBindingStore:
             "sources": {
                 "controls_file": CONTROLS_RELATIVE.as_posix(),
                 "controls_sha256_at_capture": _hash_file(self.controls_path),
+                "controls_schema_version": (
+                    controls_document.get("schema_version")
+                    or controls_document.get("version")
+                ),
+                "encoder_inventory": deepcopy(controls_document.get("board") or {}),
+                "encoder_inventory_sha256": _canonical_digest(
+                    controls_document.get("board") or {}
+                ),
+                "input_proof": {
+                    "proof_file": INPUT_PROOF_RELATIVE.as_posix(),
+                    "proof_sha256": _hash_file(self.input_proof_path),
+                    "schema_version": input_proof.get("schema_version"),
+                    "accepted_at": input_proof.get("accepted_at"),
+                    "board_fingerprint": input_proof.get("board_fingerprint"),
+                },
                 "led_channels_file": LED_CHANNELS_RELATIVE.as_posix(),
                 "led_channels_sha256": _hash_file(self.channels_path),
                 "calibration_proof": {
@@ -344,6 +474,12 @@ class CabinetBindingStore:
                     "confirmed_at": calibration_proof.get("confirmed_at"),
                     "fingerprint": deepcopy(calibration_proof.get("fingerprint") or {}),
                 },
+                "led_inventory": deepcopy(
+                    (calibration_proof.get("fingerprint") or {}).get("boards") or []
+                ),
+                "led_inventory_sha256": _canonical_digest(
+                    (calibration_proof.get("fingerprint") or {}).get("boards") or []
+                ),
                 "shared_legend": {
                     "controller_profile_path": shared_sources.get(
                         "profile_relative_path"
@@ -357,6 +493,11 @@ class CabinetBindingStore:
                 },
             },
             "bindings": bindings,
+            "verification": {
+                "status": "complete" if not missing_inputs and not missing_led_controls else "incomplete",
+                "operator_id": self.cabinet_id(cabinet_id),
+                "verified_at": _now_iso(),
+            },
             "missing_controls": sorted(set(missing_inputs + missing_led_controls)),
             "missing_led_controls": missing_led_controls,
         }
@@ -407,9 +548,22 @@ class CabinetBindingStore:
         }
 
     def status(self, *, cabinet_id: Optional[str] = None) -> Dict[str, Any]:
+        try:
+            expected_cabinet = self.cabinet_id(cabinet_id)
+        except CabinetBindingError as exc:
+            return {
+                "exists": self.store_path.exists(),
+                "ready": False,
+                "target_file": STORE_RELATIVE.as_posix(),
+                "expected_cabinet_id": None,
+                "repair_scope": "full",
+                "changed_controls": [],
+                "blockers": [str(exc)],
+                "blocker_codes": ["cabinet_identity_unprovisioned"],
+            }
+
         document = self.load_optional()
         if document is None:
-            expected_cabinet = self.cabinet_id(cabinet_id)
             calibration = self._calibration_proof_status(expected_cabinet)
             from .led_blinky_translator import LEDBlinkyTranslator
 
@@ -419,6 +573,8 @@ class CabinetBindingStore:
                 "ready": False,
                 "target_file": STORE_RELATIVE.as_posix(),
                 "expected_cabinet_id": expected_cabinet,
+                "repair_scope": "full",
+                "changed_controls": [],
                 "blockers": sorted(set([
                     "Cabinet binding record is missing",
                     *calibration.get("blockers", []),
@@ -441,17 +597,31 @@ class CabinetBindingStore:
                 },
                 "calibration_proof": calibration,
             }
+
         bindings = document.get("bindings") if isinstance(document.get("bindings"), dict) else {}
-        expected_cabinet = self.cabinet_id(cabinet_id)
         cabinet_match = document.get("cabinet_id") == expected_cabinet
-        led_hash_match = (document.get("sources") or {}).get("led_channels_sha256") == _hash_file(self.channels_path)
-        controls = self._read_json(self.controls_path, "Controller mapping").get("mappings") or {}
-        unreconciled = [
+        sources = document.get("sources") if isinstance(document.get("sources"), dict) else {}
+        led_hash_match = sources.get("led_channels_sha256") == _hash_file(self.channels_path)
+        controls_document = self._read_json(self.controls_path, "Controller mapping")
+        controls = (
+            controls_document.get("mappings")
+            if isinstance(controls_document.get("mappings"), dict)
+            else {}
+        )
+        input_attestation_mismatches = [
             logical
             for logical, binding in bindings.items()
             if not isinstance(controls.get(logical), dict)
             or controls[logical].get("keycode") != (binding.get("input") or {}).get("keycode")
         ]
+        led_attestation_mismatches = [
+            logical
+            for logical, binding in bindings.items()
+            if logical.rsplit(".", 1)[-1] not in {"up", "down", "left", "right"}
+            and self.resolve_led_outputs(logical)
+            != ((binding.get("led") or {}).get("channels") or {})
+        ]
+
         topology_error: Optional[str] = None
         topology_mode: Optional[str] = None
         topology_sequence: tuple[str, ...] = ()
@@ -481,14 +651,41 @@ class CabinetBindingStore:
             )
         missing = sorted(missing)
         version = int(document.get("version") or 1)
+
+        input_proof_error: Optional[str] = None
+        try:
+            current_input_proof = self._input_proof()
+        except CabinetBindingError as exc:
+            current_input_proof = {}
+            input_proof_error = str(exc)
+        captured_input_proof = (
+            sources.get("input_proof")
+            if isinstance(sources.get("input_proof"), dict)
+            else {}
+        )
+        input_proof_match = bool(
+            version >= BINDING_VERSION
+            and current_input_proof
+            and captured_input_proof.get("proof_sha256")
+            == _hash_file(self.input_proof_path)
+            and captured_input_proof.get("board_fingerprint")
+            == current_input_proof.get("board_fingerprint")
+        )
+        current_encoder_inventory = controls_document.get("board") or {}
+        encoder_inventory_match = bool(
+            version >= BINDING_VERSION
+            and sources.get("encoder_inventory_sha256")
+            == _canonical_digest(current_encoder_inventory)
+        )
+
         calibration = self._calibration_proof_status(expected_cabinet)
         captured_calibration = (
-            ((document.get("sources") or {}).get("calibration_proof") or {}).get(
-                "fingerprint"
-            )
+            (sources.get("calibration_proof") or {}).get("fingerprint")
+            if isinstance(sources.get("calibration_proof"), dict)
+            else None
         )
         calibration_provenance_match = (
-            version >= 2
+            version >= BINDING_VERSION
             and isinstance(captured_calibration, dict)
             and captured_calibration == calibration.get("fingerprint")
         )
@@ -501,13 +698,19 @@ class CabinetBindingStore:
                     "Cabinet binding record does not contain the current calibration proof",
                 ],
             }
+        current_led_inventory = (calibration.get("fingerprint") or {}).get("boards") or []
+        led_inventory_match = bool(
+            version >= BINDING_VERSION
+            and sources.get("led_inventory_sha256")
+            == _canonical_digest(current_led_inventory)
+        )
 
         from .led_blinky_translator import LEDBlinkyTranslator
 
         shared_status = LEDBlinkyTranslator.shared_legend_status(self.drive_root)
         captured_shared = (
-            ((document.get("sources") or {}).get("shared_legend"))
-            if version >= 2
+            sources.get("shared_legend")
+            if version >= BINDING_VERSION
             else None
         )
         current_shared_sources = shared_status.get("sources") or {}
@@ -522,9 +725,9 @@ class CabinetBindingStore:
         )
         shared_ready = bool(shared_status.get("ready") and shared_provenance_match)
         shared_blockers = list(shared_status.get("blockers") or [])
-        if version < 2:
+        if version < BINDING_VERSION:
             shared_blockers.append(
-                "Version-1 cabinet binding must be refreshed through the physical marry pass"
+                "Legacy cabinet binding must be re-attested through the physical marry pass"
             )
         elif not shared_provenance_match:
             shared_blockers.append(
@@ -533,6 +736,11 @@ class CabinetBindingStore:
 
         blockers: list[str] = []
         blocker_codes: list[str] = []
+        if version < BINDING_VERSION or document.get("schema_version") != BINDING_SCHEMA:
+            blockers.append(
+                "Legacy cabinet binding is diagnostic evidence only; run a new physical marry pass"
+            )
+            blocker_codes.append("binding_upgrade_required")
         if topology_error:
             blockers.append(topology_error)
             blocker_codes.append("cabinet_binding_topology_invalid")
@@ -548,15 +756,31 @@ class CabinetBindingStore:
         if not cabinet_match:
             blockers.append("Cabinet binding belongs to another cabinet")
             blocker_codes.append("cabinet_identity_mismatch")
-        if not led_hash_match:
-            blockers.append("LED channel mapping changed after the marry pass")
-            blocker_codes.append("led_channel_drift")
+        if not input_proof_match:
+            blockers.append(
+                input_proof_error
+                or "Controller Chuck input proof changed after the marry pass"
+            )
+            blocker_codes.append("input_proof_drift")
+        if not encoder_inventory_match:
+            blockers.append("Encoder inventory changed after the marry pass")
+            blocker_codes.append("encoder_inventory_drift")
+        if not led_inventory_match:
+            blockers.append("LED controller inventory changed after the marry pass")
+            blocker_codes.append("led_inventory_drift")
         if missing:
             blockers.append("Cabinet marry pass is incomplete")
             blocker_codes.append("cabinet_binding_incomplete")
-        if unreconciled:
-            blockers.append("Cabinet marry pass has not been reconciled through Chuck")
-            blocker_codes.append("chuck_reconciliation_required")
+        if input_attestation_mismatches:
+            blockers.append(
+                "Controller Chuck mapping no longer matches the married physical controls"
+            )
+            blocker_codes.append("input_attestation_drift")
+        if led_attestation_mismatches or not led_hash_match:
+            blockers.append(
+                "LED channel mapping no longer matches the married physical controls"
+            )
+            blocker_codes.append("led_attestation_drift")
         if not calibration.get("ready"):
             blockers.extend(calibration.get("blockers") or [])
             blocker_codes.append("led_calibration_proof_required")
@@ -564,11 +788,36 @@ class CabinetBindingStore:
             blockers.extend(shared_blockers)
             blocker_codes.append(
                 "shared_legend_refresh_required"
-                if version < 2
+                if version < BINDING_VERSION
                 else "shared_legend_not_ready"
             )
+
+        full_invalidation = bool(
+            version < BINDING_VERSION
+            or topology_error
+            or not geometry_match
+            or not control_count_match
+            or unexpected_controls
+            or not cabinet_match
+            or not input_proof_match
+            or not encoder_inventory_match
+            or not led_inventory_match
+        )
+        changed_controls = sorted(
+            set(missing)
+            | set(input_attestation_mismatches)
+            | set(led_attestation_mismatches)
+        )
+        repair_scope = (
+            "full"
+            if full_invalidation
+            else "targeted"
+            if blockers
+            else "none"
+        )
         ready = bool(
-            version >= 2
+            version >= BINDING_VERSION
+            and document.get("schema_version") == BINDING_SCHEMA
             and not topology_error
             and geometry_match
             and control_count_match
@@ -576,7 +825,11 @@ class CabinetBindingStore:
             and cabinet_match
             and led_hash_match
             and not missing
-            and not unreconciled
+            and not input_attestation_mismatches
+            and not led_attestation_mismatches
+            and input_proof_match
+            and encoder_inventory_match
+            and led_inventory_match
             and calibration.get("ready")
             and shared_ready
         )
@@ -589,6 +842,9 @@ class CabinetBindingStore:
             "expected_cabinet_id": expected_cabinet,
             "cabinet_match": cabinet_match,
             "led_hash_match": led_hash_match,
+            "input_proof_match": input_proof_match,
+            "encoder_inventory_match": encoder_inventory_match,
+            "led_inventory_match": led_inventory_match,
             "player_mode": topology_mode,
             "player_count": (
                 4 if topology_mode == "4p" else 2 if topology_mode == "2p" else None
@@ -598,7 +854,13 @@ class CabinetBindingStore:
             "missing_controls": missing,
             "unexpected_controls": unexpected_controls,
             "geometry_match": geometry_match,
-            "unreconciled_controls": unreconciled,
+            "changed_controls": changed_controls,
+            "repair_scope": repair_scope,
+            "input_attestation_mismatches": sorted(input_attestation_mismatches),
+            "led_attestation_mismatches": sorted(led_attestation_mismatches),
+            # Compatibility field for older clients. It no longer authorizes a
+            # write back into Controller Chuck.
+            "unreconciled_controls": sorted(input_attestation_mismatches),
             "calibration_proof": calibration,
             "shared_legend": {
                 "ready": shared_ready,
@@ -611,73 +873,14 @@ class CabinetBindingStore:
         }
 
     def reconciliation_preview(self) -> Dict[str, Any]:
-        document = self.load()
-        controls = self._read_json(self.controls_path, "Controller mapping")
-        current_text = _canonical_json(controls)
-        updated = deepcopy(controls)
-        mappings = updated.setdefault("mappings", {})
-        blockers: list[str] = []
-        changed: list[str] = []
-
-        for logical, binding in (document.get("bindings") or {}).items():
-            existing = mappings.get(logical)
-            captured = binding.get("input") if isinstance(binding, dict) else None
-            if not isinstance(existing, dict) or "pin" not in existing:
-                blockers.append(f"{logical} has no existing Chuck pin assignment")
-                continue
-            if not isinstance(captured, dict) or not captured.get("keycode"):
-                blockers.append(f"{logical} has no captured marry-pass input")
-                continue
-            if captured.get("source_matches_cabinet") is False:
-                blockers.append(f"{logical} was captured from a non-authoritative input source")
-                continue
-            replacement = deepcopy(existing)
-            replacement.update({
-                "keycode": captured["keycode"],
-                "input_mode": captured.get("input_mode") or replacement.get("input_mode"),
-                "device_id": captured.get("device_id") or replacement.get("device_id"),
-                "raw_input": deepcopy(captured.get("raw_input") or {}),
-                "device_identity": deepcopy(captured.get("device_identity") or {}),
-                "source_matches_cabinet": captured.get("source_matches_cabinet"),
-                "source_warning": captured.get("source_warning"),
-                "learned": True,
-                "married": True,
-            })
-            if replacement != existing:
-                mappings[logical] = replacement
-                changed.append(logical)
-
-        updated["last_modified"] = _now_iso()
-        updated["modified_by"] = "cabinet_marry_pass"
-        new_text = _canonical_json(updated)
-        preview_id = _hash_bytes((current_text + _canonical_json(document)).encode("utf-8"))
-        return {
-            "preview_id": preview_id,
-            "target_file": CONTROLS_RELATIVE.as_posix(),
-            "changed_controls": sorted(changed),
-            "blockers": blockers,
-            "has_changes": current_text != new_text,
-            "diff": compute_diff(current_text, new_text, CONTROLS_RELATIVE.as_posix()),
-            "document": updated,
-        }
+        raise CabinetBindingError(
+            "Cabinet binding reconciliation is retired. Bindings verify Controller "
+            "Chuck; they never rewrite controls.json."
+        )
 
     def apply_reconciliation(self, preview_id: str, *, updated_by: str) -> Dict[str, Any]:
-        preview = self.reconciliation_preview()
-        if preview_id != preview["preview_id"]:
-            raise CabinetBindingError("Cabinet binding preview is stale; preview again before applying")
-        if preview["blockers"]:
-            raise CabinetBindingError("Cabinet binding reconciliation is blocked: " + "; ".join(preview["blockers"]))
-        if not preview["has_changes"]:
-            return {"status": "no_changes", **preview}
-        transaction = transactional_write_text(
-            drive_root=self.drive_root,
-            target_path=self.controls_path,
-            text=_canonical_json(preview["document"]),
-            audit_entry={
-                "scope": "controller_mapping",
-                "action": "cabinet_binding_reconcile",
-                "updated_by": updated_by,
-                "changed_controls": preview["changed_controls"],
-            },
+        del preview_id, updated_by
+        raise CabinetBindingError(
+            "Cabinet binding reconciliation is retired. Re-run Controller Chuck "
+            "calibration for input changes, then re-attest the affected controls."
         )
-        return {"status": "applied", **transaction, **preview}
