@@ -97,6 +97,16 @@ class UpdateAssistant:
     def _updates_enabled(self) -> bool:
         return os.getenv("AA_UPDATES_ENABLED", "0") == "1"
 
+    def _staging_enabled(self) -> bool:
+        """Allow stage-only downloads under a narrower flag than full updates.
+
+        Downloading a bundle into ``.aa/updates/staging`` never touches the live
+        application tree, so it is gated separately from apply/rollback. Either
+        the strict updates flag or the staging flag unlocks staging; apply and
+        rollback stay gated on ``_updates_enabled`` alone.
+        """
+        return os.getenv("AA_UPDATE_STAGING_ENABLED", "0") == "1" or self._updates_enabled()
+
     def _staging_dir(self) -> Path:
         path = self._updates_dir / "staging"
         path.mkdir(parents=True, exist_ok=True)
@@ -228,9 +238,21 @@ class UpdateAssistant:
         checksum: Optional[str] = None,
         bundle_name: Optional[str] = None,
     ) -> Union[Path, Dict[str, Any]]:
-        """Download an update bundle into the staging directory."""
-        if not self._updates_enabled():
-            return self._disabled_result()
+        """Download an update bundle into the staging directory.
+
+        Stage-only: this streams the bundle into ``.aa/updates/staging`` and
+        verifies it. It never extracts, applies, or restarts anything, so it is
+        gated on the narrower ``_staging_enabled`` flag rather than the full
+        updates flag that apply/rollback require.
+        """
+        if not self._staging_enabled():
+            logger.warning(
+                "[UpdateAssistant] Staging disabled - set AA_UPDATE_STAGING_ENABLED=1 to allow stage-only downloads"
+            )
+            return {
+                "status": "disabled",
+                "reason": "Update staging is disabled (set AA_UPDATE_STAGING_ENABLED=1)",
+            }
 
         if not bundle_url:
             raise ValueError("bundle_url is required")

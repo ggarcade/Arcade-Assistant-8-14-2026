@@ -44,6 +44,12 @@ rem live cabinet hardware. See README "Marquee System" section.
 rem Original: if not defined AA_MARQUEE_ENABLED ( set "AA_MARQUEE_ENABLED=1" )
 set "AA_MARQUEE_ENABLED=0"
 set AA_UPDATES_ENABLED=0
+rem WHY(STAGE-ONLY 2026-08-10): staging is a separate, narrower capability than a
+rem full update. AA_UPDATE_STAGING_ENABLED=1 lets the Fleet agent DOWNLOAD and
+rem verify an update bundle into %DRIVE%\.aa\updates\staging WITHOUT ever applying
+rem it. APPLY/ROLLBACK stay gated on AA_UPDATES_ENABLED (kept 0) and are deferred
+rem no-ops in fleet\handlers.py, so no fleet command can trigger a live swap.
+set "AA_UPDATE_STAGING_ENABLED=1"
 set "AA_BACKEND_AGENT_AUTOSTART=0"
 rem WHY(FIRST-BOOT-MINT): 0 lets a sealed clone mint its own offline identity
 rem via ensure_local_identity instead of hard-failing. Bench/fleet flows that

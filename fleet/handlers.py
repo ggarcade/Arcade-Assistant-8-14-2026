@@ -8,13 +8,13 @@ Assistant's existing update service for update and rollback operations.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import platform
 import shutil
 import socket
-import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -44,6 +44,15 @@ CommandHandler = Callable[[FleetCommand, HandlerContext], CommandResult]
 def _plain_error(message: str) -> CommandResult:
     """Create a failed command result with a plain-English error field."""
     return CommandResult(status="failed", result={"error": message})
+
+
+def _sha256_file(path: Path) -> str:
+    """Hash a staged file so the command result can prove exactly what was downloaded."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _read_json_file(path: Path) -> dict[str, object]:
@@ -180,13 +189,21 @@ def _run_async_update(coroutine: object) -> object:
 
 
 def handle_download_update(command: FleetCommand, context: HandlerContext) -> CommandResult:
-    """Download an update bundle into the existing ``.aa/updates/staging`` area."""
-    logger.info("Handling DOWNLOAD_UPDATE command %s", command.id)
+    """Stage an update bundle into ``.aa/updates/staging`` and verify it — never apply it.
+
+    This is the stage-only half of the update lifecycle: download to the staging
+    area, verify integrity (the streamed sha256 checksum plus an optional
+    expected size), and report the staged path + digest. Nothing is extracted,
+    swapped into the live tree, or restarted here — APPLY_UPDATE is a separate,
+    deferred step.
+    """
+    logger.info("Handling DOWNLOAD_UPDATE command %s (stage-only)", command.id)
     bundle_url = str(command.payload.get("url") or command.payload.get("bundle_url") or "").strip()
     if not bundle_url:
         return _plain_error("Could not download update: command payload is missing a url.")
 
     checksum_value = command.payload.get("checksum") or command.payload.get("sha256")
+    expected_size = command.payload.get("size_bytes") or command.payload.get("size")
     bundle_name = command.payload.get("bundle_name")
     if not bundle_name and command.payload.get("version"):
         bundle_name = f"{command.payload['version']}.zip"
@@ -205,7 +222,9 @@ def handle_download_update(command: FleetCommand, context: HandlerContext) -> Co
         return _plain_error(f"Could not download update: {exc}")
 
     if isinstance(download_result, dict):
-        return _plain_error(str(download_result.get("reason") or download_result.get("error") or "Update download failed."))
+        return _plain_error(
+            str(download_result.get("reason") or download_result.get("error") or "Update download failed.")
+        )
 
     staged_path = Path(download_result)
     try:
@@ -213,170 +232,81 @@ def handle_download_update(command: FleetCommand, context: HandlerContext) -> Co
     except OSError as exc:
         return _plain_error(f"Could not verify staged update bundle: {exc}")
 
+    if expected_size is not None:
+        try:
+            expected_size_int = int(expected_size)
+        except (TypeError, ValueError):
+            expected_size_int = None
+        if expected_size_int is not None and staged_size_bytes != expected_size_int:
+            staged_path.unlink(missing_ok=True)
+            return _plain_error(
+                f"Could not stage update: size mismatch (expected {expected_size_int}, got {staged_size_bytes})."
+            )
+
+    staged_sha256 = _sha256_file(staged_path)
+    logger.info(
+        "DOWNLOAD_UPDATE staged %s (%s bytes) for command %s",
+        staged_path.name,
+        staged_size_bytes,
+        command.id,
+    )
     return CommandResult(
         status="completed",
-        result={"staged": True, "path": str(staged_path), "size_bytes": staged_size_bytes},
+        result={
+            "staged": True,
+            "applied": False,
+            "path": str(staged_path),
+            "filename": staged_path.name,
+            "size_bytes": staged_size_bytes,
+            "sha256": staged_sha256,
+            "checksum_verified": bool(checksum_value),
+            "size_verified": expected_size is not None,
+        },
     )
 
 
-def _find_staged_bundle(context: HandlerContext, command: FleetCommand) -> Optional[Path]:
-    """Find the intended staged bundle because APPLY_UPDATE may only carry a version."""
-    explicit_path = command.payload.get("path") or command.payload.get("bundle_path")
-    if explicit_path:
-        candidate_path = Path(str(explicit_path))
-        return candidate_path if candidate_path.exists() else None
-
-    staging_dir = context.config.drive_root / ".aa" / "updates" / "staging"
-    if not staging_dir.exists():
-        return None
-
-    version_value = str(command.payload.get("version") or "").strip()
-    staged_bundles = sorted(staging_dir.glob("*.zip"), key=lambda path: path.stat().st_mtime, reverse=True)
-    if version_value:
-        for staged_bundle in staged_bundles:
-            if version_value in staged_bundle.name:
-                return staged_bundle
-    return staged_bundles[0] if staged_bundles else None
-
-
-def _listening_pids_for_port(port_number: int) -> set[str]:
-    """Find Windows process IDs listening on a service port before restart."""
-    try:
-        netstat_result = subprocess.run(
-            ["netstat", "-ano"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        raise RuntimeError(f"Could not inspect port {port_number}: {exc}") from exc
-
-    if netstat_result.returncode != 0:
-        raise RuntimeError(f"Could not inspect port {port_number}: {netstat_result.stderr.strip()}")
-
-    listening_pids: set[str] = set()
-    port_marker = f":{port_number}"
-    for output_line in netstat_result.stdout.splitlines():
-        output_parts = output_line.split()
-        if len(output_parts) < 5:
-            continue
-        if port_marker not in output_parts[1] or output_parts[3].upper() != "LISTENING":
-            continue
-        listening_pids.add(output_parts[-1])
-    return listening_pids
-
-
-def _kill_process_tree(process_id: str) -> None:
-    """Stop an existing backend or gateway process before launching the replacement."""
-    try:
-        kill_result = subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", process_id],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        raise RuntimeError(f"Could not stop process {process_id}: {exc}") from exc
-
-    if kill_result.returncode != 0:
-        raise RuntimeError(f"Could not stop process {process_id}: {kill_result.stderr.strip()}")
-
-
-def _start_background_service(window_title: str, script_path: Path, log_path: Path, project_root: Path) -> None:
-    """Launch a service through ``cmd start`` so the agent can keep running."""
-    command_text = f'start "{window_title}" /min cmd /c ""{script_path}" > "{log_path}" 2>&1"'
-    try:
-        subprocess.Popen(
-            ["cmd.exe", "/c", command_text],
-            cwd=project_root,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError as exc:
-        raise RuntimeError(f"Could not start {window_title}: {exc}") from exc
-
-
-def _restart_arcade_services(context: HandlerContext) -> None:
-    """Restart backend and gateway because applied updates may replace runtime files."""
-    if platform.system().lower() != "windows":
-        raise RuntimeError("Service restart is only supported on Windows cabinets.")
-
-    for service_port in (8000, 8787):
-        for process_id in _listening_pids_for_port(service_port):
-            logger.info("Stopping process %s on port %s before service restart", process_id, service_port)
-            _kill_process_tree(process_id)
-
-    log_directory = context.config.log_file_path.parent
-    backend_script_path = context.config.project_root / "scripts" / "run-backend.bat"
-    gateway_script_path = context.config.project_root / "scripts" / "run-gateway.bat"
-
-    _start_background_service("AA-Backend", backend_script_path, log_directory / "backend.log", context.config.project_root)
-    _start_background_service("AA-Gateway", gateway_script_path, log_directory / "gateway.log", context.config.project_root)
-
-
 def handle_apply_update(command: FleetCommand, context: HandlerContext) -> CommandResult:
-    """Apply a staged update bundle, create rollback protection, and restart services."""
-    logger.info("Handling APPLY_UPDATE command %s", command.id)
-    staged_bundle = _find_staged_bundle(context, command)
-    if staged_bundle is None:
-        return _plain_error("Could not apply update: no staged update zip was found.")
+    """Deferred no-op: this stage-only build never applies updates or restarts services.
 
-    os.environ.setdefault("AA_DRIVE_ROOT", str(context.config.drive_root))
-    update_assistant = _update_assistant()
-    try:
-        apply_result = _run_async_update(
-            update_assistant.apply_update(
-                bundle_path=staged_bundle,
-                version=str(command.payload.get("version")) if command.payload.get("version") else None,
-            )
-        )
-    except (OSError, ValueError, RuntimeError) as exc:
-        return _plain_error(f"Could not apply update: {exc}")
-
-    if not isinstance(apply_result, dict) or apply_result.get("status") != "applied":
-        error_message = "Update apply failed."
-        if isinstance(apply_result, dict):
-            error_message = str(apply_result.get("error") or apply_result.get("reason") or error_message)
-        return _plain_error(f"Could not apply update: {error_message}")
-
-    try:
-        _restart_arcade_services(context)
-    except RuntimeError as exc:
-        return CommandResult(
-            status="failed",
-            result={**apply_result, "applied": True, "error": f"Update applied but services did not restart: {exc}"},
-        )
-
-    return CommandResult(status="completed", result={**apply_result, "applied": True, "services_restarted": True})
+    APPLY_UPDATE is intentionally inert so a bundle can be downloaded and staged
+    (DOWNLOAD_UPDATE) and proven safe without any risk of a live software swap.
+    Any staged bundle is left exactly where it is. Turning apply on is a
+    separate, explicitly reviewed step.
+    """
+    logger.info(
+        "APPLY_UPDATE %s received but deferred (stage-only build); nothing applied or restarted",
+        command.id,
+    )
+    return CommandResult(
+        status="failed",
+        result={
+            "deferred": True,
+            "applied": False,
+            "services_restarted": False,
+            "message": "APPLY_UPDATE is deferred in this stage-only build. Nothing was applied or restarted.",
+        },
+    )
 
 
 def handle_rollback(command: FleetCommand, context: HandlerContext) -> CommandResult:
-    """Restore the latest rollback snapshot and restart services afterward."""
-    logger.info("Handling ROLLBACK command %s", command.id)
-    os.environ.setdefault("AA_DRIVE_ROOT", str(context.config.drive_root))
-    update_assistant = _update_assistant()
-    rollback_reason = str(command.payload.get("reason") or "fleet_command_rollback")
+    """Deferred no-op: this stage-only build never restores snapshots or restarts services.
 
-    try:
-        rollback_result = _run_async_update(update_assistant.rollback(reason=rollback_reason))
-    except (OSError, ValueError, RuntimeError) as exc:
-        return _plain_error(f"Could not roll back update: {exc}")
-
-    if not isinstance(rollback_result, dict) or rollback_result.get("status") != "rolled_back":
-        error_message = "Rollback failed."
-        if isinstance(rollback_result, dict):
-            error_message = str(rollback_result.get("error") or rollback_result.get("reason") or error_message)
-        return _plain_error(f"Could not roll back update: {error_message}")
-
-    try:
-        _restart_arcade_services(context)
-    except RuntimeError as exc:
-        return CommandResult(
-            status="failed",
-            result={**rollback_result, "rolled_back": True, "error": f"Rollback completed but services did not restart: {exc}"},
-        )
-
-    return CommandResult(status="completed", result={**rollback_result, "rolled_back": True, "services_restarted": True})
+    ROLLBACK stays inert alongside APPLY_UPDATE. It only becomes meaningful once
+    a real apply path exists to roll back from, which is a separate reviewed step.
+    """
+    logger.info(
+        "ROLLBACK %s received but deferred (stage-only build); nothing restored or restarted",
+        command.id,
+    )
+    return CommandResult(
+        status="failed",
+        result={
+            "deferred": True,
+            "rolled_back": False,
+            "services_restarted": False,
+            "message": "ROLLBACK is deferred in this stage-only build. Nothing was restored or restarted.",
+        },
+    )
 
 
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
