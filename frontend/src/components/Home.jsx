@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import EnrollmentCodeModal from './EnrollmentCodeModal'
 
 export default function Home() {
   const navigate = useNavigate()
   const [health, setHealth] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [enrollOpen, setEnrollOpen] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -207,6 +209,19 @@ export default function Home() {
 
   return (
     <>
+      <div className="container" style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 12, paddingTop: 12 }}>
+        <span style={{ color: '#8fffea', fontSize: 13, letterSpacing: 1, textTransform: 'uppercase' }}>Fleet / Enrollment</span>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => setEnrollOpen(true)}
+          title="Enter a one-time enrollment code from the desk (re-link / recovery)"
+        >
+          Enter Enrollment Code
+        </button>
+      </div>
+      <EnrollmentCodeModal open={enrollOpen} onClose={() => setEnrollOpen(false)} />
+
       <div className="container feature-row row-blue">
         <div className="grid feature-grid">
           {featured.map(f => (
