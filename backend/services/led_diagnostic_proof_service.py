@@ -1,8 +1,7 @@
-"""Hands-free LED proof diagnostics for mapped cabinet LEDs.
+"""Controller-aware LED proof diagnostics for mapped cabinet LEDs.
 
-This service does not sense electrical continuity. It combines a commanded
-LEDBlinky pulse with operator visual confirmation and records that evidence in
-a readable JSONL log.
+Physical pulses require an exact RGB component and an explicit controller.
+Operator-confirmed evidence remains readable JSONL.
 """
 from __future__ import annotations
 
@@ -21,6 +20,11 @@ from .led_engine.led_channel_mapping_service import LEDChannelBinding, LEDChanne
 
 
 VALID_OBSERVED_RESULTS = {"lit", "not_lit", "wrong_led", "dim", "flickering", "unknown"}
+RGB_COMPONENTS = ("red", "green", "blue")
+PULSE_BLOCK_DETAIL = (
+    "LED proof diagnostics require an exact RGB component such as .red, .green, or .blue. "
+    "No physical command was issued."
+)
 
 LIKELY_CAUSES = {
     "lit": "Mapping and LED circuit visually confirmed.",
@@ -37,6 +41,7 @@ class LEDProofTarget:
     logical_button: str
     expected_label: str
     device_id: str
+    controller_id: int
     channel: int
 
     def to_dict(self) -> Dict[str, Any]:
@@ -44,12 +49,14 @@ class LEDProofTarget:
             "logical_button": self.logical_button,
             "expected_label": self.expected_label,
             "device_id": self.device_id,
+            "controller_id": self.controller_id,
+            "port": self.channel,
             "channel": self.channel,
         }
 
 
 class LEDDiagnosticProofService:
-    """Resolve mapped LEDs, pulse them, and record operator proof results."""
+    """Pulse exact RGB endpoints and record their controller-aware proof results."""
 
     RELATIVE_LOG_PATH = Path(".aa/diagnostics/ledblinky/led_proof_log.jsonl")
 
@@ -66,8 +73,26 @@ class LEDDiagnosticProofService:
         duration_ms: int = 700,
         intensity: int = 48,
     ) -> Dict[str, Any]:
-        """Pulse one mapped logical LED and return a proof prompt."""
-        target = self.resolve_target(logical_button)
+        """Pulse one exact RGB component through its mapped controller and port."""
+        normalized_button = self._normalize_logical_button(logical_button)
+        channels = self.channel_service.load_channels()
+        rgb_base = self._rgb_base(normalized_button)
+
+        requested_mapping_exists = isinstance(channels.get(normalized_button), dict)
+        rgb_mapping_exists = any(
+            isinstance(channels.get(f"{rgb_base}.{component}"), dict)
+            for component in RGB_COMPONENTS
+        )
+        exact_rgb_component_requested = rgb_base != normalized_button
+        if not exact_rgb_component_requested and (requested_mapping_exists or rgb_mapping_exists):
+            raise HTTPException(status_code=409, detail=PULSE_BLOCK_DETAIL)
+        if not exact_rgb_component_requested:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No LED channel mapping exists for {normalized_button}. Run LED orientation before proof diagnostics.",
+            )
+
+        target = self.resolve_target(normalized_button)
         manager = BlinkyProcessManager.get_instance()
         manager_status = manager.get_status()
         if self._active_game(manager_status):
@@ -87,8 +112,10 @@ class LEDDiagnosticProofService:
             port=target.channel,
             intensity=safe_intensity,
             duration_ms=safe_duration_ms,
+            controller_id=target.controller_id,
         )
         command_success = bool(result.get("success"))
+        endpoint = {"controller_id": target.controller_id, "port": target.channel}
         proof_id = f"ledproof-{uuid4().hex[:12]}"
         return {
             "status": "pulsed" if command_success else "command_failed",
@@ -98,9 +125,12 @@ class LEDDiagnosticProofService:
             "intensity": safe_intensity,
             "command_success": command_success,
             "command_message": result.get("message"),
+            "attempted_endpoints": [endpoint],
+            "exercised_endpoints": [endpoint] if command_success else [],
             "prompt": (
-                f"Pulsing {target.expected_label} on output {target.channel}. "
-                "Did it light? Say yes, no, wrong button, dim, flickering, or not sure."
+                f"Pulsing {target.expected_label} on controller {target.controller_id}, "
+                f"port {target.channel}. Did it light? Say yes, no, wrong button, dim, "
+                "flickering, or not sure."
             ),
         }
 
@@ -128,7 +158,9 @@ class LEDDiagnosticProofService:
         resolved_expected_label = self._first_present(expected_label, target.expected_label if target else "")
         resolved_device_id = self._first_present(device_id, target.device_id if target else "")
         resolved_channel = int(channel if channel is not None else target.channel if target else 0)
+        resolved_controller_id = BlinkyProcessManager.normalize_controller_id(resolved_device_id)
         command_was_successful = bool(command_success) if command_success is not None else False
+        endpoint = {"controller_id": resolved_controller_id, "port": resolved_channel}
         likely_cause = self._likely_cause(normalized_result, command_was_successful)
 
         entry = {
@@ -137,8 +169,12 @@ class LEDDiagnosticProofService:
             "logical_button": normalized_button,
             "expected_label": resolved_expected_label,
             "device_id": resolved_device_id,
+            "controller_id": resolved_controller_id,
+            "port": resolved_channel,
             "channel": resolved_channel,
             "command_success": command_was_successful,
+            "attempted_endpoints": [endpoint],
+            "exercised_endpoints": [endpoint] if command_was_successful else [],
             "observed_result": normalized_result,
             "observed_label": str(observed_label or "").strip(),
             "spoken_phrase": str(spoken_phrase or "").strip(),
@@ -179,6 +215,7 @@ class LEDDiagnosticProofService:
             logical_button=binding.logical_button,
             expected_label=self._label_for(binding.logical_button),
             device_id=str(binding.device_id),
+            controller_id=BlinkyProcessManager.normalize_controller_id(binding.device_id),
             channel=int(binding.channel),
         )
 
@@ -218,6 +255,14 @@ class LEDDiagnosticProofService:
             or manager_status.get("current_game")
             or manager_status.get("pending_selection")
         )
+
+    @staticmethod
+    def _rgb_base(logical_button: str) -> str:
+        for component in RGB_COMPONENTS:
+            suffix = f".{component}"
+            if logical_button.endswith(suffix):
+                return logical_button[: -len(suffix)]
+        return logical_button
 
     @staticmethod
     def _normalize_logical_button(value: Optional[str], *, required: bool = True) -> str:

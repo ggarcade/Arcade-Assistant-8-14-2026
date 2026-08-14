@@ -2,7 +2,7 @@
 Command buffering for voice lighting commands.
 
 Debounces rapid commands and batches similar actions to reduce
-hardware calls by ~40%.
+duplicate proposal work.
 """
 
 import asyncio
@@ -91,35 +91,25 @@ class CommandBuffer:
                 grouped[target] = []
             grouped[target].append(intent)
 
-        # Apply each group (most recent command wins for conflicts)
-        from ..led_hardware import LEDHardwareService
-
-        hw_service = LEDHardwareService()
-
+        # Stage each group (most recent command wins for conflicts).
         for target, intents in grouped.items():
             # Take most recent intent for this target
             final_intent = intents[-1]
 
             try:
-                # Convert to LED pattern and apply
-                await self._apply_intent(hw_service, final_intent)
+                await self._apply_intent(final_intent)
             except Exception as e:
                 logger.error("apply_intent_failed",
                            target=target,
                            action=final_intent.action,
                            error=str(e))
 
-    async def _apply_intent(self, hw_service, intent: LightingIntent):
-        """Apply single intent to hardware."""
-        # This would integrate with LED Blinky service
-        # For now, log the intent
-        logger.info("applying_intent",
+    async def _apply_intent(self, intent: LightingIntent):
+        """Stage one intent for a later reviewed confirmation flow."""
+        logger.info("staging_intent",
                    action=intent.action,
                    target=intent.target,
                    color=intent.color)
-
-        # TODO: Call LED Blinky service here
-        # await led_blinky_service.apply_pattern(...)
 
 
 # Singleton buffer

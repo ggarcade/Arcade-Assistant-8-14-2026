@@ -195,7 +195,9 @@ test('ConsoleWizardPanel wires read-only diagnostic gamepad input tests', () => 
     assert.match(panelSource, /WIZ_GAMEPAD_INPUT_TEST_CAPABILITY_ID/);
     assert.match(panelSource, /startWizardDiagnosticInputTest/);
     assert.match(hookSource, /readWizardDiagnosticGamepadSnapshot/);
-    assert.match(panelSource, /TEST NEXT GAMEPAD INPUT/);
+    assert.match(panelSource, /Controller check/);
+    assert.doesNotMatch(panelSource, /TEST NEXT GAMEPAD INPUT/);
+    assert.doesNotMatch(panelSource, /Wizard Diagnostic Mode/);
     assert.match(panelSource, /autoExecuteCapabilityAction=\{shouldAutoExecuteWizardCapability\}/);
     assert.match(hookSource, /Controller Chuck device detected; not a handheld gamepad/);
     assert.match(hookSource, /No live controller detected; saved/);

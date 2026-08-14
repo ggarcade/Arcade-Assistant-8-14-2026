@@ -9,6 +9,7 @@ from backend.routers import dewey, dewey_chat
 from backend.services.dewey.service import ProfileData
 from backend.services.dewey_vision_service import DeweyVisionResult
 from backend.services import dewey_intent_classifier as classifier
+from backend.services.tendency_service import TendencyService
 
 
 class _FakeDeweyService:
@@ -238,6 +239,175 @@ def test_trivia_questions_filter_by_category_and_difficulty(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["questions"] == [{"id": "1", "category": ["arcade"], "difficulty": "easy"}]
+
+
+def test_trivia_stats_write_guards_run_before_tendency_service(monkeypatch):
+    def fail_if_resolved():
+        raise AssertionError("tendency service should not resolve before write guards")
+
+    monkeypatch.setattr(dewey, "get_tendency_service", fail_if_resolved)
+    client = _dewey_client()
+    payload = {
+        "profile_id": "dad",
+        "session_data": {"questions_answered": 10, "correct_answers": 7, "score": 1400},
+    }
+
+    missing_scope = client.post("/api/local/dewey/trivia/save-stats", json=payload)
+    voice = client.post(
+        "/api/local/dewey/trivia/save-stats",
+        headers={"x-scope": "state", "x-turn-mode": "voice"},
+        json=payload,
+    )
+
+    assert missing_scope.status_code == 400
+    assert "x-scope" in missing_scope.json()["detail"]
+    assert voice.status_code == 403
+    assert "Voice mode cannot perform" in voice.json()["detail"]
+
+
+def test_trivia_stats_use_one_canonical_transaction_and_preserve_contract(monkeypatch, tmp_path):
+    profiles_root = tmp_path / "Arcade Assistant" / "profiles"
+    profile_dir = profiles_root / "dad"
+    profile_dir.mkdir(parents=True)
+    tendency_path = profile_dir / "tendencies.json"
+    tendency_path.write_text(
+        json.dumps({
+            "profile_id": "dad",
+            "core": {"display_name": "Dad", "initials": "DAD"},
+            "preferences": {"favorite_genres": ["Fighting"]},
+            "stats": {"total_sessions": 12},
+            "recent": {"last_10_games": [{"game_id": "galaga"}]},
+            "panels": {
+                "controller_chuck": {"preferred_layout": "six-button"},
+                "dewey": {"favorite_topic": "arcade history"},
+            },
+            "dewey": {
+                "tournament_history": [{"name": "Family Night"}],
+                "trivia_stats": {
+                    "preferred_category": "console",
+                    "preferred_difficulty": "easy",
+                    "lifetime": {
+                        "total_questions": 5,
+                        "total_correct": 3,
+                        "best_score": 500,
+                        "best_streak": 2,
+                    },
+                    "recent_sessions": [],
+                },
+            },
+            "legacy": {"kept_note": "preserve me"},
+            "meta": {"version": 1, "storage_revision": 7, "created_at": "2026-07-01T00:00:00Z"},
+        }),
+        encoding="utf-8",
+    )
+    service = TendencyService(profiles_root)
+    monkeypatch.setattr(dewey, "get_tendency_service", lambda: service)
+    monkeypatch.setattr(
+        dewey,
+        "load_tendencies",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("legacy Dewey reader used")),
+    )
+    monkeypatch.setattr(
+        dewey,
+        "save_tendencies",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("legacy Dewey writer used")),
+    )
+    client = _dewey_client()
+    headers = {"x-scope": "state", "x-turn-mode": "chat", "x-device-id": "cabinet-1"}
+
+    saved = client.post(
+        "/api/local/dewey/trivia/save-stats",
+        headers=headers,
+        json={
+            "profile_id": "dad",
+            "session_data": {
+                "category": "arcade",
+                "difficulty": "hard",
+                "questions_answered": 10,
+                "correct_answers": 8,
+                "score": 1800,
+                "best_streak": 4,
+            },
+        },
+    )
+
+    assert saved.status_code == 200
+    assert saved.json()["success"] is True
+    assert saved.json()["profile_id"] == "dad"
+    assert saved.json()["device_id"] == "cabinet-1"
+    assert saved.json()["updated_stats"]["lifetime"] == {
+        "total_questions": 15,
+        "total_correct": 11,
+        "best_score": 1800,
+        "best_streak": 4,
+    }
+
+    canonical = json.loads(tendency_path.read_text(encoding="utf-8"))
+    assert canonical["meta"]["version"] == 2
+    assert canonical["meta"]["storage_revision"] == 8
+    assert canonical["meta"]["created_at"] == "2026-07-01T00:00:00Z"
+    assert "dewey" not in canonical
+    assert canonical["core"]["display_name"] == "Dad"
+    assert canonical["preferences"]["favorite_genres"] == ["Fighting"]
+    assert canonical["stats"]["total_sessions"] == 12
+    assert canonical["recent"]["last_10_games"] == [{"game_id": "galaga"}]
+    assert canonical["panels"]["dewey"]["tournament_history"] == [{"name": "Family Night"}]
+    assert canonical["panels"]["dewey"]["favorite_topic"] == "arcade history"
+    assert canonical["panels"]["dewey"]["trivia_stats"] == saved.json()["updated_stats"]
+    assert canonical["panels"]["controller_chuck"]["preferred_layout"] == "six-button"
+    assert canonical["legacy"]["kept_note"] == "preserve me"
+
+    loaded = client.get("/api/local/dewey/trivia/stats/dad")
+    assert loaded.status_code == 200
+    assert loaded.json() == {"profile_id": "dad", "stats": saved.json()["updated_stats"]}
+
+
+def test_trivia_stats_get_does_not_create_missing_profile(monkeypatch, tmp_path):
+    profiles_root = tmp_path / "Arcade Assistant" / "profiles"
+    service = TendencyService(profiles_root)
+    monkeypatch.setattr(dewey, "get_tendency_service", lambda: service)
+
+    response = _dewey_client().get("/api/local/dewey/trivia/stats/dad")
+
+    assert response.status_code == 200
+    assert response.json() == {"profile_id": "dad", "stats": dewey._default_trivia_stats()}
+    assert not (profiles_root / "dad" / "tendencies.json").exists()
+
+
+def test_trivia_stats_rejects_stored_profile_collision_before_migration(monkeypatch, tmp_path):
+    profiles_root = tmp_path / "Arcade Assistant" / "profiles"
+    tendency_path = profiles_root / "ab" / "tendencies.json"
+    tendency_path.parent.mkdir(parents=True)
+    original = {
+        "profile_id": "a!b",
+        "panels": {"dewey": {"trivia_stats": {"lifetime": {}}}},
+        "meta": {"version": 1, "storage_revision": 3},
+    }
+    tendency_path.write_text(json.dumps(original), encoding="utf-8")
+    service = TendencyService(profiles_root)
+    monkeypatch.setattr(dewey, "get_tendency_service", lambda: service)
+
+    response = _dewey_client().get("/api/local/dewey/trivia/stats/ab")
+
+    assert response.status_code == 409
+    assert "belongs to 'a!b'" in response.json()["detail"]
+    assert json.loads(tendency_path.read_text(encoding="utf-8")) == original
+
+
+def test_trivia_stats_reject_profile_escape_without_writing(monkeypatch, tmp_path):
+    profiles_root = tmp_path / "Arcade Assistant" / "profiles"
+    service = TendencyService(profiles_root)
+    monkeypatch.setattr(dewey, "get_tendency_service", lambda: service)
+    client = _dewey_client()
+
+    response = client.post(
+        "/api/local/dewey/trivia/save-stats",
+        headers={"x-scope": "state", "x-turn-mode": "chat"},
+        json={"profile_id": "../outside", "session_data": {}},
+    )
+
+    assert response.status_code == 400
+    assert not (tmp_path / "Arcade Assistant" / "outside" / "tendencies.json").exists()
 
 
 def test_handoff_rejects_traversal_target_without_file_escape(tmp_path):

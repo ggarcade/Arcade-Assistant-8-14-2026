@@ -302,7 +302,7 @@ Deno.serve(async (req) => {
 
         // Prepare Gemini API request
         // Use consistent model name (not -exp which may be deprecated)
-        const model = body.model || "gemini-2.5-flash";
+        const model = body.model || "gemini-3.6-flash";
         const geminiRequest: Record<string, unknown> = {
             contents,
             generationConfig: {
@@ -423,9 +423,9 @@ Deno.serve(async (req) => {
                 );
             }
             const projectId = sa.project_id;
-            const location = "us-central1";
+            const location = "global";
             const accessToken = await getVertexAccessToken(GCP_SA_JSON!);
-            geminiUrl = `https://${location}-aiplatform.googleapis.com/v1/projects/${projectId}/locations/${location}/publishers/google/models/${model}:generateContent`;
+            geminiUrl = `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/${location}/publishers/google/models/${model}:generateContent`;
             fetchHeaders = {
                 "Authorization": `Bearer ${accessToken}`,
                 "Content-Type": "application/json",

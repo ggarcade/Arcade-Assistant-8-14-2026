@@ -1,68 +1,134 @@
-"""
-Regenerate scores.jsonl from hi2txt mame_scores.json
+"""Safely regenerate ScoreKeeper's scores.jsonl from MAME hi2txt data."""
 
-This replaces the corrupt scores.jsonl (from broken Lua plugin) with
-accurate data from hi2txt parsing of .hi files.
-"""
+from __future__ import annotations
+
+import argparse
 import json
+import sys
 from pathlib import Path
-from datetime import datetime
+from typing import Any, Dict, List, Optional
 
-MAME_SCORES = Path("A:/.aa/state/scorekeeper/mame_scores.json")
-SCORES_JSONL = Path("A:/.aa/state/scorekeeper/scores.jsonl")
-BACKUP_DIR = Path("A:/.aa/backups/scores")
+from backend.constants.drive_root import get_drive_root
+from backend.services.hiscore_watcher import (
+    HiscoreWatcher,
+    read_scores_jsonl_strict,
+)
+from backend.services.scorekeeper.score_write_contract import scores_file_path
 
-def main():
-    # 1. Load mame_scores.json (source of truth from hi2txt)
-    if not MAME_SCORES.exists():
-        print(f"ERROR: {MAME_SCORES} not found. Run manual_score_sync.py first.")
-        return
-    
-    with open(MAME_SCORES, 'r') as f:
-        mame_data = json.load(f)
-    
-    print(f"Loaded {len(mame_data)} games from mame_scores.json")
-    
-    # 2. Backup current scores.jsonl
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    if SCORES_JSONL.exists():
-        backup_name = f"scores_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
-        backup_path = BACKUP_DIR / backup_name
-        import shutil
-        shutil.copy(SCORES_JSONL, backup_path)
-        print(f"Backed up to: {backup_path}")
-    
-    # 3. Convert mame_scores.json to scores.jsonl format
-    lines = []
-    for rom, entries in mame_data.items():
-        for entry in entries:
-            # Format expected by scorekeeper backend
-            line = {
-                "timestamp": entry.get("timestamp", datetime.now().isoformat()),
-                "game": rom,
-                "game_id": f"mame_{rom}",
-                "game_rom": rom,
-                "player": entry.get("name", "???"),
-                "score": entry.get("score", 0),
-                "rank": entry.get("rank", 0),
-                "source": "hi2txt",  # Clean source marker
-                "device_id": "00000000-0000-0000-0000-000000000001",
-                "frontend_source": "mame"
-            }
-            lines.append(json.dumps(line))
-    
-    # 4. Write new scores.jsonl
-    with open(SCORES_JSONL, 'w') as f:
-        f.write('\n'.join(lines))
-    
-    print(f"Written {len(lines)} score entries to {SCORES_JSONL}")
-    
-    # 5. Show summary
-    print("\nTop scores per game:")
-    for rom, entries in sorted(mame_data.items()):
-        if entries:
-            top = entries[0]
-            print(f"  {rom}: {top['score']:,} by {top['name']}")
+
+CONFIRM_PHRASE = "REGENERATE SCOREKEEPER"
+APPLY_DISABLED_REASON = (
+    "coordinated maintenance writes are unavailable until every ScoreKeeper "
+    "writer shares an inter-process lock; run without --apply for a safe preview"
+)
+
+
+def _resolve_drive_root(value: Optional[str]) -> Path:
+    return Path(value) if value else get_drive_root(context="regenerate_scores_jsonl")
+
+
+def _validate_mame_data(value: Any) -> Optional[str]:
+    if not isinstance(value, dict):
+        return "source must contain a ROM-to-scores object"
+    if not value:
+        return "source contains no MAME games"
+    total_entries = 0
+    for rom, entries in value.items():
+        if not isinstance(rom, str) or not rom.strip():
+            return "every ROM key must be a non-empty string"
+        if not isinstance(entries, list) or not all(
+            isinstance(entry, dict) for entry in entries
+        ):
+            return f"scores for {rom!r} must be a list of objects"
+        total_entries += len(entries)
+    if not total_entries:
+        return "source contains no MAME score entries"
+    return None
+
+
+def _is_mame_row(row: Dict[str, Any]) -> bool:
+    game_id = str(row.get("game_id") or "").casefold()
+    return bool(
+        row.get("game_rom")
+        or str(row.get("frontend_source") or "").casefold() == "mame"
+        or game_id.startswith("mame_")
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Preview or regenerate ScoreKeeper scores.jsonl."
+    )
+    parser.add_argument(
+        "--drive-root",
+        help="Arcade Assistant drive root. Defaults to the configured drive root.",
+    )
+    parser.add_argument("--apply", action="store_true", help="Rewrite scores.jsonl.")
+    parser.add_argument(
+        "--confirm",
+        help=f"Required with --apply. Must equal '{CONFIRM_PHRASE}'.",
+    )
+    args = parser.parse_args(argv)
+    if args.apply and args.confirm != CONFIRM_PHRASE:
+        print(f"REFUSING WRITE: --confirm must equal '{CONFIRM_PHRASE}'.")
+        return 2
+    if args.apply:
+        # ponytail: fail closed until the shared score contract supplies a
+        # process-wide maintenance lock; a port probe cannot close the TOCTOU race.
+        print(f"REFUSING WRITE: {APPLY_DISABLED_REASON}.")
+        return 1
+
+    drive_root = _resolve_drive_root(args.drive_root)
+    mame_scores = drive_root / ".aa" / "state" / "scorekeeper" / "mame_scores.json"
+    scores_file = scores_file_path(drive_root)
+    if not mame_scores.exists():
+        print(f"ERROR: {mame_scores} not found.")
+        return 1
+    try:
+        watcher = HiscoreWatcher(str(drive_root), recover_transactions=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: could not establish safe ScoreKeeper state: {exc}")
+        return 1
+
+    try:
+        with open(mame_scores, "r", encoding="utf-8") as handle:
+            mame_data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: could not read {mame_scores}: {exc}")
+        return 1
+
+    validation_error = _validate_mame_data(mame_data)
+    if validation_error:
+        print(f"ERROR: {validation_error}.")
+        return 1
+
+    try:
+        mame_rows = watcher.compile_mame_score_rows(
+            mame_data,
+            hydrate_live_player_context=False,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: could not compile a safe ScoreKeeper projection: {exc}")
+        return 1
+    if not mame_rows:
+        print("ERROR: canonical MAME projection contains no persistent score rows.")
+        return 1
+    try:
+        preserved = [
+            row for row in read_scores_jsonl_strict(scores_file)
+            if not _is_mame_row(row)
+        ]
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: refusing malformed {scores_file}: {exc}")
+        return 1
+    print(
+        f"Prepared {len(mame_rows)} MAME score rows "
+        f"from {len(mame_data)} games; would preserve "
+        f"{len(preserved)} non-MAME rows."
+    )
+    print("DRY RUN: no files were changed.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

@@ -38,6 +38,7 @@
 .env.production
 .env.win
 .env.wsl
+tools/aa-mcp-bridge/.api_key
 # Keep these template files:
 # .env.example
 # .env.template

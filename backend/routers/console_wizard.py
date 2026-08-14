@@ -12,8 +12,9 @@ from pathlib import Path, PurePosixPath
 import structlog
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
-from typing import Any, Dict, List, Mapping, Optional
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from backend.services.console_wizard_manager import ConsoleWizardManager
 from backend.constants.drive_root import DriveRootNotSetError, get_drive_root
@@ -44,11 +45,23 @@ from backend.services.dolphin_controller_config_restore import (
     restore_dolphin_gcpadnew_backup,
 )
 from backend.services import pcsx2_controller_config as pcsx2_config
-from backend.services.controller_shared import reject_voice_write
-from backend.services.device_scanner import scan_devices
+from backend.services.controller_shared import ensure_writes_allowed, reject_voice_write
+from backend.services.device_scanner import (
+    get_controller_presence_status,
+    observe_controller_presence_capture,
+    reset_controller_presence_capture,
+    scan_devices,
+    scan_devices_with_automatic_roster,
+    start_controller_presence_capture,
+)
+from backend.services import encoder_declaration as encoder_declaration_store
 from backend.services.encoder_hints import enrich_with_hints
 from backend.services.gamepad_detector import GamepadDetectionError, detect_controllers
 from backend.services.policies import require_scope
+from backend.services.console_wizard_setup_transaction import (
+    ConsoleWizardSetupTransactionService,
+    SetupTransactionError,
+)
 from backend.services.wiz_constitution import (
     WizCapabilityFault,
     enforce_capability_action,
@@ -246,6 +259,183 @@ def _drive_root(request: Request) -> Path:
     return Path(drive_root)
 
 
+def _setup_transaction_service(request: Request) -> ConsoleWizardSetupTransactionService:
+    """Construct the durable transaction owner with the manager as adapter."""
+
+    return ConsoleWizardSetupTransactionService(_drive_root(request), _manager(request))
+
+
+def _require_setup_route_gate(
+    request: Request,
+    *,
+    scope: str,
+    mutation_action: Optional[str] = None,
+) -> None:
+    require_scope(request, scope)
+
+    panel = (request.headers.get("x-panel") or "").strip().casefold()
+    if panel not in ACCEPTED_CONSOLE_WIZARD_PANELS:
+        raise HTTPException(
+            status_code=403,
+            detail="x-panel must be console-wizard or console_wizard.",
+        )
+
+    if mutation_action is None:
+        return
+
+    if _diagnostic_mode_requested(request):
+        raise HTTPException(
+            status_code=403,
+            detail="x-diagnostic-mode must be false for Console Wizard setup mutations.",
+        )
+
+    # Keep the canonical guard and also reject every alias understood by Wiz.
+    reject_voice_write(request, mutation_action)
+    voice_aliases = (
+        request.headers.get("x-wiz-mode"),
+        request.headers.get("x-wiz-turn-mode"),
+        request.headers.get("x-turn-mode"),
+        request.headers.get("x-mode"),
+    )
+    if _wiz_request_mode(request) == "voice" or any(
+        value is not None and normalize_mode(value) == "voice"
+        for value in voice_aliases
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "voice_write_forbidden",
+                "message": "Voice guidance cannot authorize a persistent controller setup change.",
+            },
+        )
+    ensure_writes_allowed(request)
+
+
+def _setup_transaction_error_response(exc: SetupTransactionError) -> JSONResponse:
+    """Translate stable transaction faults without exposing private state."""
+
+    code = str(exc.code or "transaction_conflict")
+    if code in {"preview_not_found", "receipt_not_found", "unknown_preview", "unknown_receipt"}:
+        status_code = 404
+    elif code in {
+        "invalid_request",
+        "invalid_players",
+        "invalid_lanes",
+        "invalid_preference",
+    }:
+        status_code = 422
+    elif code.startswith("invalid_state") or code in {
+        "invalid_snapshot",
+        "snapshot_failed",
+        "corrupt_state",
+    }:
+        status_code = 500
+    else:
+        status_code = 409
+    return JSONResponse(
+        status_code=status_code,
+        content={"code": code, "message": str(exc)},
+    )
+
+
+_CONFIGURE_ALL_PROCESS_NAMES = {
+    "retroarch": "RetroArch",
+    "dolphin": "Dolphin",
+    "pcsx2": "PCSX2",
+    "cemu": "Cemu",
+    "rpcs3": "RPCS3",
+    "duckstation": "DuckStation",
+    "redream": "Redream",
+    "yuzu": "Yuzu",
+    "ppsspp": "PPSSPP",
+}
+
+
+def _configure_all_transaction_error_response(exc: SetupTransactionError) -> JSONResponse:
+    """Return only plain, stable one-click status for operational rejections."""
+
+    code = str(exc.code or "setup_needs_attention").strip().casefold()
+    controllers_missing = {
+        "controllers_missing",
+        "device_scan_failed",
+        "native_xinput_unavailable",
+        "native_xinput_slot_count_mismatch",
+        "external_endpoint_count_mismatch",
+        "chuck_native_slot_unavailable",
+    }
+    ownership_ambiguous = {
+        "cabinet_changed",
+        "cabinet_topology_unverified",
+        "chuck_native_slot_authority_conflict",
+        "chuck_native_slot_authority_invalid",
+        "chuck_native_slot_authority_missing",
+        "controller_ownership_ambiguous",
+        "external_controller_count_ambiguous",
+        "external_endpoint_ambiguous",
+        "live_binding_changed",
+        "native_xinput_endpoint_ambiguous",
+        "native_xinput_ownership_ambiguous",
+        "native_xinput_slot_duplicate",
+        "roster_count_mismatch",
+        "controller_topology_changed",
+    }
+    game_system_attention = {
+        "compiler_changed",
+        "inventory_changed",
+        "lane_not_ready",
+        "source_drift",
+        "target_drift",
+    }
+
+    system_name: Optional[str] = None
+    if code == "one_controller_found":
+        reason_code = "one_controller_found"
+    elif code == "controller_roster_still_settling":
+        reason_code = "controller_roster_still_settling"
+    elif code in controllers_missing:
+        reason_code = "controllers_missing"
+    elif code == "golden_pair_unrecognized":
+        reason_code = "golden_pair_unrecognized"
+    elif code == "native_certification_pending":
+        reason_code = "game_system_setup_pending"
+    elif code in ownership_ambiguous or code.startswith("chuck_native_slot_authority_"):
+        reason_code = "controller_ownership_ambiguous"
+    elif code in game_system_attention:
+        reason_code = "game_system_setup_pending"
+    elif code == "no_installed_targets":
+        reason_code = "no_installed_targets"
+    elif code.endswith("_process_running"):
+        reason_code = "emulator_running"
+        system_name = _CONFIGURE_ALL_PROCESS_NAMES.get(
+            code[: -len("_process_running")]
+        )
+    elif code == "transaction_busy":
+        reason_code = "setup_in_progress"
+    elif code == "setup_timed_out":
+        reason_code = "setup_timed_out"
+    elif code == "recovery_required":
+        reason_code = "recovery_required"
+    else:
+        reason_code = "setup_needs_attention"
+
+    content: Dict[str, Any] = {
+        "schema": "console_wizard_configure_all_result.v1",
+        "status": (
+            "recovery_required"
+            if reason_code == "recovery_required"
+            else "needs_attention"
+        ),
+        "reason_code": reason_code,
+        "installed_domains": [],
+        "configured_domains": [],
+        "unchanged_domains": [],
+        "recovery_required": reason_code == "recovery_required",
+    }
+    if system_name is not None:
+        content["system_name"] = system_name
+    return JSONResponse(status_code=200, content=content)
+
+
 def _cemu_controller_profile_drive_root() -> Path:
     # CEMU golden-drive writes must fail on a missing AA_DRIVE_ROOT instead of
     # accepting stale app-state roots from tests or legacy startup paths.
@@ -313,6 +503,72 @@ class ConfigContentsResponse(BaseModel):
     defaults_text: str
     current_truncated: bool = False
     defaults_truncated: bool = False
+
+
+class SetupPlayerRequest(BaseModel):
+    """One client-selected external controller draft; hardware truth is server-resolved."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    player: int = Field(..., ge=1, le=2)
+    profile_id: str = Field(..., min_length=1, max_length=128)
+    device_id: str = Field(..., min_length=1, max_length=512)
+    mappings: Dict[str, Any]
+    deadzone: float = Field(..., ge=0.0, le=0.5)
+    calibration: Dict[str, Any]
+
+
+class SetupPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    user_profile_id: str = Field(..., min_length=1, max_length=128)
+    players: List[SetupPlayerRequest] = Field(..., min_length=1, max_length=2)
+    target_domain: Optional[Literal["rpcs3"]] = None
+
+
+class SetupConfigureAllRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    user_profile_id: str = Field(..., min_length=1, max_length=128)
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+
+
+class SetupApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    preview_id: str = Field(..., min_length=1, max_length=128)
+    preview_digest: str = Field(..., min_length=1, max_length=128)
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    confirmation: str = Field(..., min_length=1, max_length=128)
+
+
+class SetupRevertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    receipt_id: str = Field(..., min_length=1, max_length=128)
+
+
+class SetupRecoverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ControllerPresenceCaptureStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    players: int = Field(default=2, ge=1, le=2)
+
+
+class ControllerPresenceCaptureObserveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    capture_id: str = Field(..., min_length=16, max_length=128)
+    player: int = Field(..., ge=1, le=2)
+
+
+class ControllerPresenceCaptureResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    confirmation: Literal["RESET CONTROLLER IDENTITY CAPTURE"]
 
 
 def _require_dolphin_preview_route_gate(request: Request) -> None:
@@ -468,7 +724,7 @@ def _cemu_controller_profile_preview_body(payload: Any) -> Mapping[str, Any]:
                 detail="Absolute filesystem paths are not accepted by this read route.",
             )
 
-    allowed_fields = {"correlation_id", "user_profile_id"}
+    allowed_fields = {"correlation_id", "user_profile_id", "device_id"}
     for field_name in payload:
         if field_name not in allowed_fields:
             raise HTTPException(
@@ -486,7 +742,17 @@ def _cemu_controller_profile_preview_body(payload: Any) -> Mapping[str, Any]:
     ):
         raise HTTPException(status_code=400, detail="user_profile_id must be a non-empty string.")
 
-    return payload
+    device_id = payload.get("device_id")
+    if device_id is not None and (
+        not isinstance(device_id, str) or not device_id.strip()
+    ):
+        raise HTTPException(status_code=400, detail="device_id must be a non-empty string.")
+
+    return {
+        **dict(payload),
+        "user_profile_id": user_profile_id.strip() if isinstance(user_profile_id, str) else None,
+        "device_id": device_id.strip() if isinstance(device_id, str) else None,
+    }
 
 
 def _cemu_body_value_contains_absolute_path(value: Any) -> bool:
@@ -724,6 +990,7 @@ def _cemu_controller_profile_proposed_config_body(payload: Any) -> Dict[str, Any
         "canonical_mapping",
         "cemu_controls",
         "user_profile_id",
+        "device_id",
         "controller_binding_fingerprint",
     }
     for field_name in intent:
@@ -771,6 +1038,21 @@ def _cemu_controller_profile_proposed_config_body(payload: Any) -> Dict[str, Any
         not isinstance(user_profile_id, str) or not user_profile_id.strip()
     ):
         raise HTTPException(status_code=400, detail="intent.user_profile_id must be a non-empty string.")
+    device_id = intent.get("device_id")
+    if device_id is not None and (
+        not isinstance(device_id, str) or not device_id.strip()
+    ):
+        raise HTTPException(status_code=400, detail="intent.device_id must be a non-empty string.")
+    if isinstance(user_profile_id, str) and user_profile_id.strip() and not device_id:
+        raise HTTPException(
+            status_code=400,
+            detail="intent.device_id is required for profile-scoped Cemu configuration.",
+        )
+    if device_id and not user_profile_id:
+        raise HTTPException(
+            status_code=400,
+            detail="intent.device_id is accepted only for profile-scoped Cemu configuration.",
+        )
     binding_fingerprint = intent.get("controller_binding_fingerprint")
     if binding_fingerprint is not None and (
         not isinstance(binding_fingerprint, str) or not binding_fingerprint.strip()
@@ -812,6 +1094,7 @@ def _cemu_controller_profile_proposed_config_body(payload: Any) -> Dict[str, Any
             else None,
             "renderer_intent": renderer_intent,
             "user_profile_id": user_profile_id.strip() if isinstance(user_profile_id, str) else None,
+            "device_id": device_id.strip() if isinstance(device_id, str) else None,
             "controller_binding_fingerprint": (
                 binding_fingerprint.strip() if isinstance(binding_fingerprint, str) else None
             ),
@@ -1034,6 +1317,7 @@ def _cemu_controller_profile_structured_intent(
         "canonical_mapping",
         "cemu_controls",
         "user_profile_id",
+        "device_id",
         "controller_binding_fingerprint",
     }
     for field_name in intent:
@@ -1081,6 +1365,21 @@ def _cemu_controller_profile_structured_intent(
         not isinstance(user_profile_id, str) or not user_profile_id.strip()
     ):
         raise HTTPException(status_code=400, detail="intent.user_profile_id must be a non-empty string.")
+    device_id = intent.get("device_id")
+    if device_id is not None and (
+        not isinstance(device_id, str) or not device_id.strip()
+    ):
+        raise HTTPException(status_code=400, detail="intent.device_id must be a non-empty string.")
+    if isinstance(user_profile_id, str) and user_profile_id.strip() and not device_id:
+        raise HTTPException(
+            status_code=400,
+            detail="intent.device_id is required for profile-scoped Cemu configuration.",
+        )
+    if device_id and not user_profile_id:
+        raise HTTPException(
+            status_code=400,
+            detail="intent.device_id is accepted only for profile-scoped Cemu configuration.",
+        )
     binding_fingerprint = intent.get("controller_binding_fingerprint")
     if binding_fingerprint is not None and (
         not isinstance(binding_fingerprint, str) or not binding_fingerprint.strip()
@@ -1115,6 +1414,7 @@ def _cemu_controller_profile_structured_intent(
         else None,
         "renderer_intent": renderer_intent,
         "user_profile_id": user_profile_id.strip() if isinstance(user_profile_id, str) else None,
+        "device_id": device_id.strip() if isinstance(device_id, str) else None,
         "controller_binding_fingerprint": (
             binding_fingerprint.strip() if isinstance(binding_fingerprint, str) else None
         ),
@@ -1141,8 +1441,10 @@ def _cemu_backend_owned_renderer_intent(
             detail="Profile-scoped Cemu intent is backend-owned; canonical_mapping and cemu_controls are not accepted.",
         )
 
+    device_id = str(intent.get("device_id") or "").strip()
     binding = _manager(request).cemu_profile_binding(
         user_profile_id=user_profile_id.strip(),
+        device_id=device_id,
     )
     if binding.get("safe_to_apply") is not True:
         raise HTTPException(
@@ -1151,6 +1453,19 @@ def _cemu_backend_owned_renderer_intent(
                 "error": "cemu_controller_binding_blocked",
                 "message": "Cemu configuration is blocked until the saved 8BitDo profile and live XInput slot are verified.",
                 "blockers": binding.get("blockers") or [],
+            },
+        )
+    controller_binding = binding.get("controller_binding")
+    controller_binding = (
+        controller_binding if isinstance(controller_binding, Mapping) else {}
+    )
+    resolved_device_id = str(controller_binding.get("device_id") or "").strip()
+    if resolved_device_id != device_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "cemu_controller_device_changed",
+                "message": "The selected controller is no longer the reviewed live device. Refresh the Cemu preview.",
             },
         )
     supplied_fingerprint = str(intent.get("controller_binding_fingerprint") or "").strip()
@@ -3477,6 +3792,110 @@ def _normalize_connected_device(device: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
+@router.post("/setup/preview")
+async def setup_preview(request: Request, payload: SetupPreviewRequest = Body(...)):
+    """Stage a server-owned setup preview without changing preferences or emulators."""
+
+    _require_setup_route_gate(request, scope="state")
+    try:
+        preview_kwargs = {
+            "user_profile_id": payload.user_profile_id,
+            "players": [player.model_dump(mode="python") for player in payload.players],
+        }
+        if payload.target_domain is not None:
+            preview_kwargs["target_domain"] = payload.target_domain
+        return _setup_transaction_service(request).preview_api(**preview_kwargs)
+    except SetupTransactionError as exc:
+        return _setup_transaction_error_response(exc)
+
+
+@router.post("/setup/configure-all")
+async def setup_configure_all(
+    request: Request,
+    payload: SetupConfigureAllRequest = Body(...),
+):
+    """Discover, configure and verify every installed Wizard target in one action."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.setup_configure_all",
+    )
+    try:
+        service = _setup_transaction_service(request)
+        return await run_in_threadpool(
+            service.configure_all_api,
+            user_profile_id=payload.user_profile_id,
+            idempotency_key=payload.idempotency_key,
+        )
+    except SetupTransactionError as exc:
+        return _configure_all_transaction_error_response(exc)
+
+
+@router.post("/setup/apply")
+async def setup_apply(request: Request, payload: SetupApplyRequest = Body(...)):
+    """Apply only the exact, reviewed and freshly revalidated setup preview."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.setup_apply",
+    )
+    try:
+        return _setup_transaction_service(request).apply_api(
+            preview_id=payload.preview_id,
+            preview_digest=payload.preview_digest,
+            idempotency_key=payload.idempotency_key,
+            confirmation=payload.confirmation,
+        )
+    except SetupTransactionError as exc:
+        return _setup_transaction_error_response(exc)
+
+
+@router.post("/setup/revert")
+async def setup_revert(request: Request, payload: SetupRevertRequest = Body(...)):
+    """Undo the latest eligible setup receipt and restore exact prior bytes."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.setup_revert",
+    )
+    try:
+        return _setup_transaction_service(request).undo(receipt_id=payload.receipt_id)
+    except SetupTransactionError as exc:
+        return _setup_transaction_error_response(exc)
+
+
+@router.get("/setup/status")
+async def setup_status(request: Request):
+    """Report whether setup mutations are ready or recovery is required."""
+
+    _require_setup_route_gate(request, scope="state")
+    try:
+        return _setup_transaction_service(request).status()
+    except SetupTransactionError as exc:
+        return _setup_transaction_error_response(exc)
+
+
+@router.post("/setup/recover")
+async def setup_recover(
+    request: Request,
+    _payload: SetupRecoverRequest = Body(default_factory=SetupRecoverRequest),
+):
+    """Finish or exactly unwind the durable transaction journal."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.setup_recover",
+    )
+    try:
+        return _setup_transaction_service(request).recover()
+    except SetupTransactionError as exc:
+        return _setup_transaction_error_response(exc)
+
+
 @router.get("/emulators")
 async def list_emulators(request: Request):
     """Return the discovered console emulator inventory (CW-01)."""
@@ -3761,40 +4180,205 @@ async def connected_devices(
     }
 
 
-@router.post("/auto-configure-all")
-async def auto_configure_all(
-    request: Request,
-    body: AutoConfigureAllRequest = Body(default_factory=AutoConfigureAllRequest),
-):
-    """Preview or apply the appliance-stable first-screen batch configure flow."""
-    require_scope(request, "state" if body.dry_run else "config")
-    manager = _manager(request)
+def _controller_presence_route_response(result: Mapping[str, Any]):
+    if result.get("status") != "blocked":
+        return dict(result)
+    status_code = 404 if result.get("code") == "capture_not_found" else 409
+    return JSONResponse(status_code=status_code, content=dict(result))
 
-    if body.dry_run:
-        return manager.preview_auto_configure_all(
-            device_id=body.device_id,
-            user_profile_id=body.user_profile_id,
-        )
 
-    reject_voice_write(request, "console_wizard.auto_configure_all")
-    confirmation = (body.confirmation or "").strip()
-    if confirmation != ConsoleWizardManager.AUTO_CONFIGURE_APPLY_CONFIRMATION:
+@router.get("/devices/presence")
+async def controller_presence_status(request: Request):
+    """Report attached transports, awake endpoints, and proven identities."""
+
+    _require_setup_route_gate(request, scope="state")
+    try:
+        return get_controller_presence_status()
+    except Exception as exc:
+        logger.warning("controller_presence_status_failed", error=str(exc))
         return JSONResponse(
-            status_code=400,
+            status_code=503,
             content={
-                "status": "confirmation_required",
-                "message": (
-                    'Send {"confirmation": "APPLY AUTO-CONFIGURE ALL"} '
-                    "with the preview plan_fingerprint to proceed."
-                ),
+                "status": "blocked",
+                "code": "device_scan_failed",
+                "reason": "The current controller topology could not be scanned.",
             },
         )
 
-    return manager.apply_auto_configure_all(
-        device_id=body.device_id,
-        user_profile_id=body.user_profile_id,
-        plan_fingerprint=body.plan_fingerprint or "",
+
+@router.post("/devices/presence-capture/start")
+async def controller_presence_capture_start(
+    request: Request,
+    payload: ControllerPresenceCaptureStartRequest = Body(
+        default_factory=ControllerPresenceCaptureStartRequest
+    ),
+):
+    """Start a session-only P1/P2 controlled wake capture."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.controller_presence_capture",
     )
+    return _controller_presence_route_response(
+        start_controller_presence_capture(players=payload.players)
+    )
+
+
+@router.post("/devices/presence-capture/observe")
+async def controller_presence_capture_observe(
+    request: Request,
+    payload: ControllerPresenceCaptureObserveRequest = Body(...),
+):
+    """Advance capture only after an exact single-endpoint wake delta."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.controller_presence_capture",
+    )
+    return _controller_presence_route_response(
+        observe_controller_presence_capture(
+            capture_id=payload.capture_id,
+            player=payload.player,
+        )
+    )
+
+
+@router.post("/devices/presence-capture/reset")
+async def controller_presence_capture_reset(
+    request: Request,
+    payload: ControllerPresenceCaptureResetRequest = Body(...),
+):
+    """Clear only the volatile identity capture and its session proofs."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.controller_presence_capture",
+    )
+    return _controller_presence_route_response(reset_controller_presence_capture())
+
+
+@router.post("/auto-configure-all")
+async def auto_configure_all():
+    """Retire the non-atomic batch door without exposing implementation details."""
+
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "blocked",
+            "code": "legacy_batch_disabled",
+            "message": "Use Configure All Wizard Targets instead.",
+        },
+    )
+
+
+class EncoderDeclarationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    board_model: str = Field(min_length=1, max_length=64)
+
+
+@router.get("/encoder-declaration")
+async def get_cabinet_encoder_declaration(request: Request):
+    """Read the one-time cabinet encoder declaration (Pacto Tech 2P/4P)."""
+
+    require_scope(request, "state")
+    declaration = encoder_declaration_store.load_encoder_declaration(
+        _drive_root(request)
+    )
+    return {"declared": declaration is not None, "declaration": declaration}
+
+
+@router.post("/encoder-declaration")
+async def declare_cabinet_encoder(
+    request: Request,
+    payload: EncoderDeclarationRequest = Body(...),
+):
+    """Declare the cabinet once as a Pacto Tech 2P or 4P board, fail-closed.
+
+    The declaration is the Wizard's cabinet-exclude contract: the confirmed
+    Chuck topology must own exactly the declared always-connected endpoints.
+    A declaration that contradicts the observed topology is reverted before
+    this returns, so a wrong declaration can never persist.
+    """
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.encoder_declaration",
+    )
+    drive_root = _drive_root(request)
+    board_model = encoder_declaration_store.normalize_board_model(payload.board_model)
+    if board_model is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "unsupported_board_model",
+                "message": "board_model must be pacto_2000t or pacto_4000t.",
+            },
+        )
+    existing = encoder_declaration_store.load_encoder_declaration(drive_root)
+    if existing is not None:
+        if existing.get("board_model") == board_model:
+            return {"status": "unchanged", "declaration": existing}
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "already_declared",
+                "message": (
+                    "This cabinet is already declared. Clear the declaration "
+                    "only after a hardware change, then declare again."
+                ),
+                "declaration": existing,
+            },
+        )
+    saved = encoder_declaration_store.save_encoder_declaration(
+        drive_root,
+        board_model=board_model,
+    )
+    roster = scan_devices_with_automatic_roster().get("automatic_roster") or {}
+    if roster.get("code") == "cabinet_topology_unverified":
+        # Never let a wrong declaration persist: revert before reporting.
+        encoder_declaration_store.clear_encoder_declaration(drive_root)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "cabinet_topology_unverified",
+                "message": (
+                    "The declared board does not match the confirmed cabinet "
+                    "topology. Nothing was declared."
+                ),
+                "declared_cabinet_endpoints": roster.get(
+                    "declared_cabinet_endpoints"
+                ),
+                "observed_cabinet_endpoints": roster.get(
+                    "observed_cabinet_endpoints"
+                ),
+            },
+        )
+    return {
+        "status": "declared",
+        "declaration": saved,
+        "roster_status": roster.get("status"),
+        "roster_code": roster.get("code"),
+    }
+
+
+@router.delete("/encoder-declaration")
+async def clear_cabinet_encoder_declaration(request: Request):
+    """Relearn door: clear the declaration only after a cabinet hardware change."""
+
+    _require_setup_route_gate(
+        request,
+        scope="config",
+        mutation_action="console_wizard.encoder_declaration",
+    )
+    cleared = encoder_declaration_store.clear_encoder_declaration(
+        _drive_root(request)
+    )
+    return {"status": "cleared" if cleared else "not_declared"}
 
 
 
@@ -6227,16 +6811,52 @@ async def cemu_controller_profile_preview(
     warnings.extend(_cemu_preview_route_warning_for_preflight(preview))
     warnings.extend(_cemu_preview_current_hash_warning(preview, fingerprints))
     user_profile_id = body.get("user_profile_id")
+    requested_device_id = body.get("device_id")
     binding = _manager(request).cemu_profile_binding(
         user_profile_id=user_profile_id if isinstance(user_profile_id, str) else None,
+        device_id=requested_device_id if isinstance(requested_device_id, str) else None,
     )
+    controller_binding = binding.get("controller_binding")
+    controller_binding = (
+        controller_binding if isinstance(controller_binding, Mapping) else {}
+    )
+    resolved_device_id = str(controller_binding.get("device_id") or "").strip()
+    validated_device_id = (
+        resolved_device_id
+        if isinstance(requested_device_id, str)
+        and resolved_device_id == requested_device_id
+        else None
+    )
+    blockers = list(binding.get("blockers") or [])
+    if requested_device_id is None and not any(
+        blocker.get("code") == "device_selection_required"
+        for blocker in blockers
+        if isinstance(blocker, Mapping)
+    ):
+        blockers.append(
+            {
+                "code": "device_selection_required",
+                "reason": "Select a currently connected Controller Wizard gamepad before applying Cemu configuration.",
+            }
+        )
+    elif requested_device_id is not None and validated_device_id is None and not any(
+        blocker.get("code") == "controller_device_changed"
+        for blocker in blockers
+        if isinstance(blocker, Mapping)
+    ):
+        blockers.append(
+            {
+                "code": "controller_device_changed",
+                "reason": "The selected controller is no longer the reviewed live device.",
+            }
+        )
     warnings.extend(
         {
             "source": "controller_binding",
             "code": str(blocker.get("code") or "binding_blocked"),
             "reason": str(blocker.get("reason") or "Cemu controller binding is blocked."),
         }
-        for blocker in binding.get("blockers") or []
+        for blocker in blockers
     )
 
     return {
@@ -6248,7 +6868,11 @@ async def cemu_controller_profile_preview(
         "config_kind": config_kind,
         "preview": _cemu_public_preview_envelope(preview),
         "fingerprints": fingerprints,
-        "safe_to_apply": binding.get("safe_to_apply") is True,
+        "safe_to_apply": (
+            binding.get("safe_to_apply") is True
+            and validated_device_id is not None
+        ),
+        "device_id": validated_device_id,
         "user_profile_id": binding.get("user_profile_id"),
         "controller_profile_id": binding.get("controller_profile_id"),
         "controller_profile_name": binding.get("controller_profile_name"),
@@ -6256,7 +6880,7 @@ async def cemu_controller_profile_preview(
         "controller_binding_fingerprint": binding.get("controller_binding_fingerprint"),
         "mapping_coverage": binding.get("mapping_coverage"),
         "game_profile_overrides": binding.get("game_profile_overrides") or [],
-        "blockers": binding.get("blockers") or [],
+        "blockers": blockers,
         "warnings": warnings,
         "safety": safety,
         "next_recommended_action": "operator_reviews_preview_before_apply_plan",
@@ -6395,34 +7019,16 @@ async def sync_from_chuck(
     request: Request,
     payload: SyncRequest = Body(default_factory=SyncRequest),
 ):
-    """Detect controls.json changes and regenerate configs (CW-08/CW-09)."""
-    require_scope(request, "config" if not payload.dry_run else "state")
-    if not payload.dry_run:
-        reject_voice_write(request, "console_wizard.sync_from_chuck")
-    manager = _manager(request)
-    device_id = request.headers.get("x-device-id")
-    if not payload.dry_run:
-        if not payload.confirmed or not payload.preview_fingerprint:
-            raise HTTPException(status_code=409, detail="A reviewed sync preview and explicit confirmation are required.")
-        current_preview = manager.sync_from_chuck(
-            payload.emulators,
-            force=False,
-            dry_run=True,
-            device_id=device_id,
-        )
-        current_fingerprint = manager.preview_fingerprint(
-            context="chuck",
-            results=current_preview.get("results") or [],
-        )
-        if current_fingerprint != payload.preview_fingerprint:
-            raise HTTPException(status_code=409, detail="Chuck sync preview is stale. Refresh preview before applying.")
-    result = manager.sync_from_chuck(payload.emulators, force=payload.force, dry_run=payload.dry_run, device_id=device_id)
-    if payload.dry_run:
-        result["preview_fingerprint"] = manager.preview_fingerprint(
-            context="chuck",
-            results=result.get("results") or [],
-        )
-    return result
+    """Retire the Chuck subset writer. Configure All is the only customer door."""
+
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "blocked",
+            "code": "legacy_batch_disabled",
+            "message": "Use Configure All Wizard Targets instead.",
+        },
+    )
 
 
 @router.get("/status/chuck", response_model=ChuckStatusResponse)

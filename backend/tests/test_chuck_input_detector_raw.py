@@ -1,4 +1,5 @@
 import json
+import threading
 
 from backend.routers.chuck_hardware import _register_input_event_handler
 from backend.services.chuck.input_detector import InputDetectionService, detect_input_mode
@@ -404,6 +405,50 @@ def test_device_scanner_xinput_enumeration_does_not_reset_live_pygame_handles(mo
 
     assert fake_pygame.joystick.quit_calls == 0
     assert devices[0]["product"] == "Fake XInput Pad"
+
+
+def test_scanner_and_chuck_run_on_the_same_sdl_owner_thread(monkeypatch):
+    import backend.services.device_scanner as device_scanner
+    import backend.services.chuck.input_detector as input_detector
+
+    scanner_entered = threading.Event()
+    release_scanner = threading.Event()
+    listener_entered = threading.Event()
+    callback_threads = []
+    caller_threads = []
+
+    def blocked_scan():
+        callback_threads.append(threading.get_ident())
+        scanner_entered.set()
+        assert release_scanner.wait(timeout=2.0)
+        return []
+
+    monkeypatch.setattr(device_scanner, "_xinput_enumeration_unlocked", blocked_scan)
+    scanner_thread = threading.Thread(target=device_scanner._xinput_enumeration)
+
+    def listener_transaction():
+        caller_threads.append(threading.get_ident())
+
+        def listener_callback():
+            callback_threads.append(threading.get_ident())
+            listener_entered.set()
+
+        input_detector.run_on_sdl_thread(listener_callback)
+
+    listener_thread = threading.Thread(target=listener_transaction)
+    scanner_thread.start()
+    assert scanner_entered.wait(timeout=1.0)
+    listener_thread.start()
+    assert listener_entered.wait(timeout=0.05) is False
+    release_scanner.set()
+    scanner_thread.join(timeout=1.0)
+    listener_thread.join(timeout=1.0)
+
+    assert scanner_thread.is_alive() is False
+    assert listener_thread.is_alive() is False
+    assert listener_entered.is_set() is True
+    assert len(set(callback_threads)) == 1
+    assert callback_threads[0] not in caller_threads
 
 
 def test_gamepad_listener_recovers_after_pygame_handle_invalidation(tmp_path, monkeypatch):

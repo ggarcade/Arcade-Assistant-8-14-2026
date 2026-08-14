@@ -31,6 +31,7 @@ from backend.services.dewey_intent_classifier import ROUTE_REGISTRY
 from backend.services.controller_shared import reject_voice_write
 from backend.services.drive_a_ai_client import SecureAIClient
 from backend.services.policies import require_scope
+from backend.services.tendency_service import get_tendency_service
 
 router = APIRouter(prefix="/api/local/dewey", tags=["dewey"])
 logger = logging.getLogger(__name__)
@@ -477,6 +478,27 @@ def get_tendency_file_path(profile_id: str) -> str:
     return os.path.join(PROFILES_ROOT, profile_id, "tendencies.json")
 
 
+def _default_trivia_stats() -> Dict[str, Any]:
+    return {
+        "preferred_category": "mixed",
+        "preferred_difficulty": "medium",
+        "lifetime": {
+            "total_questions": 0,
+            "total_correct": 0,
+            "best_score": 0,
+            "best_streak": 0,
+        },
+        "recent_sessions": [],
+    }
+
+
+def _validated_tendency_profile_id(service: Any, profile_id: str) -> str:
+    try:
+        return service._validated_profile_id(profile_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def load_tendencies(profile_id: str) -> dict:
     """Load tendencies.json for a profile"""
     file_path = get_tendency_file_path(profile_id)
@@ -487,17 +509,7 @@ def load_tendencies(profile_id: str) -> dict:
             "profile_id": profile_id,
             "dewey": {
                 "tournament_history": [],
-                "trivia_stats": {
-                    "preferred_category": "mixed",
-                    "preferred_difficulty": "medium",
-                    "lifetime": {
-                        "total_questions": 0,
-                        "total_correct": 0,
-                        "best_score": 0,
-                        "best_streak": 0
-                    },
-                    "recent_sessions": []
-                }
+                "trivia_stats": _default_trivia_stats(),
             }
         }
 
@@ -622,19 +634,18 @@ async def get_trivia_stats(profile_id: str):
     """
     Get trivia statistics for a profile
     """
-    tendencies = load_tendencies(profile_id)
-
-    trivia_stats = tendencies.get("dewey", {}).get("trivia_stats", {
-        "preferred_category": "mixed",
-        "preferred_difficulty": "medium",
-        "lifetime": {
-            "total_questions": 0,
-            "total_correct": 0,
-            "best_score": 0,
-            "best_streak": 0
-        },
-        "recent_sessions": []
-    })
+    service = get_tendency_service()
+    profile_id = _validated_tendency_profile_id(service, profile_id)
+    try:
+        dewey_data = service.get_existing_panel_data(profile_id, "dewey")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Dewey trivia statistics could not be read: {exc}",
+        ) from exc
+    trivia_stats = dewey_data.get("trivia_stats")
+    if not isinstance(trivia_stats, dict):
+        trivia_stats = _default_trivia_stats()
 
     return {
         "profile_id": profile_id,
@@ -666,62 +677,64 @@ async def save_trivia_stats(
     # turns are rejected here. The Pydantic body is named `request`, so the
     # FastAPI Request is `http_request`.
     reject_voice_write(http_request, "dewey.trivia.save_stats")
-    tendencies = load_tendencies(request.profile_id)
+    require_scope(http_request, "state")
+    service = get_tendency_service()
+    profile_id = _validated_tendency_profile_id(service, request.profile_id)
 
-    # Ensure dewey namespace exists
-    if "dewey" not in tendencies:
-        tendencies["dewey"] = {
-            "tournament_history": [],
-            "trivia_stats": {
-                "preferred_category": "mixed",
-                "preferred_difficulty": "medium",
-                "lifetime": {
-                    "total_questions": 0,
-                    "total_correct": 0,
-                    "best_score": 0,
-                    "best_streak": 0
-                },
-                "recent_sessions": []
-            }
-        }
+    try:
+        # Keep Dewey's read/modify/save inside the canonical per-profile transaction.
+        with service.mutation_lock(profile_id):
+            tendencies = service.load(profile_id)
+            panels = tendencies.setdefault("panels", {})
+            if not isinstance(panels, dict):
+                raise ValueError("Canonical tendency panels namespace is invalid")
+            dewey_data = panels.setdefault("dewey", {})
+            if not isinstance(dewey_data, dict):
+                raise ValueError("Canonical Dewey tendency namespace is invalid")
 
-    trivia_stats = tendencies["dewey"].get("trivia_stats", {})
+            trivia_stats = dewey_data.get("trivia_stats")
+            if trivia_stats is None:
+                trivia_stats = _default_trivia_stats()
+            elif not isinstance(trivia_stats, dict):
+                raise ValueError("Canonical Dewey trivia statistics are invalid")
 
-    # Update preferred settings
-    session = request.session_data
-    trivia_stats["preferred_category"] = session.get("category", "mixed")
-    trivia_stats["preferred_difficulty"] = session.get("difficulty", "medium")
+            session = request.session_data
+            trivia_stats["preferred_category"] = session.get("category", "mixed")
+            trivia_stats["preferred_difficulty"] = session.get("difficulty", "medium")
 
-    # Update lifetime stats
-    lifetime = trivia_stats.get("lifetime", {
-        "total_questions": 0,
-        "total_correct": 0,
-        "best_score": 0,
-        "best_streak": 0
-    })
+            lifetime = trivia_stats.get("lifetime")
+            if lifetime is None:
+                lifetime = _default_trivia_stats()["lifetime"]
+            elif not isinstance(lifetime, dict):
+                raise ValueError("Canonical Dewey lifetime statistics are invalid")
+            lifetime["total_questions"] += session.get("questions_answered", 0)
+            lifetime["total_correct"] += session.get("correct_answers", 0)
+            lifetime["best_score"] = max(lifetime.get("best_score", 0), session.get("score", 0))
+            lifetime["best_streak"] = max(lifetime.get("best_streak", 0), session.get("best_streak", 0))
+            trivia_stats["lifetime"] = lifetime
 
-    lifetime["total_questions"] += session.get("questions_answered", 0)
-    lifetime["total_correct"] += session.get("correct_answers", 0)
-    lifetime["best_score"] = max(lifetime.get("best_score", 0), session.get("score", 0))
-    lifetime["best_streak"] = max(lifetime.get("best_streak", 0), session.get("best_streak", 0))
+            recent = trivia_stats.get("recent_sessions")
+            if recent is None:
+                recent = []
+            elif not isinstance(recent, list):
+                raise ValueError("Canonical Dewey recent sessions are invalid")
+            recent.append({
+                **session,
+                "timestamp": datetime.utcnow().isoformat() + "Z",
+            })
+            trivia_stats["recent_sessions"] = recent[-10:]
 
-    trivia_stats["lifetime"] = lifetime
-
-    # Add to recent sessions (keep last 10)
-    recent = trivia_stats.get("recent_sessions", [])
-    recent.append({
-        **session,
-        "timestamp": datetime.utcnow().isoformat() + "Z"
-    })
-    trivia_stats["recent_sessions"] = recent[-10:]  # Keep only last 10 sessions
-
-    # Save back to tendencies
-    tendencies["dewey"]["trivia_stats"] = trivia_stats
-    save_tendencies(request.profile_id, tendencies)
+            dewey_data["trivia_stats"] = trivia_stats
+            service.save(profile_id, tendencies)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Dewey trivia statistics were not changed: {exc}",
+        ) from exc
 
     return {
         "success": True,
-        "profile_id": request.profile_id,
+        "profile_id": profile_id,
         "updated_stats": trivia_stats,
         "device_id": x_device_id
     }

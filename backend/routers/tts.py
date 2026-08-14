@@ -67,7 +67,7 @@ async def text_to_speech(request: Request, payload: TTSRequest):
 
     Priority:
     1. Explicit voice_id (direct ElevenLabs ID)
-    2. voice_profile mapping (e.g., 'chuck' → 'f5HLTX707KIM4SzJYzSz')
+    2. voice_profile mapping (see _get_voice_profiles above for the live ids)
     3. Default voice
     """
     supabase_url = os.getenv("SUPABASE_URL")

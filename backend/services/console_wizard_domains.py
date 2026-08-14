@@ -75,6 +75,21 @@ PCSX2_PORTABLE_CONFIG_HINTS: Sequence[str] = (
     "Emulators/PCSX2/inis/PCSX2.ini",
 )
 
+GOLDEN_REFERENCE_WIZARD_INVENTORY_VERSION = "golden_reference_wizard_lanes.v1"
+GOLDEN_REFERENCE_WIZARD_LANES_V1 = {
+    "multiplayer": (
+        "retroarch",
+        "dolphin",
+        "pcsx2",
+        "cemu",
+        "rpcs3",
+        "redream",
+        "duckstation",
+        "yuzu",
+    ),
+    "single_player": ("ppsspp",),
+}
+
 
 @dataclass(frozen=True)
 class ControllerConfigKnowledge:
@@ -1285,6 +1300,17 @@ def _as_path(value: Any) -> Optional[Path]:
         return None
 
 
+def _discovery_path_exists(value: Any, drive_root: Path) -> bool:
+    path = _as_path(value)
+    if path is None:
+        return False
+    candidate = path if path.is_absolute() else Path(drive_root) / path
+    try:
+        return candidate.resolve().exists()
+    except (OSError, RuntimeError):
+        return False
+
+
 def _first_discovery(discovered_infos: Iterable[Any]) -> Dict[str, Any]:
     first_by_id: Dict[str, Any] = {}
     for info in discovered_infos:
@@ -1578,6 +1604,56 @@ def build_console_wizard_domain_inventory(
     return sorted(records, key=lambda item: (item["sort_rank"], item["id"]))
 
 
+def build_golden_reference_wizard_capabilities(
+    drive_root: Path,
+    discovered_infos: Optional[Iterable[Any]] = None,
+    registry: Optional[EmulatorRegistry] = None,
+    profiles_dir: Path = PROFILE_DIR,
+) -> List[Dict[str, Any]]:
+    """Return the exact V1 certification inventory without broad-domain inference.
+
+    Registry/profile arguments mirror the broad inventory API for callers, but
+    neither can add domains or infer player certification. Discovery contributes
+    only install evidence from the actual ``EmulatorInfo`` path fields.
+    """
+
+    # ponytail: keep the compatibility signature; the locked inventory must not
+    # inherit registry/profile membership or profile-supported player counts.
+    _ = (registry, profiles_dir)
+    installed_domain_ids: Set[str] = set()
+    for info in discovered_infos or ():
+        discovered_id = normalize_domain_id(getattr(info, "type", ""))
+        if not discovered_id or getattr(info, "enabled", True) is False:
+            continue
+        has_install_evidence = any(
+            _discovery_path_exists(getattr(info, field_name, None), drive_root)
+            for field_name in ("path", "executable", "config_path")
+        )
+        if has_install_evidence:
+            installed_domain_ids.add(base_domain_id(discovered_id))
+
+    capabilities: List[Dict[str, Any]] = []
+    for inventory_lane, domain_ids in GOLDEN_REFERENCE_WIZARD_LANES_V1.items():
+        multiplayer = inventory_lane == "multiplayer"
+        for domain_id in domain_ids:
+            capabilities.append(
+                {
+                    "domain_id": domain_id,
+                    "certification_inventory": GOLDEN_REFERENCE_WIZARD_INVENTORY_VERSION,
+                    "ownership_lane": LANE_WIZARD_CONSOLE,
+                    "installed": domain_id in installed_domain_ids,
+                    "player_contract": "p1_p2" if multiplayer else "p1_only_inherent",
+                    "required_external_gamepad_players": [1, 2] if multiplayer else [1],
+                    "certified_external_gamepad_players": [],
+                    "certification_status": "pending_native_proof",
+                    "binding_mode": "server_resolved_live",
+                    "requires_live_rebind": True,
+                    "clone_safe": True,
+                }
+            )
+    return capabilities
+
+
 def domain_policy_for(domain_id: str) -> DomainPolicy:
     """Return explicit policy or a conservative unsupported policy."""
 
@@ -1620,8 +1696,8 @@ def _build_domain_record(
     )
     config_format = policy.config_format or (profile.config_format if profile else None)
 
-    install_path = _as_path(getattr(discovery, "install_path", None)) if discovery else None
-    executable_path = _as_path(getattr(discovery, "executable_path", None)) if discovery else None
+    install_path = _as_path(getattr(discovery, "path", None)) if discovery else None
+    executable_path = _as_path(getattr(discovery, "executable", None)) if discovery else None
     config_path = _as_path(getattr(discovery, "config_path", None)) if discovery else None
 
     install_hints = _merge_hints(policy.install_path_hints, _registry_install_hints(pattern, display_name))

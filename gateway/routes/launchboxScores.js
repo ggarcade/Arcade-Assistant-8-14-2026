@@ -12,9 +12,19 @@ const router = express.Router();
 // Used only to restore friendly 200+{cached:true} on subsequent failure.
 const _scoreGetCache = new Map();
 
-async function proxyToBackend(req, res, path) {
+async function proxyToBackend(req, res, path, { systemEvent = false } = {}) {
   const isGet = req.method === 'GET';
   const cacheKey = isGet ? path : null;
+  const inboundTurnMode = String(req.headers['x-turn-mode'] || '').trim().toLowerCase();
+
+  if (systemEvent && inboundTurnMode && inboundTurnMode !== 'system') {
+    res.status(403).json({
+      success: false,
+      error: 'system_event_required',
+      message: 'Launch events are accepted only from the cabinet game lifecycle'
+    });
+    return;
+  }
 
   try {
     const fastapiUrl = req.app.locals.fastapiUrl || 'http://127.0.0.1:8000';
@@ -22,8 +32,10 @@ async function proxyToBackend(req, res, path) {
 
     const headers = {
       'x-device-id': resolveRequestDeviceId(req) || 'UNPROVISIONED',
-      'x-panel': req.headers['x-panel'] || 'scorekeeper',
-      'x-scope': req.headers['x-scope'] || 'local',
+      'x-panel': req.headers['x-panel'] || (systemEvent ? 'launchbox' : 'scorekeeper'),
+      'x-scope': systemEvent ? 'state' : (req.headers['x-scope'] || 'local'),
+      'x-turn-mode': systemEvent ? 'system' : (req.headers['x-turn-mode'] || 'chat'),
+      ...(systemEvent ? { 'x-aa-system-origin': 'launchbox-scores' } : {}),
       'content-type': 'application/json'
     };
 
@@ -99,11 +111,11 @@ router.post('/submit',
 );
 
 router.post('/events/launch-start', async (req, res) => {
-  return proxyToBackend(req, res, '/events/launch-start');
+  return proxyToBackend(req, res, '/events/launch-start', { systemEvent: true });
 });
 
 router.post('/events/launch-end', async (req, res) => {
-  return proxyToBackend(req, res, '/events/launch-end');
+  return proxyToBackend(req, res, '/events/launch-end', { systemEvent: true });
 });
 
 export default router;

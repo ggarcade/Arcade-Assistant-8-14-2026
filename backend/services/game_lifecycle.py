@@ -16,32 +16,60 @@ Architecture:
 
 import asyncio
 import logging
-import os
 import psutil
+import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from dataclasses import dataclass, field
 import httpx
 
 from backend.constants.drive_root import get_drive_root
-from backend.services.led_priority_arbiter import get_led_arbiter, LEDPriority
 from backend.services.led_blinky_translator import resolve_animation_code
 from backend.services.blinky_service import BlinkyProcessManager
 from backend.services.score_tracking import CanonicalGameEvent, get_score_tracking_service
 
 logger = logging.getLogger(__name__)
 
-ANIMATION_COLOR_MAP: Dict[str, Tuple[int, int, int]] = {
-    "1": (0xF5, 0x9E, 0x0B),  # idle/default amber
-    "2": (0xEF, 0x44, 0x44),  # shooter red
-    "3": (0xF9, 0x73, 0x16),  # fighting orange
-    "4": (0x06, 0xB6, 0xD4),  # racing cyan
-    "5": (0x22, 0xC5, 0x5E),  # sports green
-    "9": (0xD9, 0x46, 0xEF),  # voice active magenta
-    "129": (0xD9, 0x46, 0xEF),  # strobe/ack pulse rendered as Vicky magenta on HID path
-}
 
+def get_led_arbiter():
+    """Fail closed for legacy callers; lifecycle output is commercial-only."""
+    raise RuntimeError(
+        "Legacy lifecycle LED arbiter access is disabled; use BlinkyProcessManager"
+    )
+
+
+_game_exit_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+_game_exit_locks_guard = threading.Lock()
+
+
+def _game_exit_lock_for_running_loop() -> asyncio.Lock:
+    """Return an exit lock owned by the caller's event loop."""
+    loop = asyncio.get_running_loop()
+    with _game_exit_locks_guard:
+        lock = _game_exit_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _game_exit_locks[loop] = lock
+        return lock
+
+
+async def restore_game_lighting_on_exit() -> Dict[str, Any]:
+    """Serialize exit restores and recheck state after acquiring ownership."""
+    async with _game_exit_lock_for_running_loop():
+        manager = BlinkyProcessManager.get_existing_instance()
+        if manager is None or not manager.has_game_lighting_state():
+            return {
+                "success": True,
+                "event": "game_stop",
+                "noop": True,
+                "restore_state": "noop",
+                "message": "No active game lighting",
+            }
+        return await manager.game_stop(reason="game_exit")
 
 def get_animation_for_game(tags: list) -> str:
     """Select the best LEDBlinky animation code based on a game's genre tags.
@@ -87,14 +115,12 @@ class GameLifecycleService:
         self._monitor_task: Optional[asyncio.Task] = None
         self._running = False
         self._poll_interval = 2.0  # seconds
-        self._led_callback_registered = False
     
     async def start(self) -> None:
         """Start the background monitor."""
         if self._running:
             return
 
-        self._ensure_led_callback_registered()
         self._running = True
         self._monitor_task = asyncio.create_task(self._monitor_loop())
         logger.info("GameLifecycleService started")
@@ -123,6 +149,8 @@ class GameLifecycleService:
         player: Optional[str] = None,
         session_id: Optional[str] = None,
         tags: Optional[List[str]] = None,
+        *,
+        dispatch_commercial_lighting: bool = True,
     ) -> None:
         """
         Start tracking a game launch.
@@ -176,81 +204,22 @@ class GameLifecycleService:
         except Exception as tracking_error:
             logger.warning(f"Score tracking launch record failed: {tracking_error}")
 
-        try:
-            self._ensure_led_callback_registered()
-            animation = get_animation_for_game(tracked.tags)
-            arbiter = get_led_arbiter()
-            asyncio.create_task(
-                arbiter.claim(
-                    LEDPriority.GAME,
-                    animation_code=animation,
-                    label=f"Game: {game_title}",
-                )
-            )
-        except Exception as e:
-            logger.warning(f"LED arbiter claim failed (non-fatal): {e}")
-
-        try:
-            blinky = BlinkyProcessManager.get_instance()
-            # WHY(LED-IDENTITY-1): the old 'commercial_ready' gate required an
-            # FE session nothing ever started, so launch lighting was silently
-            # skipped. The manager now ensures its own FE session; the only
-            # precondition left is that LEDBlinky.exe exists.
-            if rom_name and getattr(blinky, "is_available", False):
+        if dispatch_commercial_lighting and rom_name:
+            try:
+                blinky = BlinkyProcessManager.get_instance()
                 asyncio.create_task(blinky.game_launch(rom_name, emulator or "MAME"))
-        except Exception as e:
-            logger.warning(f"[LED] LEDBlinky game_launch failed: {e}")
+            except Exception as e:
+                logger.warning(f"[LED] LEDBlinky game_launch failed: {e}")
 
     def _ensure_led_callback_registered(self) -> None:
-        """Register the LED arbiter callback once per process.
+        """Reject the retired lifecycle callback without touching hardware.
 
-        The arbiter speaks in LEDBlinky animation codes, while the native
-        hardware service writes direct RGB values per port. This adapter keeps
-        the callback registration local to the lifecycle service and works in
-        both mock and native hardware modes.
+        Kept as a compatibility boundary for older callers. Commercial
+        LEDBlinky is the only supported lifecycle output owner.
         """
-        if self._led_callback_registered:
-            return
-
-        try:
-            from backend.services.led_hardware import LEDHardwareService
-
-            led_hardware = LEDHardwareService()
-            arbiter = get_led_arbiter()
-
-            async def fire_animation(animation_code: str, rom_name: Optional[str] = None) -> None:
-                try:
-                    if os.getenv("AA_DISABLE_NATIVE_LED", "1") == "1":
-                        logger.info(
-                            "[MOCK][LEDArbiter] Fire callback invoked",
-                            extra={"animation_code": animation_code, "rom_name": rom_name},
-                        )
-                        return
-
-                    color = ANIMATION_COLOR_MAP.get(str(animation_code), ANIMATION_COLOR_MAP["1"])
-                    ports = led_hardware.get_devices()
-                    if not ports:
-                        logger.warning("LED arbiter fire skipped - no LED devices detected")
-                        return
-
-                    for device in ports:
-                        device_id = int(device.get("id", 0))
-                        max_ports = min(int(device.get("ports", 0) or 0), 16)
-                        for port in range(1, max_ports + 1):
-                            led_hardware.write_port(device_id, port, color)
-
-                    logger.info(
-                        "LED arbiter fired",
-                        extra={"animation_code": animation_code, "rom_name": rom_name},
-                    )
-                except Exception as fire_exc:
-                    logger.warning(f"[LEDFireCallback] Failed to fire LED command: {fire_exc}")
-
-            arbiter.set_fire_callback(fire_animation)
-            self._led_callback_registered = True
-            logger.info("[LEDArbiter] Fire callback registered Ã¢â‚¬â€ LED commands will now execute")
-        except Exception as exc:
-            logger.warning(f"Failed to register LED arbiter callback: {exc}")
+        raise RuntimeError(
+            "Native lifecycle LED callbacks are disabled; use BlinkyProcessManager"
+        )
 
     def untrack_game(self, pid: int) -> Optional[TrackedGame]:
         """Stop tracking a game and return its info."""
@@ -299,23 +268,39 @@ class GameLifecycleService:
         """Handle game exit - detect crashes, trigger remediation, or score capture."""
         play_duration = (datetime.now(timezone.utc) - tracked.started_at).total_seconds()
         tracking_service = None
+        session = None
+        score_session_claimed = False
         try:
             tracking_service = get_score_tracking_service(get_drive_root(context="game_lifecycle on_game_exit"))
         except Exception as tracking_error:
             logger.warning(f"Score tracking service unavailable during exit handling: {tracking_error}")
 
-        try:
-            arbiter = get_led_arbiter()
-            await arbiter.release(LEDPriority.GAME)
-        except Exception as e:
-            logger.warning(f"LED arbiter release failed (non-fatal): {e}")
+        if tracking_service:
+            try:
+                session = tracking_service.close_session(
+                    session_id=tracked.session_id,
+                    game_id=tracked.game_id,
+                    title=tracked.game_title,
+                    pid=tracked.pid,
+                    rom_name=tracked.rom_name,
+                )
+            except Exception as tracking_error:
+                logger.warning(f"Score tracking close session failed: {tracking_error}")
+                tracking_service = None
+            else:
+                score_session_claimed = bool(session)
 
         try:
-            blinky = BlinkyProcessManager.get_instance()
-            if blinky.has_game_lighting_state():
-                await blinky.game_stop()
+            await restore_game_lighting_on_exit()
         except Exception as e:
             logger.warning(f"[LED] LEDBlinky game_stop failed: {e}")
+
+        if not score_session_claimed:
+            logger.info(
+                "No open score session for %s - LED restore checked; skipping duplicate score side effects",
+                tracked.game_title,
+            )
+            return
 
         logger.info(
             f"Game exited: {tracked.game_title} after {play_duration:.0f}s "
@@ -352,22 +337,14 @@ class GameLifecycleService:
                     })
                 except Exception as ws_err:
                     logger.debug(f"Doc WS broadcast skipped: {ws_err}")
-                if tracking_service:
+                if tracking_service and session:
                     try:
-                        session = tracking_service.close_session(
-                            session_id=tracked.session_id,
-                            game_id=tracked.game_id,
-                            title=tracked.game_title,
-                            pid=tracked.pid,
-                            rom_name=tracked.rom_name,
+                        tracking_service.record_failure(
+                            session,
+                            strategy_name="none",
+                            reason="early_exit_or_crash",
+                            details=f"Game exited within {play_duration:.1f}s",
                         )
-                        if session:
-                            tracking_service.record_failure(
-                                session,
-                                strategy_name="none",
-                                reason="early_exit_or_crash",
-                                details=f"Game exited within {play_duration:.1f}s",
-                            )
                     except Exception as tracking_error:
                         logger.warning(f"Score tracking early-exit failure recording failed: {tracking_error}")
                 await self._log_game_session(tracked, play_duration)
@@ -376,19 +353,6 @@ class GameLifecycleService:
             logger.debug("launch_remediation not available - skipping crash detection")
         except Exception as exc:
             logger.error(f"Remediation check failed: {exc}")
-
-        session = None
-        try:
-            if tracking_service:
-                session = tracking_service.close_session(
-                    session_id=tracked.session_id,
-                    game_id=tracked.game_id,
-                    title=tracked.game_title,
-                    pid=tracked.pid,
-                    rom_name=tracked.rom_name,
-                )
-        except Exception as tracking_error:
-            logger.warning(f"Score tracking close session failed: {tracking_error}")
 
         if tracked.is_mame:
             logger.debug("MAME game - score handled by Lua plugin")
@@ -469,12 +433,33 @@ class GameLifecycleService:
             from backend.services.hiscore_watcher import get_watcher
 
             watcher = get_watcher()
-            result = watcher.sync_all()
-            games = list(result.keys()) if isinstance(result, dict) else []
+            games = []
+            entries = []
+            if tracked.rom_name:
+                extract_for_rom = getattr(watcher, "extract_for_rom", None)
+                if callable(extract_for_rom):
+                    try:
+                        targeted = extract_for_rom(tracked.rom_name)
+                        if isinstance(targeted, dict) and isinstance(targeted.get("entries"), list):
+                            entries = targeted["entries"]
+                            if entries:
+                                games = [tracked.rom_name]
+                    except Exception as targeted_error:
+                        logger.warning(
+                            "Targeted MAME hiscore extraction failed for %s: %s",
+                            tracked.rom_name,
+                            targeted_error,
+                        )
+
+            if not entries:
+                result = watcher.sync_all()
+                games = list(result.keys()) if isinstance(result, dict) else []
+                if tracked.rom_name:
+                    entries = watcher.get_game_scores(tracked.rom_name)
+
             top_entry = None
             strategy_name = "mame_hiscore"
             if tracked.rom_name:
-                entries = watcher.get_game_scores(tracked.rom_name)
                 if entries:
                     top_entry = entries[0]
                     if str(top_entry.get("source", "")).lower() in {"mame_lua", "arcade_assistant_scores"}:
@@ -711,6 +696,8 @@ def track_game_launch(
     player: Optional[str] = None,
     session_id: Optional[str] = None,
     tags: Optional[List[str]] = None,
+    *,
+    dispatch_commercial_lighting: bool = True,
 ) -> None:
     """Convenience function to track a game launch."""
     service = get_game_lifecycle()
@@ -721,18 +708,16 @@ def track_game_launch(
     except RuntimeError:
         pass
     service.track_game(
-        game_id,
-        game_title,
-        platform,
-        pid,
-        emulator,
-        rom_name,
-        source,
-        launch_method,
-        player,
-        session_id,
-        tags,
+        game_id=game_id,
+        game_title=game_title,
+        platform=platform,
+        pid=pid,
+        emulator=emulator,
+        rom_name=rom_name,
+        source=source,
+        launch_method=launch_method,
+        player=player,
+        session_id=session_id,
+        tags=tags,
+        dispatch_commercial_lighting=dispatch_commercial_lighting,
     )
-
-
-

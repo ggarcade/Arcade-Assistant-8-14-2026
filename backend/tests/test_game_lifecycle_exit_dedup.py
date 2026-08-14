@@ -66,13 +66,21 @@ def _tracked_game(*, is_mame=False):
     )
 
 
-async def _prepare_pid_service(monkeypatch, tracking_service, calls):
+async def _prepare_pid_service(monkeypatch, tracking_service, calls, *, lighting_active=True):
     service = GameLifecycleService()
+    lighting_state = {"active": lighting_active}
 
     monkeypatch.setattr(lifecycle_service, "get_led_arbiter", lambda: FakeArbiter())
     monkeypatch.setattr(lifecycle_service.BlinkyProcessManager, "get_instance", staticmethod(lambda: FakeBlinky()))
     monkeypatch.setattr(lifecycle_service, "get_drive_root", lambda context=None: Path("W:/Arcade Assistant Master Build"))
     monkeypatch.setattr(lifecycle_service, "get_score_tracking_service", lambda _root: tracking_service)
+
+    async def fake_restore():
+        if not lighting_state["active"]:
+            return {"success": True, "event": "game_stop", "noop": True}
+        lighting_state["active"] = False
+        calls.append("pid_restore")
+        return {"success": True, "event": "game_stop"}
 
     async def fake_vision(_tracked):
         calls.append("pid_vision")
@@ -98,6 +106,7 @@ async def _prepare_pid_service(monkeypatch, tracking_service, calls):
     monkeypatch.setattr(service, "_announce_score", fake_announce)
     monkeypatch.setattr(service, "_sync_mame_hiscores", fake_mame)
     monkeypatch.setattr(service, "_log_game_session", fake_log)
+    monkeypatch.setattr(lifecycle_service, "restore_game_lighting_on_exit", fake_restore)
     return service
 
 
@@ -126,7 +135,12 @@ async def test_plugin_stop_first_then_pid_exit_skips_pid_score_side_effects(monk
     )
 
     plugin_result = await lifecycle_router._bridge_on_game_stop()
-    pid_service = await _prepare_pid_service(monkeypatch, tracking, calls)
+    pid_service = await _prepare_pid_service(
+        monkeypatch,
+        tracking,
+        calls,
+        lighting_active=False,
+    )
     await pid_service._on_game_exit(_tracked_game())
 
     assert plugin_result == "captured_auto"
@@ -165,7 +179,7 @@ async def test_pid_exit_first_then_plugin_stop_does_not_repeat_score_side_effect
 
     plugin_result = await lifecycle_router._bridge_on_game_stop()
 
-    assert calls == ["pid_vision", "pid_submit", "pid_announce", "pid_log"]
+    assert calls == ["pid_restore", "pid_vision", "pid_submit", "pid_announce", "pid_log"]
     assert plugin_result == "already_closed"
     assert tracking.close_calls == 2
     assert tracking.auto_capture_calls == 1
@@ -180,7 +194,7 @@ async def test_pid_exit_active_mame_session_still_runs_mame_sync(monkeypatch):
 
     await pid_service._on_game_exit(_tracked_game(is_mame=True))
 
-    assert calls == ["pid_mame", "pid_log"]
+    assert calls == ["pid_restore", "pid_mame", "pid_log"]
     assert tracking.close_calls == 1
     assert tracking.auto_capture_calls == 1
     assert tracking.pending_review_calls == 0
@@ -196,7 +210,7 @@ async def test_pid_exit_already_closed_skips_mame_sync_and_vision(monkeypatch):
     await pid_service._on_game_exit(_tracked_game())
     await pid_service._on_game_exit(_tracked_game(is_mame=True))
 
-    assert calls == []
+    assert calls == ["pid_restore"]
     assert tracking.close_calls == 2
     assert tracking.auto_capture_calls == 0
     assert tracking.pending_review_calls == 0

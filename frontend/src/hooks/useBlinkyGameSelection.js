@@ -21,6 +21,9 @@ const getApiBase = () => {
 }
 
 const FRONTEND_DEBOUNCE_MS = 100
+const FOCUS_STATUS_MAX_POLLS = 10
+const FOCUS_STATUS_POLL_MS = 500
+const LIGHTING_MODES = new Set(['default', 'preview', 'running', 'restore_failed'])
 
 const cleanText = (value) => {
     if (value === null || value === undefined) return ''
@@ -120,12 +123,62 @@ const toGamePayload = (gameOrRom, emulator = 'MAME') => {
     }
 }
 
-export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
+export function useBlinkyGameSelection({
+    onToast = () => { },
+    onAnnounce = () => { }
+} = {}) {
     const [isLoading, setIsLoading] = useState(false)
     const [lastSelectedGame, setLastSelectedGame] = useState(null)
+    const [lightingMode, setLightingMode] = useState('default')
+    const lightingModeRef = useRef('default')
     const debounceTimerRef = useRef(null)
     const frontendSessionRef = useRef(null)
+    const focusPollTimerRef = useRef(null)
+    const focusPollAbortRef = useRef(null)
+    const focusPollGenerationRef = useRef(0)
+    const focusObserverArmedRef = useRef(false)
+    const requestGameStopRef = useRef(null)
+    const selectionClearPendingRef = useRef(false)
+    const mountedRef = useRef(true)
     const blinkyBaseUrl = `${getApiBase()}/api/local/blinky`
+
+    const updateLightingMode = useCallback((mode) => {
+        const nextMode = LIGHTING_MODES.has(mode) ? mode : lightingModeRef.current
+        lightingModeRef.current = nextMode
+        if (mountedRef.current) {
+            setLightingMode(nextMode)
+        }
+        return nextMode
+    }, [])
+
+    const announceAuthoritativeMode = useCallback((data) => {
+        const mode = cleanText(data?.lighting_mode).toLowerCase()
+        if (mode === 'default') {
+            const message = data?.restore_message || 'LED lighting restored to cabinet DEFAULT.'
+            onToast(message, 4500)
+            onAnnounce(message, 'success')
+        } else if (mode === 'restore_failed') {
+            const detail = data?.last_restore_error || data?.restore_message || data?.message || 'restore failed'
+            const message = `LED restore needs attention: ${detail}`
+            onToast(message, 6000)
+            onAnnounce(message, 'error')
+        }
+    }, [onAnnounce, onToast])
+
+    const applyAuthoritativeMode = useCallback((data, { announce = false } = {}) => {
+        const mode = cleanText(data?.lighting_mode).toLowerCase()
+        if (!LIGHTING_MODES.has(mode)) {
+            return lightingModeRef.current
+        }
+        updateLightingMode(mode)
+        if (mode === 'default' && mountedRef.current) {
+            setLastSelectedGame(null)
+        }
+        if (announce && (mode === 'default' || mode === 'restore_failed')) {
+            announceAuthoritativeMode(data)
+        }
+        return mode
+    }, [announceAuthoritativeMode, updateLightingMode])
 
     const ensureFrontendSession = useCallback(() => {
         if (!frontendSessionRef.current) {
@@ -169,14 +222,100 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
         return await response.json().catch(() => ({}))
     }, [blinkyBaseUrl, ensureFrontendSession])
 
-    useEffect(() => {
-        return () => {
-            if (debounceTimerRef.current) {
-                clearTimeout(debounceTimerRef.current)
-                debounceTimerRef.current = null
-            }
+    const cancelFocusPolling = useCallback(() => {
+        focusPollGenerationRef.current += 1
+        if (focusPollTimerRef.current) {
+            window.clearTimeout(focusPollTimerRef.current)
+            focusPollTimerRef.current = null
+        }
+        if (focusPollAbortRef.current) {
+            focusPollAbortRef.current.abort()
+            focusPollAbortRef.current = null
         }
     }, [])
+
+    const startFocusStatusPolling = useCallback(() => {
+        if (
+            typeof window === 'undefined' ||
+            !focusObserverArmedRef.current ||
+            lightingModeRef.current !== 'running'
+        ) {
+            return
+        }
+
+        cancelFocusPolling()
+        const generation = focusPollGenerationRef.current
+
+        const poll = async (attempt) => {
+            if (
+                generation !== focusPollGenerationRef.current ||
+                !focusObserverArmedRef.current
+            ) {
+                return
+            }
+
+            const controller = new AbortController()
+            focusPollAbortRef.current = controller
+            try {
+                const response = await fetch(`${blinkyBaseUrl}/manager-status`, {
+                    method: 'GET',
+                    headers: buildStandardHeaders({
+                        panel: 'led-blinky',
+                        scope: 'state'
+                    }),
+                    signal: controller.signal
+                })
+                const data = await response.json().catch(() => ({}))
+                if (response.ok) {
+                    const authoritativeMode = cleanText(data?.lighting_mode).toLowerCase()
+                    if (authoritativeMode === 'default' || authoritativeMode === 'restore_failed') {
+                        focusObserverArmedRef.current = false
+                        applyAuthoritativeMode(data, { announce: true })
+                        return
+                    }
+                }
+            } catch (error) {
+                if (error?.name !== 'AbortError') {
+                    console.debug('[Blinky] Manager status focus check failed:', error?.message || error)
+                }
+            } finally {
+                if (focusPollAbortRef.current === controller) {
+                    focusPollAbortRef.current = null
+                }
+            }
+
+            if (
+                generation === focusPollGenerationRef.current &&
+                focusObserverArmedRef.current &&
+                attempt + 1 < FOCUS_STATUS_MAX_POLLS
+            ) {
+                focusPollTimerRef.current = window.setTimeout(
+                    () => poll(attempt + 1),
+                    FOCUS_STATUS_POLL_MS
+                )
+            }
+            // A still-running game stays armed silently for the next focus.
+        }
+
+        void poll(0)
+    }, [applyAuthoritativeMode, blinkyBaseUrl, cancelFocusPolling])
+
+    useEffect(() => {
+        if (typeof window === 'undefined') return undefined
+        const handleWindowFocus = () => {
+            if (
+                focusObserverArmedRef.current &&
+                lightingModeRef.current === 'running'
+            ) {
+                startFocusStatusPolling()
+            }
+        }
+        window.addEventListener('focus', handleWindowFocus)
+        return () => {
+            window.removeEventListener('focus', handleWindowFocus)
+            cancelFocusPolling()
+        }
+    }, [cancelFocusPolling, startFocusStatusPolling])
 
     const gameSelected = useCallback((gameOrRom, emulator = 'MAME') => {
         const payload = toGamePayload(gameOrRom, emulator)
@@ -193,15 +332,18 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
             try {
                 const data = await postBlinkyEvent('game-selected', payload)
                 warnBlinkyResult('game-selected', payload, data)
-                setLastSelectedGame(payload.title || payload.rom || payload.gameId)
+                if (data?.success !== false) {
+                    updateLightingMode('preview')
+                    setLastSelectedGame(payload.title || payload.rom || payload.gameId)
+                }
             } catch (err) {
                 warnBlinkyError('game-selected', payload, err)
-                onToast(`LED preview failed: ${err.message}`, 'warning')
+                onToast(`LED preview failed: ${err.message}`, 4500)
             } finally {
                 setIsLoading(false)
             }
         }, FRONTEND_DEBOUNCE_MS)
-    }, [onToast, postBlinkyEvent])
+    }, [onToast, postBlinkyEvent, updateLightingMode])
 
     const gameLaunch = useCallback(async (gameOrRom, emulator = 'MAME') => {
         if (debounceTimerRef.current) {
@@ -219,7 +361,10 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
             try {
                 const previewData = await postBlinkyEvent('game-selected', payload)
                 warnBlinkyResult('game-selected', payload, previewData)
-                setLastSelectedGame(label)
+                if (previewData?.success !== false) {
+                    updateLightingMode('preview')
+                    setLastSelectedGame(label)
+                }
             } catch (previewErr) {
                 warnBlinkyError('game-selected', payload, previewErr)
             }
@@ -227,48 +372,119 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
             const data = await postBlinkyEvent('game-launch', payload)
             if (data?.success === false) {
                 warnBlinkyResult('game-launch', payload, data)
-                onToast(`LED launch warning for ${label}: ${data.message || data.status || 'unsuccessful response'}`, 'warning')
+                onToast(`LED launch warning for ${label}: ${data.message || data.status || 'unsuccessful response'}`, 5000)
                 return data
             }
-            onToast(`LED lighting activated for ${label}`, 'success')
+            updateLightingMode('running')
+            focusObserverArmedRef.current = true
+            setLastSelectedGame(label)
+            onToast(`LED lighting activated for ${label}`, 3000)
             return data
         } catch (err) {
             warnBlinkyError('game-launch', payload, err)
-            onToast(`LED launch failed: ${err.message}`, 'error')
+            onToast(`LED launch failed: ${err.message}`, 5000)
             throw err
         } finally {
             setIsLoading(false)
         }
-    }, [onToast, postBlinkyEvent])
+    }, [onToast, postBlinkyEvent, updateLightingMode])
 
-    const gameStop = useCallback(async () => {
-        setIsLoading(true)
+    const requestGameStop = useCallback(async (
+        reason = 'game_exit',
+        { background = false } = {}
+    ) => {
+        if (!background && mountedRef.current) {
+            setIsLoading(true)
+        }
         try {
-            const response = await fetch(`${blinkyBaseUrl}/game-stop`, {
-                method: 'POST',
-                headers: buildStandardHeaders({
-                    panel: 'led-blinky',
-                    scope: 'config',
-                    extraHeaders: { 'Content-Type': 'application/json' }
-                })
-            })
+            const response = await fetch(
+                `${blinkyBaseUrl}/game-stop?reason=${encodeURIComponent(reason)}`,
+                {
+                    method: 'POST',
+                    headers: buildStandardHeaders({
+                        panel: 'led-blinky',
+                        scope: 'config',
+                        extraHeaders: { 'Content-Type': 'application/json' }
+                    })
+                }
+            )
+            const data = await response.json().catch(() => ({}))
 
-            if (response.ok) {
-                setLastSelectedGame(null)
+            if (!response.ok || data?.success === false) {
+                applyAuthoritativeMode(data)
+                const message = data?.restore_message || data?.message || `game-stop failed: ${response.status}`
+                if (!background) {
+                    onToast(`LED restore failed: ${message}`, 6000)
+                    onAnnounce(`LED restore failed: ${message}`, 'error')
+                }
+                return data
             }
+
+            const mode = applyAuthoritativeMode(data, { announce: !background })
+            if (mode === 'default') {
+                focusObserverArmedRef.current = false
+                cancelFocusPolling()
+            }
+            return data
         } catch (err) {
             console.warn('[Blinky] Game stop failed:', err)
+            if (!background) {
+                const message = `LED restore request failed: ${err.message}`
+                onToast(message, 6000)
+                onAnnounce(message, 'error')
+            }
+            return { success: false, message: err.message }
         } finally {
-            setIsLoading(false)
+            if (!background && mountedRef.current) {
+                setIsLoading(false)
+            }
         }
-    }, [blinkyBaseUrl])
+    }, [
+        applyAuthoritativeMode,
+        blinkyBaseUrl,
+        cancelFocusPolling,
+        onAnnounce,
+        onToast
+    ])
+
+    requestGameStopRef.current = requestGameStop
+
+    const gameStop = useCallback((reason = 'game_exit') => {
+        return requestGameStop(reason)
+    }, [requestGameStop])
 
     const cleanup = useCallback(() => {
         if (debounceTimerRef.current) {
             clearTimeout(debounceTimerRef.current)
             debounceTimerRef.current = null
         }
-    }, [])
+        cancelFocusPolling()
+        if (
+            lightingModeRef.current === 'preview' &&
+            !selectionClearPendingRef.current
+        ) {
+            selectionClearPendingRef.current = true
+            const selectionClearRequest = requestGameStopRef.current?.(
+                'selection_clear',
+                { background: true }
+            )
+            if (selectionClearRequest) {
+                void selectionClearRequest.finally(() => {
+                    selectionClearPendingRef.current = false
+                })
+            } else {
+                selectionClearPendingRef.current = false
+            }
+        }
+    }, [cancelFocusPolling])
+
+    useEffect(() => {
+        mountedRef.current = true
+        return () => {
+            mountedRef.current = false
+            cleanup()
+        }
+    }, [cleanup])
 
     return {
         gameSelected,
@@ -276,6 +492,7 @@ export function useBlinkyGameSelection({ onToast = () => { } } = {}) {
         gameStop,
         cleanup,
         isLoading,
+        lightingMode,
         lastSelectedGame,
         FRONTEND_DEBOUNCE_MS
     }

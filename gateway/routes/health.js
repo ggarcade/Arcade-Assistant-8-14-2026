@@ -1,16 +1,17 @@
 import express from 'express';
 import { getDriveStatus } from '../utils/driveDetection.js';
-import { hasSupabaseProxyAuthConfig } from '../lib/supabaseProxyAuth.js';
 import { getVoiceProfiles } from '../lib/ttsVoices.js';
 import { getIndexStats } from '../services/launchboxIndex.js';
+import { getEffectiveTtsConfiguration } from './tts.js';
 
 const router = express.Router();
 
 router.get('/', async (req, res) => {
   try {
     const driveStatus = getDriveStatus();
-    const hasDirectTts = Boolean(process.env.ELEVENLABS_API_KEY);
-    const hasScopedTtsProxy = hasSupabaseProxyAuthConfig();
+    const ttsConfiguration = getEffectiveTtsConfiguration({
+      fastapiUrl: req.app.locals.fastapiUrl
+    });
     const indexStats = getIndexStats();
 
     const healthInfo = {
@@ -24,12 +25,10 @@ router.get('/', async (req, res) => {
       drive: driveStatus,
       services: {
         tts: {
-          available: hasDirectTts || hasScopedTtsProxy,
-          provider: hasDirectTts
-            ? 'elevenlabs'
-            : hasScopedTtsProxy
-              ? 'supabase-elevenlabs-proxy'
-              : 'unconfigured',
+          configured: ttsConfiguration.configured,
+          available: null,
+          status: ttsConfiguration.configured ? 'configured_unverified' : 'unconfigured',
+          provider: ttsConfiguration.provider,
           voices: getVoiceProfiles()
         },
         launchbox_index: {
@@ -54,8 +53,10 @@ router.get('/', async (req, res) => {
 
     // Test FastAPI connection
     try {
-      const fastapiResponse = await fetch(`${req.app.locals.fastapiUrl}/health`);
-      if (fastapiResponse.ok) {
+      const fastapiResponse = req.app.locals.fastapiUrl
+        ? await fetch(`${req.app.locals.fastapiUrl}/health`)
+        : null;
+      if (fastapiResponse?.ok) {
         const fastapiHealth = await fastapiResponse.json();
         healthInfo.fastapi.connected = true;
         healthInfo.fastapi.details = fastapiHealth;

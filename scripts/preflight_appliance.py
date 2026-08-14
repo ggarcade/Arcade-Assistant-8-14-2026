@@ -10,11 +10,13 @@ not start backend or gateway services and it does not repair the repository.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -425,7 +427,25 @@ def get_tracked_files(repo_root: Path) -> list[str]:
     return [normalize_repo_path(line) for line in output.splitlines() if line.strip()]
 
 
-def get_preflight_commands() -> list[CommandSpec]:
+def repo_python_relative_path(platform_name: str | None = None) -> Path:
+    return Path(".venv") / ("Scripts/python.exe" if (platform_name or os.name) == "nt" else "bin/python")
+
+
+def directory_manifest(root: Path) -> tuple[bool, tuple[tuple[str, int, str], ...]]:
+    if not root.is_dir():
+        return False, ()
+    files = tuple(
+        (
+            path.relative_to(root).as_posix(),
+            path.stat().st_size,
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for path in sorted(item for item in root.rglob("*") if item.is_file())
+    )
+    return True, files
+
+
+def get_preflight_commands(frontend_out_dir: Path) -> list[CommandSpec]:
     backend_tests = (
         "backend/tests/test_cabinet_security_static.py",
         "backend/tests/test_no_pipe_agent_routing.py",
@@ -493,7 +513,7 @@ def get_preflight_commands() -> list[CommandSpec]:
         ),
         CommandSpec(
             name="Backend appliance safety tests",
-            command=("python", "-m", "pytest", *backend_tests, "-q"),
+            command=(str(repo_python_relative_path()), "-m", "pytest", *backend_tests, "-q"),
             timeout_seconds=240,
         ),
         CommandSpec(
@@ -512,8 +532,18 @@ def get_preflight_commands() -> list[CommandSpec]:
             timeout_seconds=120,
         ),
         CommandSpec(
-            name="Frontend production build",
-            command=("npm", "run", "build:frontend"),
+            name="Frontend production build (temporary output)",
+            command=(
+                "npm",
+                "--prefix",
+                "frontend",
+                "run",
+                "build",
+                "--",
+                "--outDir",
+                str(frontend_out_dir),
+                "--emptyOutDir",
+            ),
             timeout_seconds=240,
         ),
     ]
@@ -535,6 +565,12 @@ def collect_static_findings(repo_root: Path, branch: str, tracked_files: Sequenc
         blockers.append(f"Current branch '{branch}' is protected; use a codex/* work branch.")
     elif not branch.startswith("codex/"):
         warnings.append(f"Current branch '{branch}' does not use the preferred codex/* prefix.")
+
+    repo_python = repo_root / repo_python_relative_path()
+    if not repo_python.is_file():
+        blockers.append(
+            f"Repository virtual environment Python is missing: {normalize_repo_path(repo_python_relative_path())}"
+        )
 
     git_dir = repo_root / ".git"
     for marker in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"):
@@ -583,7 +619,7 @@ def render_report(report: PreflightReport) -> str:
         f"- Checks: {sum(1 for c in report.checks if c.status == STATUS_PASS)} passed / "
         f"{sum(1 for c in report.checks if c.status == STATUS_FAIL)} failed / "
         f"{sum(1 for c in report.checks if c.status == STATUS_SKIP)} skipped",
-        "- Generated report and refreshed frontend dist are expected commit artifacts.",
+        "- The report is the only generated repository artifact; the frontend build used temporary output that was removed.",
         "",
         "## Next Action",
         "",
@@ -647,7 +683,7 @@ def render_list(items: Sequence[str], *, empty: str) -> list[str]:
 
 def render_next_action(verdict: str) -> str:
     if verdict == VERDICT_READY:
-        return "Commit the pending source, report, and generated build artifacts by subsystem."
+        return "Review and commit the pending source and diagnostic report by subsystem."
     if verdict == VERDICT_NEEDS_ATTENTION:
         return "Review warnings, then commit if the warnings are understood and acceptable."
     return "Fix blockers or failing checks, then rerun `npm run preflight:appliance`."
@@ -682,29 +718,66 @@ def run_preflight(
 
     blockers, warnings = collect_static_findings(repo_root, branch, tracked_files)
     checks: list[CommandResult] = []
+    served_dist = repo_root / "frontend" / "dist"
+    served_dist_before = directory_manifest(served_dist)
 
-    if blockers:
-        checks.extend(
-            CommandResult(
-                name=spec.name,
-                command=spec.command,
-                status=STATUS_SKIP,
-                returncode=None,
-                duration_seconds=0.0,
-                output="Skipped because static preflight blockers were found.",
-                summary="skipped due to static blockers",
+    with tempfile.TemporaryDirectory(prefix="aa-appliance-preflight-") as build_root:
+        frontend_out_dir = Path(build_root) / "frontend-dist"
+        command_specs = get_preflight_commands(frontend_out_dir)
+        if blockers:
+            checks.extend(
+                CommandResult(
+                    name=spec.name,
+                    command=spec.command,
+                    status=STATUS_SKIP,
+                    returncode=None,
+                    duration_seconds=0.0,
+                    output="Skipped because static preflight blockers were found.",
+                    summary="skipped due to static blockers",
+                )
+                for spec in command_specs
             )
-            for spec in get_preflight_commands()
+        else:
+            for spec in command_specs:
+                checks.append(run_named_command(spec, repo_root=repo_root, command_runner=command_runner))
+
+        temporary_replacements = {
+            str(frontend_out_dir): "<temporary-build-root>/frontend-dist",
+            frontend_out_dir.as_posix(): "<temporary-build-root>/frontend-dist",
+            str(Path(build_root)): "<temporary-build-root>",
+            Path(build_root).as_posix(): "<temporary-build-root>",
+        }
+        for check in checks:
+            if check.name != "Frontend production build (temporary output)":
+                continue
+            for temporary_path, marker in sorted(
+                temporary_replacements.items(), key=lambda item: len(item[0]), reverse=True
+            ):
+                check.command = tuple(argument.replace(temporary_path, marker) for argument in check.command)
+                check.output = check.output.replace(temporary_path, marker)
+
+    served_dist_after = directory_manifest(served_dist)
+    dist_unchanged = served_dist_after == served_dist_before
+    checks.append(
+        CommandResult(
+            name="Served frontend dist unchanged",
+            command=("internal:frontend-dist-manifest",),
+            status=STATUS_PASS if dist_unchanged else STATUS_FAIL,
+            returncode=0 if dist_unchanged else 1,
+            duration_seconds=0.0,
+            output="" if dist_unchanged else "frontend/dist changed during appliance preflight.",
+            summary=(
+                f"{len(served_dist_after[1])} files unchanged"
+                if dist_unchanged
+                else "served build integrity is uncertain"
+            ),
         )
-    else:
-        for spec in get_preflight_commands():
-            checks.append(run_named_command(spec, repo_root=repo_root, command_runner=command_runner))
+    )
 
     report_path = create_report_path(repo_root, now)
     final_status = get_git_output(repo_root, "status", "--short", "--branch")
     generated_artifacts = [
         normalize_repo_path(report_path.relative_to(repo_root)),
-        "frontend/dist/",
     ]
     verdict = determine_verdict(blockers, warnings, checks)
 

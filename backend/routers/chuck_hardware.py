@@ -951,7 +951,7 @@ async def controller_mapping_apply(
 # ---------------------------------------------------------------------------
 
 @router.get("/devices")
-async def get_controller_devices(request: Request) -> Dict[str, Any]:
+def get_controller_devices(request: Request) -> Dict[str, Any]:
     """Scan for connected controller/encoder devices.
 
     Shows all detected USB/HID devices and marks any that have been
@@ -2001,7 +2001,7 @@ def _build_status_warnings(
 
 
 @router.get("/status")
-async def cabinet_control_status(request: Request) -> Dict[str, Any]:
+def cabinet_control_status(request: Request) -> Dict[str, Any]:
     """Cabinet Control Status — unified Chuck truth surface.
 
     Reconciles four competing truths into one user-facing payload:
@@ -2137,7 +2137,7 @@ async def cabinet_control_status(request: Request) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 @router.post("/refresh")
-async def refresh_controller_detection(request: Request):
+def refresh_controller_detection(request: Request):
     """Force refresh of board detection cache.
 
     Clears cached device detection results and re-scans hardware.

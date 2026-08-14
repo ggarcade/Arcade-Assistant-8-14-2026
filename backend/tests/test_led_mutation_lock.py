@@ -259,6 +259,107 @@ def test_managed_animation_fails_on_fresh_exact_asset_vendor_log_error(
     assert not led_mutation_lock_path(tmp_path).exists()
 
 
+def test_managed_animation_succeeds_when_vendor_log_remains_absent(
+    tmp_path,
+    monkeypatch,
+):
+    manager = _manager(tmp_path)
+    storage_path, cli_path, digest = _managed_asset(manager, preview=True)
+    spawned = []
+
+    async def session_available(_event):
+        return None
+
+    async def fake_spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        return _SuccessfulVendorCommand()
+
+    monkeypatch.setattr(manager, "_session_unavailable", session_available)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    result = asyncio.run(
+        manager.play_animation(
+            storage_path,
+            single_loop=True,
+            managed_asset_sha256=digest,
+        )
+    )
+
+    assert result["success"] is True
+    assert result["command_dispatched"] is True
+    assert spawned[0][0][1:] == (cli_path, "S")
+    assert not (manager.working_directory / "LEDBlinky.log").exists()
+
+
+@pytest.mark.parametrize("marker", ["LWAX File Not Found", "Unable to load"])
+def test_managed_animation_detects_exact_error_when_vendor_log_appears(
+    tmp_path,
+    monkeypatch,
+    marker,
+):
+    manager = _manager(tmp_path)
+    storage_path, cli_path, digest = _managed_asset(manager, preview=True)
+    log_path = manager.working_directory / "LEDBlinky.log"
+
+    async def session_available(_event):
+        return None
+
+    async def fake_spawn(*_args, **_kwargs):
+        def create_error_log():
+            log_path.write_text(f"{marker} [{cli_path}].\n", encoding="utf-8")
+
+        return _SuccessfulVendorCommand(create_error_log)
+
+    monkeypatch.setattr(manager, "_session_unavailable", session_available)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+    result = asyncio.run(
+        manager.play_animation(
+            storage_path,
+            managed_asset_sha256=digest,
+        )
+    )
+
+    assert result["success"] is False
+    assert result["command_dispatched"] is True
+    assert marker.casefold() in result["message"]
+    assert cli_path in result["message"]
+
+
+def test_managed_animation_reports_not_dispatched_on_preflight_rejection(
+    tmp_path,
+    monkeypatch,
+):
+    manager = _manager(tmp_path)
+    storage_path, _cli_path, digest = _managed_asset(manager, preview=True)
+    manager.working_directory.joinpath(*storage_path.split("/")).write_bytes(
+        b"tampered"
+    )
+    spawned = []
+
+    async def session_available(_event):
+        return None
+
+    async def forbidden_spawn(*args, **kwargs):
+        spawned.append((args, kwargs))
+        raise AssertionError("unverified managed asset must not reach LEDBlinky")
+
+    monkeypatch.setattr(manager, "_session_unavailable", session_available)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
+
+    result = asyncio.run(
+        manager.play_animation(
+            storage_path,
+            managed_asset_sha256=digest,
+        )
+    )
+
+    assert result["success"] is False
+    assert result["command_dispatched"] is False
+    assert "readback verification" in result["message"]
+    assert spawned == []
+
+
 @pytest.mark.parametrize("rewrite", ["truncate", "replace"])
 def test_managed_animation_detects_exact_error_after_log_rewrite(
     tmp_path,
@@ -328,20 +429,17 @@ def test_managed_animation_fails_closed_when_new_vendor_log_is_oversize(
     assert "verification limit" in message
 
 
-@pytest.mark.parametrize("failure", ["asset_digest", "vendor_log"])
-def test_managed_animation_fails_closed_before_spawn_when_binding_is_unverifiable(
+def test_managed_animation_fails_closed_before_spawn_when_asset_digest_is_unverifiable(
     tmp_path,
     monkeypatch,
-    failure,
 ):
     manager = _manager(tmp_path)
     storage_path, _cli_path, digest = _managed_asset(manager, preview=True)
     log_path = manager.working_directory / "LEDBlinky.log"
-    if failure == "asset_digest":
-        manager.working_directory.joinpath(*storage_path.split("/")).write_bytes(
-            b"tampered"
-        )
-        log_path.write_text("", encoding="utf-8")
+    manager.working_directory.joinpath(*storage_path.split("/")).write_bytes(
+        b"tampered"
+    )
+    log_path.write_text("", encoding="utf-8")
     spawned = []
 
     async def forbidden_spawn(*args, **kwargs):
@@ -358,11 +456,7 @@ def test_managed_animation_fails_closed_before_spawn_when_binding_is_unverifiabl
     )
 
     assert success is False
-    assert (
-        "readback verification" in message
-        if failure == "asset_digest"
-        else "vendor log is unavailable" in message
-    )
+    assert "readback verification" in message
     assert spawned == []
 
 

@@ -1,7 +1,197 @@
 ﻿# Arcade Assistant ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Project README
-**Last Updated:** 2026-03-16 | **Build:** V1 persona hardening sprint (Dewey/Vicky/Chuck/Gunner/LoRa/Sam/Blinky duplication cleanup) | **Branch:** `master` | **Commit:** `WIP (uncommitted)`
+**Last Updated:** 2026-08-06 | **Build:** PS3 Controller Wizard identity/RPCS3 completion in progress | **Branch:** `v2-clean` | **HEAD:** `4158fdf137e435634434049ca8c1712fb32fea2a`
 
 > **For AI Agents:** Read `ROLLING_LOG.md` first for net-progress history. Read `ARCHITECTURE.md` for backend deep-dives. This README is the quick-reference entry point.
+
+---
+
+## Current Handoff - 2026-08-06 - PS3 Controller Wizard
+
+This is the authoritative starting point for the next session. The cabinet PC
+was normally restarted at the end of the physical session. The restart cleared
+all volatile controller capture/proof state and invalidated all previously
+observed process IDs. It did not apply an RPCS3 configuration or change the
+three managed RPCS3 files.
+
+### Repository and authority context
+
+- Workspace: `W:\Arcade Assistant Local`
+- Remote: `https://github.com/ggarcade/Arcade-Assistant-Basement-Build.git`
+- Current branch: `v2-clean` (the target sync branch remains `master`; do not
+  switch or merge casually)
+- Current HEAD: `4158fdf137e435634434049ca8c1712fb32fea2a`
+- Supabase context: Arcade Assistant project `zlkhsxacfyxsctqpvbsh`
+- No Supabase schema/data/function deployment was performed in this session.
+- The worktree is intentionally large and dirty with user-owned work spanning
+  other systems. Do not reset, clean, blanket-stage, or overwrite unrelated
+  changes. No session commit, push, branch switch, or broad staging occurred.
+
+### Production work completed in this session
+
+1. **Continuous controller presence and proof lifecycle**
+   - Receiver/transport presence, awake endpoints, and proven P1/P2 identities
+     are reported as separate facts.
+   - Volatile proof expiry and the protected
+     `POST /devices/presence-capture/reset` recovery route are implemented.
+   - The guided on/off/on state machine remains fail-closed on ambiguous
+     deltas, topology drift, proof expiry, or foreign-device changes.
+
+2. **Vendor-neutral Windows identity and RPCS3 binding**
+   - P1/P2 ownership comes from a controlled Windows PnP ContainerID delta;
+     names, VID/PID, model, XInput ordinal, and RPCS3 controller number do not
+     assign a player.
+   - RPCS3 binding comes from the simultaneous native `XInputGetState` user-slot
+     delta. SDL is general inventory only and is no longer trusted for hot-plug
+     identity or player continuity.
+   - All pygame/SDL work was moved behind one owner-thread dispatcher so no
+     joystick handle or SDL state call crosses thread ownership.
+   - Exact duplicate XnaComposite observations from `windows_pnp` and
+     `windows_pnp_hid` are canonicalized by ContainerID plus raw interface.
+     Distinct identical controllers with different ContainerIDs remain
+     distinct.
+   - Production Windows awake counts are native-XInput-only; stale SDL rows can
+     no longer make the GUI claim a controller is awake.
+
+3. **Pacto / Controller Chuck boundary**
+   - The cabinet Pacto hardware remains an always-present baseline incumbent.
+   - Exact `controller_domain=controller_chuck` and
+     `selectable_by_wizard=false` evidence keeps cabinet hardware excluded.
+   - Pacto VID/product text or native slot position is never used to infer a
+     handheld identity.
+   - Future explicit arcade-stick opt-in remains a separate policy; this RPCS3
+     lane excludes Pacto.
+
+4. **RPCS3-only protected transaction lane**
+   - `POST /setup/preview` accepts only the optional target
+     `target_domain: "rpcs3"`; an omitted target retains the existing all-nine
+     transaction and any other target is rejected.
+   - The preview privately binds target, roster, source hashes, process
+     generation, and the three-file target manifest. Apply cannot retarget it.
+   - Existing exclusive lock, idempotency, snapshot, process-closed gate,
+     source-drift/readback checks, rollback, recovery, receipt, and exact Undo
+     machinery are retained.
+   - A proofed `xinput_native` roster is accepted only by the RPCS3 compiler.
+     Existing SDL requirements remain intact for Redream, DuckStation, Dolphin,
+     and other lanes.
+   - Configure All remains locked and unchanged. This workflow never calls
+     `/auto-configure-all`.
+
+5. **Controller Wizard GUI**
+   - The always-visible "Controller identity and RPCS3 setup" card, serialized
+     idle/capture polling, request-generation cancellation, Pacto exclusion,
+     proof expiry, reviewed roster, RPCS3-only Preview/Apply/readback/receipt,
+     and eligible latest-receipt Undo UI are present.
+   - Both players deep-clone the general `8bitdo_ultimate` XInput semantics:
+     D-pad `12/13/14/15`, B/A/Y/X `0/1/2/3`, L/R/ZL/ZR `4/5/6/7`,
+     Select/Start/L3/R3 `8/9/10/11`, deadzone `0.15`, and full-range sticks.
+   - Backend preference readback on the cabinet returned the complete standard
+     16-control mapping.
+
+6. **Earlier emulator-lane status retained**
+   - DuckStation has its implemented native lane and prior `310/310` automated
+     evidence.
+   - Redream has identity/source-policy groundwork, but it is **not** registered
+     as a complete canonical transaction lane. Do not describe it as finished.
+
+### Verification evidence
+
+- Final PS3-focused backend matrix: `304 passed` with 37 warnings.
+- Final scanner suite: `40 passed`.
+- Independent native-capture/roster/RPCS3 adversarial slice: `195 passed`.
+- Two independent security reviews cleared the final scanner implementation at
+  SHA-256
+  `65CCC0356A82F9098FBAD92056DB46C53F64B9121513534ECE856C2DBD2D14F1`.
+- The reviewed manager bytes were SHA-256
+  `870EC96202B6969119485A93866B53CC95E1B6E8728BC30A65DF99DF864C01D1`.
+- Prior Controller Wizard frontend evidence remained green at `310/310`, and
+  the production Vite build completed before the final physical session.
+- Fresh cabinet scans with both handhelds off repeatedly produced two receiver
+  transports, native baseline slots 0/1, one canonical Pacto PnP identity, and
+  no private identity leakage in public status/roster JSON.
+
+### Physical evidence and reboot state
+
+- With both handhelds off, the cabinet correctly reported two awake native
+  endpoints (the Pacto baseline), two external-controller receiver transports,
+  and zero proofs.
+- A complete P1-left on/off/on cycle succeeded once: awake count moved 2 -> 3
+  -> 2 -> 3, the exact ContainerID/native binding returned, and P1 was proven.
+  That proof was session-only and was later cleared by a failed/restarted
+  capture, then definitively cleared by the PC restart.
+- With both handhelds awake, the live cabinet correctly reported four native
+  endpoints and three canonical physical identities: Pacto, P1, and P2. This
+  proved that Windows was not flooding duplicate controllers.
+- One P2 attempt failed closed because an out-of-band API-started capture ran
+  while the GUI still performed idle topology polling. It was an orchestration
+  mistake, not a P2 identity collision. The next attempt must be started and
+  owned entirely by the GUI; do not advance it with separate API observation
+  calls.
+- The owner reported both handhelds physically off before the final restart.
+  Re-verify a fresh native count of two after services restart.
+
+### RPCS3 files remain at the untouched pre-state
+
+- `active_profiles.yml`:
+  `7C65249E887D85154368ACE2E797EF972EDDF2575912220D3F8AE44CF88F54D4`
+- `global/Default.yml`:
+  `A4B6920DBD8E6886FE79965A13A0A4CF9C6DDA61000E6E7E9CD1BE7B1F9A6B51`
+- `config.yml`:
+  `46AA6BC00852C865B28C98EEB7F10A16EC7A32EEB3F4E38DB7D69AC03A4F3666`
+- No RPCS3 preview, Apply, readback receipt, Undo, manual YAML edit, or final
+  SoulCalibur IV verification was completed.
+
+### Newly identified blocker - spoken guidance is not wired
+
+The physical session exposed a real GUI promise gap. The setup card displays
+changing text instructions, but `ConsoleWizardPanel.jsx` does not pass the
+existing `speechCoordinator` into `AutoConfigureSection.jsx`. Therefore the
+RPCS3 identity workflow cannot speak any of its capture instructions, even
+though Mute/Replay/Stop controls are visible. This was diagnosed immediately
+before the restart; **no source patch for it has been applied yet**.
+
+The wording also caused operator confusion: the checkbox is only an
+acknowledgement and does not power off a controller, while the generic "No
+handheld gamepad" badge looks like an error during the intentionally-off
+baseline.
+
+### Exact next-session starting point
+
+1. Re-run `pwd`, branch, remote, HEAD, and dirty-worktree checks. Start Arcade
+   Assistant normally and wait for backend/gateway health after the reboot.
+2. In a maximum-three-file checkpoint, wire `speechCoordinator` from
+   `ConsoleWizardPanel.jsx` to `AutoConfigureSection.jsx`, narrate each distinct
+   RPCS3 capture instruction once with owner/token cancellation, and add focused
+   tests in `ConsoleWizardPanel.test.jsx`.
+3. Clarify visible/off-state copy: LEDs must be dark; the checkbox confirms the
+   physical state but does not control power; an absent handheld row is expected
+   during baseline capture.
+4. Run focused narration/capture tests, the complete Controller Wizard frontend
+   suite, and a production frontend build. Activate/restart the GUI only after
+   those checks pass, then prove Mute, Replay Voice, Stop Speaking, and each
+   spoken transition on the cabinet.
+5. Start the identity capture **from the GUI only** with both controllers off.
+   Follow P1-left on -> off -> on/held, then P2-right on -> off -> on/held.
+   Do not issue separate API scans during physical transitions.
+6. Confirm two current, distinct proofs and the standard mapping. Create an
+   RPCS3-only preview, Apply with readback, immediately Undo and prove exact
+   three-file restoration, then create a fresh preview/key and reapply.
+7. Launch SoulCalibur IV through LaunchBox. Verify Pacto has no effect and P1/P2
+   independently navigate, join, and control separate fighters without doubled
+   or crossed input. Exit normally, confirm RPCS3 is closed/recovery clear, and
+   prove final files match the receipt.
+
+### Fail-closed rules to preserve
+
+- Never assign identity from VID/PID, name, model, ordinal, SDL instance, or
+  RPCS3 controller number.
+- Never expose ContainerID, raw PnP instance IDs, native user-index evidence, or
+  private digests in public API responses.
+- Never force capture through ambiguity, expiry, process detection, source
+  drift, readback failure, recovery-required state, or managed-file drift.
+- Never manually edit the three RPCS3 YAML files or force Undo.
+- Never unlock Configure All as part of this work.
+
+Full dated handoff: `logs/2026-08-06.md`.
 
 ---
 

@@ -263,11 +263,12 @@ class TestSyncFromChuck:
                 with patch.object(manager, "_load_signature", return_value="old_hash"):
                     with patch.object(manager.discovery, "discover_emulators", return_value=[]):
                         # Preview mode (dry_run=True) should not update signature
-                        result = manager.sync_from_chuck(dry_run=True, force=True)
+                        from fastapi import HTTPException
 
-                        assert result["changed"] == True
-                        # Signature should not be stored in dry_run mode
-                        # (we can't easily test this without file I/O, but the code path is there)
+                        with pytest.raises(HTTPException) as refusal:
+                            manager.sync_from_chuck(dry_run=True, force=True)
+                        assert refusal.value.status_code == 409
+                        assert refusal.value.detail["code"] == "legacy_batch_disabled"
 
     def test_sync_from_chuck_applies_when_dry_run_false(
         self, mock_drive_root, mock_manifest, mock_controls_complete
@@ -280,13 +281,12 @@ class TestSyncFromChuck:
                     with patch.object(manager, "_load_signature", return_value="old_hash"):
                         with patch.object(manager.discovery, "discover_emulators", return_value=[]):
                             # Apply mode (dry_run=False) should update signature
-                            result = manager.sync_from_chuck(dry_run=False, force=True)
+                            from fastapi import HTTPException
 
-                            assert result["changed"] == True
-                            signature_payload = json.loads(
-                                (mock_drive_root / manager.SIGNATURE_PATH).read_text(encoding="utf-8")
-                            )
-                            assert signature_payload["hash"] == "new_hash"
+                            with pytest.raises(HTTPException) as refusal:
+                                manager.sync_from_chuck(dry_run=False, force=True)
+                            assert refusal.value.status_code == 409
+                            assert refusal.value.detail["code"] == "legacy_batch_disabled"
 
 
 class TestProfileLoading:

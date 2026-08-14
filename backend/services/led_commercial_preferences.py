@@ -2332,6 +2332,116 @@ class CommercialPreferenceCoordinator:
         }
 
     @staticmethod
+    def _validate_mame_default_group(group: Any, *, label: str) -> None:
+        if not isinstance(group, str) or not group.strip():
+            raise CommercialPreferenceError(f"{label} must be a non-empty XML group")
+        try:
+            element = ET.fromstring(group)
+        except ET.ParseError as exc:
+            raise CommercialPreferenceError(f"{label} is not valid XML") from exc
+        if element.tag != "controlGroup" or element.get("groupName") != "DEFAULT":
+            raise CommercialPreferenceError(
+                f"{label} must be exactly one DEFAULT controlGroup"
+            )
+
+    @classmethod
+    def _retire_managed_mame_default(
+        cls,
+        *,
+        bridge: LEDVendorControlGroupBridge,
+        controls_text: str,
+        publication_state: Dict[str, Any],
+        registry: Mapping[str, Any],
+    ) -> tuple[str, Dict[str, Any]]:
+        published_groups = publication_state.get("published_groups")
+        if not isinstance(published_groups, dict):
+            raise CommercialPreferenceError(
+                "Commercial vendor publication registry is invalid"
+            )
+        matching_keys = [
+            key
+            for key in published_groups
+            if isinstance(key, str) and key.casefold() == "mame::default"
+        ]
+        if not matching_keys:
+            return controls_text, publication_state
+        if matching_keys != ["MAME::default"]:
+            raise CommercialPreferenceError(
+                "Managed MAME DEFAULT publication key is ambiguous"
+            )
+
+        record = published_groups["MAME::default"]
+        preferences = registry.get("preferences")
+        prior_global = (
+            preferences.get("global:global")
+            if isinstance(preferences, dict)
+            else None
+        )
+        raw_prior_preference_id = (
+            prior_global.get("preference_id")
+            if isinstance(prior_global, dict)
+            else None
+        )
+        try:
+            prior_preference_id = _safe_identifier(
+                raw_prior_preference_id,
+                label="Prior global preference_id",
+            )
+        except CommercialPreferenceError as exc:
+            raise CommercialPreferenceError(
+                "Managed MAME DEFAULT publication ownership does not match"
+            ) from exc
+        owns_mame_default = (
+            isinstance(record, dict)
+            and record.get("lane") == "MAME"
+            and str(record.get("rom") or "").casefold() == "default"
+            and record.get("owner_type") == "global"
+            and record.get("owner_key") == "global:global"
+            and record.get("owner_profile_id") == prior_preference_id
+        )
+        if not owns_mame_default:
+            raise CommercialPreferenceError(
+                "Managed MAME DEFAULT publication ownership does not match"
+            )
+        if record.get("lower_publication") is not None:
+            raise CommercialPreferenceError(
+                "Managed MAME DEFAULT publication has an unexpected lower publication"
+            )
+
+        cls._validate_mame_default_group(
+            record.get("group_xml"),
+            label="Managed MAME DEFAULT group_xml",
+        )
+        base_group = record.get("base_group")
+        if base_group is not None:
+            cls._validate_mame_default_group(
+                base_group,
+                label="Managed MAME DEFAULT base_group",
+            )
+        expected_groups = deepcopy(published_groups)
+        expected_groups.pop("MAME::default")
+        try:
+            updated_text, updated_state = bridge.remove_published(
+                text=controls_text,
+                state=publication_state,
+                lane="MAME",
+                rom="DEFAULT",
+            )
+            restored_group = bridge.find_group(updated_text, "MAME", "DEFAULT")
+        except LEDVendorControlGroupError as exc:
+            raise CommercialPreferenceError(str(exc)) from exc
+        if restored_group != base_group:
+            raise CommercialPreferenceError(
+                "Managed MAME DEFAULT restoration did not match its recorded base"
+            )
+        updated_groups = updated_state.get("published_groups")
+        if updated_groups != expected_groups:
+            raise CommercialPreferenceError(
+                "Managed MAME DEFAULT retirement changed another publication"
+            )
+        return updated_text, updated_state
+
+    @staticmethod
     def _preview_write(
         target: Path,
         before: Optional[bytes],
@@ -2416,12 +2526,6 @@ class CommercialPreferenceCoordinator:
             )
         if scope["kind"] == "global":
             trusted_targets: Sequence[Mapping[str, Any]] = (
-                {
-                    "lane": "MAME",
-                    "rom": "DEFAULT",
-                    "title": scope["label"],
-                    "emulator": "MAME",
-                },
                 {
                     "lane": "OTHER",
                     "rom": "DEFAULT",
@@ -2529,6 +2633,13 @@ class CommercialPreferenceCoordinator:
             bridge = LEDVendorControlGroupBridge(self.drive_root)
             bridge.controls_path = controls_path
             publication_state = deepcopy(next_registry["vendor_publications"])
+            if scope["kind"] == "global":
+                controls_text, publication_state = self._retire_managed_mame_default(
+                    bridge=bridge,
+                    controls_text=controls_text,
+                    publication_state=publication_state,
+                    registry=registry,
+                )
             buttons = {
                 control["control_id"]: {"color": control["color"], "brightness": 100}
                 for control in draft["controls"]

@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import {
+    cemuDeviceRequestMatchesCurrent,
+    isCurrentWizardCemuDevice,
+} from '../useCemuControllerProfile.js';
 
 function readWizardSource(fileName) {
     return readFileSync(new URL(`../${fileName}`, import.meta.url), 'utf8');
@@ -367,16 +371,143 @@ test('Cemu proposed-config request sends only structured intent with preview fin
     assert.doesNotMatch(handlerSource, /current_profile_xml_text/);
 });
 
-test('Cemu proposed-config helper sends only active profile and backend binding identity', () => {
+test('Cemu proposed-config helper sends only active profile and backend-validated binding identity', () => {
     const panelSource = readWizardSource('useCemuControllerProfile.js');
 
     assert.match(panelSource, /const buildCemuProposedConfigIntent = \(previewResult = null, userProfileId = null\)/);
     assert.match(panelSource, /previewResult\?\.safe_to_apply !== true/);
+    assert.match(panelSource, /const deviceId = previewResult\?\.device_id/);
     assert.match(panelSource, /user_profile_id:\s*normalizedProfileId/);
+    assert.match(panelSource, /device_id:\s*deviceId\.trim\(\)/);
     assert.match(panelSource, /controller_binding_fingerprint:\s*bindingFingerprint\.trim\(\)/);
     assert.doesNotMatch(panelSource, /previewResult\?\.preview\?\.parsed\?\.mappings/);
     assert.doesNotMatch(panelSource, /cemu_controls:\s*cemuControls/);
     assert.doesNotMatch(panelSource, /<controllerProfile/);
+});
+
+test('Cemu device scan keeps only current explicitly Wizard-owned selectable devices', () => {
+    const panelSource = readWizardSource('useCemuControllerProfile.js');
+    const filterStart = panelSource.indexOf('const isCurrentWizardCemuDevice');
+    const filterEnd = panelSource.indexOf('const cemuBindingFailureMessage');
+    const filterSource = panelSource.slice(filterStart, filterEnd);
+
+    assert.ok(filterStart > -1, 'current Cemu device filter must exist');
+    assert.match(filterSource, /device\.connected === true/);
+    assert.match(filterSource, /device\.selectable_by_wizard === true/);
+    assert.match(filterSource, /domain === 'controller_wizard'/);
+    assert.match(filterSource, /deviceId !== 'saved-gamepad-preferences'/);
+    assert.match(filterSource, /saved\|preference\|offline/);
+    assert.doesNotMatch(filterSource, /controller_chuck/);
+    assert.doesNotMatch(filterSource, /led_blinky/);
+});
+
+test('Cemu live-device filter handles zero, one, and multiple eligible controllers without substitution', () => {
+    const livePad = (deviceId) => ({
+        device_id: deviceId,
+        connected: true,
+        selectable_by_wizard: true,
+        controller_domain: 'controller_wizard',
+        source: 'live_device_scan',
+    });
+    const rejected = [
+        { ...livePad('offline'), connected: false },
+        { ...livePad('saved-gamepad-preferences'), source: 'saved_gamepad_preferences' },
+        { ...livePad('chuck'), controller_domain: 'controller_chuck' },
+        { ...livePad('blinky'), controller_domain: 'led_blinky' },
+        { ...livePad('blocked'), selectable_by_wizard: false },
+        { ...livePad('missing-id'), device_id: '' },
+        { ...livePad('missing-connected'), connected: undefined },
+    ];
+
+    assert.deepEqual(rejected.filter(isCurrentWizardCemuDevice), []);
+    assert.deepEqual([livePad('pad-1')].filter(isCurrentWizardCemuDevice).map(device => device.device_id), ['pad-1']);
+    assert.deepEqual(
+        [livePad('pad-1'), livePad('pad-2')].filter(isCurrentWizardCemuDevice).map(device => device.device_id),
+        ['pad-1', 'pad-2'],
+    );
+});
+
+test('Cemu device request identity rejects responses after a selection generation or device switch', () => {
+    const inFlightRequest = { generation: 4, deviceId: 'pad-1' };
+
+    assert.equal(cemuDeviceRequestMatchesCurrent(inFlightRequest, 4, 'pad-1'), true);
+    assert.equal(cemuDeviceRequestMatchesCurrent(inFlightRequest, 5, 'pad-1'), false);
+    assert.equal(cemuDeviceRequestMatchesCurrent(inFlightRequest, 4, 'pad-2'), false);
+    assert.equal(cemuDeviceRequestMatchesCurrent(inFlightRequest, 5, 'pad-2'), false);
+});
+
+test('Cemu preview, proposed, preflight, and Apply handlers ignore stale device responses', () => {
+    const panelSource = readWizardSource('useCemuControllerProfile.js');
+    const previewStart = panelSource.indexOf('const handleCemuControllerProfilePreview');
+    const proposedStart = panelSource.indexOf('const handleCemuControllerProfileProposedConfig');
+    const applyPlanStart = panelSource.indexOf('const handleCemuControllerProfileApplyPlan');
+    const applyStart = panelSource.indexOf('const handleCemuControllerProfileApply = useCallback');
+    const restoreStart = panelSource.indexOf('const handleCemuControllerProfileRestore = useCallback');
+    const handlers = [
+        panelSource.slice(previewStart, panelSource.indexOf('const handleCemuControllerProfileBackupsList')),
+        panelSource.slice(proposedStart, panelSource.indexOf('const handleCemuControllerProfileSelectBackup')),
+        panelSource.slice(applyPlanStart, applyStart),
+        panelSource.slice(applyStart, restoreStart),
+    ];
+
+    for (const handlerSource of handlers) {
+        assert.match(handlerSource, /const requestIdentity = captureCemuDeviceRequest/);
+        assert.match(handlerSource, /if \(!cemuDeviceRequestIsCurrent\(requestIdentity\)\) return;/);
+        assert.match(handlerSource, /if \(cemuDeviceRequestIsCurrent\(requestIdentity\)\)/);
+    }
+});
+
+test('Cemu device roster is read-only, blank by default, and never auto-selects the only controller', () => {
+    const panelSource = readWizardSource('useCemuControllerProfile.js');
+    const scanStart = panelSource.indexOf('const handleCemuControllerDeviceScan');
+    const selectionStart = panelSource.indexOf('const handleCemuControllerDeviceSelection');
+    const scanSource = panelSource.slice(scanStart, selectionStart);
+
+    assert.match(panelSource, /useState\(''\)/);
+    assert.match(scanSource, /ENDPOINTS\.devices/);
+    assert.match(scanSource, /method:\s*'GET'/);
+    assert.match(scanSource, /scope:\s*'state'/);
+    assert.match(scanSource, /typeof data\?\.error === 'string'/);
+    assert.match(scanSource, /replaceCemuSelectedDevice\(''\)/);
+    assert.match(scanSource, /const deviceIdCounts = eligibleDevices\.reduce/);
+    assert.match(scanSource, /deviceIdCounts\.get\(device\.device_id\.trim\(\)\) === 1/);
+    assert.doesNotMatch(scanSource, /devices\[0\]/);
+    assert.doesNotMatch(scanSource, /find\(/);
+    assert.doesNotMatch(scanSource, /saved-gamepad-preferences/);
+});
+
+test('Cemu selection and re-detection invalidate device-bound state but leave Restore independent', () => {
+    const panelSource = readWizardSource('useCemuControllerProfile.js');
+    const invalidationStart = panelSource.indexOf('const invalidateCemuDeviceBoundState');
+    const scanStart = panelSource.indexOf('const handleCemuControllerDeviceScan');
+    const invalidationSource = panelSource.slice(invalidationStart, scanStart);
+
+    assert.match(invalidationSource, /setCemuPreviewState/);
+    assert.match(invalidationSource, /setCemuProposedConfigState/);
+    assert.match(invalidationSource, /setCemuApplyPlanState/);
+    assert.match(invalidationSource, /setCemuApplyArmed\(false\)/);
+    assert.match(invalidationSource, /setCemuApplyState/);
+    assert.match(panelSource, /setCemuDeviceScanLoading\(false\)/);
+    assert.doesNotMatch(invalidationSource, /setCemuRestoreState/);
+    assert.doesNotMatch(invalidationSource, /setCemuRestoreArmed/);
+});
+
+test('Cemu preview and later guarded intents bind to the explicitly reviewed device', () => {
+    const panelSource = readWizardSource('useCemuControllerProfile.js');
+    const previewStart = panelSource.indexOf('const handleCemuControllerProfilePreview');
+    const backupsStart = panelSource.indexOf('const handleCemuControllerProfileBackupsList');
+    const previewSource = panelSource.slice(previewStart, backupsStart);
+
+    assert.match(previewSource, /const requestIdentity = captureCemuDeviceRequest\(\)/);
+    assert.match(previewSource, /if \(!requestIdentity\)/);
+    assert.match(previewSource, /device_id:\s*requestIdentity\.deviceId/);
+    assert.match(previewSource, /result\.device_id !== requestIdentity\.deviceId/);
+    assert.match(panelSource, /The selected controller is no longer the reviewed live device\. Re-detect it and rerun Cemu preview\./);
+    assert.match(panelSource, /code\.includes\('controller_device'\)/);
+    assert.match(panelSource, /device_id:\s*deviceId\.trim\(\)/);
+    assert.doesNotMatch(previewSource, /x-device-id/);
+    assert.doesNotMatch(previewSource, /joystick_index/);
+    assert.doesNotMatch(previewSource, /interface:/);
 });
 
 test('Cemu proposed-config stale fingerprint path asks user to rerun preview', () => {
@@ -479,6 +610,36 @@ test('Cemu write handlers use explicit programmatic acknowledgement constants on
     assert.match(restoreHandler, /operator_confirmation_phrase:\s*CEMU_RESTORE_ROUTE_ACKNOWLEDGEMENT/);
     assert.doesNotMatch(restoreHandler, /CEMU_BACKUP_CREATE_ROUTE_ACKNOWLEDGEMENT/);
     assert.doesNotMatch(restoreHandler, /CEMU_APPLY_ROUTE_ACKNOWLEDGEMENT/);
+});
+
+test('Cemu drawer requires explicit current-controller selection and supports safe re-detection', () => {
+    const laneSource = readWizardSource('CemuControllerProfileLane.jsx');
+
+    assert.match(laneSource, /const deviceScanRequestedRef = useRef\(false\)/);
+    assert.match(laneSource, /onRefreshPreview\?\.\(\{ action: 'rescan_devices' \}\)/);
+    assert.match(laneSource, /value=\{selectedDeviceId\}/);
+    assert.match(laneSource, /<option value="">Select a current controller<\/option>/);
+    assert.match(laneSource, /action:\s*'select_device'/);
+    assert.match(laneSource, /action:\s*'rescan_devices'/);
+    assert.match(laneSource, /Re-detect Controllers/);
+    assert.match(laneSource, /disabled=\{deviceScanLoading \|\| deviceRequestLocked\}/);
+    assert.match(laneSource, /const deviceRequestLocked = deviceScan\.requestLocked === true/);
+    assert.match(laneSource, /disabled=\{cemuPreviewLoading \|\| deviceScanLoading \|\| !selectedDeviceId\}/);
+    assert.doesNotMatch(laneSource, /liveDevices\[0\]/);
+    assert.doesNotMatch(laneSource, /defaultValue=/);
+});
+
+test('Cemu drawer shows no-device and scan failures without locking rollback Restore', () => {
+    const laneSource = readWizardSource('CemuControllerProfileLane.jsx');
+    const selectorStart = laneSource.indexOf('<div className="wiz-cemu-readonly-actions">');
+    const previewGridStart = laneSource.indexOf('<div className="wiz-cemu-readonly-grid">');
+    const selectorSource = laneSource.slice(selectorStart, previewGridStart);
+
+    assert.match(selectorSource, /No current Controller Wizard gamepad is eligible for Cemu/);
+    assert.match(selectorSource, /deviceScan\.error/);
+    assert.match(selectorSource, /Restore remains available from an eligible rollback backup even if that controller disconnects/);
+    assert.doesNotMatch(selectorSource, /onRestoreArmChange/);
+    assert.doesNotMatch(selectorSource, /onRequestRestore/);
 });
 
 test('CemuControllerProfileLane is presentational and avoids absolute-path fields', () => {

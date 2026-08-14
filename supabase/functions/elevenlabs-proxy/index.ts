@@ -1,14 +1,9 @@
 // Arcade Assistant - ElevenLabs TTS Proxy Edge Function
 // Proxies TTS requests to ElevenLabs API using Supabase secrets
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { authenticateRequest, isRateLimited, unauthorizedResponse, rateLimitResponse } from "../_shared/auth.ts";
+import { authenticateRequest, corsHeaders } from "../_shared/auth.ts";
 
-// CORS headers — restricted to known Arcade Assistant origins
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',  // TODO: restrict to cabinet origins once fleet DNS is established
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-scope, x-device-id',
-};
-
+// Shared CORS policy is restricted to the configured Arcade Assistant origin.
 interface TTSRequest {
   text: string;
   voice_id?: string;
@@ -17,27 +12,49 @@ interface TTSRequest {
   similarity_boost?: number;
 }
 
+const TTS_ERROR_CODE_HEADER = "x-aa-tts-error-code";
+
+function withTtsErrorCode(response: Response, code: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set(TTS_ERROR_CODE_HEADER, code);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function readUpstreamDetail(response: Response): Promise<string> {
+  // Reading drains the upstream body AND lets this function classify the provider's
+  // own error code before the detail is replaced with a safe summary. The raw text
+  // is never forwarded to the caller. Capped to keep the read bounded.
+  try {
+    const text = await response.text();
+    return typeof text === "string" ? text.slice(0, 2000) : "";
+  } catch {
+    // The classified status remains useful even if response cleanup fails.
+    return "";
+  }
+}
+
 Deno.serve(async (req) => {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return new Response(null, { status: 204, headers: corsHeaders });
   }
 
-  // --- AUTH GATE: Verify caller identity ---
-  const auth = await authenticateRequest(req);
-  if (!auth.authenticated) {
-    console.warn(`[ElevenLabs Proxy] AUTH REJECTED: ${auth.error}`);
-    return unauthorizedResponse(corsHeaders, auth.error || undefined);
+  // Scoped cabinet authentication also applies the shared per-device rate limit.
+  const authError = await authenticateRequest(req, 'ai');
+  if (authError) {
+    const errorCode = authError.status === 401
+      ? "TTS_EDGE_AUTH_FAILED"
+      : authError.status === 403
+        ? "TTS_EDGE_SCOPE_DENIED"
+        : authError.status === 429
+          ? "TTS_EDGE_RATE_LIMITED"
+          : "TTS_EDGE_AUTH_UNAVAILABLE";
+    return withTtsErrorCode(authError, errorCode);
   }
-
-  // --- RATE LIMIT: 100 req/min per caller ---
-  const callerId = auth.deviceId || auth.userId || 'unknown';
-  if (isRateLimited(callerId)) {
-    console.warn(`[ElevenLabs Proxy] RATE LIMITED: ${callerId}`);
-    return rateLimitResponse(corsHeaders);
-  }
-
-  console.log(`[ElevenLabs Proxy] Authenticated caller: device=${auth.deviceId}, user=${auth.userId}`);
 
   try {
     // Get ElevenLabs API key from Supabase secrets
@@ -47,11 +64,15 @@ Deno.serve(async (req) => {
       return new Response(
         JSON.stringify({
           error: "ElevenLabs API key not configured in Supabase secrets",
-          code: "NOT_CONFIGURED"
+          code: "TTS_UPSTREAM_NOT_CONFIGURED"
         }),
         {
           status: 501,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+          headers: {
+            ...corsHeaders,
+            'Content-Type': 'application/json',
+            [TTS_ERROR_CODE_HEADER]: "TTS_UPSTREAM_NOT_CONFIGURED",
+          }
         }
       );
     }
@@ -87,7 +108,11 @@ Deno.serve(async (req) => {
 
     // Default voice ID (Adam) if not specified
     const voiceId = body.voice_id || "pNInz6obpgDQGcFmaJgB";
-    const modelId = body.model_id || "eleven_monolingual_v1";
+    // WHY(TTS-MODEL-DEPRECATED): eleven_monolingual_v1 and eleven_multilingual_v1
+    // were retired by ElevenLabs and now hard-fail with a 400 validation_error, so
+    // any caller that omitted model_id got no audio at all. Callers that do send a
+    // model still win; this default only covers the ones that do not.
+    const modelId = body.model_id || "eleven_turbo_v2_5";
 
     // Prepare ElevenLabs API request
     const elevenLabsRequest = {
@@ -99,7 +124,7 @@ Deno.serve(async (req) => {
       }
     };
 
-    console.log(`[ElevenLabs Proxy] Generating speech for ${body.text.length} characters (voice: ${voiceId})`);
+    console.log(`[ElevenLabs Proxy] Generating speech for ${body.text.length} characters`);
 
     // Call ElevenLabs API
     const elevenLabsResponse = await fetch(
@@ -115,17 +140,36 @@ Deno.serve(async (req) => {
     );
 
     if (!elevenLabsResponse.ok) {
-      const errorText = await elevenLabsResponse.text();
-      console.error(`[ElevenLabs Proxy] API error (${elevenLabsResponse.status}):`, errorText);
+      // WHY(TTS-QUOTA-401): ElevenLabs signals credit exhaustion as HTTP 401 with a
+      // quota_exceeded code, which on status alone is indistinguishable from a bad
+      // API key. Classify it here - once this function replaces the body with a safe
+      // summary the gateway can no longer tell the two apart, and an exhausted
+      // account gets misreported as an auth failure.
+      const upstreamDetail = await readUpstreamDetail(elevenLabsResponse);
+      const errorCode = /quota_exceeded|exceeds your quota/i.test(upstreamDetail)
+        ? "TTS_UPSTREAM_QUOTA_EXCEEDED"
+        : elevenLabsResponse.status === 401 || elevenLabsResponse.status === 403
+          ? "TTS_UPSTREAM_AUTH_FAILED"
+          : elevenLabsResponse.status === 429
+            ? "TTS_UPSTREAM_RATE_LIMITED"
+            : "TTS_UPSTREAM_PROVIDER_ERROR";
+      console.error("[ElevenLabs Proxy] Upstream request failed", {
+        provider_status: elevenLabsResponse.status,
+        error_code: errorCode,
+      });
 
       return new Response(
         JSON.stringify({
-          error: `ElevenLabs API error: ${elevenLabsResponse.status}`,
-          detail: errorText
+          error: "Voice provider request failed",
+          code: errorCode,
         }),
         {
-          status: elevenLabsResponse.status,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+          status: 502,
+          headers: {
+            ...corsHeaders,
+            'Content-Type': 'application/json',
+            [TTS_ERROR_CODE_HEADER]: errorCode,
+          }
         }
       );
     }
@@ -146,15 +190,23 @@ Deno.serve(async (req) => {
     });
 
   } catch (error) {
-    console.error("[ElevenLabs Proxy] Error:", error);
+    console.error("[ElevenLabs Proxy] Internal failure", {
+      error_type: error instanceof Error ? error.name : "UnknownError",
+      error_code: "TTS_PROXY_INTERNAL_ERROR",
+    });
 
     return new Response(
       JSON.stringify({
-        error: error instanceof Error ? error.message : "Internal server error"
+        error: "Internal voice proxy error",
+        code: "TTS_PROXY_INTERNAL_ERROR",
       }),
       {
         status: 500,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+        headers: {
+          ...corsHeaders,
+          'Content-Type': 'application/json',
+          [TTS_ERROR_CODE_HEADER]: "TTS_PROXY_INTERNAL_ERROR",
+        }
       }
     );
   }

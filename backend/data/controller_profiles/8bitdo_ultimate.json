@@ -156,6 +156,34 @@
     "input_r3_btn": "11",
     "input_menu_toggle_btn": "12"
   },
+  "wizard_guided_defaults": {
+    "schema": "console_wizard_guided_defaults.v1",
+    "mappings": {
+      "up": 12,
+      "down": 13,
+      "left": 14,
+      "right": 15,
+      "b": 0,
+      "a": 1,
+      "y": 2,
+      "x": 3,
+      "l": 4,
+      "r": 5,
+      "zl": 6,
+      "zr": 7,
+      "select": 8,
+      "start": 9,
+      "l3": 10,
+      "r3": 11
+    },
+    "deadzone": 0.15,
+    "calibration": {
+      "lx_range": [-1, 1],
+      "ly_range": [-1, 1],
+      "rx_range": [-1, 1],
+      "ry_range": [-1, 1]
+    }
+  },
   "features": {
     "wireless": true,
     "supports_switch_mode": true,

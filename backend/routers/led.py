@@ -2867,29 +2867,67 @@ async def run_led_channel_test(request: Request, payload: LEDChannelTestPayload)
 @router.post("/diagnostics/roll-call")
 async def run_led_roll_call(request: Request, payload: LEDRollCallPayload) -> Dict[str, Any]:
     require_scope(request, "state")
+    controller_ids = _mapped_controller_ids(request)
+    if not controller_ids:
+        raise HTTPException(
+            status_code=409,
+            detail="No mapped LED controllers are available for roll call. No physical command was issued.",
+        )
+
     manager = BlinkyProcessManager.get_instance()
     if not manager.is_available:
         raise HTTPException(status_code=503, detail=f"LEDBlinky.exe not found at {manager.executable_path}")
 
     events: List[Dict[str, Any]] = []
-    for channel in range(1, payload.max_channels + 1):
-        result = await BlinkyService.flash_port(
-            port=channel,
-            intensity=payload.intensity,
-            duration_ms=payload.dwell_ms,
-        )
-        events.append(
-            {
-                "channel": channel,
-                "command_success": bool(result.get("success")),
-                "message": result.get("message"),
-            }
-        )
-    await BlinkyService.all_off(_mapped_controller_ids(request))
+    cleanup_result: Dict[str, Any] = {}
+    try:
+        for controller_id in controller_ids:
+            for port in range(1, payload.max_channels + 1):
+                result = await BlinkyService.flash_port(
+                    port=port,
+                    intensity=payload.intensity,
+                    duration_ms=payload.dwell_ms,
+                    controller_id=controller_id,
+                )
+                events.append(
+                    {
+                        "controller_id": controller_id,
+                        "port": port,
+                        "channel": port,
+                        "command_success": bool(result.get("success")),
+                        "message": result.get("message"),
+                    }
+                )
+    finally:
+        cleanup_result = await BlinkyService.all_off(controller_ids)
+
+    attempted_endpoints = [
+        {"controller_id": event["controller_id"], "port": event["port"]}
+        for event in events
+    ]
+    exercised_endpoints = [
+        {"controller_id": event["controller_id"], "port": event["port"]}
+        for event in events
+        if event["command_success"]
+    ]
+    output_commands_succeeded = bool(events) and len(exercised_endpoints) == len(events)
+    cleanup_succeeded = bool(cleanup_result.get("success"))
+    command_success = output_commands_succeeded and cleanup_succeeded
     return {
-        "status": "complete",
-        "channels_tested": payload.max_channels,
+        "status": "complete" if command_success else "command_failed",
+        "command_success": command_success,
+        "controller_ids": controller_ids,
+        "controllers_tested": len(controller_ids),
+        "ports_per_controller": payload.max_channels,
+        "channels_tested": len(events),
+        "attempted_endpoints": attempted_endpoints,
+        "exercised_endpoints": exercised_endpoints,
         "events": events,
+        "cleanup": {
+            "controller_ids": controller_ids,
+            "success": cleanup_succeeded,
+            "message": cleanup_result.get("message"),
+        },
         "physical_validation_status": "operator_confirmation_required",
         "authority": "commercial_ledblinky",
     }
@@ -4728,39 +4766,57 @@ def _commercial_activation_lock(
 async def _resolve_blinky_game_payload(payload: GameSelectionPayload, drive_root: Path) -> Dict[str, Any]:
     """Resolve LaunchBox identifiers and paths to the ROM alias LEDBlinky expects."""
     raw_rom = _rom_alias_from_value(payload.rom)
-    game_id = _clean_blinky_text(payload.gameId)
-    if not game_id and _looks_like_launchbox_guid(raw_rom):
-        game_id = raw_rom
+    supplied_game_id = _clean_blinky_text(payload.gameId)
+    game_id_was_supplied = "gameId" in payload.model_fields_set
+    rom_contains_game_id = _looks_like_launchbox_guid(raw_rom)
 
-    if game_id:
+    if game_id_was_supplied or rom_contains_game_id:
+        game_id = supplied_game_id or (raw_rom if rom_contains_game_id else "")
+        if not game_id:
+            raise HTTPException(
+                status_code=422,
+                detail="Blinky received an empty LaunchBox game id. No ROM alias was guessed.",
+            )
         try:
             game = await run_in_threadpool(parser.get_game_by_id, game_id)
         except Exception as exc:
             logger.warning("[Blinky] LaunchBox game lookup failed for %s: %s", game_id, exc)
-            game = None
-        if game is not None:
-            resolved_rom = _rom_alias_from_game(game)
-            if resolved_rom:
-                platform = getattr(game, "platform", None)
-                emulator = LaunchBoxEmulatorResolver(drive_root).resolve(
-                    emulator_id=getattr(game, "emulator_id", None) or payload.emulatorId,
-                    platform=platform,
-                    explicit_emulator=payload.emulator,
-                )
-                if not emulator:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="LaunchBox game metadata did not resolve to a trustworthy emulator or RetroArch core.",
-                    )
-                return {
-                    "rom": resolved_rom,
-                    "emulator": emulator,
-                    "source": "launchbox_game_id",
-                    "game_id": game_id,
-                    "title": getattr(game, "title", None),
-                    "platform": platform,
-                    "emulator_id": getattr(game, "emulator_id", None) or payload.emulatorId,
-                }
+            raise HTTPException(
+                status_code=422,
+                detail="LaunchBox game lookup failed. Blinky will not guess a ROM alias.",
+            ) from exc
+        if game is None:
+            raise HTTPException(
+                status_code=422,
+                detail="LaunchBox game id did not match a LaunchBox game. Blinky will not guess a ROM alias.",
+            )
+
+        resolved_rom = _rom_alias_from_game(game)
+        if not resolved_rom:
+            raise HTTPException(
+                status_code=422,
+                detail="LaunchBox game metadata did not include a usable ROM path. Blinky will not guess a ROM alias.",
+            )
+
+        platform = getattr(game, "platform", None)
+        emulator = LaunchBoxEmulatorResolver(drive_root).resolve(
+            emulator_id=getattr(game, "emulator_id", None),
+            platform=platform,
+        )
+        if not emulator:
+            raise HTTPException(
+                status_code=422,
+                detail="LaunchBox game metadata did not resolve to a trustworthy emulator or RetroArch core.",
+            )
+        return {
+            "rom": resolved_rom,
+            "emulator": emulator,
+            "source": "launchbox_game_id",
+            "game_id": game_id,
+            "title": getattr(game, "title", None),
+            "platform": platform,
+            "emulator_id": getattr(game, "emulator_id", None),
+        }
 
     if raw_rom and not _looks_like_launchbox_guid(raw_rom):
         emulator = LaunchBoxEmulatorResolver(drive_root).resolve(
@@ -4777,7 +4833,7 @@ async def _resolve_blinky_game_payload(payload: GameSelectionPayload, drive_root
             "rom": raw_rom,
             "emulator": emulator,
             "source": "payload_rom",
-            "game_id": game_id or None,
+            "game_id": None,
             "title": payload.title,
             "platform": payload.platform,
             "emulator_id": payload.emulatorId,

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 
 const shortText = (value, fallback = 'not available') => {
   if (typeof value !== 'string' || !value) return fallback;
@@ -24,6 +24,15 @@ const formatTime = (iso) => {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   return date.toLocaleString();
+};
+
+const cemuDeviceLabel = (device = {}) => {
+  const product = device.product || device.name || 'Current controller';
+  const binding = [
+    device.interface,
+    Number.isInteger(device.joystick_index) ? `slot ${device.joystick_index}` : null,
+  ].filter(Boolean).join(' / ');
+  return binding ? `${product} — ${binding}` : product;
 };
 
 const humanizeNextAction = (value) => {
@@ -389,6 +398,19 @@ export default function CemuControllerProfileLane({
   onRequestRestore,
 }) {
   const previewResult = cemuPreviewState?.result || null;
+  const deviceScan = cemuPreviewState?.deviceScan || {};
+  const liveDevices = Array.isArray(deviceScan.devices) ? deviceScan.devices : [];
+  const selectedDeviceId = typeof deviceScan.selectedDeviceId === 'string'
+    ? deviceScan.selectedDeviceId
+    : '';
+  const deviceScanLoading = deviceScan.loading === true;
+  const deviceRequestLocked = deviceScan.requestLocked === true;
+  const deviceScanRequestedRef = useRef(false);
+  useEffect(() => {
+    if (deviceScanRequestedRef.current) return;
+    deviceScanRequestedRef.current = true;
+    onRefreshPreview?.({ action: 'rescan_devices' });
+  }, [onRefreshPreview]);
   const backupsResult = cemuBackupsState?.result || null;
   const backupCreateResult = cemuBackupCreateState?.result || null;
   const backupCreateArtifact = backupCreateResult?.backup_artifact || null;
@@ -623,11 +645,39 @@ export default function CemuControllerProfileLane({
       </div>
 
       <div className="wiz-cemu-readonly-actions">
+        <label className="wiz-cemu-device-selector" htmlFor="wiz-cemu-live-controller">
+          <span>Live controller</span>
+          <select
+            id="wiz-cemu-live-controller"
+            value={selectedDeviceId}
+            onChange={(event) => onRefreshPreview?.({
+              action: 'select_device',
+              deviceId: event.target.value,
+            })}
+            disabled={deviceScanLoading || deviceRequestLocked}
+          >
+            <option value="">Select a current controller</option>
+            {liveDevices.map((device) => (
+              <option key={device.device_id} value={device.device_id}>
+                {cemuDeviceLabel(device)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="wiz-btn wiz-btn--ghost"
+          onClick={() => onRefreshPreview?.({ action: 'rescan_devices' })}
+          disabled={deviceScanLoading || deviceRequestLocked}
+        >
+          <span className="material-symbols-outlined">refresh</span>
+          {deviceScanLoading ? 'Detecting controllers...' : 'Re-detect Controllers'}
+        </button>
         <button
           type="button"
           className="wiz-btn wiz-btn--primary"
-          onClick={onRefreshPreview}
-          disabled={cemuPreviewLoading}
+          onClick={() => onRefreshPreview?.()}
+          disabled={cemuPreviewLoading || deviceScanLoading || !selectedDeviceId}
         >
           <span className="material-symbols-outlined">preview</span>
           {cemuPreviewLoading ? 'Refreshing preview...' : 'Refresh preview'}
@@ -642,6 +692,24 @@ export default function CemuControllerProfileLane({
           {cemuBackupsLoading ? 'Refreshing backup list...' : 'Refresh backup list'}
         </button>
       </div>
+
+      {deviceScan.status === 'ready' && !liveDevices.length && (
+        <div className="wiz-alert wiz-alert--warning">
+          <span className="material-symbols-outlined">warning</span>
+          <span>No current Controller Wizard gamepad is eligible for Cemu. Connect one, then choose Re-detect Controllers.</span>
+        </div>
+      )}
+
+      {deviceScan.error && (
+        <div className="wiz-alert wiz-alert--error">
+          <span className="material-symbols-outlined">error</span>
+          <span>{safeDisplayText(deviceScan.error)}</span>
+        </div>
+      )}
+
+      <p className="wiz-cemu-readonly-note">
+        Cemu preview requires an explicitly selected current controller. Restore remains available from an eligible rollback backup even if that controller disconnects.
+      </p>
 
       {(cemuPreviewState?.error || cemuBackupsState?.error) && (
         <div className="wiz-alert wiz-alert--error">

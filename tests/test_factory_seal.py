@@ -120,6 +120,54 @@ def make_target(tmp_path: Path) -> tuple[Path, Path]:
     factory_controls = {"mappings": {"p1.button1": {"keycode": "A"}}}
     _write(root / "config" / "mappings" / "factory-default.json", json.dumps(factory_controls))
     _write(root / "config" / "mappings" / "controls.json", '{"donor":true}\n')
+    _write(root / "config" / "mappings" / "controls.json.bak-donor", '{"donor":true}\n')
+    _write(root / "config" / "mappings" / "cabinet_bindings.json", '{"cabinet_id":"donor-device"}\n')
+    portable_intent = {
+        "schema_version": "cabinet_layout_intents.v1",
+        "intents": {"neo-geo": {"controls": ["P1_BUTTON1", "P1_BUTTON2"]}},
+    }
+    _write(
+        root / "config" / "mappings" / "cabinet_layout_intents.json",
+        json.dumps(portable_intent),
+    )
+    natural_group = (
+        '<controlGroup groupName="mslug" voice="Metal Slug" numPlayers="2" alternating="1">\n'
+        '  <player number="1">\n'
+        '    <control name="P1_BUTTON1" voice="Fire" color="Red"/>\n'
+        "  </player>\n"
+        "</controlGroup>"
+    )
+    coordinated_group = (
+        '<controlGroup groupName="tmnt" voice="Teenage Mutant Ninja Turtles" '
+        'numPlayers="4" alternating="1">\n'
+        '  <player number="4">\n'
+        '    <control name="P4_BUTTON1" voice="Attack" color="Blue"/>\n'
+        "  </player>\n"
+        "</controlGroup>"
+    )
+    operator_group = '<controlGroup groupName="pacman" voice="Operator owned"/>'
+    _write(
+        root / "LEDBlinky" / "LEDBlinkyControls.xml",
+        (
+            '<dat>\n  <emulator emuname="MAME">\n'
+            f"    {natural_group}\n"
+            f"    {coordinated_group}\n"
+            f"    {operator_group}\n"
+            "  </emulator>\n</dat>\n"
+        ),
+    )
+    _write(
+        root / "config" / "mappings" / "natural_fit.json",
+        json.dumps({"applied": {"mslug": {"led_group": natural_group}}}),
+    )
+    _write(
+        root / ".aa" / "state" / "cabinet-coordination" / "state.json",
+        json.dumps({"active": {"tmnt": {"led_group": coordinated_group}}}),
+    )
+    _write(
+        root / "configs" / "ledblinky" / "led_channels.json",
+        '{"channels":{"p1.button1.red":{"device_id":"donor","channel":1}}}\n',
+    )
 
     # Drive-root residue the seal must own (mirrors the live-drive inventory).
     _write(root / "logs" / "changes.jsonl", '{"change":1}\n')
@@ -236,6 +284,18 @@ def test_successful_seal_removes_donor_state_and_preserves_runtime(tmp_path):
     assert (root / "config" / "mappings" / "controls.json").read_bytes() == (
         root / "config" / "mappings" / "factory-default.json"
     ).read_bytes()
+    assert not (root / "config" / "mappings" / "controls.json.bak-donor").exists()
+    assert not (root / "config" / "mappings" / "cabinet_bindings.json").exists()
+    assert not (root / "config" / "mappings" / "natural_fit.json").exists()
+    assert not (root / "configs" / "ledblinky" / "led_channels.json").exists()
+    assert (root / "config" / "mappings" / "cabinet_layout_intents.json").exists()
+    vendor_controls = (root / "LEDBlinky" / "LEDBlinkyControls.xml").read_text(
+        encoding="utf-8"
+    )
+    assert 'groupName="mslug"' not in vendor_controls
+    assert 'groupName="tmnt"' not in vendor_controls
+    assert 'groupName="pacman"' in vendor_controls
+    assert report["managed_led_groups_removed"] == 2
 
     env = (repo / ".env").read_text(encoding="utf-8")
     assert f"AA_DEVICE_ID={factory_seal.UNPROVISIONED_DEVICE_ID}" in env
@@ -278,6 +338,7 @@ def test_failure_after_shared_topology_normalization_restores_alias_and_files(tm
     make_shared_source_topology(root, repo)
     mark(root)
     original_env = (repo / ".env").read_bytes()
+    original_vendor_controls = (root / "LEDBlinky" / "LEDBlinkyControls.xml").read_bytes()
     original_snapshot = factory_seal.snapshot_preserved
     calls = 0
 
@@ -294,6 +355,7 @@ def test_failure_after_shared_topology_normalization_restores_alias_and_files(tm
 
     assert os.path.samefile(root / ".aa", repo / ".aa")
     assert (repo / ".env").read_bytes() == original_env
+    assert (root / "LEDBlinky" / "LEDBlinkyControls.xml").read_bytes() == original_vendor_controls
     assert (repo / ".git").exists()
     assert not (root / factory_seal.QUARANTINE_NAME).exists()
 

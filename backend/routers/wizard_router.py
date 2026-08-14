@@ -9,14 +9,10 @@ import asyncio
 import logging
 import os
 
-try:
-    import pygame  # optional: only used in /status endpoint
-except ImportError:
-    pygame = None  # type: ignore[assignment]
-
 from backend.constants.drive_root import get_drive_root
 from backend.services.backup import create_backup
 from backend.services import audit_log
+from backend.services.pygame_runtime import pygame, run_on_sdl_thread
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/wizard", tags=["Controller Wizard"])
@@ -34,7 +30,10 @@ def _get_controls_path() -> Path:
 
 # Import the existing InputDetectionService from chuck
 # This uses pygame for superior Windows XInput support (not the 'inputs' library)
-from backend.services.chuck.input_detector import InputDetectionService, InputEvent
+from backend.services.chuck.input_detector import (
+    InputDetectionService,
+    InputEvent,
+)
 
 
 def _controls_path() -> Path:
@@ -134,7 +133,14 @@ async def get_wizard_status():
     """
     try:
         pygame_available = pygame is not None
-        joystick_count = pygame.joystick.get_count() if pygame_available else 0
+        joystick_count = (
+            await asyncio.to_thread(
+                run_on_sdl_thread,
+                pygame.joystick.get_count,
+            )
+            if pygame_available
+            else 0
+        )
     except Exception:
         pygame_available = False
         joystick_count = 0

@@ -11,6 +11,15 @@ PathValue = Union[str, Path]
 CEMU_EMULATOR_ID = "cemu"
 DISCOVERY_HELPER_ID = "cemu_controller_config_discovery_v1"
 CEMU_ENVIRONMENT_DISCOVERY_ID = "cemu_launchbox_environment_discovery_v1"
+CEMU_NATIVE_PAIR_SCHEMA = "cemu_native_controller_profile_pair.v1"
+CEMU_NATIVE_PAIR_TYPES = {
+    "controller0.xml": "Wii U GamePad",
+    "controller1.xml": "Wii U Pro Controller",
+}
+CEMU_NATIVE_MAPPING_IDS = {
+    str(mapping_id)
+    for mapping_id in (*range(1, 11), *range(12, 26))
+}
 
 
 # Slice A is discovery only. These are deterministic, drive-root-relative Cemu
@@ -203,6 +212,207 @@ def find_cemu_controller_config_candidates(
                 "controllerProfiles/controller*.xml is preferred over settings.xml when present.",
                 "All candidates are resolved, root-gated, and classified before selection.",
             ],
+        },
+    }
+
+
+def resolve_cemu_native_controller_profile_pair(
+    drive_root: PathValue,
+    *,
+    additional_candidates: Optional[Iterable[PathValue]] = None,
+) -> Dict[str, Any]:
+    """Resolve one exact, same-root native controller0/controller1 pair.
+
+    This resolver is deliberately read-only and fail-closed. It does not use
+    the legacy first-candidate selection, and it never treats settings.xml as
+    a controller target.
+    """
+
+    root = Path(drive_root).resolve()
+    discovery = find_cemu_controller_config_candidates(
+        root,
+        additional_candidates=additional_candidates,
+    )
+    grouped: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for candidate in discovery["candidates"]:
+        if not (
+            candidate.get("eligible")
+            and candidate.get("exists")
+            and candidate.get("is_file")
+            and candidate.get("config_kind") == "controller_profile_xml"
+        ):
+            continue
+        path = Path(str(candidate["path"])).resolve()
+        filename = path.name.casefold()
+        if filename not in CEMU_NATIVE_PAIR_TYPES:
+            continue
+        grouped.setdefault(str(path.parent).casefold(), {})[filename] = {
+            **candidate,
+            "resolved_path": path,
+        }
+
+    complete_groups = [
+        profiles
+        for profiles in grouped.values()
+        if set(profiles) == set(CEMU_NATIVE_PAIR_TYPES)
+    ]
+    if not complete_groups:
+        return _native_pair_resolution_result(
+            status="missing",
+            root=root,
+            profiles=[],
+            blockers=["No same-root controller0.xml/controller1.xml pair was found."],
+        )
+    if len(complete_groups) != 1:
+        return _native_pair_resolution_result(
+            status="ambiguous",
+            root=root,
+            profiles=[],
+            blockers=["More than one complete Cemu native profile pair exists; selection is ambiguous."],
+        )
+
+    selected = complete_groups[0]
+    profiles: List[Dict[str, Any]] = []
+    blockers: List[str] = []
+    for player, filename in ((1, "controller0.xml"), (2, "controller1.xml")):
+        candidate = selected[filename]
+        path = candidate["resolved_path"]
+        raw_bytes = path.read_bytes()
+        try:
+            xml_text = raw_bytes.decode("utf-8-sig")
+            structure = _inspect_native_profile_xml(
+                xml_text,
+                filename=filename,
+                expected_type=CEMU_NATIVE_PAIR_TYPES[filename],
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            blockers.append(str(exc))
+            continue
+        profiles.append(
+            {
+                "player": player,
+                "controller_index": player - 1,
+                "profile_id": filename,
+                "profile_type": structure["profile_type"],
+                "path": str(path),
+                "relative_path": candidate["relative_path"],
+                "mapping_count": structure["mapping_count"],
+                "current_binding": structure["current_binding"],
+            }
+        )
+    if blockers:
+        return _native_pair_resolution_result(
+            status="blocked",
+            root=root,
+            profiles=profiles,
+            blockers=blockers,
+        )
+
+    current_collision = profiles[0]["current_binding"]["slot"] == profiles[1]["current_binding"]["slot"]
+    result = _native_pair_resolution_result(
+        status="ready",
+        root=root,
+        profiles=profiles,
+        blockers=[],
+    )
+    result["current_binding_collision"] = current_collision
+    result["warnings"] = (
+        ["Current Cemu profiles share one XInput slot; paired Apply must replace them with distinct live bindings."]
+        if current_collision
+        else []
+    )
+    return result
+
+
+def _inspect_native_profile_xml(
+    xml_text: str,
+    *,
+    filename: str,
+    expected_type: str,
+) -> Dict[str, Any]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError(f"{filename} is malformed XML: {exc}.") from exc
+    if _local_xml_name(root.tag) != "emulated_controller":
+        raise ValueError(f"{filename} must use the emulated_controller root.")
+
+    type_node = next((child for child in list(root) if _local_xml_name(child.tag) == "type"), None)
+    if type_node is None or (type_node.text or "").strip() != expected_type:
+        raise ValueError(f"{filename} must be exactly type '{expected_type}'.")
+
+    mapping_controllers: List[Tuple[ET.Element, ET.Element]] = []
+    for controller in [child for child in list(root) if _local_xml_name(child.tag) == "controller"]:
+        mappings = next(
+            (child for child in list(controller) if _local_xml_name(child.tag) == "mappings"),
+            None,
+        )
+        if mappings is not None and any(_local_xml_name(child.tag) == "entry" for child in list(mappings)):
+            mapping_controllers.append((controller, mappings))
+    if len(mapping_controllers) != 1:
+        raise ValueError(f"{filename} must contain exactly one mapping-bearing controller.")
+
+    controller, mappings = mapping_controllers[0]
+    fields = {
+        _local_xml_name(child.tag): (child.text or "").strip()
+        for child in list(controller)
+        if _local_xml_name(child.tag) in {"api", "uuid", "display_name"}
+    }
+    if fields.get("api") != "XInput":
+        raise ValueError(f"{filename} must use a native XInput controller.")
+    raw_slot = fields.get("uuid", "")
+    if not raw_slot.isdigit() or int(raw_slot) not in range(4):
+        raise ValueError(f"{filename} has an invalid XInput slot.")
+    slot = int(raw_slot)
+    if fields.get("display_name") != f"Controller {slot + 1}":
+        raise ValueError(f"{filename} has inconsistent XInput display evidence.")
+
+    mapping_ids: List[str] = []
+    for entry in [child for child in list(mappings) if _local_xml_name(child.tag) == "entry"]:
+        values = {
+            _local_xml_name(child.tag): (child.text or "").strip()
+            for child in list(entry)
+        }
+        if not values.get("mapping") or not values.get("button"):
+            raise ValueError(f"{filename} contains an incomplete native mapping entry.")
+        mapping_ids.append(values["mapping"])
+    if len(mapping_ids) != len(set(mapping_ids)) or set(mapping_ids) != CEMU_NATIVE_MAPPING_IDS:
+        raise ValueError(f"{filename} must expose the exact 24 native mapping IDs.")
+    return {
+        "profile_type": expected_type,
+        "mapping_count": len(mapping_ids),
+        "current_binding": {
+            "api": "XInput",
+            "slot": slot,
+            "uuid": str(slot),
+            "display_name": f"Controller {slot + 1}",
+        },
+    }
+
+
+def _native_pair_resolution_result(
+    *,
+    status: str,
+    root: Path,
+    profiles: List[Dict[str, Any]],
+    blockers: List[str],
+) -> Dict[str, Any]:
+    return {
+        "status": status,
+        "emulator": CEMU_EMULATOR_ID,
+        "schema": CEMU_NATIVE_PAIR_SCHEMA,
+        "drive_root": str(root),
+        "profiles": profiles,
+        "target_files": [profile["relative_path"] for profile in profiles],
+        "settings_xml_targeted": False,
+        "blockers": blockers,
+        "warnings": [],
+        "safety": {
+            "read_only": True,
+            "reads_files": True,
+            "writes_files": False,
+            "creates_directories": False,
+            "live_write_authority": "none",
         },
     }
 

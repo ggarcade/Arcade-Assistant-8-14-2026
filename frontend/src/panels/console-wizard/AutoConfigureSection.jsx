@@ -1,450 +1,382 @@
 /**
  * AutoConfigureSection - Console Wizard auto-configure UI
  *
- * Shows connected gamepad-class devices and provides guarded batch configuration
- * for certified Wizard lanes.
+ * Provides one guarded Configure All transaction and a contextual controller-pairing flow.
  */
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import useControllerPresenceSetup from './useControllerPresenceSetup';
 import './auto-configure.css';
 
 const API_BASE = '/api/local/console_wizard';
-const APPLY_ALL_CONFIRMATION = 'APPLY AUTO-CONFIGURE ALL';
-const PARKED_WIZARD_TARGET_IDS = new Set(['xenia', 'vita3k']);
+const WIZ_AUTO_CONFIGURE_SPEECH_OWNER = 'wiz-auto-configure';
 
-const ARCADE_ENCODER_PATTERN = /(?:arcade[_\s-]?encoder|keyboard[_\s-]?encoder|pactotech|ipac|i-pac|ultimarc|encoder board)/i;
-const LED_CONTROLLER_PATTERN = /(?:led[_\s-]?controller|led[_\s-]?blinky|led-wiz|ledwiz|fafa[:_ -]?00f[0-7])/i;
+const PRIMARY_CONFIGURE_PAIRING_REASON_CODES = new Set([
+  'controller_ownership_ambiguous',
+  'external_controller_count_ambiguous',
+  'cabinet_topology_unverified',
+  'live_binding_changed',
+  'golden_pair_unrecognized',
+  'controller_mapping_not_uniform',
+]);
+const PRIMARY_CONFIGURE_PAIRING_MESSAGE =
+  'I need to pair the two handheld controllers once before setup can continue. Nothing was changed.';
 
-const isLightingDevice = (device = {}) => {
-  const role = String(device.suggested_role || device.role || device.type || '').toLowerCase();
-  const domain = String(device.controller_domain || '').toLowerCase();
-  const deviceClass = String(device.device_class || device.deviceClass || '').toLowerCase();
-  const vidPid = String(device.vid_pid || `${device.vid || ''}:${device.pid || ''}`).toLowerCase();
-  const text = [
-    role,
-    domain,
-    deviceClass,
-    device.product,
-    device.name,
-    device.manufacturer,
-    device.interface,
-    vidPid,
-  ].filter(Boolean).join(' ');
-  return role === 'led_controller'
-    || domain === 'led_blinky'
-    || deviceClass === 'led_controller'
-    || LED_CONTROLLER_PATTERN.test(text);
+// Customer-facing Configure All copy stays separate from pairing implementation details.
+const PRIMARY_CONFIGURE_IDLE_MESSAGE =
+  'Connect or wake both handheld controllers, then press Configure All.';
+const PRIMARY_CONFIGURE_WORKING_MESSAGE =
+  'Finding and setting up your controllers. This usually finishes in about three minutes.';
+const PRIMARY_CONFIGURE_REASON_MESSAGES = Object.freeze({
+  controllers_missing:
+    "I couldn't find both handheld controllers. Connect or wake them, then press Configure All again. Nothing was changed.",
+  external_controllers_missing:
+    "I couldn't find both handheld controllers. Connect or wake them, then press Configure All again. Nothing was changed.",
+  native_xinput_unavailable:
+    "I couldn't find both handheld controllers. Connect or wake them, then press Configure All again. Nothing was changed.",
+  one_controller_found:
+    'I found one handheld controller. Connect or wake the second, then press Configure All again. Nothing was changed.',
+  controller_roster_still_settling:
+    'Controllers are still connecting. Wait a few seconds, then press Configure All again. Nothing was changed.',
+  controller_ownership_ambiguous: PRIMARY_CONFIGURE_PAIRING_MESSAGE,
+  external_controller_count_ambiguous: PRIMARY_CONFIGURE_PAIRING_MESSAGE,
+  cabinet_topology_unverified: PRIMARY_CONFIGURE_PAIRING_MESSAGE,
+  live_binding_changed: PRIMARY_CONFIGURE_PAIRING_MESSAGE,
+  golden_pair_unrecognized: PRIMARY_CONFIGURE_PAIRING_MESSAGE,
+  controller_mapping_not_uniform: PRIMARY_CONFIGURE_PAIRING_MESSAGE,
+  game_system_setup_pending:
+    "One or more installed game systems need a compatibility check before I can safely change anything. Nothing was changed.",
+  no_installed_targets:
+    'No supported game systems were found. Nothing was changed.',
+  setup_in_progress:
+    'Controller setup is still running. Wait a moment, then check again.',
+  setup_timed_out:
+    'Setup could not finish within three minutes. Previous settings were restored.',
+  request_failed:
+    'Controller setup could not reach the arcade service. Make sure Arcade Assistant is running, then press Configure All again. Nothing was changed.',
+});
+const PRIMARY_CONFIGURE_GENERIC_ATTENTION_MESSAGE =
+  'Setup needs attention before it can safely continue. Nothing was changed.';
+const PRIMARY_CONFIGURE_ROLLBACK_MESSAGE =
+  'Setup could not be verified, so the previous settings were restored. Nothing was left half-configured.';
+const PRIMARY_CONFIGURE_RECOVERY_MESSAGE =
+  'Setup is locked until a previous setup attempt is checked. No further changes were made.';
+
+const newConfigureAllIdempotencyKey = () => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 };
 
-const isArcadeEncoderDevice = (device = {}) => {
-  if (isLightingDevice(device)) return false;
-  const role = String(device.suggested_role || device.role || device.type || '').trim();
-  const text = [
-    role,
-    device.product,
-    device.name,
-    device.manufacturer,
-    device.interface,
-    device.device_class,
-  ].filter(Boolean).join(' ');
-  return role.toLowerCase() === 'arcade_encoder' || ARCADE_ENCODER_PATTERN.test(text);
+const primaryInstalledTargetCount = (result = {}) => {
+  if (Array.isArray(result.installed_domains)) return result.installed_domains.length;
+  return new Set([
+    ...(Array.isArray(result.configured_domains) ? result.configured_domains : []),
+    ...(Array.isArray(result.unchanged_domains) ? result.unchanged_domains : []),
+  ]).size;
 };
 
-const isWizardGamepadDevice = (device = {}) => {
-  if (isLightingDevice(device) || isArcadeEncoderDevice(device)) return false;
-  if (device.selectable_by_wizard === false) return false;
-  const role = String(device.suggested_role || device.role || '').toLowerCase();
-  const domain = String(device.controller_domain || '').toLowerCase();
-  if (domain && domain !== 'controller_wizard') return false;
-  const text = [device.product, device.name, device.manufacturer, device.interface]
-    .filter(Boolean)
-    .join(' ');
-  return (
-    role.includes('gamepad')
-    || role.includes('controller')
-    || device.xinput
-    || /(?:gamepad|controller|xinput|dualshock|8bitdo|switch pro)/i.test(text)
-  );
-};
-
-const isSavedPreferenceDevice = (device) => {
-  const value = device || {};
-  return value.scan_fallback === 'saved_gamepad_preferences'
-    || value.source === 'saved_gamepad_preferences'
-    || value.device_class === 'saved_gamepad_preferences';
-};
-
-const selectPrimaryDevice = (devices) =>
-  devices.find(device => isWizardGamepadDevice(device) && !isSavedPreferenceDevice(device))
-  || devices.find(isWizardGamepadDevice)
-  || null;
-
-const describeEncoderDevice = (device = {}) =>
-  device.product || device.name || device.board_type || 'Arcade encoder board';
-
-const describeLightingDevice = (device = {}) =>
-  device.product || device.name || 'LED controller';
-
-const resultTone = (status) => {
-  if (status === 'applied' || status === 'ready' || status === 'unchanged') return 'ok';
-  if (status === 'preview_only' || status === 'snapshot_only' || status === 'missing') return 'info';
-  if (status === 'blocked') return 'warn';
-  return 'fail';
-};
-
-const isNotInstalledResult = (result = {}) => {
-  const reason = String(result.reason || '').toLowerCase();
-  return result.status === 'missing'
-    && (
-      reason.includes('emulator config folder is missing')
-      || reason.includes('will not create emulator installs')
-    );
-};
-
-const resultLabel = (status) => ({
-  ready: 'READY',
-  applied: 'APPLIED',
-  unchanged: 'UNCHANGED',
-  preview_only: 'PREVIEW',
-  snapshot_only: 'SNAPSHOT',
-  missing: 'MISSING',
-  blocked: 'BLOCKED',
-  failed: 'FAILED',
-  unsupported: 'UNSUPPORTED',
-}[status] || String(status || 'UNKNOWN').toUpperCase());
-
-const isVerifiedAppliedResult = (result = {}) => {
+const primaryConfigureMessage = (result) => {
+  if (!result) return PRIMARY_CONFIGURE_IDLE_MESSAGE;
   const status = String(result.status || '').toLowerCase();
-  const serviceStatus = String(result.service_status || '').toLowerCase();
-  return status === 'applied'
-    || status === 'unchanged'
-    || (status === 'ready' && serviceStatus.startsWith('no_changes'));
+  const reasonCode = String(result.reason_code || '').toLowerCase();
+  const installedCount = primaryInstalledTargetCount(result);
+  const installedLabel = installedCount === 1 ? 'game system' : 'game systems';
+
+  if (status === 'ready') {
+    return `Controllers are ready for ${installedCount} installed ${installedLabel}.`;
+  }
+  if (status === 'already_ready') {
+    return `Controllers are already ready for ${installedCount} installed ${installedLabel}.`;
+  }
+  if (reasonCode === 'setup_timed_out') {
+    return PRIMARY_CONFIGURE_REASON_MESSAGES.setup_timed_out;
+  }
+  if (status === 'rolled_back' || reasonCode === 'verification_failed_rolled_back') {
+    return PRIMARY_CONFIGURE_ROLLBACK_MESSAGE;
+  }
+  if (status === 'recovery_required' || reasonCode === 'recovery_required') {
+    return PRIMARY_CONFIGURE_RECOVERY_MESSAGE;
+  }
+  if (reasonCode === 'emulator_running') {
+    const systemName = String(result.system_name || '').trim();
+    return systemName
+      ? `Close ${systemName}, then press Configure All again. Nothing was changed.`
+      : 'Close the open game system, then press Configure All again. Nothing was changed.';
+  }
+  return PRIMARY_CONFIGURE_REASON_MESSAGES[reasonCode]
+    || PRIMARY_CONFIGURE_GENERIC_ATTENTION_MESSAGE;
 };
 
-const displayResultLabel = (result = {}) =>
-  isNotInstalledResult(result)
-    ? 'NOT INSTALLED'
-    : isVerifiedAppliedResult(result)
-      ? 'APPLIED'
-      : resultLabel(result.status);
+const primaryConfigureTone = (result) => {
+  if (!result) return 'info';
+  const status = String(result?.status || '').toLowerCase();
+  if (status === 'ready' || status === 'already_ready') return 'success';
+  if (status === 'recovery_required') return 'error';
+  return 'warning';
+};
 
-export default function AutoConfigureSection({
-  fetchJSON,
-  controllerNameOverride = '',
-  userProfileId = 'guest',
-  userDisplayName = 'Guest',
-}) {
-  const [devices, setDevices] = useState([]);
-  const [deviceError, setDeviceError] = useState(null);
-  const [scanLoading, setScanLoading] = useState(false);
+function PairControllersCard({ setup, speechCoordinator }) {
+  const instruction = setup.captureState?.instruction
+    || (setup.captureState?.status === 'complete'
+      ? 'The controllers are paired. Press Configure All again.'
+      : setup.captureNeedsReset
+        ? 'Pairing needs to start over. Turn both handheld controllers off, then restart pairing.'
+        : 'Turn both handheld controllers off. Leave their USB receivers connected, then start pairing.');
 
-  // Auto-configure state
-  const [configuring, setConfiguring] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [savingProfileMapping, setSavingProfileMapping] = useState(false);
-  const [configResult, setConfigResult] = useState(null);
+  // Pairing guidance is only mounted after the primary door requests a relearn.
+  let narrationText = instruction;
+  let narrationDescriptorKey = `instruction:${instruction}`;
+  if (setup.recoveryRequired) {
+    narrationText = 'Controller setup is locked until a previous setup attempt is checked. No changes can be made here.';
+    narrationDescriptorKey = 'status:recovery';
+  } else if (setup.error) {
+    narrationText = `Controller pairing: ${setup.error}`;
+    narrationDescriptorKey = `status:error:${setup.error}`;
+  }
 
-  // Scan for connected devices
-  const scanDevices = useCallback(async () => {
-    setScanLoading(true);
-    setDeviceError(null);
-    try {
-      const query = userProfileId ? `?user_profile_id=${encodeURIComponent(userProfileId)}` : '';
-      const resp = await fetchJSON(`${API_BASE}/devices${query}`);
-      setDevices(resp.devices || []);
-    } catch (err) {
-      setDeviceError(err.message || 'Device scan failed');
-      setDevices([]);
-    } finally {
-      setScanLoading(false);
-    }
-  }, [fetchJSON, userProfileId]);
+  const narrationSpeakText = speechCoordinator?.speakText;
+  const narrationStopSpeaking = speechCoordinator?.stopSpeaking;
+  const activeNarrationAttemptRef = useRef(null);
+  const lastAttemptedNarrationDescriptorRef = useRef(null);
 
-  // Scan on mount
   useEffect(() => {
-    scanDevices();
-  }, [scanDevices]);
+    if (
+      !narrationDescriptorKey
+      || !narrationText
+      || typeof narrationSpeakText !== 'function'
+      || typeof narrationStopSpeaking !== 'function'
+      || lastAttemptedNarrationDescriptorRef.current === narrationDescriptorKey
+    ) {
+      return undefined;
+    }
 
-  const scannedPrimaryDevice = selectPrimaryDevice(devices);
-  const encoderDevices = devices.filter(isArcadeEncoderDevice);
-  const lightingDevices = devices.filter(isLightingDevice);
-  const liveWizardGamepadDevice = devices.find(device =>
-    isWizardGamepadDevice(device) && !isSavedPreferenceDevice(device)
-  );
-  const savedPreferenceDevice = (!scannedPrimaryDevice && devices.length === 0 && controllerNameOverride)
-    ? {
-        product: controllerNameOverride,
-        suggested_role: 'gamepad',
-        source: 'saved_gamepad_preferences',
+    const requestToken = Symbol(`${WIZ_AUTO_CONFIGURE_SPEECH_OWNER}:${narrationDescriptorKey}`);
+    const attempt = { descriptorKey: narrationDescriptorKey, requestToken };
+    lastAttemptedNarrationDescriptorRef.current = narrationDescriptorKey;
+    activeNarrationAttemptRef.current = attempt;
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        await narrationSpeakText(narrationText, {
+          owner: WIZ_AUTO_CONFIGURE_SPEECH_OWNER,
+          requestToken,
+          allowRapidRepeat: true,
+        });
+      } catch {
+        // The coordinator owns customer-facing voice failure reporting.
       }
-    : null;
-  const primaryDevice = scannedPrimaryDevice || savedPreferenceDevice;
-  const selectedDeviceId = scannedPrimaryDevice?.device_id || null;
-  const hasDisplayDevice = Boolean(primaryDevice);
 
-  const deviceLabel = primaryDevice
-    ? `${primaryDevice.product || primaryDevice.name || 'Unknown Device'}`
-    : 'No handheld gamepad';
+      if (cancelled || activeNarrationAttemptRef.current !== attempt) return;
+      activeNarrationAttemptRef.current = null;
+    })();
 
-  const deviceMeta = primaryDevice
-    ? [
-        primaryDevice.num_buttons != null && `${primaryDevice.num_buttons} btn`,
-        primaryDevice.num_axes != null && `${primaryDevice.num_axes} axes`,
-        primaryDevice.num_hats != null && `${primaryDevice.num_hats} hat`,
-        primaryDevice.xinput && 'XInput',
-      ].filter(Boolean).join(' - ')
-    : '';
-
-  const canApplyPreview = Boolean(
-    configResult?.dry_run
-    && configResult?.safe_to_apply
-    && configResult?.plan_fingerprint
-  );
-
-  // Preview all Wizard-owned lanes. The backend decides which lanes are safe.
-  const handleConfigureAllPreview = async () => {
-    setConfiguring(true);
-    setConfigResult(null);
-    try {
-      const resp = await fetchJSON(`${API_BASE}/auto-configure-all`, {
-        method: 'POST',
-        scope: 'state',
-        body: {
-          dry_run: true,
-          device_id: selectedDeviceId,
-          user_profile_id: userProfileId,
-        },
-      });
-      setConfigResult(resp);
-    } catch (err) {
-      setConfigResult({ status: 'error', message: err.message });
-    } finally {
-      setConfiguring(false);
-    }
-  };
-
-  // Apply the exact previewed batch plan. Stale fingerprints are rejected by the backend.
-  const handleApplyReadyLanes = async () => {
-    if (!configResult?.plan_fingerprint) return;
-    setApplying(true);
-    try {
-      const resp = await fetchJSON(`${API_BASE}/auto-configure-all`, {
-        method: 'POST',
-        scope: 'config',
-        body: {
-          dry_run: false,
-          confirmation: APPLY_ALL_CONFIRMATION,
-          plan_fingerprint: configResult.plan_fingerprint,
-          device_id: selectedDeviceId,
-          user_profile_id: userProfileId,
-        },
-      });
-      setConfigResult(resp);
-    } catch (err) {
-      setConfigResult({ status: 'error', message: err.message });
-    } finally {
-      setApplying(false);
-    }
-  };
-
-  const handleSaveFallbackForProfile = async () => {
-    setSavingProfileMapping(true);
-    try {
-      const query = userProfileId ? `?user_profile_id=${encodeURIComponent(userProfileId)}` : '';
-      const preferenceResult = await fetchJSON(`/api/local/console/gamepad/preferences${query}`);
-      const preferences = preferenceResult?.preferences || {};
-      if (preferenceResult?.status !== 'ok' || !preferences.profile_id || !preferences.mappings) {
-        throw new Error('No complete fallback Controller Wizard mapping is available to save.');
+    return () => {
+      cancelled = true;
+      if (activeNarrationAttemptRef.current !== attempt) return;
+      narrationStopSpeaking(WIZ_AUTO_CONFIGURE_SPEECH_OWNER, requestToken);
+      activeNarrationAttemptRef.current = null;
+      if (lastAttemptedNarrationDescriptorRef.current === narrationDescriptorKey) {
+        lastAttemptedNarrationDescriptorRef.current = null;
       }
-      await fetchJSON('/api/local/console/gamepad/preferences', {
-        method: 'POST',
-        scope: 'config',
-        body: {
-          ...preferences,
-          user_profile_id: userProfileId,
-        },
-      });
-      await scanDevices();
-      if (configResult) {
-        await handleConfigureAllPreview();
-      }
-    } catch (err) {
-      setConfigResult({
-        status: 'error',
-        message: err.message || 'Failed to save profile-specific Controller Wizard mapping.',
-      });
-    } finally {
-      setSavingProfileMapping(false);
-    }
-  };
-
-  const configResultEntries = Object.entries(configResult?.results || {})
-    .filter(([emu]) => !PARKED_WIZARD_TARGET_IDS.has(String(emu || '').toLowerCase()));
-  const configResultFailed = ['error', 'failed', 'scanner_error', 'no_devices', 'no_suitable_device'].includes(configResult?.status);
-  const configStatusClass = configResultFailed ? 'error' : 'info';
-  const notInstalledCount = configResultEntries.filter(([, result]) => isNotInstalledResult(result)).length;
-  const visibleSummary = configResultEntries.reduce((summary, [, result]) => {
-    const status = String(result?.status || '').toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(summary, status)) {
-      summary[status] += 1;
-    }
-    return summary;
-  }, {
-    ready: 0,
-    applied: 0,
-    unchanged: 0,
-    preview_only: 0,
-    snapshot_only: 0,
-  });
-  const verifiedAppliedCount = configResultEntries.filter(([, result]) =>
-    isVerifiedAppliedResult(result)
-  ).length;
-  const actionableReadyCount = configResultEntries.filter(([, result]) =>
-    String(result?.status || '').toLowerCase() === 'ready' && !isVerifiedAppliedResult(result)
-  ).length;
-  const savedMappingNotice = isSavedPreferenceDevice(primaryDevice);
-  const showEncoderWarning = encoderDevices.length > 0 && !liveWizardGamepadDevice;
-  const showLightingWarning = lightingDevices.length > 0 && !liveWizardGamepadDevice;
-  const preferenceSource = configResult?.gamepad_preferences_source || primaryDevice?.preference_source || null;
-  const preferenceLabel = preferenceSource === 'user_tendency'
-    ? `Using ${userDisplayName}'s saved Controller Wizard mapping.`
-    : preferenceSource === 'global_fallback'
-      ? `No saved Controller Wizard mapping for ${userDisplayName}; using the machine fallback mapping. Save a mapping to make this profile-specific.`
-      : null;
-  const canSaveFallbackForProfile = preferenceSource === 'global_fallback' && userProfileId;
-  const savedMappingStatusClass = preferenceSource === 'user_tendency' ? 'info' : 'warning';
+    };
+  }, [
+    narrationDescriptorKey,
+    narrationText,
+    narrationSpeakText,
+    narrationStopSpeaking,
+  ]);
 
   return (
-    <section className="auto-configure-section">
+    <section
+      id="controller-wizard-pair-controllers"
+      className="auto-configure-status info"
+      aria-labelledby="controller-wizard-pair-title"
+    >
       <div className="auto-configure-header">
-        <div className="auto-configure-device-info">
-          <span className={`device-pill ${hasDisplayDevice ? 'connected' : 'none'}`}>
-            <span className="material-symbols-outlined">
-              {hasDisplayDevice ? 'sports_esports' : 'warning'}
-            </span>
-            {deviceLabel}
-          </span>
-          {deviceMeta && <span className="device-meta">{deviceMeta}</span>}
-          <button
-            className="scan-btn"
-            onClick={scanDevices}
-            disabled={scanLoading}
-            title="Rescan connected devices"
-          >
-            <span className="material-symbols-outlined">
-              {scanLoading ? 'hourglass_empty' : 'search'}
-            </span>
-            Scan
-          </button>
-        </div>
-
-        <div className="auto-configure-actions">
-          <button
-            className="auto-config-btn primary"
-            onClick={handleConfigureAllPreview}
-            disabled={configuring || !primaryDevice}
-            title="Preview auto-configure plan for all Wizard-owned emulator lanes"
-          >
-            <span className="material-symbols-outlined">
-              {configuring ? 'hourglass_empty' : 'bolt'}
-            </span>
-            {configuring ? 'PREVIEWING...' : 'CONFIGURE ALL WIZARD TARGETS'}
-          </button>
-          {canApplyPreview && (
-            <button
-              className="auto-config-btn apply"
-              onClick={handleApplyReadyLanes}
-              disabled={applying}
-              title="Apply only lanes marked ready in this preview"
-            >
-              <span className="material-symbols-outlined">
-                {applying ? 'hourglass_empty' : 'check_circle'}
-              </span>
-              {applying ? 'APPLYING...' : 'APPLY READY LANES'}
-            </button>
-          )}
+        <div>
+          <h3 id="controller-wizard-pair-title">Pair controllers</h3>
+          <p>
+            Tell Control-A-Wizard which handheld is Player 1 and Player 2, then press Configure All again.
+          </p>
         </div>
       </div>
 
-      {/* Device error */}
-      {deviceError && (
-        <div className="auto-configure-status error">
-          <strong>Device scan error:</strong> {deviceError}
+      <div className="auto-configure-status info" role="status" aria-live="polite">
+        <strong>Next: </strong>
+        {instruction}
+      </div>
+
+      {setup.recoveryRequired && (
+        <div className="auto-configure-status error" role="alert">
+          Controller setup is locked until a previous setup attempt is checked. No changes can be made here.
+        </div>
+      )}
+      {setup.error && (
+        <div className="auto-configure-status error" role="alert">
+          <strong>Controller pairing needs attention:</strong> {setup.error}
         </div>
       )}
 
-      {showEncoderWarning && (
-        <div className="auto-configure-status warning">
-          <strong>Controller Chuck device detected:</strong>{' '}
-          {encoderDevices.map(describeEncoderDevice).join(', ')} is an arcade/cabinet encoder, not a handheld gamepad.
-        </div>
-      )}
+      <label>
+        <input
+          type="checkbox"
+          checked={setup.bothOffAcknowledged}
+          onChange={(event) => setup.setBothOffAcknowledged(event.target.checked)}
+          disabled={setup.captureActive || Boolean(setup.busyAction)}
+        />{' '}
+        Both handheld controllers are powered off; their USB receivers and arcade controls remain connected.
+      </label>
 
-      {showLightingWarning && (
-        <div className="auto-configure-status warning">
-          <strong>LEDBlinky lighting hardware detected:</strong>{' '}
-          {lightingDevices.map(describeLightingDevice).join(', ')} belongs to LED/Blinky, not Controller Wizard.
-        </div>
-      )}
+      <div className="auto-configure-actions">
+        <button
+          type="button"
+          className="auto-config-btn primary"
+          onClick={setup.startCapture}
+          disabled={
+            !setup.bothOffAcknowledged
+            || setup.captureActive
+            || setup.captureNeedsReset
+            || setup.recoveryRequired
+            || setup.captureState?.status === 'complete'
+            || Boolean(setup.busyAction)
+          }
+        >
+          {setup.busyAction === 'capture-start' ? 'STARTING...' : 'START PAIRING'}
+        </button>
+        {(setup.captureActive || setup.captureNeedsReset) && (
+          <button
+            type="button"
+            className="auto-config-btn"
+            onClick={setup.resetCapture}
+            disabled={Boolean(setup.busyAction)}
+          >
+            {setup.busyAction === 'capture-reset' ? 'RESETTING...' : 'RESET PAIRING'}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
 
-      {(savedMappingNotice || preferenceLabel) && (
-        <div className={`auto-configure-status ${savedMappingStatusClass}`}>
-          <strong>{savedMappingNotice ? 'No live controller detected:' : 'Saved mapping:'}</strong>{' '}
-          {preferenceLabel || 'Using saved Controller Wizard mapping.'}
-          {canSaveFallbackForProfile && (
+export default function AutoConfigureSection({
+  fetchJSON,
+  userProfileId = 'guest',
+  speechCoordinator,
+}) {
+  const rpcs3Setup = useControllerPresenceSetup({ fetchJSON, userProfileId });
+  const [primaryConfiguring, setPrimaryConfiguring] = useState(false);
+  const [primaryConfigResult, setPrimaryConfigResult] = useState(null);
+  const primaryConfigureRequestRef = useRef(null);
+  const primaryConfigureRetryRef = useRef(null);
+
+  // A duplicate click shares the active request; an uncertain network result keeps the same key.
+  const handlePrimaryConfigureAll = () => {
+    if (primaryConfigureRequestRef.current) {
+      return primaryConfigureRequestRef.current.promise;
+    }
+
+    const retry = primaryConfigureRetryRef.current;
+    const idempotencyKey = retry?.userProfileId === userProfileId
+      ? retry.idempotencyKey
+      : newConfigureAllIdempotencyKey();
+    setPrimaryConfiguring(true);
+    setPrimaryConfigResult(null);
+
+    const request = fetchJSON(`${API_BASE}/setup/configure-all`, {
+      method: 'POST',
+      scope: 'config',
+      body: {
+        user_profile_id: userProfileId,
+        idempotency_key: idempotencyKey,
+      },
+    })
+      .then((response) => {
+        if (String(response?.reason_code || '').toLowerCase() === 'setup_in_progress') {
+          primaryConfigureRetryRef.current = { userProfileId, idempotencyKey };
+        } else if (primaryConfigureRetryRef.current?.idempotencyKey === idempotencyKey) {
+          primaryConfigureRetryRef.current = null;
+        }
+        setPrimaryConfigResult(response);
+        return response;
+      })
+      .catch(() => {
+        primaryConfigureRetryRef.current = { userProfileId, idempotencyKey };
+        const safeResult = { status: 'needs_attention', reason_code: 'request_failed' };
+        setPrimaryConfigResult(safeResult);
+        return safeResult;
+      })
+      .finally(() => {
+        if (primaryConfigureRequestRef.current?.promise === request) {
+          primaryConfigureRequestRef.current = null;
+        }
+        setPrimaryConfiguring(false);
+      });
+
+    primaryConfigureRequestRef.current = { idempotencyKey, promise: request };
+    return request;
+  };
+
+  const primaryReasonCode = String(primaryConfigResult?.reason_code || '').toLowerCase();
+  const shouldShowPairControllers = (
+    PRIMARY_CONFIGURE_PAIRING_REASON_CODES.has(primaryReasonCode)
+    || rpcs3Setup.captureActive
+    || rpcs3Setup.captureNeedsReset
+  );
+
+  return (
+    <section className="auto-configure-section">
+      <section
+        className="auto-configure-status info"
+        aria-labelledby="controller-wizard-primary-setup-title"
+      >
+        <div className="auto-configure-header">
+          <div>
+            <h3 id="controller-wizard-primary-setup-title">Set up handheld controllers</h3>
+            <p>Set up the connected handheld controllers for every installed game system.</p>
+          </div>
+          <div className="auto-configure-actions">
             <button
-              className="auto-config-btn apply"
-              onClick={handleSaveFallbackForProfile}
-              disabled={savingProfileMapping}
-              title={`Save the current fallback Controller Wizard mapping for ${userDisplayName}`}
+              type="button"
+              className="auto-config-btn primary"
+              onClick={handlePrimaryConfigureAll}
+              disabled={primaryConfiguring}
+              title="Set up connected handheld controllers for installed game systems"
             >
               <span className="material-symbols-outlined">
-                {savingProfileMapping ? 'hourglass_empty' : 'save'}
+                {primaryConfiguring ? 'hourglass_empty' : 'bolt'}
               </span>
-              {savingProfileMapping ? 'SAVING...' : `SAVE FOR ${userDisplayName.toUpperCase()}`}
+              {primaryConfiguring ? 'SETTING UP CONTROLLERS...' : 'CONFIGURE ALL WIZARD TARGETS'}
             </button>
-          )}
+          </div>
         </div>
-      )}
-
-      {/* Bulk result */}
-      {configResult && (
-        <div className={`auto-configure-status ${configResult.status === 'completed' ? 'success' : configStatusClass}`}>
-          {!configResultFailed ? (
-            <>
-              <strong>
-                {configResult.dry_run ? 'Preview ready' : 'Batch apply complete'}
-              </strong>
-              {configResult.summary && (
-                <span className="batch-summary">
-                  {verifiedAppliedCount} applied - {actionableReadyCount} ready - {notInstalledCount} not installed - {visibleSummary.preview_only + visibleSummary.snapshot_only} reported only
-                </span>
-              )}
-              <span className="device-tag">
-                {configResult.device?.product || 'Device'} ({configResult.device?.device_class})
-              </span>
-              {configResult.warning && (
-                <span className="batch-summary">{configResult.warning}</span>
-              )}
-              {configResultEntries.length > 0 && (
-                <div className="result-grid">
-                  {configResultEntries.map(([emu, r]) => (
-                    <span
-                      key={emu}
-                      className={`result-chip ${resultTone(r.status)}`}
-                      title={r.reason || r.status}
-                    >
-                      [{displayResultLabel(r)}] {emu}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </>
-          ) : (
-            <strong>[X] {configResult.message || configResult.status}</strong>
-          )}
+        <div
+          className={`auto-configure-status ${primaryConfiguring ? 'info' : primaryConfigureTone(primaryConfigResult)}`}
+          role="status"
+          aria-live="polite"
+        >
+          {primaryConfiguring
+            ? PRIMARY_CONFIGURE_WORKING_MESSAGE
+            : primaryConfigureMessage(primaryConfigResult)}
         </div>
-      )}
+      </section>
 
+      {shouldShowPairControllers && (
+        <PairControllersCard setup={rpcs3Setup} speechCoordinator={speechCoordinator} />
+      )}
     </section>
   );
 }

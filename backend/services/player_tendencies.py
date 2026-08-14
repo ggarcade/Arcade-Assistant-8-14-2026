@@ -8,12 +8,13 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime, timedelta
 import json
 import logging
+import os
 from collections import Counter
 
 from backend.constants.drive_root import get_drive_root
+from backend.services.tendency_service import TendencyService
 
 logger = logging.getLogger(__name__)
-
 
 def _get_supabase_active_player(device_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
@@ -168,49 +169,78 @@ def _normalize_players(players: Optional[List[Dict[str, Any]]]) -> List[Dict[str
     normalized.sort(key=lambda item: item.get("position", 99))
     return normalized
 class PlayerTendencyService:
-    """Service for managing player tendency files and sessions."""
+    """Scorekeeper compatibility adapter over the canonical tendency store."""
     
     def __init__(self, drive_root: Path):
         self.drive_root = drive_root
-        self.profiles_dir = drive_root / ".aa" / "state" / "voice" / "profiles"
-        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        self.profiles_dir = drive_root / "Arcade Assistant" / "profiles"
+        self._tendency_service = TendencyService(self.profiles_dir)
+
+    @staticmethod
+    def _validated_player_name(player_name: str) -> str:
+        try:
+            return TendencyService._validated_profile_id(player_name)
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("profile_id", "player_name")) from exc
     
     def get_tendency_file(self, player_name: str) -> Path:
-        """Get path to player's tendency file."""
-        player_dir = self.profiles_dir / player_name
-        player_dir.mkdir(parents=True, exist_ok=True)
-        return player_dir / "tendencies.json"
+        """Return the canonical path without creating legacy storage."""
+        return self._tendency_service._canonical_tendency_path(self._validated_player_name(player_name))
+
+    def _mutation_lock(self, player_name: str):
+        return self._tendency_service.mutation_lock(self._validated_player_name(player_name))
+
+    @staticmethod
+    def _compatibility_view(player_name: str, canonical: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep Scorekeeper's established flat response while storage stays canonical."""
+        scorekeeper = canonical.get("panels", {}).get("scorekeeper_sam", {})
+        stored = scorekeeper.get("player_tendencies")
+        if isinstance(stored, dict):
+            return stored
+
+        recent_games = []
+        for game in canonical.get("recent", {}).get("last_10_games", []):
+            recent_games.append({
+                "game_id": game.get("game_id"),
+                "title": game.get("title"),
+                "platform": game.get("platform"),
+                "genre": game.get("genre") or "Unknown",
+                "last_played": game.get("played_at"),
+                "play_count": game.get("play_count", 1),
+                "total_duration_minutes": game.get(
+                    "total_duration_minutes",
+                    game.get("duration_mins", 0),
+                ),
+            })
+
+        meta = canonical.get("meta", {})
+        stats = canonical.get("stats", {})
+        preferences = canonical.get("preferences", {})
+        return {
+            "player_name": player_name,
+            "created_at": meta.get("created_at") or datetime.now().isoformat(),
+            "total_sessions": stats.get("total_sessions", 0),
+            "favorite_genres": list(preferences.get("favorite_genres", [])),
+            "favorite_platforms": list(preferences.get("favorite_platforms", [])),
+            "recent_games": recent_games,
+            "play_patterns": {
+                "preferred_time": stats.get("peak_play_time", "unknown"),
+                "avg_session_duration": stats.get("avg_session_minutes", 0),
+                "most_active_day": stats.get("most_active_day", "unknown"),
+            },
+        }
     
     def load_tendencies(self, player_name: str) -> Dict[str, Any]:
-        """Load player's tendency file or create new one."""
-        tendency_file = self.get_tendency_file(player_name)
-        
-        if not tendency_file.exists():
-            # Create new tendency file
-            tendencies = {
-                "player_name": player_name,
-                "created_at": datetime.now().isoformat(),
-                "total_sessions": 0,
-                "favorite_genres": [],
-                "favorite_platforms": [],
-                "recent_games": [],
-                "play_patterns": {
-                    "preferred_time": "unknown",
-                    "avg_session_duration": 0,
-                    "most_active_day": "unknown"
-                }
-            }
-            self.save_tendencies(player_name, tendencies)
-            return tendencies
-        
-        with open(tendency_file, 'r', encoding='utf-8') as f:
-            return json.load(f)
+        """Load canonical data and return Scorekeeper's flat compatibility view."""
+        player_name = self._validated_player_name(player_name)
+        canonical = self._tendency_service.load(player_name)
+        return self._compatibility_view(player_name, canonical)
     
     def save_tendencies(self, player_name: str, tendencies: Dict[str, Any]) -> None:
-        """Save player's tendency file."""
-        tendency_file = self.get_tendency_file(player_name)
-        with open(tendency_file, 'w', encoding='utf-8') as f:
-            json.dump(tendencies, f, indent=2)
+        """Persist Scorekeeper analytics through the canonical atomic writer."""
+        player_name = self._validated_player_name(player_name)
+        with self._mutation_lock(player_name):
+            self._tendency_service.save_player_analytics(player_name, tendencies)
     
     def track_launch(
         self,
@@ -221,6 +251,17 @@ class PlayerTendencyService:
         genre: Optional[str] = None
     ) -> None:
         """Track a game launch for a player."""
+        with self._mutation_lock(player_name):
+            self._track_launch_locked(player_name, game_id, game_title, platform, genre)
+
+    def _track_launch_locked(
+        self,
+        player_name: str,
+        game_id: str,
+        game_title: str,
+        platform: str,
+        genre: Optional[str],
+    ) -> None:
         tendencies = self.load_tendencies(player_name)
         
         # Update total sessions
@@ -300,6 +341,15 @@ class PlayerTendencyService:
         score: Optional[int] = None
     ) -> None:
         """Track game completion and update duration."""
+        with self._mutation_lock(player_name):
+            self._track_completion_locked(player_name, game_id, duration_seconds)
+
+    def _track_completion_locked(
+        self,
+        player_name: str,
+        game_id: str,
+        duration_seconds: int,
+    ) -> None:
         tendencies = self.load_tendencies(player_name)
         
         # Find game entry

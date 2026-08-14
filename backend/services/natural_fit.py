@@ -20,7 +20,11 @@ from . import audit_log
 from .backup import create_backup
 from .cabinet_bindings import CabinetBindingStore
 from .led_blinky_translator import LEDBlinkyTranslator, SharedLegendError, normalize_genre
-from .mame_config_generator import _convert_captured_to_mame_joycode, _get_keycode_for_control
+from .mame_config_generator import (
+    MAMEConfigError,
+    _convert_captured_to_mame_joycode,
+    _get_keycode_for_control,
+)
 
 
 class NaturalFitError(RuntimeError):
@@ -740,10 +744,14 @@ class NaturalFitService:
             if encoder_mode == "keyboard":
                 code = _get_keycode_for_control(physical, mapping)
             else:
-                code = _convert_captured_to_mame_joycode(
-                    str(mapping["keycode"]),
-                    physical,
-                )
+                try:
+                    code = _convert_captured_to_mame_joycode(
+                        str(mapping["keycode"]),
+                        physical,
+                        strict=True,
+                    )
+                except MAMEConfigError as exc:
+                    raise NaturalFitError(f"{plan['rom']}: {exc}") from exc
             lines.extend([
                 f'  <port type="{_xml_escape(logical)}">',
                 f'    <newseq type="standard">{_xml_escape(code)}</newseq>',

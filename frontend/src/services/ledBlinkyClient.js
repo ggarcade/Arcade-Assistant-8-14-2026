@@ -820,10 +820,13 @@ async function requestCabinetWorkflow(path, {
 
 export const getLEDCabinetMarryStatus = () => requestCabinetWorkflow(`${BASE}/marry/status`)
 
-export const startLEDCabinetMarry = ({ cabinetId } = {}) => requestCabinetWorkflow(`${BASE}/marry/start`, {
+export const startLEDCabinetMarry = ({ cabinetId, targetedRepair = false } = {}) => requestCabinetWorkflow(`${BASE}/marry/start`, {
   method: 'POST',
   scope: 'config',
-  body: { cabinet_id: cabinetId || null },
+  body: {
+    cabinet_id: cabinetId || null,
+    targeted_repair: Boolean(targetedRepair),
+  },
 })
 
 export const confirmLEDCabinetMarryInput = () => requestCabinetWorkflow(`${BASE}/marry/confirm`, {
@@ -871,17 +874,37 @@ export const applySharedLegend = (previewId) => requestCabinetWorkflow(`${BLINKY
 })
 
 const CONTROLLER_BASE = '/api/local/controller'
+const COORDINATION_BASE = '/api/local/cabinet-coordination'
 
-export const previewCabinetBindingReconciliation = () => requestCabinetWorkflow(`${CONTROLLER_BASE}/cabinet-bindings/preview`, {
+export const getCabinetCoordinationStatus = () => requestCabinetWorkflow(`${COORDINATION_BASE}/status`)
+
+export const previewCabinetLayoutIntent = (intent) => requestCabinetWorkflow(`${COORDINATION_BASE}/layout/preview`, {
   method: 'POST',
   scope: 'config',
-  body: {},
+  body: { intent },
 })
 
-export const applyCabinetBindingReconciliation = (previewId) => requestCabinetWorkflow(`${CONTROLLER_BASE}/cabinet-bindings/apply`, {
+export const applyCabinetLayoutIntent = ({
+  previewId,
+  previewDigest,
+  idempotencyKey,
+} = {}, options = {}) => requestCabinetWorkflow(`${COORDINATION_BASE}/layout/apply`, {
   method: 'POST',
   scope: 'config',
-  body: { preview_id: previewId, confirmed: true },
+  turnMode: options.turnMode,
+  voiceConfirmed: options.voiceConfirmed,
+  body: {
+    preview_id: previewId,
+    preview_digest: previewDigest,
+    idempotency_key: idempotencyKey,
+    confirmed: true,
+  },
+})
+
+export const revertCabinetLayoutReceipt = (receiptId) => requestCabinetWorkflow(`${COORDINATION_BASE}/layout/revert`, {
+  method: 'POST',
+  scope: 'config',
+  body: { receipt_id: receiptId, confirmed: true },
 })
 
 export const getNaturalFitStatus = () => requestCabinetWorkflow(`${CONTROLLER_BASE}/natural-fit/status`)

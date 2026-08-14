@@ -68,6 +68,7 @@ class _Coordinator:
         }
         self.physical_digest = "f" * 64
         self.physical_verify_error = None
+        self.physical_verify_cancel = False
 
     def catalog(self):
         self.calls.append(("catalog",))
@@ -242,6 +243,8 @@ class _Coordinator:
     ):
         self.calls.append(("physical_verify", asset_relative_path))
         self.timeline.append("physical_verify")
+        if self.physical_verify_cancel:
+            raise asyncio.CancelledError
         if self.physical_verify_error is not None:
             raise CommercialPreferenceError(self.physical_verify_error)
 
@@ -267,6 +270,8 @@ class _Manager:
         self.restart_success = True
         self.static_success = True
         self.play_success = True
+        self.play_command_dispatched = True
+        self.play_cancel = False
         self.guard = None
 
     async def external_mutation_allowed(self):
@@ -300,7 +305,12 @@ class _Manager:
     async def play_animation(self, path, **options):
         self.calls.append(("play", path, options))
         self.timeline.append("play")
-        return {"success": self.play_success}
+        if self.play_cancel:
+            raise asyncio.CancelledError
+        return {
+            "success": self.play_success,
+            "command_dispatched": self.play_command_dispatched,
+        }
 
     async def stop_animation(self, **options):
         self.calls.append(("stop", options))
@@ -458,6 +468,16 @@ def test_physical_try_uses_fixed_ttl_single_loop_and_explicit_stop(
     assert stopped.status_code == 200
     assert stopped.json()["status"] == "restored"
     assert manager.guard is None
+    repeated = client.post(
+        "/api/local/led/blinky/design/physical-try/stop",
+        headers=_headers(),
+        json={"try_id": body["try_id"]},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "restored"
+    assert len(
+        [call for call in manager.calls if call[0] == "physical_restore"]
+    ) == 1
 
 
 def test_physical_try_source_change_abandons_before_any_hardware_command(
@@ -530,6 +550,141 @@ def test_physical_try_vendor_semantic_failure_restores_without_ttl(
     assert manager.guard is None
     assert any(call[0] == "physical_restore" for call in manager.calls)
     assert not hasattr(app.state, "blinky_physical_try_task")
+
+
+def test_physical_try_failure_before_dispatch_abandons_without_restore(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    manager.play_success = False
+    manager.play_command_dispatched = False
+    manager.status = {
+        "canonical_processes": [
+            {"pid": 9001, "path": r"W:\LEDBlinky\LEDBlinky.exe"}
+        ],
+        "foreign_processes": [],
+        "foreign_process_running": False,
+        "current_game": "DEFAULT",
+        "current_selection": {"rom": "DEFAULT", "emulator": "MAME"},
+        "game_lighting_active": False,
+        "has_pending_selection": False,
+        "pending_selection": None,
+        "pending_selection_record": None,
+    }
+    _patch_services(monkeypatch, coordinator, manager)
+    client, app = _client(tmp_path)
+
+    response = client.post(
+        "/api/local/led/blinky/design/physical-try/start",
+        headers=_headers(),
+        json={"draft": {"draft_id": "editable"}, "duration_seconds": 15},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["cleanup_status"] == "abandoned_before_play"
+    assert manager.guard is None
+    assert not any(call[0] == "physical_restore" for call in manager.calls)
+    assert not hasattr(app.state, "blinky_physical_try_task")
+
+
+@pytest.mark.asyncio
+async def test_physical_try_cancellation_before_playback_abandons_and_reraises(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    coordinator.physical_verify_cancel = True
+    manager = _Manager()
+    manager.status = {
+        "canonical_processes": [
+            {"pid": 9001, "path": r"W:\LEDBlinky\LEDBlinky.exe"}
+        ],
+        "foreign_processes": [],
+        "foreign_process_running": False,
+        "current_game": "DEFAULT",
+        "current_selection": {"rom": "DEFAULT", "emulator": "MAME"},
+        "game_lighting_active": False,
+        "has_pending_selection": False,
+        "pending_selection": None,
+        "pending_selection_record": None,
+    }
+    _patch_services(monkeypatch, coordinator, manager)
+    request = SimpleNamespace(
+        headers=_headers(),
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                drive_root=tmp_path,
+                manifest={},
+                writes_allowed=True,
+            )
+        ),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await led.start_blinky_physical_try(
+            request,
+            led.BlinkyPhysicalTryStartPayload(
+                draft={"draft_id": "editable"},
+                duration_seconds=15,
+            ),
+        )
+
+    assert manager.guard is None
+    assert not any(call[0] == "play" for call in manager.calls)
+    assert not any(call[0] == "physical_restore" for call in manager.calls)
+
+
+@pytest.mark.asyncio
+async def test_physical_try_cancellation_during_playback_restores_and_reraises(
+    tmp_path,
+    monkeypatch,
+):
+    coordinator = _Coordinator()
+    manager = _Manager()
+    manager.play_cancel = True
+    manager.status = {
+        "canonical_processes": [
+            {"pid": 9001, "path": r"W:\LEDBlinky\LEDBlinky.exe"}
+        ],
+        "foreign_processes": [],
+        "foreign_process_running": False,
+        "current_game": "DEFAULT",
+        "current_selection": {"rom": "DEFAULT", "emulator": "MAME"},
+        "game_lighting_active": False,
+        "has_pending_selection": False,
+        "pending_selection": None,
+        "pending_selection_record": None,
+    }
+    _patch_services(monkeypatch, coordinator, manager)
+    request = SimpleNamespace(
+        headers=_headers(),
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                drive_root=tmp_path,
+                manifest={},
+                writes_allowed=True,
+            )
+        ),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await led.start_blinky_physical_try(
+            request,
+            led.BlinkyPhysicalTryStartPayload(
+                draft={"draft_id": "editable"},
+                duration_seconds=15,
+            ),
+        )
+
+    assert manager.guard is None
+    assert any(call[0] == "play" for call in manager.calls)
+    restore_calls = [
+        call for call in manager.calls if call[0] == "physical_restore"
+    ]
+    assert len(restore_calls) == 1
+    assert restore_calls[0][2] == "start_cancelled"
 
 
 def test_physical_try_rejects_any_duration_other_than_fifteen(

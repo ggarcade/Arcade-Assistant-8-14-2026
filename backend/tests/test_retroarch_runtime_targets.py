@@ -102,6 +102,8 @@ def test_guided_apply_updates_runtime_target_and_launchbox_transaction(tmp_path:
         "device_id": r"XINPUT\JOYSTICK_0\CONTROLLER_(8BITDO)",
         "joystick_index": 0,
         "interface": "xinput",
+        "identity_contract": "controller_identity.v1",
+        "physical_device_id": f"controller-physical-v1:{0:032x}",
     }
 
     preview = manager.preview_retroarch_runtime_config(mapping, device=device)
@@ -117,7 +119,7 @@ def test_guided_apply_updates_runtime_target_and_launchbox_transaction(tmp_path:
     text = target.read_text(encoding="utf-8")
     assert 'input_player1_a_btn = "0"' in text
     assert 'input_player1_b_btn = "1"' in text
-    assert 'input_player1_joypad_index = "0"' in text
+    assert 'input_player1_joypad_index = "0"' not in text
     assert 'video_fullscreen = "true"' in text
     assert manager._retroarch_targets.inspect()["runtime_alignment_status"] == "aligned"
     assert result["validation"]["status"] == "pass"
@@ -130,7 +132,13 @@ def test_strict_audit_failure_rolls_back_every_runtime_file(tmp_path: Path, monk
     monkeypatch.setattr(manager._retroarch_targets, "is_runtime_running", lambda: False)
     monkeypatch.setattr(audit_log, "append_strict", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("audit disk full")))
     mapping = {"input_player1_a_btn": "0"}
-    device = {"device_id": "pad", "joystick_index": 0, "interface": "xinput"}
+    device = {
+        "device_id": "pad",
+        "joystick_index": 0,
+        "interface": "xinput",
+        "identity_contract": "controller_identity.v1",
+        "physical_device_id": f"controller-physical-v1:{0:032x}",
+    }
     preview = manager.preview_retroarch_runtime_config(mapping, device=device)
 
     with pytest.raises(RuntimeError, match="original files restored=True"):
@@ -150,7 +158,7 @@ def test_preview_refuses_missing_physical_slot(tmp_path: Path, monkeypatch):
     manager = _manager(tmp_path)
     monkeypatch.setattr(manager._retroarch_targets, "is_runtime_running", lambda: False)
 
-    with pytest.raises(ValueError, match="confirmed physical gamepad slot"):
+    with pytest.raises(ValueError, match="physical controller identity"):
         manager.preview_retroarch_runtime_config(
             {"input_player1_a_btn": "0"},
             device={"device_id": "saved-gamepad-preferences"},
@@ -168,7 +176,12 @@ def test_auto_configure_uses_same_runtime_target_and_physical_slot(tmp_path: Pat
         "p1.right": {"pin": "h0right"},
         "p1.button1": {"pin": "0"},
     }
-    device = {"device_id": r"XINPUT\JOYSTICK_1\PAD", "joystick_index": 1}
+    device = {
+        "device_id": r"XINPUT\JOYSTICK_1\PAD",
+        "joystick_index": 1,
+        "identity_contract": "controller_identity.v1",
+        "physical_device_id": f"controller-physical-v1:{1:032x}",
+    }
     domain = {
         "id": "retroarch",
         "display_name": "RetroArch",
@@ -191,4 +204,4 @@ def test_auto_configure_uses_same_runtime_target_and_physical_slot(tmp_path: Pat
     assert entry["target_file"] == manager._relative_or_none(target)
     assert entry["runtime_alignment_status"] == "repair_required"
     assert entry["intended_hash"] == manager._stable_hash(expected_mapping)
-    assert expected_mapping["input_player1_joypad_index"] == "1"
+    assert "input_player1_joypad_index" not in expected_mapping

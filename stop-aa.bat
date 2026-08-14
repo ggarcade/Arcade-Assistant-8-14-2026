@@ -104,6 +104,18 @@ for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":9123.*LISTENING"') d
 )
 
 rem ----------------------------------------------------------------------------
+rem  Stop Dewey Electron overlay wrapper and frontend\electron\main.cjs child tree
+rem ----------------------------------------------------------------------------
+echo [INFO] Stopping Dewey Electron overlay...
+taskkill /FI "WINDOWTITLE eq AA-DeweyOverlay" /T /F >nul 2>&1
+if errorlevel 1 (
+    echo [INFO] Dewey Electron overlay was not running.
+) else (
+    echo [OK] Dewey Electron overlay stopped.
+    set /a KILLED_COUNT+=1
+)
+
+rem ----------------------------------------------------------------------------
 rem  Fallback: Also try to kill by window title (catches cmd.exe wrappers)
 rem ----------------------------------------------------------------------------
 taskkill /FI "WINDOWTITLE eq AA-Backend" /F >nul 2>&1

@@ -287,7 +287,6 @@ const ACTION_ENDPOINT_RULES = [
     { label: 'Controller board preview', pattern: /^\/api\/local\/controller\/board\/mapping\/preview$/, scope: 'state' },
     { label: 'Controller board apply', pattern: /^\/api\/local\/controller\/board\/mapping\/apply$/, scope: 'config' },
     { label: 'Console Wizard generate', pattern: /^\/api\/local\/console_wizard\/generate-configs$/, scope: 'config' },
-    { label: 'Console Wizard auto-configure all', pattern: /^\/api\/local\/console_wizard\/auto-configure-all$/, scope: 'config' },
     { label: 'Console Wizard restore', pattern: /^\/api\/local\/console_wizard\/restore\/[A-Za-z0-9_-]+$/, scope: 'config' },
     { label: 'Console Wizard restore all', pattern: /^\/api\/local\/console_wizard\/restore-all$/, scope: 'config' },
     { label: 'Console Wizard Chuck sync', pattern: /^\/api\/local\/console_wizard\/sync-from-chuck$/, scope: 'config' },
@@ -1833,10 +1832,8 @@ export function EngineeringBaySidebar({
         setExecuteLoading(true);
         try {
             const payload = action.payload ?? {};
-            const actionScope = (
-                verdict.pathname === '/api/local/console_wizard/auto-configure-all'
-                || verdict.pathname === '/api/local/console_wizard/generate-configs'
-            ) && payload.dry_run !== false
+            const actionScope = verdict.pathname === '/api/local/console_wizard/generate-configs'
+                && payload.dry_run !== false
                 ? 'state'
                 : verdict.scope;
             const res = await fetch(resolveGatewayEndpoint(verdict.endpoint), {

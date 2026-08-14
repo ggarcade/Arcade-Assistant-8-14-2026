@@ -1,7 +1,11 @@
+import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 from backend.constants.sanctioned_paths import DEFAULT_SANCTIONED_PATHS
+from backend.services import device_scanner
 from backend.services.console_wizard_manager import ConsoleWizardManager
 
 
@@ -138,16 +142,64 @@ def _complete_controls() -> dict:
     return controls
 
 
+def _opaque_controller_id(kind: str, label: str) -> str:
+    digest = hashlib.sha256(
+        f"controller_identity.v1\0{kind}\0{label}".encode("utf-8")
+    ).hexdigest()
+    return f"{kind}-v1:{digest[:32]}"
+
+
 def _device() -> dict:
-    return {
-        "device_id": "device-1",
-        "product": "8BitDo Ultimate Wireless Controller",
-        "manufacturer": "8BitDo",
-        "num_buttons": 10,
-        "num_axes": 4,
-        "num_hats": 1,
-        "xinput": True,
+    label = "yuzu-player-one"
+    physical_device_id = _opaque_controller_id("controller-physical", label)
+    controller_interface_id = _opaque_controller_id(
+        "controller-interface", f"{label}\0xinput"
+    )
+    presence_proof_digest = hashlib.sha256(
+        f"controller_hotplug_presence.v1\0{label}\0player-1".encode("utf-8")
+    ).hexdigest()
+    device = device_scanner._ScannedDevice(
+        {
+            "device_id": controller_interface_id,
+            "physical_device_id": physical_device_id,
+            "controller_interface_id": controller_interface_id,
+            "identity_contract": "controller_identity.v1",
+            "identity_quality": "session_only",
+            "product": "8BitDo Ultimate Wireless Controller",
+            "name": "8BitDo Ultimate Wireless Controller",
+            "manufacturer": "8BitDo",
+            "connected": True,
+            "identity_proven": True,
+            "endpoint_awake": True,
+            "presence_contract": "controller_hotplug_presence.v1",
+            "presence_proof_method": "controlled_endpoint_cycle.v1",
+            "presence_proof_player": 1,
+            "presence_proof_expires_in_seconds": 1800,
+            "source": "live_device_scan",
+            "interface": "xinput",
+            "joystick_index": 0,
+            "controller_domain": "controller_wizard",
+            "suggested_role": "gamepad",
+            "num_buttons": 10,
+            "num_axes": 4,
+            "num_hats": 1,
+            "xinput": True,
+        }
+    )
+    device._controller_identity = {
+        "fixture_physical_basis": f"private-physical:{label}",
+        "fixture_interface_basis": f"private-interface:{label}:xinput",
+        "presence_contract": "controller_hotplug_presence.v1",
+        "presence_proof_method": "controlled_endpoint_cycle.v1",
+        "presence_proof_player": 1,
+        "presence_proof_digest": presence_proof_digest,
     }
+    device._wizard_sdl_identity = {
+        "sdl_guid": GUID,
+        "sdl_instance_id": 0,
+        "sdl_attached": True,
+    }
+    return device
 
 
 def test_yuzu_batch_preview_adapter_returns_ready_for_changed_qt_controls(tmp_path):
@@ -255,32 +307,41 @@ def test_yuzu_batch_apply_rolls_back_after_readback_failure(tmp_path, monkeypatc
     assert path.read_text(encoding="utf-8") == original_text
 
 
-def test_yuzu_configure_all_route_applies_dedicated_adapter_and_redream(tmp_path):
-    _write_yuzu(tmp_path, _valid_yuzu_text(defaults_false=False))
+def test_yuzu_configure_all_route_previews_but_never_applies_the_legacy_batch(tmp_path):
+    """Preview stays a dry run; the legacy batch apply door is retired."""
+
+    from fastapi import HTTPException
+
+    original_yuzu_text = _valid_yuzu_text(defaults_false=False)
+    yuzu_path = _write_yuzu(tmp_path, original_yuzu_text)
     redream = tmp_path / "LaunchBox" / "Emulators" / "redream.x86_64-windows-v1.5.0" / "redream.cfg"
     redream.parent.mkdir(parents=True, exist_ok=True)
     redream.write_text("profile0=\ninput0=\n", encoding="utf-8")
 
     manager = _manager(tmp_path)
-    preview = manager.preview_auto_configure_all(
-        devices=[_device()],
-        controls_override=_complete_controls(),
-    )
+    device = _device()
+    with pytest.raises(HTTPException) as preview_refusal:
+        manager.preview_auto_configure_all(
+            device_id=device["device_id"],
+            devices=[device],
+            controls_override=_complete_controls(),
+        )
 
-    assert "yuzu" in ConsoleWizardManager.AUTO_CONFIGURE_BATCH_CERTIFIED
-    assert "redream" in ConsoleWizardManager.AUTO_CONFIGURE_BATCH_CERTIFIED
-    assert preview["results"]["yuzu"]["status"] == "ready"
-    assert preview["results"]["redream"]["status"] == "ready"
+    assert preview_refusal.value.status_code == 409
+    assert preview_refusal.value.detail["code"] == "legacy_batch_disabled"
+    assert "yuzu" not in ConsoleWizardManager.SETUP_TRANSACTION_CERTIFIED_APPLY_CONTRACTS
+    assert "redream" not in ConsoleWizardManager.SETUP_TRANSACTION_CERTIFIED_APPLY_CONTRACTS
 
-    applied = manager.apply_auto_configure_all(
-        plan_fingerprint=preview["plan_fingerprint"],
-        devices=[_device()],
-        controls_override=_complete_controls(),
-    )
+    with pytest.raises(HTTPException) as refusal:
+        manager.apply_auto_configure_all(
+            plan_fingerprint="retired-subset-plan",
+            device_id=device["device_id"],
+            devices=[device],
+            controls_override=_complete_controls(),
+        )
 
-    result = applied["results"]["yuzu"]
-    assert result["status"] == "applied"
-    assert result["safety"]["uses_generic_writer"] is False
-    assert result["validation"]["status"] == "pass"
-    assert applied["results"]["redream"]["status"] == "applied"
-    assert set(json.loads((tmp_path / "logs" / "changes.jsonl").read_text(encoding="utf-8").splitlines()[-1])["emulators"]) == {"yuzu", "redream"}
+    assert refusal.value.status_code == 409
+    assert refusal.value.detail["code"] == "legacy_batch_disabled"
+    assert yuzu_path.read_text(encoding="utf-8") == original_yuzu_text
+    assert redream.read_text(encoding="utf-8") == "profile0=\ninput0=\n"
+    assert not (tmp_path / "logs" / "changes.jsonl").exists()

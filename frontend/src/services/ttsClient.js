@@ -9,6 +9,8 @@ const TTS_ENDPOINT = '/api/voice/tts'
 const SPEAKING_LIGHT_ENDPOINT = '/api/cabinet/lighting/speaking'
 const HEALTH_ENDPOINT = '/api/health'
 const TTS_DUPLICATE_SUPPRESS_MS = 7000
+const TTS_AUDIO_READY_TIMEOUT_MS = 10000
+const TTS_WIZ_PROVIDER_TIMEOUT_MS = 35000
 
 // Force module inclusion
 console.log('[TTS Client] Module loaded')
@@ -16,6 +18,7 @@ console.log('[TTS Client] Module loaded')
 // Track currently playing audio so we can stop it
 let currentAudio = null
 let currentAudioCancel = null
+let currentAudioManagesSpeakingSignal = true
 let fallbackUtterance = null
 let fallbackCancel = null
 let activeSpeechStream = null
@@ -49,10 +52,11 @@ let speechStreamDiagnostics = {
 /**
  * Circuit breaker for ElevenLabs TTS.
  *
- * When ElevenLabs keeps failing (quota exceeded, server errors, empty audio,
- * playback errors, or the gateway being unreachable), we stop calling it for a
- * cooldown window and let the browser voice take over. This keeps LoRa talking
- * and stops us from hammering a service that is clearly down.
+ * When ElevenLabs keeps failing (quota exceeded, server errors, empty audio, or
+ * the gateway being unreachable), we stop calling it for a cooldown window and
+ * let fallback-capable personas use the browser voice. Blinky and Wiz remain
+ * fail-closed on their configured persona voices. Browser/media playback
+ * failures remain visible diagnostics, but do not describe provider health.
  *
  * States:
  *   CLOSED    - ElevenLabs is healthy; every request tries it first.
@@ -91,9 +95,11 @@ const ttsCircuitBreaker = {
     }
 
     if (this.state === 'HALF_OPEN') {
-      // A recovery probe is already in flight; everyone else uses the browser
-      // voice until that probe resolves.
-      return this.probeInFlight
+      // A neutral cancellation releases the slot without pretending the
+      // provider passed or failed. The next request becomes the sole probe.
+      if (this.probeInFlight) return true
+      this.probeInFlight = true
+      return false
     }
 
     // state === 'OPEN'
@@ -122,6 +128,12 @@ const ttsCircuitBreaker = {
     this.consecutiveFailures = 0
     this.currentCooldownMs = this.initialCooldownMs
     this.probeInFlight = false
+  },
+
+  releaseProbe() {
+    if (this.state === 'HALF_OPEN') {
+      this.probeInFlight = false
+    }
   },
 
   /**
@@ -172,6 +184,26 @@ function setTtsOutcome(status, { code = null, message = null, voiceProfile = nul
   }
 }
 
+function isWizVoiceProfile(voiceProfile) {
+  return String(voiceProfile || '').trim().toLowerCase() === 'wiz'
+}
+
+function requiresConfiguredPersonaVoice(voiceProfile) {
+  const normalized = String(voiceProfile || '').trim().toLowerCase()
+  return normalized === 'blinky' || normalized === 'wiz'
+}
+
+function createWizSpeechOutcome(status, code, message, textLength = 0) {
+  const outcome = { status, code, message }
+  setTtsOutcome(status, {
+    code,
+    message,
+    voiceProfile: 'wiz',
+    textLength
+  })
+  return outcome
+}
+
 function createTTSFailure(code, message, cause) {
   const err = new Error(message)
   err.code = code
@@ -195,13 +227,14 @@ async function readTtsErrorPayload(response) {
 }
 
 async function speakWithBrowserFallbackOrThrow(text, options, failureCode, failureMessage, cause) {
-  // Blinky calibration must use the configured persona voice. A generic
+  // Calibration guidance must use the configured persona voice. A generic
   // Windows/SAPI fallback sounds like a different operator and caused the
   // owner to follow guidance from an untrusted robotic voice.
-  if (options?.voice_profile === 'blinky') {
+  if (requiresConfiguredPersonaVoice(options?.voice_profile)) {
+    const persona = isWizVoiceProfile(options?.voice_profile) ? 'Wiz' : 'Blinky'
     throw createTTSFailure(
       failureCode,
-      `${failureMessage}; Blinky browser voice fallback is disabled`,
+      `${failureMessage}; ${persona} browser voice fallback is disabled`,
       cause
     )
   }
@@ -357,10 +390,13 @@ export function stopSpeaking() {
 
   if (currentAudio) {
     console.log('[TTS] Stopping current audio playback')
-    signalSpeakingMode(false)
+    if (currentAudioManagesSpeakingSignal) {
+      signalSpeakingMode(false)
+    }
     try {
       const audio = currentAudio
       currentAudio = null
+      currentAudioManagesSpeakingSignal = true
       if (audio.readyState > 0) {
         audio.pause()
         if (audio.currentTime > 0) {
@@ -370,6 +406,7 @@ export function stopSpeaking() {
     } catch (err) {
       console.warn('[TTS] Error while stopping audio (non-fatal):', err)
       currentAudio = null
+      currentAudioManagesSpeakingSignal = true
     }
   }
 
@@ -392,6 +429,8 @@ export function stopSpeaking() {
       fallbackUtterance = null
     }
   }
+
+  ttsCircuitBreaker.releaseProbe()
 }
 
 /**
@@ -460,7 +499,7 @@ function exposeTtsDiagnostics() {
 
 exposeTtsDiagnostics()
 
-function reserveSpeechRequest() {
+function reserveSpeechRequest({ manageSpeakingSignal = true, onCancel = null } = {}) {
   const token = ++speechRequestSeq
   activeSpeechToken = token
   let cancelled = false
@@ -476,11 +515,22 @@ function reserveSpeechRequest() {
   // Reserve the active slot before network work so a newer TTS request can
   // cancel this one even while ElevenLabs audio is still being fetched.
   currentAudio = pendingAudio
+  currentAudioManagesSpeakingSignal = manageSpeakingSignal
   currentAudioCancel = () => {
     cancelled = true
+    if (typeof onCancel === 'function') {
+      try {
+        onCancel()
+      } catch (error) {
+        console.debug('[TTS] Pending request cancellation failed:', error.message)
+      }
+    }
     if (activeSpeechToken === token) activeSpeechToken = 0
-    if (currentAudio === pendingAudio) currentAudio = null
-    signalSpeakingMode(false)
+    if (manageSpeakingSignal) signalSpeakingMode(false)
+    if (currentAudio === pendingAudio) {
+      currentAudio = null
+      currentAudioManagesSpeakingSignal = true
+    }
   }
 
   return { token, pendingAudio, isCancelled: () => cancelled }
@@ -492,7 +542,10 @@ function isCurrentSpeechRequest(token) {
 
 function clearSpeechReservation(token, pendingAudio) {
   if (activeSpeechToken === token) activeSpeechToken = 0
-  if (currentAudio === pendingAudio) currentAudio = null
+  if (currentAudio === pendingAudio) {
+    currentAudio = null
+    currentAudioManagesSpeakingSignal = true
+  }
   if (currentAudioCancel && currentAudio === null) {
     currentAudioCancel = null
   }
@@ -536,6 +589,10 @@ async function fetchProviderAudioForStream(speechText, options, speechReservatio
 
     if (response.status === 501) {
       const data = await readTtsErrorPayload(response)
+      if (!isCurrentSpeechRequest(speechReservation.token) || speechReservation.isCancelled()) {
+        return { mode: 'cancelled' }
+      }
+      ttsCircuitBreaker.releaseProbe()
       setTtsOutcome('browser_fallback', {
         code: data.code || 'TTS_NOT_CONFIGURED',
         message: 'TTS is not configured',
@@ -570,6 +627,11 @@ async function fetchProviderAudioForStream(speechText, options, speechReservatio
     }
 
     const audioBlob = await response.blob()
+    if (audioBlob.size > 0) {
+      // A valid provider payload proves the transport recovered, even when a
+      // newer speech request supersedes playback before this chunk can start.
+      ttsCircuitBreaker.recordSuccess()
+    }
     if (!isCurrentSpeechRequest(speechReservation.token) || speechReservation.isCancelled()) {
       return { mode: 'cancelled' }
     }
@@ -626,10 +688,22 @@ function playStreamProviderAudio(audioBlob, speechText, options, speechReservati
       } catch (error) {
         console.debug('[TTS] Stream audio URL revoke failed:', error.message)
       }
+      audio.oncanplay = null
+      audio.onplaying = null
+      audio.onended = null
+      audio.onerror = null
       if (currentAudio === audio) {
         currentAudio = speechReservation.pendingAudio
       }
     }
+
+    const requestStillOwnsAudio = () => (
+      !settled
+      && !streamState.cancelled
+      && isCurrentSpeechRequest(speechReservation.token)
+      && !speechReservation.isCancelled()
+      && currentAudio === audio
+    )
 
     const settle = (result) => {
       if (settled) return
@@ -654,9 +728,11 @@ function playStreamProviderAudio(audioBlob, speechText, options, speechReservati
     }
 
     const fallbackFromPlaybackFailure = (cause) => {
-      console.warn('[TTS] Stream chunk playback failed; remaining chunks will use browser speech:', cause)
-      ttsCircuitBreaker.recordFailure()
-      setTtsOutcome('browser_fallback', {
+      if (!requestStillOwnsAudio()) return
+      console.warn('[TTS] Stream chunk playback failed; remaining chunks will use browser speech', {
+        code: cause?.code || 'TTS_PLAYBACK_FAILED'
+      })
+      setTtsOutcome('playback_failed', {
         code: 'TTS_PLAYBACK_FAILED',
         message: 'Audio playback failed',
         voiceProfile,
@@ -666,6 +742,7 @@ function playStreamProviderAudio(audioBlob, speechText, options, speechReservati
     }
 
     audio.onplaying = () => {
+      if (!requestStillOwnsAudio()) return
       streamState.markPlaybackStarted()
       setTtsOutcome('provider_audio_playing', {
         voiceProfile,
@@ -674,7 +751,7 @@ function playStreamProviderAudio(audioBlob, speechText, options, speechReservati
     }
 
     audio.onended = () => {
-      ttsCircuitBreaker.recordSuccess()
+      if (!requestStillOwnsAudio()) return
       setTtsOutcome('provider_audio_completed', {
         voiceProfile,
         textLength: speechText.length
@@ -683,6 +760,7 @@ function playStreamProviderAudio(audioBlob, speechText, options, speechReservati
     }
 
     audio.onerror = (err) => {
+      if (!requestStillOwnsAudio()) return
       fallbackFromPlaybackFailure(audio.error || err)
     }
 
@@ -696,14 +774,16 @@ function playStreamProviderAudio(audioBlob, speechText, options, speechReservati
     }
 
     audio.oncanplay = () => {
-      if (playRequested || settled) return
+      if (playRequested || !requestStillOwnsAudio()) return
       playRequested = true
       audio.oncanplay = null
       audio.play()
         .catch((playError) => {
+          if (!requestStillOwnsAudio()) return
           audio.volume = 1.0
           audio.play()
             .catch((retryError) => {
+              if (!requestStillOwnsAudio()) return
               fallbackFromPlaybackFailure(retryError || playError)
             })
         })
@@ -733,6 +813,12 @@ async function playStreamBrowserSpeech(speechText, options, streamState) {
  * changing the one-shot speak() contract used by the other panels.
  */
 export function createSpeechStream(options = {}) {
+  if (isWizVoiceProfile(options.voice_profile)) {
+    throw createTTSFailure(
+      'TTS_WIZ_STREAM_UNSUPPORTED',
+      'Wiz streaming is disabled; use speak() for structured voice outcomes'
+    )
+  }
   stopSpeaking()
 
   const speechReservation = reserveSpeechRequest()
@@ -926,7 +1012,9 @@ export function createSpeechStream(options = {}) {
         }
       }
     } catch (error) {
-      console.warn('[TTS] Stream playback failed:', error)
+      console.warn('[TTS] Stream playback failed', {
+        code: error?.code || 'TTS_STREAM_FAILED'
+      })
       streamState.cancelled = true
       speechStreamDiagnostics = {
         ...speechStreamDiagnostics,
@@ -976,6 +1064,7 @@ export function createSpeechStream(options = {}) {
     cancel() {
       if (streamState.cancelled) return done
       streamState.cancelled = true
+      ttsCircuitBreaker.releaseProbe()
       streamState.abortControllers.forEach(controller => {
         try { controller.abort() } catch { }
       })
@@ -1036,46 +1125,75 @@ export function createSpeechStream(options = {}) {
  * @param {number} options.maxDurationMs - Optional hard timeout for speech playback
  * @param {boolean} options.trimFiller - Optional lead-in trimming for concise delivery
  * @param {boolean} options.allowRapidRepeat - Allow repeated identical speech inside suppression window
- * @returns {Promise<void>} - Resolves when playback completes or is stopped
+ * @param {boolean} options.manageSpeakingSignal - Whether this speech owns cabinet speaking-light signaling
+ * @param {boolean} options.muted - Return a muted outcome without changing active speech (Wiz only)
+ * @returns {Promise<void|{status:string,code:string,message:string}>} - Wiz returns a structured terminal outcome
  */
 export async function speak(text, options = {}) {
-  stopSpeaking()
-  let speechReservation = null
-
   const {
     voice_profile,
     voice_id,
     model_id,
     maxDurationMs,
     trimFiller = false,
-    allowRapidRepeat = false
+    allowRapidRepeat = false,
+    manageSpeakingSignal = true,
+    muted = false
   } = options
+
+  const isWizSpeech = isWizVoiceProfile(voice_profile)
+  const effectiveVoiceId = isWizSpeech ? undefined : voice_id
+  const effectiveManageSpeakingSignal = isWizSpeech ? false : manageSpeakingSignal
+  if (isWizSpeech && muted) {
+    return createWizSpeechOutcome('muted', 'TTS_MUTED', 'Voice guidance is muted')
+  }
+
+  stopSpeaking()
+  let speechReservation = null
+  let requestTimeoutId = null
+  let requestTimedOut = false
+  const requestController = typeof AbortController === 'function' ? new AbortController() : null
+  const clearRequestTimeout = () => {
+    if (requestTimeoutId) {
+      clearTimeout(requestTimeoutId)
+      requestTimeoutId = null
+    }
+  }
 
   const speechText = normalizeSpeechText(text, { trimFiller })
   if (!speechText) {
     console.warn('[TTS] No text provided after normalization')
-    return
+    return isWizSpeech
+      ? createWizSpeechOutcome('cancelled', 'TTS_EMPTY_TEXT', 'No narration text was provided')
+      : undefined
   }
 
   if (!allowRapidRepeat && isRapidDuplicateSpeech(speechText)) {
     console.warn('[TTS] Suppressing rapid duplicate speech playback')
-    return
+    return isWizSpeech
+      ? createWizSpeechOutcome('cancelled', 'TTS_DUPLICATE_SUPPRESSED', 'Duplicate narration was suppressed', speechText.length)
+      : undefined
   }
 
   console.log('[TTS] Speaking:', {
-    text: speechText.substring(0, 50) + (speechText.length > 50 ? '...' : ''),
     voice_profile,
-    voice_id,
     model_id,
     textLength: speechText.length,
     maxDurationMs: maxDurationMs || null
   })
   setTtsOutcome('requesting_provider_audio', {
-    voiceProfile: voice_profile || voice_id || null,
+    voiceProfile: voice_profile || effectiveVoiceId || null,
     textLength: speechText.length
   })
 
-  speechReservation = reserveSpeechRequest()
+  speechReservation = reserveSpeechRequest({
+    manageSpeakingSignal: effectiveManageSpeakingSignal,
+    onCancel: () => requestController?.abort()
+  })
+  const speechRequestIsActive = () => (
+    isCurrentSpeechRequest(speechReservation.token)
+    && !speechReservation.isCancelled()
+  )
 
   // If ElevenLabs has been failing, skip it and let the browser voice handle
   // this request until the cooldown window allows us to probe for recovery.
@@ -1084,13 +1202,21 @@ export async function speak(text, options = {}) {
     setTtsOutcome('browser_fallback', {
       code: 'TTS_CIRCUIT_OPEN',
       message: 'ElevenLabs temporarily disabled by circuit breaker',
-      voiceProfile: voice_profile || voice_id || null,
+      voiceProfile: voice_profile || effectiveVoiceId || null,
       textLength: speechText.length
     })
     clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
+    if (isWizSpeech) {
+      return createWizSpeechOutcome(
+        'provider_failed',
+        'TTS_CIRCUIT_OPEN',
+        'Wiz voice service is temporarily unavailable',
+        speechText.length
+      )
+    }
     return speakWithBrowserFallbackOrThrow(
       speechText,
-      { voice_profile: voice_profile || voice_id, maxDurationMs },
+      { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
       'TTS_CIRCUIT_OPEN',
       'ElevenLabs temporarily disabled by circuit breaker'
     )
@@ -1099,8 +1225,15 @@ export async function speak(text, options = {}) {
   try {
     const ttsUrl = gatewayEndpoint(TTS_ENDPOINT)
     console.log('[TTS] Sending request to:', ttsUrl)
+    if (isWizSpeech && requestController) {
+      requestTimeoutId = setTimeout(() => {
+        requestTimedOut = true
+        requestController.abort()
+      }, TTS_WIZ_PROVIDER_TIMEOUT_MS)
+    }
     const response = await fetch(ttsUrl, {
       method: 'POST',
+      ...(requestController ? { signal: requestController.signal } : {}),
       headers: buildStandardHeaders({
         panel: 'voice',
         scope: 'state',
@@ -1109,31 +1242,50 @@ export async function speak(text, options = {}) {
       body: JSON.stringify({
         text: speechText,
         voice_profile,
-        voice_id,
+        voice_id: effectiveVoiceId,
         model_id
       })
     })
 
-    if (!isCurrentSpeechRequest(speechReservation.token) || speechReservation.isCancelled()) {
+    if (!speechRequestIsActive()) {
+      clearRequestTimeout()
       console.log('[TTS] Ignoring stale TTS response after a newer speech request')
-      return
+      return isWizSpeech
+        ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+        : undefined
     }
 
     console.log('[TTS] Response status:', response.status, 'Content-Type:', response.headers.get('content-type'))
 
     if (response.status === 501) {
       const data = await readTtsErrorPayload(response)
-      console.warn('[TTS] TTS not configured; falling back to browser speech if available', data)
+      if (!speechRequestIsActive()) {
+        clearRequestTimeout()
+        return isWizSpeech
+          ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+          : undefined
+      }
+      clearRequestTimeout()
+      ttsCircuitBreaker.releaseProbe()
+      console.warn('[TTS] TTS not configured', { code: data.code || 'TTS_NOT_CONFIGURED' })
       setTtsOutcome('browser_fallback', {
         code: data.code || 'TTS_NOT_CONFIGURED',
         message: 'TTS is not configured',
-        voiceProfile: voice_profile || voice_id || null,
+        voiceProfile: voice_profile || effectiveVoiceId || null,
         textLength: speechText.length
       })
       clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
+      if (isWizSpeech) {
+        return createWizSpeechOutcome(
+          'provider_failed',
+          data.code || 'TTS_NOT_CONFIGURED',
+          'Wiz voice service is not configured',
+          speechText.length
+        )
+      }
       return speakWithBrowserFallbackOrThrow(
         speechText,
-        { voice_profile: voice_profile || voice_id, maxDurationMs },
+        { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
         data.code || 'TTS_NOT_CONFIGURED',
         'TTS is not configured',
         data
@@ -1142,19 +1294,34 @@ export async function speak(text, options = {}) {
 
     if (response.status === 429) {
       const data = await readTtsErrorPayload(response)
-      console.warn('[TTS] Daily quota exceeded; falling back to browser speech if available:', data)
+      if (!speechRequestIsActive()) {
+        clearRequestTimeout()
+        return isWizSpeech
+          ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+          : undefined
+      }
+      clearRequestTimeout()
+      console.warn('[TTS] Daily quota exceeded', { code: data.code || 'TTS_QUOTA_EXCEEDED' })
       // A quota error is an ElevenLabs failure; repeated hits should trip the breaker.
       ttsCircuitBreaker.recordFailure()
       setTtsOutcome('browser_fallback', {
         code: data.code || 'TTS_QUOTA_EXCEEDED',
         message: 'TTS quota exceeded',
-        voiceProfile: voice_profile || voice_id || null,
+        voiceProfile: voice_profile || effectiveVoiceId || null,
         textLength: speechText.length
       })
       clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
+      if (isWizSpeech) {
+        return createWizSpeechOutcome(
+          'provider_failed',
+          data.code || 'TTS_QUOTA_EXCEEDED',
+          'Wiz voice quota is unavailable',
+          speechText.length
+        )
+      }
       return speakWithBrowserFallbackOrThrow(
         speechText,
-        { voice_profile: voice_profile || voice_id, maxDurationMs },
+        { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
         data.code || 'TTS_QUOTA_EXCEEDED',
         'TTS quota exceeded',
         data
@@ -1163,19 +1330,37 @@ export async function speak(text, options = {}) {
 
     if (!response.ok) {
       const error = await readTtsErrorPayload(response)
-      console.error('[TTS] Error:', error)
+      if (!speechRequestIsActive()) {
+        clearRequestTimeout()
+        return isWizSpeech
+          ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+          : undefined
+      }
+      clearRequestTimeout()
+      console.error('[TTS] Provider request failed', {
+        status: response.status,
+        code: error.code || 'TTS_PROVIDER_ERROR'
+      })
       // A provider/server error is an ElevenLabs failure; let the breaker see it.
       ttsCircuitBreaker.recordFailure()
       setTtsOutcome('browser_fallback', {
         code: error.code || 'TTS_PROVIDER_ERROR',
         message: error.message || `TTS provider returned ${response.status}`,
-        voiceProfile: voice_profile || voice_id || null,
+        voiceProfile: voice_profile || effectiveVoiceId || null,
         textLength: speechText.length
       })
       clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
+      if (isWizSpeech) {
+        return createWizSpeechOutcome(
+          'provider_failed',
+          error.code || 'TTS_PROVIDER_ERROR',
+          'Wiz voice provider failed',
+          speechText.length
+        )
+      }
       return speakWithBrowserFallbackOrThrow(
         speechText,
-        { voice_profile: voice_profile || voice_id, maxDurationMs },
+        { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
         error.code || 'TTS_PROVIDER_ERROR',
         error.message || `TTS provider returned ${response.status}`,
         error
@@ -1183,9 +1368,17 @@ export async function speak(text, options = {}) {
     }
 
     const audioBlob = await response.blob()
-    if (!isCurrentSpeechRequest(speechReservation.token) || speechReservation.isCancelled()) {
+    clearRequestTimeout()
+    if (audioBlob.size > 0) {
+      // Provider health ends at a valid, nonempty response. Autoplay, decoding,
+      // readiness, cancellation, and speaker failures belong to playback state.
+      ttsCircuitBreaker.recordSuccess()
+    }
+    if (!speechRequestIsActive()) {
       console.log('[TTS] Dropping stale TTS audio after a newer speech request')
-      return
+      return isWizSpeech
+        ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+        : undefined
     }
     console.log('[TTS] Audio received:', audioBlob.size, 'bytes, type:', audioBlob.type)
 
@@ -1196,45 +1389,119 @@ export async function speak(text, options = {}) {
       setTtsOutcome('browser_fallback', {
         code: 'TTS_EMPTY_AUDIO',
         message: 'TTS provider returned empty audio',
-        voiceProfile: voice_profile || voice_id || null,
+        voiceProfile: voice_profile || effectiveVoiceId || null,
         textLength: speechText.length
       })
       clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
+      if (isWizSpeech) {
+        return createWizSpeechOutcome(
+          'provider_failed',
+          'TTS_EMPTY_AUDIO',
+          'Wiz voice provider returned no playable audio',
+          speechText.length
+        )
+      }
       return speakWithBrowserFallbackOrThrow(
         speechText,
-        { voice_profile: voice_profile || voice_id, maxDurationMs },
+        { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
         'TTS_EMPTY_AUDIO',
         'TTS provider returned empty audio',
         { status: response.status, contentType: audioBlob.type }
       )
     }
 
-    const audioUrl = URL.createObjectURL(audioBlob)
-    const audio = new Audio()
-    if (!isCurrentSpeechRequest(speechReservation.token) || speechReservation.isCancelled()) {
+    let audioUrl = null
+    let audio = null
+    try {
+      audioUrl = URL.createObjectURL(audioBlob)
+      audio = new Audio()
+      audio.preload = 'auto'
+      audio.loop = false
+    } catch (error) {
+      if (audioUrl) {
+        try {
+          URL.revokeObjectURL(audioUrl)
+        } catch (cleanupError) {
+          console.debug('[TTS] Playback setup URL revoke failed:', cleanupError.message)
+        }
+      }
+      setTtsOutcome('playback_failed', {
+        code: 'TTS_PLAYBACK_FAILED',
+        message: 'Audio playback setup failed',
+        voiceProfile: voice_profile || effectiveVoiceId || null,
+        textLength: speechText.length
+      })
+      clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
+      if (isWizSpeech) {
+        return createWizSpeechOutcome(
+          'playback_failed',
+          'TTS_PLAYBACK_FAILED',
+          'Wiz audio playback could not be initialized',
+          speechText.length
+        )
+      }
+      return speakWithBrowserFallbackOrThrow(
+        speechText,
+        { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
+        'TTS_PLAYBACK_FAILED',
+        'Audio playback setup failed',
+        error
+      )
+    }
+    if (!speechRequestIsActive()) {
       try {
         URL.revokeObjectURL(audioUrl)
       } catch (error) {
         console.debug('[TTS] Audio URL revoke failed for stale request:', error.message)
       }
-      return
+      return isWizSpeech
+        ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+        : undefined
     }
     currentAudio = audio
-
-    audio.preload = 'auto'
-    audio.loop = false
-    audio.src = audioUrl
+    currentAudioManagesSpeakingSignal = effectiveManageSpeakingSignal
 
     return new Promise((resolve, reject) => {
       let settled = false
       let forceStopTimer = null
+      let playbackStartTimer = null
       let playRequested = false
+      let playbackFailureStarted = false
+      let providerAudioQuiesced = false
+      let cancelPlayback = null
+
+      const requestStillOwnsAudio = () => (
+        !settled
+        && !playbackFailureStarted
+        && speechRequestIsActive()
+        && currentAudio === audio
+      )
+
+      const quiesceProviderAudio = () => {
+        if (providerAudioQuiesced) return
+        providerAudioQuiesced = true
+        try {
+          audio.pause()
+          if (audio.currentTime > 0) audio.currentTime = 0
+        } catch (error) {
+          console.debug('[TTS] Provider audio cleanup failed:', error.message)
+        }
+      }
 
       const cleanup = () => {
+        quiesceProviderAudio()
         if (forceStopTimer) {
           clearTimeout(forceStopTimer)
           forceStopTimer = null
         }
+        if (playbackStartTimer) {
+          clearTimeout(playbackStartTimer)
+          playbackStartTimer = null
+        }
+        audio.oncanplay = null
+        audio.onplaying = null
+        audio.onended = null
+        audio.onerror = null
         try {
           URL.revokeObjectURL(audioUrl)
         } catch (error) {
@@ -1242,8 +1509,9 @@ export async function speak(text, options = {}) {
         }
         if (currentAudio === audio) {
           currentAudio = null
+          currentAudioManagesSpeakingSignal = true
         }
-        if (currentAudioCancel) {
+        if (currentAudioCancel === cancelPlayback) {
           currentAudioCancel = null
         }
         if (activeSpeechToken === speechReservation.token) {
@@ -1251,10 +1519,10 @@ export async function speak(text, options = {}) {
         }
       }
 
-      const settle = (type, payload) => {
+      const settle = (type, payload, { speakingSignalHandled = false } = {}) => {
         if (settled) return
         settled = true
-        signalSpeakingMode(false)
+        if (effectiveManageSpeakingSignal && !speakingSignalHandled) signalSpeakingMode(false)
         cleanup()
         if (type === 'reject') {
           reject(payload)
@@ -1263,66 +1531,103 @@ export async function speak(text, options = {}) {
         }
       }
 
-      currentAudioCancel = () => {
-        try {
-          if (audio.readyState > 0) {
-            audio.pause()
-            if (audio.currentTime > 0) {
-              audio.currentTime = 0
-            }
-          }
-        } catch (error) {
-          console.debug('[TTS] Audio cancellation failed:', error.message)
-        }
-        if (activeSpeechToken === speechReservation.token) {
-          activeSpeechToken = 0
-        }
-        settle('resolve')
+      cancelPlayback = () => {
+        quiesceProviderAudio()
+        settle(
+          'resolve',
+          isWizSpeech
+            ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+            : undefined
+        )
       }
+      currentAudioCancel = cancelPlayback
 
-      const fallbackFromPlaybackFailure = (cause) => {
-        console.warn('[TTS] Falling back to browser speech after audio playback failure:', cause)
-        // Playback failure means the ElevenLabs audio was unusable: a failure.
-        ttsCircuitBreaker.recordFailure()
-        setTtsOutcome('browser_fallback', {
-          code: 'TTS_PLAYBACK_FAILED',
-          message: 'Audio playback failed',
-          voiceProfile: voice_profile || voice_id || null,
+      const fallbackFromPlaybackFailure = (
+        cause,
+        {
+          code = 'TTS_PLAYBACK_FAILED',
+          message = 'Audio playback failed'
+        } = {}
+      ) => {
+        if (!requestStillOwnsAudio() || playbackFailureStarted) return
+        playbackFailureStarted = true
+        quiesceProviderAudio()
+        if (playbackStartTimer) {
+          clearTimeout(playbackStartTimer)
+          playbackStartTimer = null
+        }
+        console.warn('[TTS] Audio playback failed', { code })
+        setTtsOutcome('playback_failed', {
+          code,
+          message,
+          voiceProfile: voice_profile || effectiveVoiceId || null,
           textLength: speechText.length
         })
+        if (isWizSpeech) {
+          settle(
+            'resolve',
+            createWizSpeechOutcome(
+              'playback_failed',
+              code,
+              message === 'TTS audio never became playable'
+                ? 'Wiz audio never became playable'
+                : 'Wiz audio playback failed',
+              speechText.length
+            )
+          )
+          return
+        }
         speakWithBrowserFallbackOrThrow(
           speechText,
-          { voice_profile: voice_profile || voice_id, maxDurationMs },
-          'TTS_PLAYBACK_FAILED',
-          'Audio playback failed',
+          { voice_profile: voice_profile || effectiveVoiceId, maxDurationMs, manageSpeakingSignal: effectiveManageSpeakingSignal },
+          code,
+          message,
           cause
         )
-          .then(() => settle('resolve'))
+          .then(() => settle('resolve', undefined, { speakingSignalHandled: true }))
           .catch(fallbackErr => settle('reject', fallbackErr))
       }
 
       audio.onplaying = () => {
+        if (!requestStillOwnsAudio()) return
+        if (playbackStartTimer) {
+          clearTimeout(playbackStartTimer)
+          playbackStartTimer = null
+        }
+        if (Number.isFinite(maxDurationMs) && maxDurationMs > 0 && !forceStopTimer) {
+          forceStopTimer = setTimeout(() => {
+            console.warn('[TTS] Max playback duration reached; stopping speech')
+            cancelPlayback()
+          }, maxDurationMs)
+        }
         console.log('[TTS] Audio playing')
         setTtsOutcome('provider_audio_playing', {
-          voiceProfile: voice_profile || voice_id || null,
+          voiceProfile: voice_profile || effectiveVoiceId || null,
           textLength: speechText.length
         })
-        signalSpeakingMode(true)
+        if (effectiveManageSpeakingSignal) signalSpeakingMode(true)
       }
 
       audio.onended = () => {
+        if (!requestStillOwnsAudio()) return
         console.log('[TTS] Audio playback completed')
-        // ElevenLabs audio played all the way through: a clean success.
-        ttsCircuitBreaker.recordSuccess()
-        setTtsOutcome('provider_audio_completed', {
-          voiceProfile: voice_profile || voice_id || null,
-          textLength: speechText.length
-        })
-        settle('resolve')
+        if (isWizSpeech) {
+          settle(
+            'resolve',
+            createWizSpeechOutcome('spoken', 'TTS_SPOKEN', 'Wiz voice guidance completed', speechText.length)
+          )
+        } else {
+          setTtsOutcome('provider_audio_completed', {
+            voiceProfile: voice_profile || effectiveVoiceId || null,
+            textLength: speechText.length
+          })
+          settle('resolve')
+        }
       }
 
       audio.onerror = (err) => {
-        console.error('[TTS] Audio playback error:', err)
+        if (!requestStillOwnsAudio()) return
+        console.error('[TTS] Audio playback error')
         console.error('[TTS] Audio error details:', {
           code: audio.error?.code,
           message: audio.error?.message,
@@ -1334,64 +1639,121 @@ export async function speak(text, options = {}) {
         fallbackFromPlaybackFailure(audio.error || err)
       }
 
-      if (Number.isFinite(maxDurationMs) && maxDurationMs > 0) {
-        forceStopTimer = setTimeout(() => {
-          console.warn('[TTS] Max playback duration reached; stopping speech')
-          if (typeof currentAudioCancel === 'function') {
-            currentAudioCancel()
-          }
-        }, maxDurationMs)
-      }
-
-      audio.oncanplay = () => {
-        if (playRequested || settled) return
+      const startPlayback = () => {
+        if (playRequested || !requestStillOwnsAudio()) return
         playRequested = true
-        audio.oncanplay = null
 
-        audio.play()
+        Promise.resolve()
+          .then(() => audio.play())
           .then(() => {
+            if (!requestStillOwnsAudio()) return
             console.log('[TTS] Audio.play() started')
           })
           .catch((playError) => {
-            console.error('[TTS] Audio.play() failed:', playError)
+            if (!requestStillOwnsAudio()) return
+            console.error('[TTS] Audio.play() failed')
             audio.volume = 1.0
-            audio.play()
+            Promise.resolve()
+              .then(() => audio.play())
               .then(() => {
+                if (!requestStillOwnsAudio()) return
                 console.log('[TTS] Retry with volume=1.0 succeeded')
               })
               .catch((retryError) => {
+                if (!requestStillOwnsAudio()) return
                 fallbackFromPlaybackFailure(retryError)
               })
           })
       }
+
+      audio.oncanplay = startPlayback
+      playbackStartTimer = setTimeout(() => {
+        fallbackFromPlaybackFailure(
+          createTTSFailure(
+            'TTS_AUDIO_NOT_PLAYABLE',
+            'TTS audio never became playable'
+          ),
+          {
+            code: 'TTS_AUDIO_NOT_PLAYABLE',
+            message: 'TTS audio never became playable'
+          }
+        )
+      }, TTS_AUDIO_READY_TIMEOUT_MS)
+
+      try {
+        // Electron may emit canplay synchronously while the source is assigned,
+        // so every handler and cancellation path must exist first.
+        audio.src = audioUrl
+        if (typeof audio.load === 'function') audio.load()
+        if (audio.readyState >= 3) {
+          Promise.resolve().then(startPlayback)
+        }
+      } catch (error) {
+        fallbackFromPlaybackFailure(error)
+      }
     })
 
   } catch (error) {
+    clearRequestTimeout()
     if (speechReservation) {
-      if (!isCurrentSpeechRequest(speechReservation.token) || speechReservation.isCancelled()) {
+      if (!speechRequestIsActive()) {
         clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
-        return
+        if (isWizSpeech && requestTimedOut) {
+          ttsCircuitBreaker.recordFailure()
+          return createWizSpeechOutcome(
+            'provider_failed',
+            'TTS_TIMEOUT',
+            'Wiz voice request timed out',
+            speechText.length
+          )
+        }
+        return isWizSpeech
+          ? createWizSpeechOutcome('cancelled', 'TTS_CANCELLED', 'Voice guidance was cancelled', speechText.length)
+          : undefined
       }
       clearSpeechReservation(speechReservation.token, speechReservation.pendingAudio)
     }
     if (error?.ttsFailure) {
-      console.error('[TTS] Speech failed after fallback attempt:', error)
+      console.error('[TTS] Speech failed after fallback attempt', { code: error.code || 'TTS_FAILURE' })
+      if (isWizSpeech) {
+        const playbackFailure = error.code === 'TTS_PLAYBACK_FAILED' || error.code === 'TTS_AUDIO_NOT_PLAYABLE'
+        return createWizSpeechOutcome(
+          playbackFailure ? 'playback_failed' : 'provider_failed',
+          error.code || 'TTS_FAILURE',
+          playbackFailure ? 'Wiz audio playback failed' : 'Wiz voice provider failed',
+          speechText.length
+        )
+      }
       throw error
     }
-    console.error('[TTS] Request error:', error)
+    console.error('[TTS] Request failed', {
+      code: requestTimedOut ? 'TTS_TIMEOUT' : 'TTS_REQUEST_FAILED'
+    })
     // The request never reached a usable ElevenLabs response (network/gateway error): a failure.
     ttsCircuitBreaker.recordFailure()
     setTtsOutcome('browser_fallback', {
-      code: 'TTS_REQUEST_FAILED',
-      message: 'TTS request failed',
-      voiceProfile: options.voice_profile || options.voice_id || null,
+      code: requestTimedOut ? 'TTS_TIMEOUT' : 'TTS_REQUEST_FAILED',
+      message: requestTimedOut ? 'TTS request timed out' : 'TTS request failed',
+      voiceProfile: voice_profile || effectiveVoiceId || null,
       textLength: speechText.length
     })
+    if (isWizSpeech) {
+      return createWizSpeechOutcome(
+        'provider_failed',
+        requestTimedOut ? 'TTS_TIMEOUT' : 'TTS_REQUEST_FAILED',
+        requestTimedOut ? 'Wiz voice request timed out' : 'Wiz voice request failed',
+        speechText.length
+      )
+    }
     return speakWithBrowserFallbackOrThrow(
       speechText,
-      { voice_profile: options.voice_profile || options.voice_id, maxDurationMs },
-      'TTS_REQUEST_FAILED',
-      'TTS request failed',
+      {
+        voice_profile: voice_profile || effectiveVoiceId,
+        maxDurationMs,
+        manageSpeakingSignal: effectiveManageSpeakingSignal
+      },
+      requestTimedOut ? 'TTS_TIMEOUT' : 'TTS_REQUEST_FAILED',
+      requestTimedOut ? 'TTS request timed out' : 'TTS request failed',
       error
     )
   }
@@ -1423,13 +1785,13 @@ function speakWithBrowserVoice(
     onPlaybackStart = null
   } = {}
 ) {
-  if (!text || !canUseBrowserSpeech()) {
+  if (!text || requiresConfiguredPersonaVoice(voice_profile) || !canUseBrowserSpeech()) {
     return null
   }
 
   try {
     const synth = window.speechSynthesis
-    const utterance = new SpeechSynthesisUtterance(text)
+    const utterance = new window.SpeechSynthesisUtterance(text)
     const voices = synth.getVoices()
     const targetVoice = pickBrowserVoice(voices, voice_profile)
     if (targetVoice) {
@@ -1472,6 +1834,7 @@ function speakWithBrowserVoice(
       }
 
       utterance.onstart = () => {
+        if (settled) return
         console.log('[TTS] Browser speech started - signaling speaking mode ON')
         if (manageSpeakingSignal) {
           signalSpeakingMode(true)

@@ -27,6 +27,11 @@ SCHEMA_VERSION = "1.0.0"
 MAPPING_KIND = "wizard_gamepad"
 PREVIEW_KIND = "cemu_controller_profile_proposed_config_preview"
 RENDERER_ID = "canonical_to_cemu_profile_preview_v1"
+CEMU_NATIVE_PROFILE_PAIR_SCHEMA = "cemu_native_profile_pair_preview.v1"
+CEMU_NATIVE_PROFILE_TYPES = {
+    1: "Wii U GamePad",
+    2: "Wii U Pro Controller",
+}
 
 TEXT_VALUE = "text"
 ATTRIBUTE_VALUE_NAMES = ("value", "input", "key", "button", "axis", "control")
@@ -298,6 +303,219 @@ def render_canonical_to_cemu_profile_preview(
         parse_validation=parse_validation,
         mapping_coverage=mapping_coverage if root_tag == "emulated_controller" else None,
     )
+
+
+def render_canonical_to_cemu_profile_pair_preview(
+    current_profile_xml_by_player: Mapping[int, str],
+    mapping_intent_by_player: Mapping[int, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Render Cemu's native controller0/controller1 pair without file I/O.
+
+    The pair contract is intentionally stricter than the legacy single-profile
+    renderer: both native profile types and all 24 Cemu 1.26.2 mapping IDs must
+    be present, and each player must carry a distinct binding proven by the
+    server's live device scan.
+    """
+
+    if not isinstance(current_profile_xml_by_player, Mapping):
+        raise TypeError("current_profile_xml_by_player must be a mapping.")
+    if not isinstance(mapping_intent_by_player, Mapping):
+        raise TypeError("mapping_intent_by_player must be a mapping.")
+    if set(current_profile_xml_by_player) != {1, 2}:
+        raise ValueError("Cemu native certification requires exactly controller0 and controller1 XML.")
+    if set(mapping_intent_by_player) != {1, 2}:
+        raise ValueError("Cemu native certification requires exactly Player 1 and Player 2 intent.")
+
+    current_profiles: Dict[int, Dict[str, Any]] = {}
+    desired_bindings: Dict[int, Dict[str, Any]] = {}
+    for player in (1, 2):
+        xml_text = current_profile_xml_by_player[player]
+        intent = mapping_intent_by_player[player]
+        if not isinstance(xml_text, str):
+            raise TypeError(f"Player {player} Cemu profile XML must be a string.")
+        if not isinstance(intent, Mapping):
+            raise TypeError(f"Player {player} Cemu mapping intent must be a mapping.")
+        current_profiles[player] = _validate_native_profile_structure(xml_text, player)
+        desired_bindings[player] = _validated_pair_binding(intent, player)
+
+    if desired_bindings[1]["slot"] == desired_bindings[2]["slot"]:
+        raise ValueError("Cemu Player 1 and Player 2 require distinct live XInput slots.")
+
+    profile_results: List[Dict[str, Any]] = []
+    changed_players: List[int] = []
+    for player in (1, 2):
+        profile_id = f"controller{player - 1}.xml"
+        original_xml = current_profile_xml_by_player[player]
+        rendered = render_canonical_to_cemu_profile_preview(
+            original_xml,
+            mapping_intent_by_player[player],
+            selected_profile_id=profile_id,
+        )
+        if rendered["status"] not in {"preview_ready", "no_changes"}:
+            raise ValueError(
+                f"Cemu {profile_id} could not produce a complete native preview: {rendered['status']}."
+            )
+        if not rendered.get("mapping_coverage", {}).get("complete"):
+            raise ValueError(f"Cemu {profile_id} does not provide complete native mapping coverage.")
+
+        proposed_xml = _preserve_xml_envelope(original_xml, rendered["proposed_xml_text"])
+        proposed_structure = _validate_native_profile_structure(proposed_xml, player)
+        if proposed_structure["current_binding"]["slot"] != desired_bindings[player]["slot"]:
+            raise ValueError(f"Cemu {profile_id} did not retain its verified XInput binding.")
+
+        rendered = dict(rendered)
+        rendered["proposed_xml_text"] = proposed_xml
+        rendered["proposed_hash"] = hashlib.sha256(proposed_xml.encode("utf-8")).hexdigest()
+        if rendered["changed_controls"]:
+            changed_players.append(player)
+        profile_results.append(
+            {
+                "player": player,
+                "controller_index": player - 1,
+                "profile_id": profile_id,
+                "expected_type": CEMU_NATIVE_PROFILE_TYPES[player],
+                "current_binding": current_profiles[player]["current_binding"],
+                "desired_binding": desired_bindings[player],
+                "preview": rendered,
+            }
+        )
+
+    current_collision = (
+        current_profiles[1]["current_binding"]["slot"]
+        == current_profiles[2]["current_binding"]["slot"]
+    )
+    return {
+        "status": "preview_ready" if changed_players else "no_changes",
+        "emulator": "cemu",
+        "schema": CEMU_NATIVE_PROFILE_PAIR_SCHEMA,
+        "players": [1, 2],
+        "profiles": profile_results,
+        "changed_players": changed_players,
+        "current_binding_collision": current_collision,
+        "target_profile_ids": ["controller0.xml", "controller1.xml"],
+        "settings_xml_targeted": False,
+        "safety": {
+            "read_only": True,
+            "pure_function": True,
+            "reads_files": False,
+            "writes_files": False,
+            "writes_live_config": False,
+            "live_write_authority": "none",
+        },
+    }
+
+
+def _validate_native_profile_structure(xml_text: str, player: int) -> Dict[str, Any]:
+    root, parse_error = _parse_xml(xml_text)
+    if root is None:
+        raise ValueError(f"Cemu controller{player - 1}.xml is not valid XML: {parse_error}")
+    if _local_tag(root) != "emulated_controller":
+        raise ValueError(f"Cemu controller{player - 1}.xml must use the emulated_controller root.")
+
+    expected_type = CEMU_NATIVE_PROFILE_TYPES[player]
+    type_node = _first_child(root, "type")
+    if type_node is None or _clean_text(type_node.text) != expected_type:
+        raise ValueError(
+            f"Cemu controller{player - 1}.xml must be exactly type '{expected_type}'."
+        )
+
+    mapping_controllers = []
+    for controller in [child for child in list(root) if _local_tag(child) == "controller"]:
+        mappings = _first_child(controller, "mappings")
+        if mappings is not None and any(_local_tag(child) == "entry" for child in list(mappings)):
+            mapping_controllers.append(controller)
+    if len(mapping_controllers) != 1:
+        raise ValueError(
+            f"Cemu controller{player - 1}.xml must contain exactly one mapping-bearing controller."
+        )
+
+    controller = mapping_controllers[0]
+    api_node = _first_child(controller, "api")
+    uuid_node = _first_child(controller, "uuid")
+    display_node = _first_child(controller, "display_name")
+    if api_node is None or _clean_text(api_node.text) != "XInput":
+        raise ValueError(f"Cemu controller{player - 1}.xml must use a native XInput controller.")
+    if uuid_node is None or display_node is None:
+        raise ValueError(f"Cemu controller{player - 1}.xml is missing uuid or display_name binding evidence.")
+    raw_slot = _clean_text(uuid_node.text)
+    if raw_slot is None or not raw_slot.isdigit() or int(raw_slot) not in range(4):
+        raise ValueError(f"Cemu controller{player - 1}.xml has an invalid XInput slot.")
+    slot = int(raw_slot)
+    expected_display = f"Controller {slot + 1}"
+    if _clean_text(display_node.text) != expected_display:
+        raise ValueError(f"Cemu controller{player - 1}.xml has inconsistent XInput display evidence.")
+
+    mappings = _first_child(controller, "mappings")
+    mapping_ids: List[str] = []
+    assert mappings is not None
+    for entry in [child for child in list(mappings) if _local_tag(child) == "entry"]:
+        mapping_node = _first_child(entry, "mapping")
+        button_node = _first_child(entry, "button")
+        mapping_id = _clean_text(mapping_node.text if mapping_node is not None else None)
+        button_value = _clean_text(button_node.text if button_node is not None else None)
+        if mapping_id is None or button_value is None:
+            raise ValueError(f"Cemu controller{player - 1}.xml contains an incomplete native mapping entry.")
+        mapping_ids.append(mapping_id)
+    required_ids = set(CEMU_EMULATED_CONTROLLER_ID_TO_CONTROL)
+    if len(mapping_ids) != len(set(mapping_ids)) or set(mapping_ids) != required_ids:
+        raise ValueError(
+            f"Cemu controller{player - 1}.xml must expose the exact 24 native mapping IDs."
+        )
+
+    return {
+        "profile_type": expected_type,
+        "mapping_count": len(mapping_ids),
+        "current_binding": {
+            "api": "XInput",
+            "slot": slot,
+            "uuid": str(slot),
+            "display_name": expected_display,
+        },
+    }
+
+
+def _validated_pair_binding(mapping_intent: Mapping[str, Any], player: int) -> Dict[str, Any]:
+    players = mapping_intent.get("players")
+    if not isinstance(players, list) or len(players) != 1:
+        raise ValueError(f"Cemu Player {player} intent must contain exactly one player mapping.")
+    player_mapping = players[0]
+    if not isinstance(player_mapping, Mapping) or player_mapping.get("player_index") != player:
+        raise ValueError(f"Cemu Player {player} intent does not match its selected native profile.")
+
+    binding = mapping_intent.get("controller_binding")
+    if not isinstance(binding, Mapping):
+        raise ValueError(f"Cemu Player {player} requires a server-resolved live controller binding.")
+    raw_slot = binding.get("slot")
+    if isinstance(raw_slot, bool) or not isinstance(raw_slot, int) or raw_slot not in range(4):
+        raise ValueError(f"Cemu Player {player} requires a valid XInput slot from the live scan.")
+    if binding.get("api") != "XInput" or binding.get("source") != "live_device_scan":
+        raise ValueError(f"Cemu Player {player} binding must come from the server live device scan.")
+    if binding.get("connected") is not True:
+        raise ValueError(f"Cemu Player {player} binding must be currently connected.")
+    return {
+        "api": "XInput",
+        "slot": raw_slot,
+        "uuid": str(raw_slot),
+        "display_name": f"Controller {raw_slot + 1}",
+        "source": "live_device_scan",
+        "connected": True,
+    }
+
+
+def _preserve_xml_envelope(original_xml: str, proposed_xml: str) -> str:
+    """Preserve declaration, newline style, and terminal newline for pair previews."""
+
+    declaration_match = re.match(r"^(\ufeff?<\?xml[^>]+\?>)(?:\r?\n)?", original_xml)
+    declaration = declaration_match.group(1) if declaration_match else ""
+    newline = "\r\n" if "\r\n" in original_xml else "\n"
+    body = proposed_xml.rstrip("\r\n").replace("\r\n", "\n")
+    if newline == "\r\n":
+        body = body.replace("\n", "\r\n")
+    if declaration:
+        body = f"{declaration}{newline}{body}"
+    if original_xml.endswith(("\n", "\r")):
+        body += newline
+    return body
 
 
 def _native_mapping_coverage(

@@ -1,7 +1,7 @@
 # Dewey Image Index Summary
 
 - Index version: 4
-- Built at: 2026-07-27T18:52:16.374857+00:00
+- Built at: 2026-08-13T17:39:32.615614+00:00
 - Normalization dialect: dewey-launchbox-media-v3
 - Dialect note: DEWEY-ARTWORK-01: Dewey artwork is the preferred local media catalog, including Video - Snap clips.
 - Total media count: 477616

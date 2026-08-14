@@ -132,18 +132,22 @@ class LaunchBoxParser:
     HIDDEN_MISSING_PS2_PLATFORM = "Sony Playstation 2"
 
     _instance = None
-    _lock = threading.Lock()
+    _lock = threading.RLock()
+    _reload_lock = threading.RLock()
     _cache: Dict[str, Game] = {}
     _platforms: List[str] = []
     _genres: List[str] = []
     _xml_files_parsed: int = 0
     _last_updated: Optional[datetime] = None
     _loaded_from_disk: bool = False  # Track whether cache was loaded from disk
+    _xml_signature: str = ""
 
     # Cache configuration
     CACHE_DIR = Path(__file__).parent.parent / "cache"
     PARSER_CACHE_FILE = CACHE_DIR / "launchbox_parser_cache.json"
-    PARSER_CACHE_MAX_AGE_DAYS = 30
+    PARSER_CACHE_VERSION = "1.1"
+    PARSER_CACHE_SIGNATURE_BACKSTOP_DAYS = 30
+    PARSER_CACHE_MAX_AGE_DAYS = PARSER_CACHE_SIGNATURE_BACKSTOP_DAYS
 
     def __new__(cls):
         if cls._instance is None:
@@ -161,26 +165,61 @@ class LaunchBoxParser:
         Attempts to load from disk cache first for faster startup (2-3s vs 10s).
         Falls back to parsing XML files if cache is unavailable or stale.
         """
-        if not self._cache:
-            # Try to load from disk cache first
+        with self._reload_lock:
+            with self._lock:
+                if self._cache:
+                    return
+
             if self._load_parser_cache_from_disk():
-                logger.info("Using cached parser data - skipping XML parse")
+                logger.info("Using verified cached parser data - skipping XML parse")
                 return
 
-            # Fall back to full XML parse if cache load failed
-            self._parse_all_platforms()
-
-            # Save the parsed data to disk for next time
-            if self._cache and is_on_a_drive():
+            self._parse_all_platforms_locked()
+            if is_on_a_drive():
                 self._save_parser_cache_to_disk()
 
+    def _publish_state(
+        self,
+        cache: Dict[str, Game],
+        platforms: List[str],
+        genres: List[str],
+        xml_files_parsed: int,
+        last_updated: Optional[datetime],
+        loaded_from_disk: bool,
+        xml_signature: str,
+    ) -> None:
+        """Publish one complete LaunchBox identity snapshot."""
+        with self._lock:
+            self._cache = dict(cache)
+            self._platforms = list(platforms)
+            self._genres = list(genres)
+            self._xml_files_parsed = xml_files_parsed
+            self._last_updated = last_updated
+            self._loaded_from_disk = loaded_from_disk
+            self._xml_signature = xml_signature
+
+    def reload_from_xml(self) -> dict:
+        """Build and publish an authoritative XML snapshot without clearing live state."""
+        with self._reload_lock:
+            self._parse_all_platforms_locked()
+            if is_on_a_drive():
+                self._save_parser_cache_to_disk()
+            return self.get_cache_stats()
+
     def _parse_all_platforms(self):
+        """Serialize rebuilds while readers continue using the last published snapshot."""
+        with self._reload_lock:
+            self._parse_all_platforms_locked()
+
+    def _parse_all_platforms_locked(self):
         """Parse all platform XMLs in Data/Platforms directory."""
 
         if not is_on_a_drive():
-            logger.warning("Drive root not configured/detected - loading mock data")
-            self._load_mock_data()
-            return
+            raise RuntimeError("LaunchBox source identity is unavailable because the drive root is not configured")
+
+        source_signature = self._current_xml_signature()
+        if not source_signature:
+            raise RuntimeError("LaunchBox source identity is unavailable because its XML signature cannot be verified")
 
         # Initialize ImageScanner first (it will scan in parallel)
         logger.info("Initializing image scanner...")
@@ -189,21 +228,19 @@ class LaunchBoxParser:
         platforms_dir = LaunchBoxPaths.PLATFORMS_DIR
 
         if not platforms_dir.exists():
-            logger.error(f"Platforms directory not found: {platforms_dir}")
-            self._load_mock_data()
-            return
+            raise RuntimeError(f"LaunchBox platforms directory not found: {platforms_dir}")
 
         xml_files = LaunchBoxPaths.get_platform_xml_files()
 
         if not xml_files:
-            logger.error(f"No XML files found in {platforms_dir}")
-            self._load_mock_data()
-            return
+            raise RuntimeError(f"No LaunchBox platform XML files found in {platforms_dir}")
 
         logger.info(f"Parsing {len(xml_files)} platform XML files from drive root...")
 
+        new_cache: Dict[str, Game] = {}
         platforms_set = set()
         genres_set = set()
+        xml_files_parsed = 0
         parse_start = datetime.now()
         self._parse_start_time = parse_start  # Track for duration calculation
 
@@ -213,31 +250,40 @@ class LaunchBoxParser:
                 root = tree.getroot()
 
                 for game_elem in root.findall('Game'):
-                    try:
-                        game = self._parse_game_element(game_elem)
-                        self._cache[game.id] = game
+                    game = self._parse_game_element(game_elem)
+                    new_cache[game.id] = game
 
-                        if game.platform:
-                            platforms_set.add(game.platform)
-                        if game.genre:
-                            genres_set.add(game.genre)
+                    if game.platform:
+                        platforms_set.add(game.platform)
+                    if game.genre:
+                        genres_set.add(game.genre)
 
-                    except Exception as e:
-                        # Skip individual game parse errors
-                        logger.debug(f"Failed to parse game in {xml_file.name}: {e}")
-                        continue
-
-                self._xml_files_parsed += 1
+                xml_files_parsed += 1
 
             except Exception as e:
-                logger.error(f"Failed to parse {xml_file.name}: {e}")
-                continue
+                raise RuntimeError(f"Failed to parse LaunchBox XML {xml_file.name}: {e}") from e
 
-        self._platforms = sorted(platforms_set)
-        self._genres = sorted(genres_set)
-        self._last_updated = datetime.now()
+        if not new_cache:
+            raise RuntimeError("LaunchBox XML rebuild produced no games")
 
-        parse_duration = (self._last_updated - parse_start).total_seconds()
+        final_signature = self._current_xml_signature()
+        if final_signature != source_signature:
+            raise RuntimeError("LaunchBox platform XML changed during rebuild; the last-good snapshot was retained")
+
+        platforms = sorted(platforms_set)
+        genres = sorted(genres_set)
+        last_updated = datetime.now()
+        self._publish_state(
+            new_cache,
+            platforms,
+            genres,
+            xml_files_parsed,
+            last_updated,
+            False,
+            source_signature,
+        )
+
+        parse_duration = (last_updated - parse_start).total_seconds()
 
         logger.info(
             f"✅ Parsed {len(self._cache)} games across {len(self._platforms)} platforms "
@@ -351,15 +397,39 @@ class LaunchBoxParser:
             Game(id="15", title="Asteroids", platform="Arcade", genre="Shooter", year=1979),
         ]
 
-        for game in mock_games:
-            self._cache[game.id] = game
-
-        self._platforms = ["Arcade", "NES", "SNES", "Sega Genesis"]
-        self._genres = ["Fighting", "Maze", "Platform", "Shooter", "Adventure", "Action", "Puzzle"]
-        self._last_updated = datetime.now()
-        self._xml_files_parsed = 0
+        mock_cache = {game.id: game for game in mock_games}
+        self._publish_state(
+            mock_cache,
+            ["Arcade", "NES", "SNES", "Sega Genesis"],
+            ["Fighting", "Maze", "Platform", "Shooter", "Adventure", "Action", "Puzzle"],
+            0,
+            datetime.now(),
+            False,
+            "",
+        )
 
         logger.info(f"📦 Loaded {len(mock_games)} mock games (Drive root not available)")
+
+    def _current_xml_signature(self) -> str:
+        """Return the current LaunchBox platform XML signature."""
+        try:
+            # Import locally because launchbox_cache imports the parser singleton.
+            from backend.services.launchbox_cache import _compute_signature, _iter_platform_xmls
+
+            xml_files = _iter_platform_xmls()
+            if not xml_files:
+                logger.warning("LaunchBox XML signature is unavailable because no platform XML files were found")
+                return ""
+            for xml_file in xml_files:
+                xml_file.stat()
+            signature = _compute_signature()
+            if not signature:
+                logger.warning("LaunchBox XML signature is unavailable because signature generation returned empty")
+                return ""
+            return signature
+        except Exception as exc:
+            logger.warning("LaunchBox XML signature is unavailable: %s", exc)
+            return ""
 
     def _save_parser_cache_to_disk(self):
         """
@@ -369,12 +439,32 @@ class LaunchBoxParser:
         This method is thread-safe as it's called within locked contexts.
         """
         try:
+            current_signature = self._current_xml_signature()
+            if not current_signature:
+                logger.warning("Parser cache was not saved because its LaunchBox XML signature is unavailable")
+                return False
+
+            with self._lock:
+                cache_snapshot = dict(self._cache)
+                platforms_snapshot = list(self._platforms)
+                genres_snapshot = list(self._genres)
+                xml_files_parsed = self._xml_files_parsed
+                last_updated = self._last_updated
+                snapshot_signature = self._xml_signature
+
+            if not snapshot_signature:
+                logger.warning("Parser cache was not saved because the published snapshot is unsigned")
+                return False
+            if current_signature != snapshot_signature:
+                logger.warning("Parser cache was not saved because LaunchBox XML changed after publication")
+                return False
+
             # Create cache directory if it doesn't exist
             self.CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
             # Convert Game objects to dictionaries for JSON serialization
             cache_dict = {}
-            for game_id, game in self._cache.items():
+            for game_id, game in cache_snapshot.items():
                 cache_dict[game_id] = {
                     "id": game.id,
                     "title": game.title,
@@ -401,18 +491,23 @@ class LaunchBoxParser:
 
             # Prepare cache data with metadata
             cache_data = {
-                "version": "1.0",
+                "version": self.PARSER_CACHE_VERSION,
                 "created_at": datetime.now().isoformat(),
                 "parse_duration_seconds": parse_duration,
-                "games_count": len(self._cache),
-                "platforms_count": len(self._platforms),
-                "genres_count": len(self._genres),
-                "xml_files_parsed": self._xml_files_parsed,
-                "last_updated": self._last_updated.isoformat() if self._last_updated else None,
+                "games_count": len(cache_snapshot),
+                "platforms_count": len(platforms_snapshot),
+                "genres_count": len(genres_snapshot),
+                "xml_files_parsed": xml_files_parsed,
+                "last_updated": last_updated.isoformat() if last_updated else None,
+                "xml_signature": snapshot_signature,
                 "cache": cache_dict,
-                "platforms": self._platforms,
-                "genres": self._genres,
+                "platforms": platforms_snapshot,
+                "genres": genres_snapshot,
             }
+
+            if self._current_xml_signature() != snapshot_signature:
+                logger.warning("Parser cache was not saved because LaunchBox XML changed during serialization")
+                return False
 
             # Write cache to disk
             with open(self.PARSER_CACHE_FILE, 'w', encoding='utf-8') as f:
@@ -423,12 +518,14 @@ class LaunchBoxParser:
 
             logger.info(
                 f"✅ Parser cache saved to disk: {self.PARSER_CACHE_FILE} "
-                f"({len(self._cache):,} games, {file_size_mb:.1f}MB)"
+                f"({len(cache_snapshot):,} games, {file_size_mb:.1f}MB)"
             )
+            return True
 
         except Exception as e:
             logger.error(f"Failed to save parser cache to disk: {e}")
             # Non-critical error - continue without disk cache
+            return False
 
     def _load_parser_cache_from_disk(self) -> bool:
         """
@@ -449,8 +546,28 @@ class LaunchBoxParser:
 
             # Validate cache version
             cache_version = cache_data.get("version", "0.0")
-            if cache_version != "1.0":
-                logger.warning(f"Incompatible parser cache version {cache_version} - will reparse")
+            if cache_version != self.PARSER_CACHE_VERSION:
+                logger.warning(
+                    "Parser cache version %s is not the signed version %s; authoritative XML will be reparsed",
+                    cache_version,
+                    self.PARSER_CACHE_VERSION,
+                )
+                return False
+
+            current_signature = self._current_xml_signature()
+            if not current_signature:
+                logger.warning(
+                    "Parser cache was rejected because the current LaunchBox XML signature is unavailable"
+                )
+                return False
+
+            cached_signature = cache_data.get("xml_signature")
+            if not cached_signature:
+                logger.warning("Parser cache was rejected because it has no LaunchBox XML signature")
+                return False
+
+            if cached_signature != current_signature:
+                logger.warning("Parser cache was rejected because the LaunchBox XML signature changed")
                 return False
 
             # Check cache age
@@ -462,10 +579,10 @@ class LaunchBoxParser:
             created_at = datetime.fromisoformat(created_at_str)
             cache_age = datetime.now() - created_at
 
-            if cache_age > timedelta(days=self.PARSER_CACHE_MAX_AGE_DAYS):
-                logger.info(
-                    f"Parser cache is stale ({cache_age.days} days old, max {self.PARSER_CACHE_MAX_AGE_DAYS}) "
-                    f"- will reparse XML files"
+            if cache_age > timedelta(days=self.PARSER_CACHE_SIGNATURE_BACKSTOP_DAYS):
+                logger.warning(
+                    "Parser cache was rejected because it exceeded the %s-day signature backstop",
+                    self.PARSER_CACHE_SIGNATURE_BACKSTOP_DAYS,
                 )
                 return False
 
@@ -505,24 +622,37 @@ class LaunchBoxParser:
                 # Non-fatal; proceed with original cache if normalization fails
                 pass
 
-            self._cache = {}
-
             # Convert dictionaries back to Game objects
+            new_cache: Dict[str, Game] = {}
             for game_id, game_dict in cache_dict.items():
-                self._cache[game_id] = Game(**game_dict)
+                new_cache[game_id] = Game(**game_dict)
+
+            if not new_cache:
+                logger.warning("Parser cache was rejected because it contains no games")
+                return False
 
             # Load platforms and genres
-            self._platforms = cache_data.get("platforms", [])
-            self._genres = cache_data.get("genres", [])
-            self._xml_files_parsed = cache_data.get("xml_files_parsed", 0)
+            platforms = cache_data.get("platforms", [])
+            genres = cache_data.get("genres", [])
+            xml_files_parsed = cache_data.get("xml_files_parsed", 0)
 
             # Load last updated timestamp
             last_updated_str = cache_data.get("last_updated")
-            if last_updated_str:
-                self._last_updated = datetime.fromisoformat(last_updated_str)
+            last_updated = datetime.fromisoformat(last_updated_str) if last_updated_str else created_at
 
-            # Set cache source indicator
-            self._loaded_from_disk = True
+            if self._current_xml_signature() != cached_signature:
+                logger.warning("Parser cache was rejected because LaunchBox XML changed during cache loading")
+                return False
+
+            self._publish_state(
+                new_cache,
+                platforms,
+                genres,
+                xml_files_parsed,
+                last_updated,
+                True,
+                cached_signature,
+            )
 
             # Calculate file size for logging
             file_size_mb = os.path.getsize(self.PARSER_CACHE_FILE) / (1024 * 1024)
@@ -547,10 +677,10 @@ class LaunchBoxParser:
 
     def _ensure_initialized(self):
         """Ensure parser is initialized (thread-safe lazy loading)."""
-        if not self._cache:
-            with self._lock:
-                if not self._cache:  # Double-check pattern
-                    self.initialize()
+        with self._lock:
+            initialized = bool(self._cache)
+        if not initialized:
+            self.initialize()
 
     def _resolve_game_application_path(self, game: Game) -> Optional[Path]:
         """Resolve a game's LaunchBox application path against the LaunchBox root."""
@@ -758,7 +888,23 @@ class LaunchBoxParser:
     def get_cache_stats(self, exclude_lora_specialized: bool = False) -> dict:
         """Get cache statistics for debugging."""
         self._ensure_initialized()
-        visible_games = self._get_visible_games(exclude_lora_specialized=exclude_lora_specialized)
+        with self._lock:
+            cache_snapshot = dict(self._cache)
+            xml_files_parsed = self._xml_files_parsed
+            last_updated = self._last_updated
+            loaded_from_disk = self._loaded_from_disk
+
+        visible_games = [
+            game
+            for game in cache_snapshot.values()
+            if not self._is_hidden_missing_ps2_game(game)
+        ]
+        if exclude_lora_specialized:
+            visible_games = [
+                game
+                for game in visible_games
+                if not self._is_lora_excluded_platform(getattr(game, "platform", ""))
+            ]
         visible_platforms = {
             game.platform
             for game in visible_games
@@ -787,19 +933,21 @@ class LaunchBoxParser:
 
         return {
             "total_games": len(visible_games),
-            "hidden_missing_ps2_games": sum(1 for game in self._cache.values() if self._is_hidden_missing_ps2_game(game)),
+            "hidden_missing_ps2_games": sum(
+                1 for game in cache_snapshot.values() if self._is_hidden_missing_ps2_game(game)
+            ),
             "hidden_lora_specialized_games": sum(
-                1 for game in self._cache.values()
+                1 for game in cache_snapshot.values()
                 if self._is_lora_excluded_platform(getattr(game, "platform", ""))
             ),
             "platforms_count": len(visible_platforms),
             "genres_count": len(visible_genres),
-            "xml_files_parsed": self._xml_files_parsed,
-            "last_updated": self._last_updated.isoformat() if self._last_updated else None,
-            "is_mock_data": not is_on_a_drive() or self._xml_files_parsed == 0,
+            "xml_files_parsed": xml_files_parsed,
+            "last_updated": last_updated.isoformat() if last_updated else None,
+            "is_mock_data": not is_on_a_drive() or xml_files_parsed == 0,
             "a_drive_status": LaunchBoxPaths.get_status_message(),
-            "cache_source": "disk" if self._loaded_from_disk else "xml_parse",
-            "loaded_from_disk": self._loaded_from_disk,
+            "cache_source": "disk" if loaded_from_disk else "xml_parse",
+            "loaded_from_disk": loaded_from_disk,
             **cache_file_info,
             "cache_max_age_days": self.PARSER_CACHE_MAX_AGE_DAYS,
         }

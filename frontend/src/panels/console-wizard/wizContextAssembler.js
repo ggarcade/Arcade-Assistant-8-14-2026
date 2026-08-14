@@ -617,8 +617,7 @@ export async function assembleWizContext(options = {}) {
         'Propose registered wizard_capability_action preview/apply/restore blocks only for backend-actionable Wizard targets',
         'For generic patch lanes, emit apply only with an exact reviewed flat key/value patch; otherwise emit preview first',
         'For Dolphin and Cemu, keep apply/restore inside their guarded lane proof state',
-        'Run auto-configure-all for detected controller',
-        'Guide user through Scan / Preview / Apply flow',
+        'For normal controller setup, direct the customer to Configure All Wizard Targets; reserve capability previews for an explicit engineering request',
         'Advise when arcade/cabinet targets should move to Controller Chuck',
         'Restore individual or all Wizard-owned emulators to Golden defaults',
     ];

@@ -13,6 +13,7 @@ def test_backend_cors_allows_gateway_safety_headers():
     for header in (
         "x-scope",
         "x-turn-mode",
+        "x-aa-preview-required",
         "x-device-id",
         "x-panel",
         "x-corr-id",
@@ -21,6 +22,38 @@ def test_backend_cors_allows_gateway_safety_headers():
         "x-session-owner",
     ):
         assert f'"{header}"' in source
+
+
+def test_backend_cors_accepts_local_safety_preflight_and_rejects_remote_origin():
+    from fastapi.testclient import TestClient
+
+    from backend.app import app
+
+    client = TestClient(app)
+    request_headers = {
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": (
+            "x-turn-mode,x-aa-preview-required,x-session-owner"
+        ),
+    }
+
+    local_response = client.options(
+        "/api/health",
+        headers={"Origin": "http://127.0.0.1:8787", **request_headers},
+    )
+    remote_response = client.options(
+        "/api/health",
+        headers={"Origin": "https://untrusted.example", **request_headers},
+    )
+
+    assert local_response.status_code == 200
+    assert local_response.headers["access-control-allow-origin"] == "http://127.0.0.1:8787"
+    allowed_headers = local_response.headers["access-control-allow-headers"].lower()
+    for header in ("x-turn-mode", "x-aa-preview-required", "x-session-owner"):
+        assert header in allowed_headers
+
+    assert remote_response.status_code == 400
+    assert "access-control-allow-origin" not in remote_response.headers
 
 
 def test_each_persona_has_a_constitution_file():

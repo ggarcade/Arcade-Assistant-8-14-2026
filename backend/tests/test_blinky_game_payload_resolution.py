@@ -45,6 +45,9 @@ def _patch_blinky_manager(monkeypatch):
     calls = []
 
     class FakeManager:
+        def note_selection(self, resolution):
+            calls.append(("noted", resolution["rom"], resolution["emulator"]))
+
         async def game_selected(self, rom, emulator):
             calls.append(("selected", rom, emulator))
             return {"success": True, "event": "game_selected", "rom": rom, "emulator": emulator}
@@ -63,15 +66,22 @@ def test_blinky_game_launch_resolves_game_id_to_mame_rom(tmp_path, monkeypatch):
 
     response = _client(tmp_path).post(
         "/api/local/led/blinky/game-launch",
-        json={"gameId": GAME_ID, "title": "Pac Man", "emulator": "MAME"},
+        json={
+            "gameId": GAME_ID,
+            "rom": "invented_pacman",
+            "title": "Pac Man",
+            "emulator": "Caller MAME",
+            "emulatorId": "invented-emulator-id",
+        },
         headers=_headers(),
     )
 
     assert response.status_code == 200
-    assert calls == [("launch", "puckman", "MAME")]
+    assert calls == [("noted", "puckman", "MAME"), ("launch", "puckman", "MAME")]
     body = response.json()
     assert body["resolution"]["source"] == "launchbox_game_id"
     assert body["resolution"]["rom"] == "puckman"
+    assert body["resolution"]["emulator_id"] == "mame-emulator-id"
 
 
 def test_blinky_game_launch_treats_guid_rom_as_game_id(tmp_path, monkeypatch):
@@ -85,7 +95,7 @@ def test_blinky_game_launch_treats_guid_rom_as_game_id(tmp_path, monkeypatch):
     )
 
     assert response.status_code == 200
-    assert calls == [("launch", "puckman", "MAME")]
+    assert calls == [("noted", "puckman", "MAME"), ("launch", "puckman", "MAME")]
     assert response.json()["resolution"]["game_id"] == GAME_ID
 
 
@@ -100,7 +110,7 @@ def test_blinky_game_selected_resolves_game_id_before_debounce(tmp_path, monkeyp
     )
 
     assert response.status_code == 200
-    assert calls == [("selected", "puckman", "MAME")]
+    assert calls == [("noted", "puckman", "MAME"), ("selected", "puckman", "MAME")]
 
 
 def test_blinky_resolves_retroarch_core_instead_of_platform_name(tmp_path, monkeypatch):
@@ -128,7 +138,7 @@ def test_blinky_resolves_retroarch_core_instead_of_platform_name(tmp_path, monke
     )
 
     assert response.status_code == 200
-    assert calls == [("launch", "crazy_taxi", "Flycast")]
+    assert calls == [("noted", "crazy_taxi", "Flycast"), ("launch", "crazy_taxi", "Flycast")]
     assert response.json()["resolution"]["emulator"] == "Flycast"
 
 
@@ -146,3 +156,140 @@ def test_blinky_rejects_unresolved_platform_as_emulator(tmp_path, monkeypatch):
 
     assert response.status_code == 422
     assert calls == []
+
+
+def test_blinky_rejects_missing_game_id_without_using_fallback_rom(tmp_path, monkeypatch):
+    monkeypatch.setattr(led.parser, "get_game_by_id", lambda requested: None)
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-selected",
+        json={"gameId": GAME_ID, "rom": "plausible_but_wrong", "emulator": "MAME"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+    assert "will not guess a ROM alias" in response.json()["detail"]
+    assert calls == []
+
+
+def test_blinky_rejects_game_lookup_failure_without_using_fallback_rom(tmp_path, monkeypatch):
+    def fail_lookup(requested):
+        raise RuntimeError(f"Could not read {requested}")
+
+    monkeypatch.setattr(led.parser, "get_game_by_id", fail_lookup)
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"gameId": GAME_ID, "rom": "plausible_but_wrong", "emulator": "MAME"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+    assert "will not guess a ROM alias" in response.json()["detail"]
+    assert calls == []
+
+
+def test_blinky_rejects_game_without_usable_rom_path(tmp_path, monkeypatch):
+    game = _patch_game_lookup(monkeypatch)
+    game.rom_path = ""
+    game.application_path = ""
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"gameId": GAME_ID, "rom": "plausible_but_wrong", "emulator": "MAME"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+    assert "usable ROM path" in response.json()["detail"]
+    assert calls == []
+
+
+def test_blinky_rejects_caller_emulator_id_for_authoritative_game(tmp_path, monkeypatch):
+    game = _patch_game_lookup(monkeypatch)
+    game.platform = "Unknown Console"
+    game.emulator_id = None
+    data_dir = tmp_path / "LaunchBox" / "Data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "Emulators.xml").write_text(
+        "<LaunchBox><Emulator><ID>caller-emulator-id</ID><Title>MAME</Title>"
+        "<ApplicationPath>mame.exe</ApplicationPath></Emulator></LaunchBox>",
+        encoding="utf-8",
+    )
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"gameId": GAME_ID, "emulatorId": "caller-emulator-id"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+    assert calls == []
+
+
+def test_blinky_rejects_caller_emulator_name_for_authoritative_game(tmp_path, monkeypatch):
+    game = _patch_game_lookup(monkeypatch)
+    game.platform = "Unknown Console"
+    game.emulator_id = None
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"gameId": GAME_ID, "emulator": "MAME"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+    assert calls == []
+
+
+def test_blinky_does_not_record_caller_emulator_id_for_authoritative_game(
+    tmp_path,
+    monkeypatch,
+):
+    game = _patch_game_lookup(monkeypatch)
+    game.emulator_id = None
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"gameId": GAME_ID, "emulatorId": "invented-emulator-id"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert calls == [("noted", "puckman", "MAME"), ("launch", "puckman", "MAME")]
+    assert response.json()["resolution"]["emulator_id"] is None
+
+
+def test_blinky_rejects_unresolved_guid_rom_as_raw_alias(tmp_path, monkeypatch):
+    monkeypatch.setattr(led.parser, "get_game_by_id", lambda requested: None)
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"rom": GAME_ID, "title": "Pac Man", "emulator": "MAME"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 422
+    assert "will not guess a ROM alias" in response.json()["detail"]
+    assert calls == []
+
+
+def test_blinky_retains_raw_rom_compatibility_without_game_id(tmp_path, monkeypatch):
+    calls = _patch_blinky_manager(monkeypatch)
+
+    response = _client(tmp_path).post(
+        "/api/local/led/blinky/game-launch",
+        json={"rom": "sf2", "emulator": "MAME"},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert calls == [("noted", "sf2", "MAME"), ("launch", "sf2", "MAME")]
+    assert response.json()["resolution"]["source"] == "payload_rom"

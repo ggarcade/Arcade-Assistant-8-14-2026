@@ -9,7 +9,7 @@
  *  2. Digital Twin (interactive SVG mirror)
  *  3. Guided Button Mapping Wizard
  *  4. Analog Stick Calibration with deadzone adjustment
- *  5. RetroArch Config Preview / Apply
+ *  5. RetroArch Config Preview / Review
  */
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import ControllerSVG from './ControllerSVG';
@@ -214,14 +214,17 @@ const HEADERS = (scope = 'state') => buildStandardHeaders({
 const preferenceQuery = (userProfileId) =>
   userProfileId ? `?user_profile_id=${encodeURIComponent(userProfileId)}` : '';
 
+const WIZ_GAMEPAD_SETUP_SPEECH_OWNER = 'wiz-gamepad-setup';
+
 export default function GamepadSetupOverlay({
   onClose,
   fetchJSON,
   userProfileId = 'guest',
   userDisplayName = 'Guest',
+  speechCoordinator,
 }) {
   // ── State ─────────────────────────────────────────────
-  const [phase, setPhase]           = useState('detect');  // detect | wizard | calibrate | complete
+  const [phase, setPhase]           = useState('detect');  // detect | map | calibrate | review
   const [profiles, setProfiles]     = useState([]);
   const [selectedProfile, setSelectedProfile] = useState(null);
   const [physicalAlias, setPhysicalAlias] = useState(null);
@@ -236,21 +239,23 @@ export default function GamepadSetupOverlay({
   // Wizard state
   const [wizardStep, setWizardStep] = useState(0);
   const [mappings, setMappings]     = useState({});  // { key: buttonIndex }
+  const [skippedKeys, setSkippedKeys] = useState(new Set());
   const [pressedButtons, setPressedButtons] = useState(new Set());
   const [confirmedButton, setConfirmedButton] = useState(null);
+  const [mappingWarning, setMappingWarning] = useState(null);
+  const [workflowError, setWorkflowError] = useState(null);
 
   // Calibration state
   const [stickPositions, setStickPositions] = useState({ lx: 0, ly: 0, rx: 0, ry: 0 });
   const [deadzone, setDeadzone]             = useState(0.15);
 
-  // Config apply
+  // Config preview and review
   const [configPreview, setConfigPreview] = useState(null);
+  const [configPreviewLoading, setConfigPreviewLoading] = useState(false);
   const [targetPreview, setTargetPreview] = useState(null);
   const [targetPreviewLoading, setTargetPreviewLoading] = useState(false);
   const [targetPreviewError, setTargetPreviewError] = useState(null);
-  const [applying, setApplying]           = useState(false);
-  const [applyResult, setApplyResult]     = useState(null);
-  const [applyError, setApplyError]       = useState(null);
+  const [finishing, setFinishing]         = useState(false);
   const [prefsSaved, setPrefsSaved]       = useState(false);
   const [preferenceSource, setPreferenceSource] = useState('none');
   const [preferenceWarning, setPreferenceWarning] = useState(null);
@@ -260,6 +265,40 @@ export default function GamepadSetupOverlay({
   const prevBtns  = useRef([]);
   const advanceTimerRef = useRef(null);
   const confirmTimerRef = useRef(null);
+  const draftRevisionRef = useRef(0);
+  const configPreviewRequestRef = useRef(0);
+  const targetPreviewRequestRef = useRef(0);
+  const preferenceHydrationRequestRef = useRef(0);
+  const activeUserProfileRef = useRef(userProfileId);
+  const userDraftStartedRef = useRef(false);
+  const wizardBaselineRef = useRef(null);
+  const activeNarrationAttemptRef = useRef(null);
+  const lastAttemptedNarrationDescriptorRef = useRef(null);
+  const lastSuccessfulNarrationDescriptorRef = useRef(null);
+
+  const clearMappingTimers = useCallback(() => {
+    if (advanceTimerRef.current) {
+      clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+    if (confirmTimerRef.current) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+  }, []);
+
+  const invalidateDraftProof = useCallback(() => {
+    draftRevisionRef.current += 1;
+    configPreviewRequestRef.current += 1;
+    targetPreviewRequestRef.current += 1;
+    setConfigPreview(null);
+    setConfigPreviewLoading(false);
+    setTargetPreview(null);
+    setTargetPreviewLoading(false);
+    setTargetPreviewError(null);
+    setFinishing(false);
+    setPrefsSaved(false);
+  }, []);
 
   // ── Load profiles from backend ────────────────────────
   useEffect(() => {
@@ -280,10 +319,7 @@ export default function GamepadSetupOverlay({
     load();
   }, [fetchJSON]);
 
-  useEffect(() => () => {
-    if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
-    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
-  }, []);
+  useEffect(() => () => clearMappingTimers(), [clearMappingTimers]);
 
   // Selected profile identity stays separate from detected transport identity.
   const selectedProfileInfo = useMemo(
@@ -329,8 +365,37 @@ export default function GamepadSetupOverlay({
       : ''
   );
 
-  // ── Load saved preferences on mount ───────────────────
   useEffect(() => {
+    if (activeUserProfileRef.current === userProfileId) return;
+    activeUserProfileRef.current = userProfileId;
+    preferenceHydrationRequestRef.current += 1;
+    userDraftStartedRef.current = false;
+    wizardBaselineRef.current = null;
+    clearMappingTimers();
+    invalidateDraftProof();
+    setPhase('detect');
+    setSelectedProfile(null);
+    setPhysicalAlias(null);
+    setGamepadIdentity(null);
+    setUsbIdentity(null);
+    setProfileSource('user_selected');
+    setMappings({});
+    setSkippedKeys(new Set());
+    setWizardStep(0);
+    setConfirmedButton(null);
+    setMappingWarning(null);
+    setWorkflowError(null);
+    setDeadzone(0.15);
+    setFinishing(false);
+    setPreferenceSource('none');
+    setPreferenceWarning(null);
+  }, [userProfileId, clearMappingTimers, invalidateDraftProof]);
+
+  // ── Load saved preferences for the active user ────────
+  useEffect(() => {
+    const requestId = preferenceHydrationRequestRef.current + 1;
+    preferenceHydrationRequestRef.current = requestId;
+    let cancelled = false;
     const loadPrefs = async () => {
       try {
         const fn = fetchJSON || (async (url) => {
@@ -338,10 +403,17 @@ export default function GamepadSetupOverlay({
           return r.json();
         });
         const data = await fn(`/api/local/console/gamepad/preferences${preferenceQuery(userProfileId)}`);
+        if (
+          cancelled
+          || preferenceHydrationRequestRef.current !== requestId
+          || activeUserProfileRef.current !== userProfileId
+          || userDraftStartedRef.current
+        ) return;
         setPreferenceSource(data?.source || 'none');
         setPreferenceWarning(data?.warning || null);
         if (data?.status === 'ok' && data.preferences) {
           const p = data.preferences;
+          invalidateDraftProof();
           if (p.profile_id) setSelectedProfile(p.profile_id);
           setPhysicalAlias(p.physical_alias || p.gamepad_identity?.physical_alias || null);
           setGamepadIdentity(p.gamepad_identity || null);
@@ -352,15 +424,32 @@ export default function GamepadSetupOverlay({
           console.log('[GamepadSetup] Loaded saved preferences:', p.profile_id);
         }
       } catch (err) {
+        if (cancelled || preferenceHydrationRequestRef.current !== requestId) return;
         console.warn('[GamepadSetup] No saved preferences:', err);
       }
     };
     loadPrefs();
-  }, [fetchJSON, userProfileId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchJSON, userProfileId, invalidateDraftProof]);
 
   // ── Save preferences helper ───────────────────────────
-  const savePreferences = useCallback(async (finalMappings, finalDeadzone) => {
-    if (!selectedProfile) return;
+  const savePreferences = useCallback(async (
+    finalMappings,
+    finalDeadzone,
+    expectedRevision,
+    expectedUserProfileId
+  ) => {
+    if (!selectedProfile) {
+      throw new Error('Choose a controller profile before saving setup.');
+    }
+    if (
+      activeUserProfileRef.current !== expectedUserProfileId
+      || draftRevisionRef.current !== expectedRevision
+    ) {
+      throw new Error('The controller setup changed before it could be saved. Review the latest inputs and try again.');
+    }
     try {
       const fn = fetchJSON || (async (url, opts) => {
         const r = await fetch(`${API_BASE}${url}`, {
@@ -379,7 +468,7 @@ export default function GamepadSetupOverlay({
         scope: 'config',
         body: {
           profile_id: selectedProfile,
-          user_profile_id: userProfileId,
+          user_profile_id: expectedUserProfileId,
           physical_alias: physicalAlias || null,
           gamepad_name: transportDisplayName || null,
           // Selected profile is separate from detected transport identity.
@@ -406,13 +495,22 @@ export default function GamepadSetupOverlay({
         },
       });
       if (result?.status === 'saved') {
+        if (activeUserProfileRef.current !== expectedUserProfileId) {
+          return { ...result, user_changed: true };
+        }
+        const draftChanged = draftRevisionRef.current !== expectedRevision;
         setPrefsSaved(true);
         setPreferenceSource(result.source || 'user_tendency');
-        setPreferenceWarning(null);
+        setPreferenceWarning(draftChanged
+          ? 'Preferences were saved, but the live controller changed before Review was finalized.'
+          : null);
         console.log('[GamepadSetup] Preferences saved:', result);
+        return { ...result, draft_changed: draftChanged };
       }
+      throw new Error(result?.message || 'Controller preferences were not saved.');
     } catch (err) {
       console.error('[GamepadSetup] Failed to save preferences:', err);
+      throw err;
     }
   }, [
     selectedProfile,
@@ -444,6 +542,7 @@ export default function GamepadSetupOverlay({
         if (isEncoderBoard(gamepads[i])) continue;
         if (gamepads[i]?.connected) {
           gp = gamepads[i];
+          invalidateDraftProof();
           setGamepadIndex(i);
           setGamepadName(gp.id);
           setConnected(true);
@@ -469,7 +568,7 @@ export default function GamepadSetupOverlay({
     // Also check axes for D-pad (some controllers use axes for dpad)
     // Axis 6/7 or 9 are sometimes used for dpad on some controllers
     const axes = gp.axes;
-    const currentStep = phase === 'wizard' ? WIZARD_SEQUENCE[wizardStep] : null;
+    const currentStep = phase === 'map' ? WIZARD_SEQUENCE[wizardStep] : null;
     const isDpadStep = currentStep?.group === 'dpad';
     if (axes.length >= 2) {
       const hasDpadAxisInput = axes.length >= 8
@@ -508,13 +607,32 @@ export default function GamepadSetupOverlay({
     }
 
     // ─ Wizard: capture button press ─
-    if (phase === 'wizard' && newPresses.length > 0 && !advanceTimerRef.current) {
+    if (phase === 'map' && newPresses.length > 0 && !advanceTimerRef.current) {
       const step = WIZARD_SEQUENCE[wizardStep];
       if (step) {
         const capturedIdx = newPresses[0];
+        const duplicateEntry = Object.entries(mappings).find(
+          ([key, mappedInput]) => key !== step.key && mappedInput === capturedIdx
+        );
+        if (duplicateEntry) {
+          const duplicateStep = WIZARD_SEQUENCE.find(({ key }) => key === duplicateEntry[0]);
+          setMappingWarning(
+            `That physical input already belongs to ${duplicateStep?.label || duplicateEntry[0]}. Press a different input.`
+          );
+          rafRef.current = requestAnimationFrame(pollGamepad);
+          return;
+        }
+
         const nextMappings = { ...mappings, [step.key]: capturedIdx };
+        invalidateDraftProof();
         setMappings(nextMappings);
+        setSkippedKeys((current) => {
+          const next = new Set(current);
+          next.delete(step.key);
+          return next;
+        });
         setConfirmedButton(step.key);
+        setMappingWarning(null);
 
         if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
         confirmTimerRef.current = setTimeout(() => {
@@ -528,14 +646,13 @@ export default function GamepadSetupOverlay({
             setWizardStep((s) => s + 1);
           } else {
             setPhase('calibrate');
-            savePreferences(nextMappings, deadzone);
           }
         }, 650);
       }
     }
 
     rafRef.current = requestAnimationFrame(pollGamepad);
-  }, [gamepadIndex, connected, phase, wizardStep, mappings, savePreferences, deadzone]);
+  }, [gamepadIndex, connected, phase, wizardStep, mappings, invalidateDraftProof]);
 
   useEffect(() => {
     rafRef.current = requestAnimationFrame(pollGamepad);
@@ -549,6 +666,7 @@ export default function GamepadSetupOverlay({
     const handleConnect = (e) => {
       if (isEncoderBoard(e.gamepad)) return;
       console.log('[GamepadSetup] Gamepad connected:', e.gamepad.id);
+      invalidateDraftProof();
       setGamepadIndex(e.gamepad.index);
       setGamepadName(e.gamepad.id);
       setConnected(true);
@@ -556,6 +674,7 @@ export default function GamepadSetupOverlay({
     const handleDisconnect = (e) => {
       console.log('[GamepadSetup] Gamepad disconnected:', e.gamepad.id);
       if (e.gamepad.index === gamepadIndex) {
+        invalidateDraftProof();
         setConnected(false);
         setGamepadIndex(null);
       }
@@ -566,128 +685,289 @@ export default function GamepadSetupOverlay({
       window.removeEventListener('gamepadconnected', handleConnect);
       window.removeEventListener('gamepaddisconnected', handleDisconnect);
     };
-  }, [gamepadIndex]);
+  }, [gamepadIndex, invalidateDraftProof]);
 
   // ── Derived values ────────────────────────────────────
   const mappedSet = useMemo(() => new Set(Object.keys(mappings)), [mappings]);
   const currentWizStep = WIZARD_SEQUENCE[wizardStep] ?? null;
-  const progress = (Object.keys(mappings).length / WIZARD_SEQUENCE.length) * 100;
+  const mappedCount = Object.keys(mappings).length;
+  const skippedCount = skippedKeys.size;
+  const processedCount = mappedCount + skippedCount;
+  const progress = (processedCount / WIZARD_SEQUENCE.length) * 100;
+
+  const narrationDescriptorKey = phase === 'map'
+    ? (currentWizStep ? `map:${currentWizStep.key}` : '')
+    : phase;
+  const narrationText = phase === 'detect'
+    ? 'Connect your external controller, choose a controller profile, and select Start Guided Wizard when you are ready.'
+    : phase === 'map' && currentWizStep
+      ? `Press ${currentWizStep.label} on your controller.`
+      : phase === 'calibrate'
+        ? 'Move both analog sticks to verify tracking. Adjust the deadzone if needed, then select Finish to prepare Review.'
+        : phase === 'review'
+          ? 'Review is ready. Nothing has been applied to your emulator configurations.'
+          : '';
+  const narrationSpeakText = speechCoordinator?.speakText;
+  const narrationStopSpeaking = speechCoordinator?.stopSpeaking;
+
+  useEffect(() => {
+    if (
+      !narrationDescriptorKey
+      || !narrationText
+      || typeof narrationSpeakText !== 'function'
+      || typeof narrationStopSpeaking !== 'function'
+      || lastAttemptedNarrationDescriptorRef.current === narrationDescriptorKey
+    ) {
+      return undefined;
+    }
+
+    const requestToken = Symbol(`${WIZ_GAMEPAD_SETUP_SPEECH_OWNER}:${narrationDescriptorKey}`);
+    const attempt = { descriptorKey: narrationDescriptorKey, requestToken };
+    lastAttemptedNarrationDescriptorRef.current = narrationDescriptorKey;
+    activeNarrationAttemptRef.current = attempt;
+    let cancelled = false;
+
+    void (async () => {
+      let outcome = null;
+      try {
+        outcome = await narrationSpeakText(narrationText, {
+          owner: WIZ_GAMEPAD_SETUP_SPEECH_OWNER,
+          requestToken,
+          allowRapidRepeat: true,
+        });
+      } catch {
+        // The coordinator owns customer-facing voice failure reporting.
+      }
+
+      if (cancelled || activeNarrationAttemptRef.current !== attempt) return;
+      if (outcome?.status === 'spoken') {
+        lastSuccessfulNarrationDescriptorRef.current = narrationDescriptorKey;
+      }
+      activeNarrationAttemptRef.current = null;
+    })();
+
+    return () => {
+      cancelled = true;
+      if (activeNarrationAttemptRef.current !== attempt) return;
+      narrationStopSpeaking(WIZ_GAMEPAD_SETUP_SPEECH_OWNER, requestToken);
+      activeNarrationAttemptRef.current = null;
+      if (lastAttemptedNarrationDescriptorRef.current === narrationDescriptorKey) {
+        lastAttemptedNarrationDescriptorRef.current = null;
+      }
+    };
+  }, [
+    narrationDescriptorKey,
+    narrationText,
+    narrationSpeakText,
+    narrationStopSpeaking,
+  ]);
 
   // ── Handlers ──────────────────────────────────────────
   const handleStartWizard = useCallback(() => {
-    if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
-    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    userDraftStartedRef.current = true;
+    wizardBaselineRef.current = {
+      mappings: { ...mappings },
+      skippedKeys: new Set(skippedKeys),
+      deadzone,
+      prefsSaved,
+    };
+    clearMappingTimers();
+    invalidateDraftProof();
     setMappings({});
+    setSkippedKeys(new Set());
     setWizardStep(0);
     setConfirmedButton(null);
-    setPhase('wizard');
-  }, []);
+    setMappingWarning(null);
+    setWorkflowError(null);
+    setPhase('map');
+  }, [mappings, skippedKeys, deadzone, prefsSaved, clearMappingTimers, invalidateDraftProof]);
 
   const handleSkip = useCallback(() => {
-    if (advanceTimerRef.current) {
-      clearTimeout(advanceTimerRef.current);
-      advanceTimerRef.current = null;
-    }
-    if (confirmTimerRef.current) {
-      clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-    }
+    clearMappingTimers();
+    invalidateDraftProof();
+    const step = WIZARD_SEQUENCE[wizardStep];
+    setMappings((current) => {
+      const next = { ...current };
+      delete next[step.key];
+      return next;
+    });
+    setSkippedKeys((current) => new Set(current).add(step.key));
     setConfirmedButton(null);
+    setMappingWarning(null);
+    setWorkflowError(null);
     if (wizardStep < WIZARD_SEQUENCE.length - 1) {
       setWizardStep(s => s + 1);
     } else {
       setPhase('calibrate');
     }
-  }, [wizardStep]);
+  }, [wizardStep, clearMappingTimers, invalidateDraftProof]);
 
-  const handleUndo = useCallback(() => {
-    if (advanceTimerRef.current) {
-      clearTimeout(advanceTimerRef.current);
-      advanceTimerRef.current = null;
-    }
-    if (confirmTimerRef.current) {
-      clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
+  const handleCancelWizard = useCallback(() => {
+    const baseline = wizardBaselineRef.current;
+    clearMappingTimers();
+    invalidateDraftProof();
+    if (baseline) {
+      setMappings({ ...baseline.mappings });
+      setSkippedKeys(new Set(baseline.skippedKeys));
+      setDeadzone(baseline.deadzone);
+      setPrefsSaved(baseline.prefsSaved);
     }
     setConfirmedButton(null);
-    if (wizardStep > 0) {
-      const prevStep = WIZARD_SEQUENCE[wizardStep - 1];
-      setMappings(prev => {
-        const next = { ...prev };
-        delete next[prevStep.key];
-        return next;
-      });
-      setWizardStep(s => s - 1);
+    setMappingWarning(null);
+    setWorkflowError(null);
+    setPhase('detect');
+  }, [clearMappingTimers, invalidateDraftProof]);
+
+  const handleBackMapping = useCallback(() => {
+    clearMappingTimers();
+    const currentKey = WIZARD_SEQUENCE[wizardStep]?.key;
+    const currentHasDecision = Boolean(
+      currentKey
+      && (Object.prototype.hasOwnProperty.call(mappings, currentKey) || skippedKeys.has(currentKey))
+    );
+    const targetIndex = currentHasDecision ? wizardStep : wizardStep - 1;
+    if (targetIndex < 0) {
+      handleCancelWizard();
+      return;
     }
-  }, [wizardStep]);
+
+    const targetKey = WIZARD_SEQUENCE[targetIndex].key;
+    invalidateDraftProof();
+    setMappings((current) => {
+      const next = { ...current };
+      delete next[targetKey];
+      return next;
+    });
+    setSkippedKeys((current) => {
+      const next = new Set(current);
+      next.delete(targetKey);
+      return next;
+    });
+    setWizardStep(targetIndex);
+    setConfirmedButton(null);
+    setMappingWarning(null);
+    setWorkflowError(null);
+  }, [wizardStep, mappings, skippedKeys, clearMappingTimers, handleCancelWizard, invalidateDraftProof]);
+
+  const handleBackFromCalibration = useCallback(() => {
+    const finalIndex = WIZARD_SEQUENCE.length - 1;
+    const finalKey = WIZARD_SEQUENCE[finalIndex].key;
+    invalidateDraftProof();
+    setMappings((current) => {
+      const next = { ...current };
+      delete next[finalKey];
+      return next;
+    });
+    setSkippedKeys((current) => {
+      const next = new Set(current);
+      next.delete(finalKey);
+      return next;
+    });
+    setWizardStep(finalIndex);
+    setWorkflowError(null);
+    setPhase('map');
+  }, [invalidateDraftProof]);
 
   const handleProfileSelect = useCallback((profileId, aliasId = null) => {
+    userDraftStartedRef.current = true;
+    const profileChanged = profileId !== selectedProfile;
+    clearMappingTimers();
+    invalidateDraftProof();
+    if (profileChanged) {
+      setMappings({});
+      setSkippedKeys(new Set());
+      setWizardStep(0);
+      setDeadzone(0.15);
+      wizardBaselineRef.current = null;
+    }
     setSelectedProfile(profileId);
     setPhysicalAlias(aliasId);
     setProfileSource('user_selected');
-  }, []);
+    setWorkflowError(null);
+  }, [selectedProfile, clearMappingTimers, invalidateDraftProof]);
 
-  const handleCancelWizard = useCallback(() => {
-    if (advanceTimerRef.current) {
-      clearTimeout(advanceTimerRef.current);
-      advanceTimerRef.current = null;
+  const createConfigPreview = useCallback(async ({ finalMappings, finalDeadzone, expectedRevision, requestId }) => {
+    if (!selectedProfile) {
+      throw new Error('Choose a controller profile before creating a preview.');
     }
-    if (confirmTimerRef.current) {
-      clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-    }
-    setConfirmedButton(null);
-    setPhase('detect');
-  }, []);
-
-  const handlePreviewConfig = useCallback(async () => {
-    if (!selectedProfile) return;
     if (!runtimeGamepadDevice || runtimeGamepadDevice.joystick_index == null) {
-      setApplyError(
+      throw new Error(
         'Wizard could not match this browser controller to one authoritative backend gamepad slot. Reconnect the handheld controller and run Detect Controllers again.'
       );
-      return;
     }
-    try {
-      const fn = fetchJSON || (async (url, opts) => {
-        const r = await fetch(`${API_BASE}${url}`, {
-          method: opts?.method ?? 'GET',
-          headers: HEADERS(opts?.scope ?? 'state'),
-          body: opts?.body ? JSON.stringify(opts.body) : undefined,
-        });
-        const payload = await r.json();
-        if (!r.ok) {
-          throw new Error(payload?.detail?.message || payload?.detail || payload?.message || `Request failed (${r.status})`);
-        }
-        return payload;
+    const fn = fetchJSON || (async (url, opts) => {
+      const r = await fetch(`${API_BASE}${url}`, {
+        method: opts?.method ?? 'GET',
+        headers: HEADERS(opts?.scope ?? 'state'),
+        body: opts?.body ? JSON.stringify(opts.body) : undefined,
       });
-      const data = await fn('/api/local/console/retroarch/config/preview', {
-        method: 'POST',
-        scope: 'config',
-        body: {
-          profile_id: selectedProfile,
-          user_profile_id: userProfileId,
-          player: 1,
-          mappings: Object.keys(mappings).length > 0 ? mappings : undefined,
-          deadzone,
-          device_id: runtimeGamepadDevice.device_id,
-          joystick_index: runtimeGamepadDevice.joystick_index,
-          interface: runtimeGamepadDevice.interface || 'xinput',
-        },
-      });
-      if (!data?.preview_id || data?.status !== 'preview_ready') {
-        throw new Error(data?.detail || data?.message || 'RetroArch runtime preview was not created.');
+      const payload = await r.json();
+      if (!r.ok) {
+        throw new Error(payload?.detail?.message || payload?.detail || payload?.message || `Request failed (${r.status})`);
       }
-      setConfigPreview(data);
-      setApplyError(null);
-    } catch (err) {
-      console.error('[GamepadSetup] Preview failed:', err);
-      setApplyError(err?.message || 'RetroArch preview failed.');
+      return payload;
+    });
+    const data = await fn('/api/local/console/retroarch/config/preview', {
+      method: 'POST',
+      scope: 'config',
+      body: {
+        profile_id: selectedProfile,
+        user_profile_id: userProfileId,
+        player: 1,
+        mappings: Object.keys(finalMappings).length > 0 ? finalMappings : undefined,
+        deadzone: finalDeadzone,
+        device_id: runtimeGamepadDevice.device_id,
+        joystick_index: runtimeGamepadDevice.joystick_index,
+        interface: runtimeGamepadDevice.interface || 'xinput',
+      },
+    });
+    if (!data?.preview_id || data?.status !== 'preview_ready') {
+      throw new Error(data?.detail || data?.message || 'RetroArch runtime preview was not created.');
     }
-  }, [selectedProfile, mappings, deadzone, fetchJSON, userProfileId, runtimeGamepadDevice]);
+    if (
+      configPreviewRequestRef.current !== requestId
+      || draftRevisionRef.current !== expectedRevision
+    ) {
+      throw new Error('The controller setup changed while its preview was being prepared. Review the latest inputs and try again.');
+    }
+    const stampedPreview = { ...data, draft_revision: expectedRevision };
+    setConfigPreview(stampedPreview);
+    return stampedPreview;
+  }, [selectedProfile, fetchJSON, userProfileId, runtimeGamepadDevice]);
+
+  const handlePreviewConfig = useCallback(async () => {
+    userDraftStartedRef.current = true;
+    const expectedRevision = draftRevisionRef.current;
+    const requestId = configPreviewRequestRef.current + 1;
+    configPreviewRequestRef.current = requestId;
+    setConfigPreviewLoading(true);
+    setWorkflowError(null);
+    try {
+      return await createConfigPreview({
+        finalMappings: { ...mappings },
+        finalDeadzone: deadzone,
+        expectedRevision,
+        requestId,
+      });
+    } catch (err) {
+      if (configPreviewRequestRef.current !== requestId) return null;
+      console.error('[GamepadSetup] Preview failed:', err);
+      setConfigPreview(null);
+      setWorkflowError(err?.message || 'RetroArch preview failed.');
+      return null;
+    } finally {
+      if (configPreviewRequestRef.current === requestId) {
+        setConfigPreviewLoading(false);
+      }
+    }
+  }, [createConfigPreview, mappings, deadzone]);
 
   const handlePreviewWizardTargets = useCallback(async () => {
     if (!selectedProfile) return;
+    userDraftStartedRef.current = true;
+    const expectedRevision = draftRevisionRef.current;
+    const requestId = targetPreviewRequestRef.current + 1;
+    targetPreviewRequestRef.current = requestId;
     setTargetPreviewLoading(true);
     setTargetPreviewError(null);
     try {
@@ -722,77 +1002,84 @@ export default function GamepadSetupOverlay({
         }
       }));
       const previewResults = Object.fromEntries(previewPairs);
+      if (
+        targetPreviewRequestRef.current !== requestId
+        || draftRevisionRef.current !== expectedRevision
+      ) return;
       setTargetPreview({
         status: 'ok',
         generated_from: 'console_wizard_current_backend_truth',
         targets: buildCurrentWizardTargets(cabinetContext, previewResults),
       });
     } catch (err) {
+      if (targetPreviewRequestRef.current !== requestId) return;
       console.error('[GamepadSetup] Wizard target preview failed:', err);
       setTargetPreviewError(err?.message || 'Wizard target preview failed.');
     } finally {
-      setTargetPreviewLoading(false);
+      if (targetPreviewRequestRef.current === requestId) {
+        setTargetPreviewLoading(false);
+      }
     }
   }, [selectedProfile, fetchJSON]);
 
-  const handleApplyConfig = useCallback(async () => {
-    if (!selectedProfile) return;
-    if (!configPreview?.preview_id) {
-      await handlePreviewConfig();
-      setApplyError('Preview created. Review the runtime target, then confirm Apply again.');
+  const handleFinishCalibration = useCallback(async () => {
+    if (finishing) return;
+    if (mappedCount === 0) {
+      setWorkflowError(
+        'Map at least one controller input before preparing Review. Skip keeps that action on the selected profile default; an all-default draft is not saved.'
+      );
       return;
     }
-    setApplying(true);
-    setApplyError(null);
+    const finalMappings = { ...mappings };
+    const finalDeadzone = deadzone;
+    const expectedRevision = draftRevisionRef.current;
+    const expectedUserProfileId = userProfileId;
+    const requestId = configPreviewRequestRef.current + 1;
+    configPreviewRequestRef.current = requestId;
+    setFinishing(true);
+    setConfigPreviewLoading(true);
+    setWorkflowError(null);
+    setConfigPreview(null);
     try {
-      const fn = fetchJSON || (async (url, opts) => {
-        const r = await fetch(`${API_BASE}${url}`, {
-          method: opts?.method ?? 'GET',
-          headers: HEADERS(opts?.scope ?? 'state'),
-          body: opts?.body ? JSON.stringify(opts.body) : undefined,
-        });
-        const payload = await r.json();
-        if (!r.ok) {
-          throw new Error(payload?.detail?.message || payload?.detail || payload?.message || `Request failed (${r.status})`);
-        }
-        return payload;
-      });
-      const data = await fn('/api/local/console/retroarch/config/apply', {
-        method: 'POST',
-        scope: 'config',
-        body: {
-          profile_id: selectedProfile,
-          user_profile_id: userProfileId,
-          player: 1,
-          mappings: Object.keys(mappings).length > 0 ? mappings : undefined,
-          deadzone,
-          device_id: runtimeGamepadDevice?.device_id,
-          joystick_index: runtimeGamepadDevice?.joystick_index,
-          interface: runtimeGamepadDevice?.interface || 'xinput',
-          preview_id: configPreview.preview_id,
-          confirmed: true,
-        },
-      });
-      if (data?.status !== 'applied') {
-        throw new Error(data?.detail || data?.message || 'RetroArch runtime apply did not complete.');
+      await createConfigPreview({ finalMappings, finalDeadzone, expectedRevision, requestId });
+      if (draftRevisionRef.current !== expectedRevision) {
+        throw new Error('The controller setup changed before it could be saved. Review the latest inputs and try again.');
       }
-      setApplyResult(data);
-      setPhase('complete');
+      const saveResult = await savePreferences(
+        finalMappings,
+        finalDeadzone,
+        expectedRevision,
+        expectedUserProfileId
+      );
+      if (
+        saveResult?.user_changed
+        || activeUserProfileRef.current !== expectedUserProfileId
+      ) return;
+      if (saveResult?.draft_changed) {
+        setConfigPreview(null);
+        setWorkflowError(
+          'Preferences were saved, but Review was not finalized because the live controller changed. Recheck the controller and prepare Review again.'
+        );
+        setPhase('calibrate');
+        return;
+      }
+      setPhase('review');
     } catch (err) {
-      console.error('[GamepadSetup] Apply failed:', err);
-      setApplyError(err?.message || 'RetroArch apply failed.');
+      if (activeUserProfileRef.current !== expectedUserProfileId) return;
+      console.error('[GamepadSetup] Finish failed:', err);
       setConfigPreview(null);
+      setWorkflowError(`Setup is not complete. ${err?.message || 'Review could not be prepared.'}`);
+      setPhase('calibrate');
     } finally {
-      setApplying(false);
+      if (
+        configPreviewRequestRef.current === requestId
+        && activeUserProfileRef.current === expectedUserProfileId
+      ) {
+        setConfigPreviewLoading(false);
+        setFinishing(false);
+      }
     }
-  }, [selectedProfile, mappings, deadzone, fetchJSON, userProfileId, runtimeGamepadDevice, configPreview, handlePreviewConfig]);
-
-  const handleFinishCalibration = useCallback(() => {
-    if (selectedProfile) {
-      handlePreviewConfig();
-    }
-    setPhase('complete');
-  }, [selectedProfile, handlePreviewConfig]);
+  }, [finishing, mappedCount, mappings, deadzone, userProfileId, createConfigPreview, savePreferences]);
 
   const renderWizardTargetPreview = () => {
     if (targetPreviewError) {
@@ -950,8 +1237,8 @@ export default function GamepadSetupOverlay({
             Mapping Source Note
           </div>
           <p style={{ color: '#fef3c7', fontSize: '0.85rem', margin: 0 }}>
-            This setup saves handheld gamepad preferences for RetroArch preview/apply and
-            Console Wizard configure-all. Controller Chuck remains the source for cabinet controls.
+            This setup saves subordinate handheld gamepad preferences and prepares a reviewed
+            emulator preview. Controller Chuck remains the source for cabinet controls.
           </p>
         </div>
 
@@ -974,11 +1261,17 @@ export default function GamepadSetupOverlay({
           <button
             className="gp-btn gp-btn--primary"
             onClick={handleStartWizard}
+            disabled={!selectedProfile}
           >
             🧙‍♂️ Start Guided Wizard
           </button>
           {selectedProfile && (
-            <button className="gp-btn gp-btn--amber" onClick={handlePreviewConfig}>
+            <button
+              className="gp-btn gp-btn--amber"
+              onClick={handlePreviewConfig}
+              disabled={configPreviewLoading}
+              aria-busy={configPreviewLoading}
+            >
               Preview RetroArch Config
             </button>
           )}
@@ -993,13 +1286,21 @@ export default function GamepadSetupOverlay({
           )}
         </div>
 
+        <div
+          className="gp-wizard-warning"
+          role={workflowError ? 'alert' : 'status'}
+          aria-live={workflowError ? 'assertive' : 'polite'}
+        >
+          {workflowError}
+        </div>
+
         {renderWizardTargetPreview()}
       </div>
     );
   }
 
   // ── Wizard Phase ──────────────────────────────────────
-  if (phase === 'wizard') {
+  if (phase === 'map') {
     return (
       <div className="gp-setup">
         <div className="gp-header">
@@ -1035,16 +1336,34 @@ export default function GamepadSetupOverlay({
                   Press <strong>{currentWizStep.label}</strong> on your controller
                 </div>
                 <div className="gp-wizard-prompt__progress">
-                  <div className="gp-wizard-prompt__bar">
+                  <div
+                    className="gp-wizard-prompt__bar"
+                    role="progressbar"
+                    aria-label="Controller mapping progress"
+                    aria-valuemin={0}
+                    aria-valuemax={WIZARD_SEQUENCE.length}
+                    aria-valuenow={processedCount}
+                    aria-valuetext={`${mappedCount} mapped, ${skippedCount} skipped capture${skippedCount === 1 ? '' : 's'}; skipped actions retain profile defaults`}
+                  >
                     <div className="gp-wizard-prompt__fill" style={{ width: `${progress}%` }} />
                   </div>
                   <span className="gp-wizard-prompt__count">
-                    {Object.keys(mappings).length} / {WIZARD_SEQUENCE.length}
+                    {processedCount} / {WIZARD_SEQUENCE.length}
                   </span>
                 </div>
+                <div className="gp-wizard-progress-detail">
+                  {mappedCount} mapped / {skippedCount} skipped capture{skippedCount === 1 ? '' : 's'}
+                </div>
+                <div
+                  className="gp-wizard-warning"
+                  role={mappingWarning ? 'alert' : 'status'}
+                  aria-live={mappingWarning ? 'assertive' : 'polite'}
+                >
+                  {mappingWarning}
+                </div>
                 <div className="gp-wizard-actions">
-                  <button className="gp-btn" onClick={handleUndo} disabled={wizardStep === 0}>
-                    ↩ Undo
+                  <button className="gp-btn" onClick={handleBackMapping}>
+                    ↩ Back
                   </button>
                   <button className="gp-btn" onClick={handleSkip}>
                     Skip →
@@ -1059,16 +1378,19 @@ export default function GamepadSetupOverlay({
             <div className="gp-sidebar__title">Button Mappings</div>
             {WIZARD_SEQUENCE.map((step, idx) => {
               const mapped = mappings[step.key];
+              const skipped = skippedKeys.has(step.key);
               const isCurrent = idx === wizardStep;
-              const isDone = mapped !== undefined;
+              const isDone = mapped !== undefined || skipped;
               return (
                 <div
                   key={step.key}
-                  className={`gp-mapping-row ${isCurrent ? 'gp-mapping-row--active' : ''} ${isDone ? 'gp-mapping-row--done' : ''} ${confirmedButton === step.key ? 'gp-mapping-row--confirmed' : ''}`}
+                  className={`gp-mapping-row ${isCurrent ? 'gp-mapping-row--active' : ''} ${isDone ? 'gp-mapping-row--done' : ''} ${skipped ? 'gp-mapping-row--skipped' : ''} ${confirmedButton === step.key ? 'gp-mapping-row--confirmed' : ''}`}
                 >
                   <span className="gp-mapping-row__label">{step.label}</span>
-                  {isDone ? (
+                  {mapped !== undefined ? (
                     <span className="gp-mapping-row__value">btn {mapped}</span>
+                  ) : skipped ? (
+                    <span className="gp-mapping-row__skipped">profile default</span>
                   ) : isCurrent ? (
                     <span className="gp-mapping-row__pending">⏳ waiting…</span>
                   ) : (
@@ -1101,8 +1423,19 @@ export default function GamepadSetupOverlay({
             <div className="gp-header__subtitle">Move both sticks to verify tracking. Adjust deadzone as needed.</div>
           </div>
           <div className="gp-header__actions">
-            <button className="gp-btn gp-btn--primary" onClick={handleFinishCalibration}>
-              ✅ Finish
+            <button className="gp-btn" onClick={handleBackFromCalibration} disabled={finishing}>
+              Back
+            </button>
+            <button className="gp-btn" onClick={handleCancelWizard} disabled={finishing}>
+              Cancel
+            </button>
+            <button
+              className="gp-btn gp-btn--primary gp-finish-review-btn"
+              onClick={handleFinishCalibration}
+              disabled={finishing}
+              aria-busy={finishing}
+            >
+              {finishing ? 'Preparing Review…' : 'Finish'}
             </button>
           </div>
         </div>
@@ -1173,9 +1506,22 @@ export default function GamepadSetupOverlay({
                   min="0"
                   max="50"
                   value={Math.round(deadzone * 100)}
-                  onChange={e => setDeadzone(parseInt(e.target.value, 10) / 100)}
+                  aria-label="Controller deadzone percentage"
+                  onChange={(event) => {
+                    invalidateDraftProof();
+                    setWorkflowError(null);
+                    setDeadzone(parseInt(event.target.value, 10) / 100);
+                  }}
+                  disabled={finishing}
                 />
                 <span className="gp-deadzone__value">{Math.round(deadzone * 100)}%</span>
+              </div>
+              <div
+                className="gp-wizard-warning"
+                role={workflowError ? 'alert' : 'status'}
+                aria-live={workflowError ? 'assertive' : 'polite'}
+              >
+                {workflowError}
               </div>
             </div>
           </div>
@@ -1184,35 +1530,33 @@ export default function GamepadSetupOverlay({
     );
   }
 
-  // ── Complete Phase ────────────────────────────────────
-  if (phase === 'complete') {
+  // ── Review Phase ──────────────────────────────────────
+  // Review is intentionally not completion. Durable completion belongs to the receipt transaction flow.
+  if (phase === 'review') {
     return (
       <div className="gp-setup">
-        <div className="gp-complete">
-          <div className="gp-complete__icon">✅</div>
-          <div className="gp-complete__title">Controller Setup Complete!</div>
+        <div className="gp-complete gp-complete--review">
+          <div className="gp-complete__icon">📝</div>
+          <div className="gp-complete__title">Review Controller Setup</div>
           <div className="gp-complete__sub">
-            {Object.keys(mappings).length} of {WIZARD_SEQUENCE.length} buttons mapped
-            {prefsSaved ? ' • Preferences saved' : ''}
-            {applyResult?.status === 'applied' ? ' • LaunchBox RetroArch config verified' : ''}
+            {mappedCount} mapped · {skippedCount} skipped capture{skippedCount === 1 ? '' : 's'} using profile defaults
+            {prefsSaved ? ' · Preferences saved' : ''}
+            {configPreview?.preview_id ? ' · Preview ready' : ''}
           </div>
           <div className="gp-complete__note">
-            Preferences saved here are the source for Console Wizard configure-all.
-            Controller Chuck remains the source for cabinet/control-panel mappings.
+            Review the frozen result below. Controller Chuck remains the source for cabinet controls;
+            this Wizard draft cannot override cabinet wiring or Blinky lighting.
           </div>
           <div className="gp-complete__actions">
-            <button className="gp-btn" onClick={handleStartWizard}>
-              🔄 Re-Map
+            <button
+              className="gp-btn"
+              onClick={() => {
+                setWorkflowError(null);
+                setPhase('calibrate');
+              }}
+            >
+              Back to Calibration
             </button>
-            {selectedProfile && !applyResult && (
-              <button
-                className="gp-btn gp-btn--primary"
-                onClick={handleApplyConfig}
-                disabled={applying}
-              >
-                {applying ? 'Applying…' : '📝 Confirm & Apply RetroArch Config'}
-              </button>
-            )}
             {selectedProfile && (
               <button
                 className="gp-btn"
@@ -1224,18 +1568,14 @@ export default function GamepadSetupOverlay({
             )}
             {onClose && (
               <button className="gp-btn" onClick={onClose}>
-                Done
+                Close Review
               </button>
             )}
           </div>
-        </div>
-
-        {applyError && (
-          <div className="gp-section">
-            <div className="gp-section__title">RetroArch Configuration Needs Attention</div>
-            <div className="gp-target-preview__error">{applyError}</div>
+          <div className="gp-wizard-warning gp-wizard-warning--neutral" role="status" aria-live="polite">
+            Review is ready. Applying to emulators becomes available after protected Undo is prepared.
           </div>
-        )}
+        </div>
 
         {/* Show config preview if available */}
         {configPreview?.cfg_content && (

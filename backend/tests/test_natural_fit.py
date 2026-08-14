@@ -14,9 +14,14 @@ from backend.services.cabinet_bindings import (
     MARRY_SEQUENCE,
     marry_sequence_for_player_mode,
 )
+from backend.services.cabinet_coordination import (
+    CabinetCoordinationError,
+    CabinetCoordinationService,
+)
 from backend.services.led_blinky_translator import LOGICAL_TO_CONTROL
 from backend.services.mame_config_generator import _convert_captured_to_mame_joycode
 from backend.services.natural_fit import NaturalFitError, NaturalFitService
+from backend.routers import cabinet_coordination as coordination_router
 from backend.routers import controller, led
 
 
@@ -27,6 +32,12 @@ def _write(path: Path, text: str) -> None:
 
 def _cabinet(tmp_path: Path, player_mode: str = "2p") -> Path:
     root = tmp_path / "drive"
+    cabinet_id = "11111111-1111-4111-8111-111111111111"
+    _write(root / ".aa/device_id.txt", cabinet_id + "\n")
+    _write(
+        root / ".aa/cabinet_manifest.json",
+        json.dumps({"device_id": cabinet_id}, indent=2),
+    )
     marry_sequence = marry_sequence_for_player_mode(player_mode)
     players = (1, 2, 3, 4) if player_mode == "4p" else (1, 2)
     mappings = {}
@@ -96,6 +107,7 @@ def _cabinet(tmp_path: Path, player_mode: str = "2p") -> Path:
         code = _convert_captured_to_mame_joycode(
             captures[logical]["keycode"],
             logical,
+            strict=True,
         )
         profile_ports.append(
             f'<port type="{vendor_control}"><newseq type="standard">{code}</newseq></port>'
@@ -128,7 +140,19 @@ def _cabinet(tmp_path: Path, player_mode: str = "2p") -> Path:
     )
 
     binding_store = CabinetBindingStore(root)
-    cabinet_id = binding_store.cabinet_id()
+    assert binding_store.cabinet_id() == cabinet_id
+    _write(
+        root / "state/controller/input_proof.json",
+        json.dumps(
+            {
+                "schema_version": "controller_input_proof.v1",
+                "status": "accepted",
+                "accepted_at": "2026-07-25T00:00:00+00:00",
+                "board_fingerprint": f"test-cabinet-{player_mode}",
+            },
+            indent=2,
+        ),
+    )
     calibration_fingerprint = {
         "device_id": cabinet_id,
         "boards": [{"unit": 1, "vid_pid": "FAFA:00F0", "serial_number": ""}],
@@ -251,6 +275,50 @@ def _add_neo_geo_games(root: Path, *roms: str) -> None:
             '<?xml version="1.0"?>\n<mameconfig version="10">\n'
             f'    <system name="{rom}">\n    </system>\n</mameconfig>\n',
         )
+
+
+def test_mame_input_rejects_unknown_capture_without_inventing_a_joycode():
+    plan = {
+        "rom": "diagnostic-only",
+        "moves": {"P1_BUTTON1": "p1.button8"},
+    }
+    mappings = {
+        "p1.button8": {
+            "keycode": "MYSTERY_INPUT",
+            "source_matches_cabinet": True,
+        }
+    }
+
+    with pytest.raises(NaturalFitError) as error:
+        NaturalFitService._mame_input(plan, mappings, "xinput")
+
+    assert "diagnostic-only" in str(error.value)
+    assert "MYSTERY_INPUT" in str(error.value)
+    assert "p1.button8" in str(error.value)
+    assert "JOYCODE_1_BUTTON8" not in str(error.value)
+
+
+def test_preview_blocks_unknown_capture_without_staging_a_mame_write(tmp_path):
+    root = _cabinet(tmp_path)
+    controls_path = root / "config/mappings/controls.json"
+    controls = json.loads(controls_path.read_text(encoding="utf-8"))
+    controls["mappings"]["p1.button5"]["keycode"] = "MYSTERY_INPUT"
+    _write(controls_path, json.dumps(controls, indent=2))
+    cfg_path = root / "Emulators/MAME/cfg/galaga.cfg"
+    cfg_before = cfg_path.read_bytes()
+
+    service = NaturalFitService(root)
+    preview = service.create_preview(roms=["galaga"])
+
+    assert preview["ready"] is False
+    assert any(
+        "Unsupported captured input 'MYSTERY_INPUT' for p1.button5" in blocker
+        for blocker in preview["blockers"]
+    )
+    assert "Emulators/MAME/cfg/galaga.cfg" not in preview["targets"]
+    with pytest.raises(NaturalFitError, match="apply is blocked"):
+        service.apply(preview["preview_id"], updated_by="test")
+    assert cfg_path.read_bytes() == cfg_before
 
 
 def test_sparse_plan_moves_input_and_commercial_light_together_then_reverts(tmp_path):
@@ -476,12 +544,14 @@ def test_four_player_binding_status_rejects_saved_topology_tamper(tmp_path):
     assert any("player mode and player count disagree" in item for item in status["blockers"])
 
 
-def test_legacy_version_two_two_player_binding_without_topology_fields_stays_ready(
+def test_legacy_version_two_two_player_binding_requires_v3_reattestation(
     tmp_path,
 ):
     root = _cabinet(tmp_path)
     binding_path = root / "config/mappings/cabinet_bindings.json"
     binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    binding["version"] = 2
+    binding.pop("schema_version", None)
     binding.pop("player_mode")
     binding.pop("player_count")
     binding.pop("control_count")
@@ -489,10 +559,69 @@ def test_legacy_version_two_two_player_binding_without_topology_fields_stays_rea
 
     status = CabinetBindingStore(root).status()
 
-    assert status["ready"] is True
+    assert status["ready"] is False
     assert status["player_mode"] == "2p"
     assert status["player_count"] == 2
     assert status["expected_control_count"] == 28
+    assert status["repair_scope"] == "full"
+    assert "binding_upgrade_required" in status["blocker_codes"]
+
+
+def test_binding_v3_is_evidence_only_and_never_previews_a_chuck_write(tmp_path):
+    root = _cabinet(tmp_path)
+    controls_path = root / "config/mappings/controls.json"
+    before = controls_path.read_bytes()
+    store = CabinetBindingStore(root)
+
+    with pytest.raises(CabinetBindingError, match="never rewrite controls.json"):
+        store.reconciliation_preview()
+    with pytest.raises(CabinetBindingError, match="Re-run Controller Chuck calibration"):
+        store.apply_reconciliation("0" * 64, updated_by="test")
+
+    assert controls_path.read_bytes() == before
+
+
+def test_binding_v3_reports_targeted_control_drift_without_mutating_authorities(
+    tmp_path,
+):
+    root = _cabinet(tmp_path)
+    controls_path = root / "config/mappings/controls.json"
+    controls = json.loads(controls_path.read_text(encoding="utf-8"))
+    controls["mappings"]["p1.button1"]["keycode"] = "WINMM_0_BTN_7"
+    _write(controls_path, json.dumps(controls, indent=2))
+
+    status = CabinetBindingStore(root).status()
+
+    assert status["ready"] is False
+    assert status["repair_scope"] == "targeted"
+    assert status["changed_controls"] == ["p1.button1"]
+    assert status["input_attestation_mismatches"] == ["p1.button1"]
+    assert "input_attestation_drift" in status["blocker_codes"]
+    repair = CabinetBindingStore(root).targeted_repair_plan(
+        player_mode="2p"
+    )
+    assert repair["control_sequence"] == ("p1.button1",)
+    assert len(repair["prefilled_captures"]) == 27
+    assert "p1.button1" not in repair["prefilled_captures"]
+
+
+def test_targeted_marry_repair_refuses_full_proof_invalidation(tmp_path):
+    root = _cabinet(tmp_path)
+    binding_path = root / "config/mappings/cabinet_bindings.json"
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    binding["version"] = 2
+    _write(binding_path, json.dumps(binding, indent=2))
+
+    with pytest.raises(CabinetBindingError, match="isolated control drift"):
+        CabinetBindingStore(root).targeted_repair_plan(player_mode="2p")
+
+
+def test_binding_requires_a_provisioned_cabinet_uuid(tmp_path):
+    root = tmp_path / "unprovisioned"
+    root.mkdir()
+
+    with pytest.raises(CabinetBindingError, match="provisioned UUID"):
+        CabinetBindingStore(root).cabinet_id()
 
 
 def test_marry_scope_rejects_an_aliased_rgb_endpoint(tmp_path):
@@ -871,6 +1000,10 @@ def test_active_marry_sequence_rejects_a_damaged_four_player_session(
 
 def test_natural_fit_and_cabinet_marry_routes_are_registered():
     controller_routes = {(route.path, frozenset(getattr(route, "methods", None) or [])) for route in controller.router.routes}
+    coordination_routes = {
+        (route.path, frozenset(getattr(route, "methods", None) or []))
+        for route in coordination_router.router.routes
+    }
     led_routes = {(route.path, frozenset(getattr(route, "methods", None) or [])) for route in led.router.routes}
 
     for path, method in (
@@ -882,6 +1015,17 @@ def test_natural_fit_and_cabinet_marry_routes_are_registered():
         ("/natural-fit/revert", "POST"),
     ):
         assert any(route_path == path and method in methods for route_path, methods in controller_routes)
+
+    for path, method in (
+        ("/status", "GET"),
+        ("/layout/preview", "POST"),
+        ("/layout/apply", "POST"),
+        ("/layout/revert", "POST"),
+    ):
+        assert any(
+            route_path == path and method in methods
+            for route_path, methods in coordination_routes
+        )
 
     for path, method in (
         ("/marry/status", "GET"),
@@ -1434,6 +1578,7 @@ async def test_marry_start_latches_detected_four_player_sequence(
     try:
         assert started["player_mode"] == "4p"
         assert started["player_count"] == 4
+        assert started["repair_mode"] == "full"
         assert started["total_controls"] == 48
         assert started["current_control"] == sequence[0]
         assert tuple(led._marry_state["control_sequence"]) == sequence
@@ -2155,6 +2300,8 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
 ):
     monkeypatch.delenv("AA_DEVICE_ID", raising=False)
     calls = []
+    rollbacks = []
+    finalized = []
 
     class FakeNaturalFitService:
         def __init__(self, drive_root):
@@ -2163,6 +2310,13 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
         def apply(self, preview_id, *, updated_by, cabinet_id):
             calls.append((preview_id, updated_by, cabinet_id))
             return {"status": "applied", "plans_applied": 1}
+
+        def rollback_applied_preview(self, preview_id, *, updated_by):
+            rollbacks.append((preview_id, updated_by))
+            return {"status": "rolled_back"}
+
+        def finalize_applied_preview(self, preview_id):
+            finalized.append(preview_id)
 
     monkeypatch.setattr(controller, "NaturalFitService", FakeNaturalFitService)
     class SuccessfulReloadManager:
@@ -2211,6 +2365,7 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
 
     assert result["status"] == "applied"
     assert calls == [("a" * 64, "cabinet-test", "cabinet-test")]
+    assert finalized == ["a" * 64]
 
     class RejectedReloadManager:
         async def external_mutation_allowed(self):
@@ -2224,14 +2379,14 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
         "get_instance",
         lambda: RejectedReloadManager(),
     )
-    rejected_reload = asyncio.run(
-        controller.natural_fit_apply(confirmed_request, payload)
-    )
+    with pytest.raises(HTTPException) as rejected_reload:
+        asyncio.run(controller.natural_fit_apply(confirmed_request, payload))
 
-    assert rejected_reload["status"] == "applied"
-    assert "configuration was applied and read back" in rejected_reload["warning"]
-    assert "vendor unavailable" in rejected_reload["warning"]
+    assert rejected_reload.value.status_code == 502
+    assert rejected_reload.value.detail["rollback"]["status"] == "rolled_back"
+    assert "vendor unavailable" in str(rejected_reload.value.detail["activation"])
     assert len(calls) == 2
+    assert len(rollbacks) == 1
 
     class ThrowingReloadManager:
         async def external_mutation_allowed(self):
@@ -2245,13 +2400,291 @@ def test_natural_fit_route_accepts_only_explicitly_confirmed_voice_apply(
         "get_instance",
         lambda: ThrowingReloadManager(),
     )
-    throwing_reload = asyncio.run(
-        controller.natural_fit_apply(confirmed_request, payload)
+    with pytest.raises(HTTPException) as throwing_reload:
+        asyncio.run(controller.natural_fit_apply(confirmed_request, payload))
+
+    assert throwing_reload.value.status_code == 502
+    assert "restart transport down" in str(
+        throwing_reload.value.detail["activation"]
+    )
+    assert len(calls) == 3
+    assert len(rollbacks) == 2
+
+
+def _coordination_intent(mode="gameplay_and_lighting"):
+    return {
+        "schema_version": "cabinet_layout_intent.v1",
+        "intent_id": "galaga-comfort",
+        "mode": mode,
+        "player_count": 2,
+        "scope": {"platform": "Arcade", "roms": ["galaga"]},
+        "assignments": [
+            {
+                "action": "P1_BUTTON1",
+                "control": "p1.button5",
+                "color": "Red",
+                "voice": "Fire",
+            },
+            {
+                "action": "P2_BUTTON1",
+                "control": "p2.button5",
+                "color": "Red",
+                "voice": "Fire",
+            },
+        ],
+    }
+
+
+def test_coordination_intent_is_portable_and_four_player_bounded():
+    valid = CabinetCoordinationService.validate_intent(
+        {
+            "schema_version": "cabinet_layout_intent.v1",
+            "intent_id": "four-player-test",
+            "mode": "gameplay_and_lighting",
+            "player_count": 4,
+            "scope": {"platform": "Arcade", "roms": ["gauntlet"]},
+            "assignments": [
+                {
+                    "action": "P4_BUTTON4",
+                    "control": "p4.button4",
+                    "color": "Blue",
+                }
+            ],
+        }
     )
 
-    assert throwing_reload["status"] == "applied"
-    assert "restart transport down" in throwing_reload["warning"]
-    assert len(calls) == 3
+    assert valid["assignments"][0]["control"] == "p4.button4"
+    with pytest.raises(CabinetCoordinationError, match="stable logical IDs"):
+        CabinetCoordinationService.validate_intent(
+            {
+                **valid,
+                "assignments": [
+                    {
+                        "action": "P4_BUTTON4",
+                        "control": "JOYCODE_4_BUTTON4",
+                    }
+                ],
+            }
+        )
+    with pytest.raises(CabinetCoordinationError, match="P3/P4 support only"):
+        CabinetCoordinationService.validate_intent(
+            {
+                **valid,
+                "assignments": [
+                    {
+                        "action": "P4_BUTTON5",
+                        "control": "p4.button5",
+                    }
+                ],
+            }
+        )
+
+
+def test_coordination_status_declares_each_chuck_lane_without_overpromising(tmp_path):
+    status = CabinetCoordinationService(_cabinet(tmp_path)).status()
+    capabilities = status["chuck_lane_capabilities"]
+
+    assert capabilities["mame"]["coordination_status"] == "supported"
+    assert capabilities["mame_gamepad"]["coordination_status"] == "deferred"
+    assert capabilities["supermodel"]["coordination_status"] == "deferred"
+    assert capabilities["model2"]["coordination_status"] == "blocked"
+    assert capabilities["arcade_profiles"]["coordination_status"] == "portable_source"
+
+
+def test_coordination_preview_separates_owners_and_apply_is_idempotent(
+    monkeypatch,
+    tmp_path,
+):
+    root = _cabinet(tmp_path)
+    controls_path = root / "config/mappings/controls.json"
+    controls_before = controls_path.read_bytes()
+    service = CabinetCoordinationService(root)
+    monkeypatch.setattr(
+        "backend.services.cabinet_coordination._process_names",
+        lambda: set(),
+    )
+
+    preview = service.create_preview(intent=_coordination_intent())
+
+    assert preview["ready"] is True
+    assert preview["changes_by_owner"]["controller_chuck"]
+    assert preview["changes_by_owner"]["led_blinky"]
+    assert all(
+        "KEYCODE" not in json.dumps(preview["intent"])
+        and "JOYCODE" not in json.dumps(preview["intent"])
+        for _ in [0]
+    )
+
+    applied = service.apply_files(
+        preview["preview_id"],
+        preview_digest=preview["preview_digest"],
+        idempotency_key="coordination-test-1",
+        updated_by="test",
+    )
+    finalized_result = service.finalize_activation(preview["preview_id"])
+    repeated = service.apply_files(
+        preview["preview_id"],
+        preview_digest=preview["preview_digest"],
+        idempotency_key="coordination-test-1",
+        updated_by="test",
+    )
+
+    assert applied["status"] == "files_applied"
+    assert finalized_result["status"] == "activated"
+    assert repeated["status"] == "already_applied"
+    assert repeated["receipt_id"] == finalized_result["receipt_id"]
+    assert controls_path.read_bytes() == controls_before
+
+
+def test_lighting_only_coordination_never_writes_a_chuck_owned_target(tmp_path):
+    root = _cabinet(tmp_path)
+    service = CabinetCoordinationService(root)
+
+    preview = service.create_preview(
+        intent=_coordination_intent(mode="lighting_only")
+    )
+
+    assert preview["ready"] is True
+    assert preview["changes_by_owner"]["controller_chuck"] == []
+    assert preview["changes_by_owner"]["led_blinky"]
+
+
+def test_coordination_rejects_player_assignment_beyond_game_metadata(tmp_path):
+    root = _cabinet(tmp_path, player_mode="4p")
+    intent = {
+        **_coordination_intent(),
+        "intent_id": "invalid-four-player-galaga",
+        "player_count": 4,
+        "assignments": [
+            {
+                "action": "P3_BUTTON1",
+                "control": "p3.button1",
+                "color": "Blue",
+            }
+        ],
+    }
+
+    with pytest.raises(CabinetCoordinationError, match="supports 2 players"):
+        CabinetCoordinationService(root).create_preview(intent=intent)
+
+
+def test_coordination_recovers_interrupted_apply_with_exact_file_presence(
+    monkeypatch,
+    tmp_path,
+):
+    root = _cabinet(tmp_path)
+    service = CabinetCoordinationService(root)
+    monkeypatch.setattr(
+        "backend.services.cabinet_coordination._process_names",
+        lambda: set(),
+    )
+    tracked = [
+        root / "Emulators/MAME/cfg/galaga.cfg",
+        root / "LEDBlinky/LEDBlinkyControls.xml",
+        root / "config/mappings/cabinet_layout_intents.json",
+        root / ".aa/state/cabinet-coordination/state.json",
+    ]
+    before = {
+        path: (path.exists(), path.read_bytes() if path.exists() else b"")
+        for path in tracked
+    }
+    preview = service.create_preview(intent=_coordination_intent())
+    service.apply_files(
+        preview["preview_id"],
+        preview_digest=preview["preview_digest"],
+        idempotency_key="interrupted-apply",
+        updated_by="test",
+    )
+
+    recovered = CabinetCoordinationService(root).recover_interrupted_transaction(
+        updated_by="test"
+    )
+
+    assert recovered["status"] == "rolled_back_interrupted_transaction"
+    assert not service.journal_path.exists()
+    for path, (existed, payload) in before.items():
+        assert path.exists() is existed
+        if existed:
+            assert path.read_bytes() == payload
+
+
+def test_coordination_recovers_idempotency_after_terminal_receipt_crash(
+    monkeypatch,
+    tmp_path,
+):
+    root = _cabinet(tmp_path)
+    service = CabinetCoordinationService(root)
+    monkeypatch.setattr(
+        "backend.services.cabinet_coordination._process_names",
+        lambda: set(),
+    )
+    preview = service.create_preview(intent=_coordination_intent())
+    applied = service.apply_files(
+        preview["preview_id"],
+        preview_digest=preview["preview_digest"],
+        idempotency_key="terminal-receipt-crash",
+        updated_by="test",
+    )
+    journal = json.loads(service.journal_path.read_text(encoding="utf-8"))
+    journal["status"] = "activated"
+    journal["activated_at"] = "2026-07-29T12:00:00+00:00"
+    receipt_path = service.receipts_path / f"{applied['receipt_id']}.json"
+    _write(receipt_path, json.dumps(journal))
+
+    recovered = CabinetCoordinationService(root).recover_interrupted_transaction(
+        updated_by="test"
+    )
+    repeated = service.apply_files(
+        preview["preview_id"],
+        preview_digest=preview["preview_digest"],
+        idempotency_key="terminal-receipt-crash",
+        updated_by="test",
+    )
+
+    assert recovered["status"] == "completed_receipt_recovered"
+    assert repeated["status"] == "already_applied"
+    assert repeated["receipt_id"] == applied["receipt_id"]
+    assert not service.journal_path.exists()
+
+
+def test_coordination_revert_can_be_rolled_back_before_receipt_finalization(
+    monkeypatch,
+    tmp_path,
+):
+    root = _cabinet(tmp_path)
+    service = CabinetCoordinationService(root)
+    monkeypatch.setattr(
+        "backend.services.cabinet_coordination._process_names",
+        lambda: set(),
+    )
+    preview = service.create_preview(intent=_coordination_intent())
+    service.apply_files(
+        preview["preview_id"],
+        preview_digest=preview["preview_digest"],
+        idempotency_key="revert-rollback",
+        updated_by="test",
+    )
+    finalized = service.finalize_activation(preview["preview_id"])
+    applied_vendor = (root / "LEDBlinky/LEDBlinkyControls.xml").read_bytes()
+
+    reverted = service.revert_files(
+        finalized["receipt_id"],
+        updated_by="test",
+    )
+    rolled_back = service.rollback_revert(
+        finalized["receipt_id"],
+        updated_by="test",
+    )
+    receipt = json.loads(
+        (
+            service.receipts_path / f"{finalized['receipt_id']}.json"
+        ).read_text(encoding="utf-8")
+    )
+
+    assert reverted["status"] == "files_reverted"
+    assert rolled_back["status"] == "rolled_back"
+    assert receipt["status"] == "activated"
+    assert (root / "LEDBlinky/LEDBlinkyControls.xml").read_bytes() == applied_vendor
 
 
 def test_neo_geo_reapply_detects_drift_in_unchanged_managed_mame_cfg(tmp_path):

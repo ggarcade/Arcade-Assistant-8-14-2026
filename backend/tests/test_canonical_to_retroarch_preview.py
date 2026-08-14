@@ -10,6 +10,12 @@ from backend.services.canonical_to_retroarch_preview import (
     translate_canonical_to_retroarch_preview,
 )
 from backend.services.console_wizard_domains import LIVE_WRITE_DOMAIN_IDS
+from backend.services.console_wizard_manager import ConsoleWizardManager
+from backend.services.gamepad_detector import get_profile_details
+from backend.services.retroarch_config_generator import (
+    RetroArchValidationError,
+    build_retroarch_player_mapping,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +37,161 @@ def _fixture(name):
 
 def _warning_text(result):
     return "\n".join(result["warnings"])
+
+
+def _native_runtime_fixture(tmp_path: Path, *, driver: str = "xinput") -> tuple[Path, bytes]:
+    executable_dir = (
+        tmp_path / "LaunchBox" / "Emulators" / "RetroArch" / "RetroArch-Controller"
+    )
+    executable_dir.mkdir(parents=True)
+    (executable_dir / "retroarch.exe").write_bytes(b"fixture")
+    original = (
+        b"\xef\xbb\xbf"
+        b'video_fullscreen = "true"\r\n'
+        + f'input_joypad_driver = "{driver}"\r\n'.encode("utf-8")
+        + b'input_a_btn = "91"\r\n'
+        + b'input_player1_a_btn = "90"\r\n'
+        + b'input_player1_a_btn = "89"\r\n'
+        + b'input_player2_a_btn = "88"\r\n'
+        + b'input_player2_a_axis = "+9"\r\n'
+    )
+    target = executable_dir / "retroarch.cfg"
+    target.write_bytes(original)
+
+    emulators_xml = tmp_path / "LaunchBox" / "Data" / "Emulators.xml"
+    emulators_xml.parent.mkdir(parents=True)
+    emulators_xml.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<LaunchBox>
+  <Emulator>
+    <ID>wiz-retro</ID>
+    <Title>Retroarch-Controller</Title>
+    <ApplicationPath>Emulators\\RetroArch\\RetroArch-Controller\\retroarch.exe</ApplicationPath>
+  </Emulator>
+</LaunchBox>
+""",
+        encoding="utf-8",
+    )
+    return target, original
+
+
+def _native_manager(tmp_path: Path, monkeypatch) -> ConsoleWizardManager:
+    manager = ConsoleWizardManager(
+        tmp_path,
+        {
+            "sanctioned_paths": [
+                ".aa",
+                "config/mappings",
+                "LaunchBox/Emulators/RetroArch",
+            ]
+        },
+    )
+    monkeypatch.setattr(manager._retroarch_targets, "is_runtime_running", lambda: False)
+    monkeypatch.setattr(
+        manager,
+        "_domain_for_preview",
+        lambda _domain_id: {
+            "id": "retroarch",
+            "display_name": "RetroArch",
+            "classification": "live",
+            "config_format": "cfg",
+            "capability": {"lane_status": "live", "config_path": None},
+        },
+    )
+    return manager
+
+
+def _native_players() -> list[dict]:
+    return [
+        {
+            "player": 1,
+            "profile_id": "8bitdo_ultimate",
+            "mappings": {"a": 12, "zl": "axis-6-pos"},
+            "deadzone": 0.11,
+            "calibration": {"left_stick": "centered"},
+            "joystick_index": 99,
+        },
+        {
+            "player": 2,
+            "profile_id": "8bitdo_ultimate",
+            "mappings": {"a": 22, "zl": "axis-7-pos"},
+            "deadzone": 0.22,
+            "calibration": {"left_stick": "centered"},
+            "joystick_index": 98,
+        },
+    ]
+
+
+def _native_roster(*, duplicate_index: bool = False) -> list[dict]:
+    return [
+        {
+            "player": player,
+            "device_id": f"live-pad-{player}",
+            "live_device": {
+                "device_id": f"live-pad-{player}",
+                "joystick_index": 3 if duplicate_index else player + 2,
+                "interface": "xinput",
+                "xinput": True,
+                "connected": True,
+                "source": "live_device_scan",
+                "identity_contract": "controller_identity.v1",
+                "physical_device_id": f"controller-physical-v1:{player:032x}",
+            },
+        }
+        for player in (1, 2)
+    ]
+
+
+def _native_preferences(players: list[dict]) -> dict:
+    return {
+        "schema": "console_wizard_gamepad_preferences.v3",
+        "version": 3,
+        "players": [
+            {
+                **{
+                    key: copy.deepcopy(value)
+                    for key, value in player.items()
+                    if key in {"player", "profile_id", "mappings", "deadzone", "calibration"}
+                },
+                "device_binding": {
+                    "physical_device_id": f"controller-physical-v1:{player['player']:032x}",
+                },
+            }
+            for player in players
+        ],
+    }
+
+
+def _native_capabilities(manager: ConsoleWizardManager) -> list[dict]:
+    capabilities = [
+        {"domain_id": domain_id}
+        for domain_id in manager._setup_transaction_inventory_domains()
+    ]
+    capabilities[0] = {
+        "domain_id": "retroarch",
+        "certification_inventory": "golden_reference_wizard_lanes.v1",
+        "ownership_lane": "wizard_console",
+        "installed": True,
+        "player_contract": "p1_p2",
+        "required_external_gamepad_players": [1, 2],
+        "certified_external_gamepad_players": [],
+        "binding_mode": "server_resolved_live",
+        "requires_live_rebind": True,
+        "clone_safe": True,
+    }
+    return capabilities
+
+
+def _compile_native_lane(manager: ConsoleWizardManager, players: list[dict], roster: list[dict]):
+    return manager.setup_transaction_compile_api_lanes(
+        cabinet_id="server-cabinet",
+        user_profile_id="profile",
+        players=players,
+        resolved_roster=roster,
+        preference_document=_native_preferences(players),
+        capabilities=_native_capabilities(manager),
+        inventory_version="golden_reference_wizard_lanes.v1",
+    )
 
 
 def test_xbox_360_fixture_translates_to_retroarch_preview_keys():
@@ -233,3 +394,174 @@ def test_live_write_domains_remain_retroarch_only():
         "retroarch", "dolphin", "cemu", "pcsx2", "duckstation", "ppsspp",
         "rpcs3", "yuzu", "redream",
     }
+
+
+def test_native_generator_scopes_complete_distinct_p1_p2_mappings():
+    profile = get_profile_details("8bitdo_ultimate")
+    assert profile is not None
+
+    p1 = build_retroarch_player_mapping(
+        profile,
+        player=1,
+        mappings={"a": 12, "zl": "axis-6-pos"},
+        deadzone=0.11,
+        joystick_index=3,
+    )
+    p2 = build_retroarch_player_mapping(
+        profile,
+        player=2,
+        mappings={"a": 22, "zl": "axis-7-pos"},
+        deadzone=0.22,
+        joystick_index=4,
+    )
+
+    assert p1["input_player1_a_btn"] == "12"
+    assert p2["input_player2_a_btn"] == "22"
+    assert p1["input_player1_l2_axis"] == "+6"
+    assert p2["input_player2_l2_axis"] == "+7"
+    assert p1["input_player1_l2_btn"] == "nul"
+    assert p2["input_player2_l2_btn"] == "nul"
+    assert p1["input_player1_l_x_minus_axis"] == "-0"
+    assert p1["input_player1_r_y_plus_axis"] == "+4"
+    assert p1["input_player1_l_x_deadzone"] == "0.11"
+    assert p2["input_player2_l_x_deadzone"] == "0.22"
+    assert p1["input_player1_joypad_index"] == "3"
+    assert p2["input_player2_joypad_index"] == "4"
+    assert all(key.startswith("input_player1_") for key in p1)
+    assert all(key.startswith("input_player2_") for key in p2)
+    assert not any(key.endswith(("_minus_btn", "_plus_btn")) for key in p1 | p2)
+    assert not ({"input_device", "input_menu_toggle_btn"} & (set(p1) | set(p2)))
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        "garbage", None, True, -1, 2.7, {"button": 1},
+        "²", "١", "axis-١-pos", "axis-²-neg",
+    ],
+)
+def test_native_generator_rejects_malformed_captured_values(invalid_value):
+    profile = get_profile_details("8bitdo_ultimate")
+    assert profile is not None
+
+    with pytest.raises(RetroArchValidationError, match="Mapping a"):
+        build_retroarch_player_mapping(
+            profile,
+            player=1,
+            mappings={"a": invalid_value},
+            deadzone=0.15,
+            joystick_index=0,
+        )
+
+    with pytest.raises(RetroArchValidationError, match="unsupported controls"):
+        build_retroarch_player_mapping(
+            profile,
+            player=1,
+            mappings={"guide": 12},
+            deadzone=0.15,
+            joystick_index=0,
+        )
+
+
+def test_native_compiler_uses_live_roster_and_stays_private_until_full_inventory(
+    tmp_path: Path,
+    monkeypatch,
+):
+    _native_runtime_fixture(tmp_path)
+    manager = _native_manager(tmp_path, monkeypatch)
+    players = _native_players()
+
+    compiled = _compile_native_lane(manager, players, _native_roster())
+
+    assert compiled["status"] == "native_certification_pending"
+    assert compiled["pending_domains"] == [
+        "dolphin", "pcsx2", "cemu", "rpcs3", "redream",
+        "duckstation", "yuzu", "ppsspp",
+    ]
+    assert len(compiled["lanes"]) == 1
+    lane = compiled["lanes"][0]
+    assert lane["domain_id"] == "retroarch"
+    assert lane["players"] == [1, 2]
+    assert lane["certified_players"] == [1, 2]
+    assert lane["mapping"]["input_player1_joypad_index"] == "3"
+    assert lane["mapping"]["input_player2_joypad_index"] == "4"
+    assert lane["mapping"]["input_player1_joypad_index"] != str(players[0]["joystick_index"])
+    assert lane["mapping"]["input_player2_joypad_index"] != str(players[1]["joystick_index"])
+    assert sorted(compiled["source_digests"]) == [
+        "retroarch:player1:profile:8bitdo_ultimate:bytes",
+        "retroarch:player1:profile:8bitdo_ultimate:normalized",
+        "retroarch:player2:profile:8bitdo_ultimate:bytes",
+        "retroarch:player2:profile:8bitdo_ultimate:normalized",
+    ]
+
+
+def test_native_compiler_rejects_duplicate_live_slots_and_wrong_active_driver(
+    tmp_path: Path,
+    monkeypatch,
+):
+    _native_runtime_fixture(tmp_path)
+    manager = _native_manager(tmp_path, monkeypatch)
+    players = _native_players()
+
+    duplicate = _compile_native_lane(manager, players, _native_roster(duplicate_index=True))
+    assert duplicate["lanes"] == []
+    assert duplicate["blockers"] == [{
+        "code": "retroarch_native_plan_blocked",
+        "reason": "RetroArch P1 and P2 must use distinct this-boot XInput slots.",
+    }]
+
+    target = tmp_path / "LaunchBox" / "Emulators" / "RetroArch" / "RetroArch-Controller" / "retroarch.cfg"
+    target.write_bytes(target.read_bytes().replace(b'input_joypad_driver = "xinput"', b'input_joypad_driver = "dinput"'))
+    wrong_driver = _compile_native_lane(manager, players, _native_roster())
+    assert wrong_driver["lanes"] == []
+    assert wrong_driver["blockers"] == [{
+        "code": "retroarch_native_plan_blocked",
+        "reason": "RetroArch native setup currently requires the installed XInput joypad driver.",
+    }]
+
+
+def test_native_compiler_does_not_mislabel_a_p1_only_draft_as_p1_p2(
+    tmp_path: Path,
+    monkeypatch,
+):
+    _native_runtime_fixture(tmp_path)
+    manager = _native_manager(tmp_path, monkeypatch)
+
+    result = _compile_native_lane(manager, _native_players()[:1], _native_roster()[:1])
+
+    assert result["lanes"] == []
+    assert result["blockers"] == [{
+        "code": "retroarch_native_plan_blocked",
+        "reason": "RetroArch native certification requires distinct live P1 and P2 controllers.",
+    }]
+
+
+def test_native_lane_apply_readback_and_exact_rollback(
+    tmp_path: Path,
+    monkeypatch,
+):
+    target, original = _native_runtime_fixture(tmp_path)
+    manager = _native_manager(tmp_path, monkeypatch)
+    compiled = _compile_native_lane(manager, _native_players(), _native_roster())
+    lane = compiled["lanes"][0]
+
+    snapshot = manager.setup_transaction_snapshot_lane(lane)
+    result = manager.setup_transaction_apply_lane(lane)
+
+    assert result["status"] == "applied"
+    assert result["validation"]["status"] == "pass"
+    payload = target.read_bytes()
+    assert payload.startswith(b"\xef\xbb\xbf")
+    assert b'video_fullscreen = "true"\r\n' in payload
+    assert b'input_joypad_driver = "xinput"\r\n' in payload
+    assert payload.count(b'input_player1_a_btn = "12"') == 1
+    assert payload.count(b'input_player2_a_btn = "22"') == 1
+    assert payload.count(b'input_player1_joypad_index = "3"') == 1
+    assert payload.count(b'input_player2_joypad_index = "4"') == 1
+    assert b'input_a_btn = "91"' not in payload
+    assert b'input_player2_a_axis = "+9"' not in payload
+    assert b"\n" not in payload.replace(b"\r\n", b"")
+
+    restored = manager.setup_transaction_restore_lane_snapshot(snapshot)
+    assert restored == {"verified": True, "errors": []}
+    assert target.read_bytes() == original

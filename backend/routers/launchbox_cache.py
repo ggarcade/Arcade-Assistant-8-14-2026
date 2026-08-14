@@ -46,15 +46,7 @@ async def cache_revalidate():
     # 2. Rebuild the parser XML cache (re-parses all platform XMLs, saves to disk)
     try:
         def _rebuild_parser():
-            parser._cache.clear()
-            parser._platforms = []
-            parser._genres = []
-            parser._xml_files_parsed = 0
-            parser._loaded_from_disk = False
-            parser._last_updated = None
-            parser._initialized = False if hasattr(parser, '_initialized') else None
-            parser.initialize()
-            return parser.get_cache_stats()
+            return parser.reload_from_xml()
 
         parser_stats = await run_in_threadpool(_rebuild_parser)
         results["parser_rebuild"] = {
@@ -152,4 +144,3 @@ def cache_rebuild():
             "success": False,
             "error": str(e)
         }
-

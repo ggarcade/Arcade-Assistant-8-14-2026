@@ -1,7 +1,11 @@
 """Tests for Controller Wizard emulator-domain classification."""
 
+import hashlib
 import json
+import re
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +18,8 @@ from backend.services.console_wizard_domains import (
     CONFIG_SCOPE_PROFILE,
     CONFIG_SCOPE_UNKNOWN,
     CONFIG_SCOPE_USER_PROFILE,
+    GOLDEN_REFERENCE_WIZARD_INVENTORY_VERSION,
+    GOLDEN_REFERENCE_WIZARD_LANES_V1,
     LANE_AUDIT_ONLY,
     LANE_CHUCK_ARCADE,
     LANE_POLICY_EXCLUDED,
@@ -29,10 +35,12 @@ from backend.services.console_wizard_domains import (
     STATUS_SNAPSHOT_ONLY,
     STATUS_UNSUPPORTED_DEAD,
     build_console_wizard_domain_inventory,
+    build_golden_reference_wizard_capabilities,
     is_live_write_enabled,
     is_snapshot_enabled,
 )
 from backend.services.console_wizard_manager import ConsoleWizardManager
+from backend.services.device_scanner import _ScannedDevice
 from backend.services.emulator_discovery import EmulatorDiscoveryService, EmulatorInfo
 from backend.services.emulator_registry import EmulatorRegistry
 
@@ -133,6 +141,1363 @@ def _complete_controls():
             }
         )
     return controls
+
+
+def _opaque_controller_id(kind: str, label: str) -> str:
+    digest = hashlib.sha256(f"{kind}\0{label}".encode("utf-8")).hexdigest()
+    return f"{kind}-v1:{digest[:32]}"
+
+
+def _live_wizard_device(
+    label: str,
+    *,
+    interface: str = "xinput",
+    joystick_index: int = 0,
+    physical_label: str | None = None,
+    interface_label: str | None = None,
+    identity_quality: str = "stable",
+    presence_proof_player: int = 1,
+    **overrides,
+):
+    physical_id = _opaque_controller_id("controller-physical", physical_label or label)
+    interface_id = _opaque_controller_id(
+        "controller-interface",
+        interface_label or f"{label}\0{interface}\0{joystick_index}",
+    )
+    private_controller_identity = overrides.pop(
+        "_controller_identity",
+        {
+            "raw_container_id": f"private-container-{label}",
+            "raw_interface_path": f"private-interface-{label}",
+            "presence_contract": "controller_hotplug_presence.v1",
+            "presence_proof_method": "controlled_endpoint_cycle.v1",
+            "presence_proof_player": presence_proof_player,
+            "presence_proof_digest": hashlib.sha256(
+                f"presence-proof\0{label}\0{presence_proof_player}".encode("utf-8")
+            ).hexdigest(),
+        },
+    )
+    private_sdl_identity = overrides.pop(
+        "_wizard_sdl_identity",
+        {
+            "sdl_guid": hashlib.sha256(f"sdl-guid\0{label}".encode("utf-8")).hexdigest()[:32],
+            "sdl_instance_id": int(
+                hashlib.sha256(f"sdl-instance\0{label}".encode("utf-8")).hexdigest()[:8],
+                16,
+            ),
+        },
+    )
+    device = _ScannedDevice({
+        "device_id": interface_id,
+        "physical_device_id": physical_id,
+        "controller_interface_id": interface_id,
+        "identity_contract": "controller_identity.v1",
+        "identity_quality": identity_quality,
+        "name": "8BitDo Ultimate Controller",
+        "product": "8BitDo Ultimate Controller",
+        "interface": interface,
+        "joystick_index": joystick_index,
+        "xinput": True,
+        "connected": True,
+        "controller_domain": "controller_wizard",
+        "suggested_role": "gamepad",
+        "source": "live_device_scan",
+        "vid_pid": "045e:028e",
+        "identity_proven": True,
+        "endpoint_awake": True,
+        "presence_contract": "controller_hotplug_presence.v1",
+        "presence_proof_method": "controlled_endpoint_cycle.v1",
+        "presence_proof_expires_in_seconds": 300,
+        "presence_proof_player": presence_proof_player,
+    })
+    device.update(overrides)
+    device._controller_identity = private_controller_identity
+    device._wizard_sdl_identity = private_sdl_identity
+    return device
+
+
+def _live_native_xinput_device(label: str, *, player: int, slot: int):
+    """Build the exact private PnP/native pair emitted by controlled capture."""
+
+    device = _live_wizard_device(
+        label,
+        interface="xinput_native",
+        joystick_index=slot,
+        presence_proof_player=player,
+        _wizard_sdl_identity=None,
+    )
+    binding_physical_id = _opaque_controller_id(
+        "controller-physical", f"native-slot-{slot}"
+    )
+    binding_interface_id = _opaque_controller_id(
+        "controller-interface", f"native-slot-{slot}"
+    )
+    device._controller_identity = {
+        "presence_pnp_identity": {
+            "device_id": device["device_id"],
+            "physical_device_id": device["physical_device_id"],
+            "controller_interface_id": device["controller_interface_id"],
+            "identity_quality": device["identity_quality"],
+            "private_identity": {
+                "container_id": (
+                    f"{{00000000-0000-4000-8000-{player:012d}}}"
+                ),
+                "primary_instance_id": f"private-pnp-{label}",
+                "raw_instance_ids": [f"private-pnp-{label}"],
+            },
+        },
+        "presence_binding_identity": {
+            "device_id": binding_interface_id,
+            "physical_device_id": binding_physical_id,
+            "controller_interface_id": binding_interface_id,
+            "private_identity": {"xinput_user_index": slot},
+        },
+        "presence_contract": "controller_hotplug_presence.v1",
+        "presence_proof_method": "controlled_endpoint_cycle.v1",
+        "presence_proof_player": player,
+        "presence_proof_digest": hashlib.sha256(
+            f"native-presence-proof\0{label}\0{player}\0{slot}".encode("utf-8")
+        ).hexdigest(),
+    }
+    return device
+
+
+def _player_selection(player: int, device_id: str):
+    return {"player": player, "device_id": device_id}
+
+
+def _assert_roster_blocked(result, *, status: str, code: str):
+    assert result["status"] == status
+    assert result["binding_mode"] == "server_resolved_live"
+    assert result["players"] == []
+    assert [blocker["code"] for blocker in result["blockers"]] == [code]
+
+
+def _resolve_roster(manager, *devices):
+    for player, device in enumerate(devices, start=1):
+        device["presence_proof_player"] = player
+        if isinstance(device._controller_identity, dict):
+            device._controller_identity["presence_proof_player"] = player
+    return manager.resolve_live_device_roster(
+        [
+            _player_selection(player, device["device_id"])
+            for player, device in enumerate(devices, start=1)
+        ],
+        devices=list(devices),
+    )
+
+
+def test_golden_reference_wizard_inventory_is_exact_versioned_and_ordered(tmp_path):
+    records = build_golden_reference_wizard_capabilities(
+        tmp_path,
+        discovered_infos=[],
+        registry=EmulatorRegistry(),
+    )
+
+    assert GOLDEN_REFERENCE_WIZARD_INVENTORY_VERSION == "golden_reference_wizard_lanes.v1"
+    assert GOLDEN_REFERENCE_WIZARD_LANES_V1 == {
+        "multiplayer": (
+            "retroarch",
+            "dolphin",
+            "pcsx2",
+            "cemu",
+            "rpcs3",
+            "redream",
+            "duckstation",
+            "yuzu",
+        ),
+        "single_player": ("ppsspp",),
+    }
+    assert [record["domain_id"] for record in records] == [
+        "retroarch",
+        "dolphin",
+        "pcsx2",
+        "cemu",
+        "rpcs3",
+        "redream",
+        "duckstation",
+        "yuzu",
+        "ppsspp",
+    ]
+    assert all(
+        record["certification_inventory"] == GOLDEN_REFERENCE_WIZARD_INVENTORY_VERSION
+        for record in records
+    )
+
+
+def test_golden_reference_wizard_inventory_is_honest_about_player_certification(tmp_path):
+    records = build_golden_reference_wizard_capabilities(tmp_path, discovered_infos=[])
+
+    for record in records:
+        expected_players = [1] if record["domain_id"] == "ppsspp" else [1, 2]
+        expected_contract = "p1_only_inherent" if record["domain_id"] == "ppsspp" else "p1_p2"
+        assert record == {
+            "domain_id": record["domain_id"],
+            "certification_inventory": GOLDEN_REFERENCE_WIZARD_INVENTORY_VERSION,
+            "ownership_lane": LANE_WIZARD_CONSOLE,
+            "installed": False,
+            "player_contract": expected_contract,
+            "required_external_gamepad_players": expected_players,
+            "certified_external_gamepad_players": [],
+            "certification_status": "pending_native_proof",
+            "binding_mode": "server_resolved_live",
+            "requires_live_rebind": True,
+            "clone_safe": True,
+        }
+
+
+def test_golden_reference_install_truth_collapses_variants_and_excludes_runtime_extras(tmp_path):
+    dolphin_dir = tmp_path / "Dolphin Triforce"
+    dolphin_dir.mkdir()
+    cemu_executable = tmp_path / "cemu.exe"
+    cemu_executable.write_text("", encoding="utf-8")
+    disabled_dir = tmp_path / "disabled-rpcs3"
+    disabled_dir.mkdir()
+    discoveries = [
+        EmulatorInfo(
+            name="Dolphin Triforce",
+            type="dolphin_arcade",
+            path=dolphin_dir,
+            executable=None,
+            config_path=None,
+            config_format="ini",
+        ),
+        EmulatorInfo(
+            name="Cemu",
+            type="cemu",
+            path=tmp_path / "stale-cemu-folder",
+            executable=cemu_executable,
+            config_path=None,
+            config_format="xml",
+        ),
+        EmulatorInfo(
+            name="RPCS3 Disabled",
+            type="rpcs3",
+            path=disabled_dir,
+            executable=None,
+            config_path=None,
+            config_format="yaml",
+            enabled=False,
+        ),
+        _info("mame", "MAME"),
+        _info("vita3k", "Vita3K"),
+        SimpleNamespace(
+            type="retroarch",
+            path=None,
+            executable=None,
+            install_path=tmp_path / "legacy-retroarch",
+            executable_path=tmp_path / "legacy-retroarch.exe",
+        ),
+    ]
+
+    records = build_golden_reference_wizard_capabilities(
+        tmp_path,
+        discovered_infos=discoveries,
+        registry=EmulatorRegistry(),
+    )
+
+    assert [record["domain_id"] for record in records] == [
+        "retroarch",
+        "dolphin",
+        "pcsx2",
+        "cemu",
+        "rpcs3",
+        "redream",
+        "duckstation",
+        "yuzu",
+        "ppsspp",
+    ]
+    assert {
+        record["domain_id"]
+        for record in records
+        if record["installed"]
+    } == {"dolphin", "cemu"}
+
+
+def test_profile_supported_players_cannot_expand_locked_player_contracts(tmp_path):
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "retroarch.json").write_text(
+        json.dumps({"supported_players": 99}),
+        encoding="utf-8",
+    )
+    (profiles_dir / "ppsspp.json").write_text(
+        json.dumps({"supported_players": 4}),
+        encoding="utf-8",
+    )
+    (profiles_dir / "runtime_extra.json").write_text(
+        json.dumps({"supported_players": 8}),
+        encoding="utf-8",
+    )
+
+    records = build_golden_reference_wizard_capabilities(
+        tmp_path,
+        profiles_dir=profiles_dir,
+    )
+    domains = {record["domain_id"]: record for record in records}
+
+    assert list(domains) == [
+        "retroarch",
+        "dolphin",
+        "pcsx2",
+        "cemu",
+        "rpcs3",
+        "redream",
+        "duckstation",
+        "yuzu",
+        "ppsspp",
+    ]
+    assert domains["retroarch"]["required_external_gamepad_players"] == [1, 2]
+    assert domains["ppsspp"]["required_external_gamepad_players"] == [1]
+    assert all(not record["certified_external_gamepad_players"] for record in records)
+
+
+def test_manager_exposes_only_the_locked_golden_reference_inventory(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    installed_dir = tmp_path / "installed-retroarch"
+    installed_dir.mkdir()
+    discovered = [
+        EmulatorInfo(
+            name="RetroArch",
+            type="retroarch_gamepad",
+            path=installed_dir,
+            executable=None,
+            config_path=None,
+            config_format="ini",
+        ),
+        _info("mame", "Runtime-only extra"),
+    ]
+
+    with patch.object(manager.discovery, "discover_emulators", return_value=discovered):
+        records = manager.get_golden_reference_wizard_capabilities()
+
+    assert records == build_golden_reference_wizard_capabilities(
+        tmp_path,
+        discovered_infos=discovered,
+    )
+    assert {record["domain_id"] for record in records if record["installed"]} == {
+        "retroarch"
+    }
+
+
+def test_live_roster_uses_fresh_vendor_neutral_proof_not_vid_pid_name_or_ordinal(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    pacto_slot = _live_wizard_device(
+        "pacto-slot-zero",
+        joystick_index=0,
+        controller_domain="controller_chuck",
+        suggested_role="arcade_encoder",
+        product="PactoTech 2000T",
+        name="PactoTech 2000T",
+    )
+    external_p1 = _live_wizard_device(
+        "arbitrary-vendor-pad",
+        joystick_index=0,
+        controller_domain="",
+        suggested_role="gamepad",
+        name="Travel Pad",
+        product="Travel Pad",
+    )
+    explicit_p2 = _live_wizard_device(
+        "explicit-wizard-pad",
+        joystick_index=2,
+        presence_proof_player=2,
+    )
+
+    result = manager.resolve_live_device_roster(
+        [
+            _player_selection(1, external_p1["device_id"]),
+            _player_selection(2, explicit_p2["device_id"]),
+        ],
+        devices=[explicit_p2, pacto_slot, external_p1],
+    )
+
+    assert result["status"] == "ready"
+    assert result["binding_mode"] == "server_resolved_live"
+    assert result["blockers"] == []
+    assert [player["player"] for player in result["players"]] == [1, 2]
+    assert [player["live_device"]["device_id"] for player in result["players"]] == [
+        external_p1["device_id"],
+        explicit_p2["device_id"],
+    ]
+    assert result["players"][0]["live_device"]["joystick_index"] == 0
+    assert result["players"][0]["live_device"]["vid_pid"] == "045e:028e"
+    assert result["players"][0]["binding_evidence"]["binding_contract"] == (
+        "controller_binding_proof.v1"
+    )
+    assert result["players"][1]["binding_evidence"]["binding_contract"] == (
+        "controller_binding_proof.v1"
+    )
+    assert result["players"][0]["live_device"]["physical_device_id"] != pacto_slot["physical_device_id"]
+
+
+@pytest.mark.parametrize("proof_value", [None, False], ids=["missing", "false"])
+def test_live_roster_rejects_missing_or_false_presence_proof(tmp_path, proof_value):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("legacy-hints-are-not-proof")
+    if proof_value is None:
+        device.pop("identity_proven")
+    else:
+        device["identity_proven"] = proof_value
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+def test_live_roster_rejects_proven_but_asleep_endpoint(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("asleep-proof-pad", endpoint_awake=False)
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"presence_contract": "controller_hotplug_presence.v0"},
+        {"presence_proof_method": "name_vid_or_ordinal.v1"},
+    ],
+    ids=["wrong-contract", "wrong-method"],
+)
+def test_live_roster_rejects_wrong_presence_contract_or_method(tmp_path, overrides):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("wrong-proof-contract-pad", **overrides)
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+@pytest.mark.parametrize(
+    "private_overrides",
+    [
+        {"presence_contract": None},
+        {"presence_contract": "controller_hotplug_presence.v0"},
+        {"presence_proof_method": "name_vid_or_ordinal.v1"},
+        {"presence_proof_player": 2},
+        {"presence_proof_digest": "not-a-proof-digest"},
+    ],
+    ids=[
+        "missing-private-contract",
+        "wrong-private-contract",
+        "wrong-private-method",
+        "wrong-private-player",
+        "malformed-private-digest",
+    ],
+)
+def test_live_roster_rejects_missing_or_mismatched_private_presence_proof(
+    tmp_path,
+    private_overrides,
+):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("private-proof-required")
+    if private_overrides.get("presence_contract", object()) is None:
+        device._controller_identity.pop("presence_contract")
+    else:
+        device._controller_identity.update(private_overrides)
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, device["device_id"])],
+        devices=[device],
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+def test_live_roster_rejects_expired_presence_proof(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device(
+        "expired-proof-pad",
+        presence_proof_expires_in_seconds=0,
+    )
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+def test_live_roster_rejects_presence_proof_for_the_wrong_player(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("wrong-player-proof-pad", presence_proof_player=2)
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, device["device_id"])],
+        devices=[device],
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+def test_live_roster_rejects_swapped_p1_p2_presence_proofs(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    p1 = _live_wizard_device(
+        "swapped-proof-left",
+        joystick_index=0,
+        presence_proof_player=2,
+    )
+    p2 = _live_wizard_device(
+        "swapped-proof-right",
+        joystick_index=1,
+        presence_proof_player=1,
+    )
+
+    result = manager.resolve_live_device_roster(
+        [
+            _player_selection(1, p1["device_id"]),
+            _player_selection(2, p2["device_id"]),
+        ],
+        devices=[p1, p2],
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+def test_live_roster_preserves_explicit_wizard_slot_zero(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("wizard-pad-zero", joystick_index=0)
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, device["device_id"])],
+        devices=[device],
+    )
+
+    assert result["status"] == "ready"
+    assert result["players"][0]["live_device"]["joystick_index"] == 0
+    assert result["players"][0]["binding_evidence"]["binding_contract"] == (
+        "controller_binding_proof.v1"
+    )
+
+
+def test_live_roster_resolves_two_exact_proofed_native_xinput_pairs(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    devices = [
+        _live_native_xinput_device("native-left", player=1, slot=2),
+        _live_native_xinput_device("native-right", player=2, slot=3),
+    ]
+
+    result = manager.resolve_live_device_roster(
+        [
+            _player_selection(1, devices[0]["device_id"]),
+            _player_selection(2, devices[1]["device_id"]),
+        ],
+        devices=devices,
+    )
+
+    assert result["status"] == "ready"
+    assert [
+        (row["live_device"]["interface"], row["live_device"]["joystick_index"])
+        for row in result["players"]
+    ] == [("xinput_native", 2), ("xinput_native", 3)]
+    assert all(
+        row["live_device"]._wizard_sdl_identity is None
+        for row in result["players"]
+    )
+    assert len(
+        {
+            row["binding_evidence"]["binding_digest"]
+            for row in result["players"]
+        }
+    ) == 2
+    serialized = json.dumps(result, sort_keys=True)
+    assert "private-pnp-native" not in serialized
+    assert "xinput_user_index" not in serialized
+
+
+def test_live_roster_requires_current_presence_proof_for_native_xinput(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_native_xinput_device("native-unproofed", player=1, slot=2)
+    device["identity_proven"] = False
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="controller_presence_proof_required",
+    )
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda device: device._controller_identity.pop("presence_pnp_identity"),
+        lambda device: device._controller_identity["presence_pnp_identity"][
+            "private_identity"
+        ].update(container_id="not-a-container-id"),
+        lambda device: device._controller_identity.pop("presence_binding_identity"),
+        lambda device: device._controller_identity["presence_binding_identity"][
+            "private_identity"
+        ].update(xinput_user_index=1),
+        lambda device: device._controller_identity["presence_binding_identity"].update(
+            device_id="raw-native-id"
+        ),
+        lambda device: device.update(joystick_index=4),
+        lambda device: device.update(xinput=False),
+        lambda device: device.update(identity_quality="session_only"),
+    ],
+)
+def test_live_roster_rejects_malformed_native_xinput_pair(tmp_path, mutate):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_native_xinput_device("native-malformed", player=1, slot=2)
+    mutate(device)
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="live_binding_incomplete",
+    )
+
+
+def test_live_roster_rejects_clean_alias_of_exact_chuck_physical_device(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    pacto = _live_wizard_device(
+        "pacto-owned-interface",
+        physical_label="shared-cabinet-encoder",
+        joystick_index=0,
+        controller_domain="controller_chuck",
+        suggested_role="arcade_encoder",
+        product="PactoTech 2000T",
+        name="PactoTech 2000T",
+    )
+    clean_alias = _live_wizard_device(
+        "clean-looking-alias",
+        physical_label="shared-cabinet-encoder",
+        joystick_index=1,
+        controller_domain="controller_wizard",
+        suggested_role="gamepad",
+    )
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, clean_alias["device_id"])],
+        devices=[pacto, clean_alias],
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="blocked",
+        code="controller_chuck_owned",
+    )
+
+
+@pytest.mark.parametrize("shared_identity", ["physical", "interface"])
+def test_live_roster_rejects_alias_of_unknown_foreign_domain(tmp_path, shared_identity):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    shared_label = "third-party-owned-controller"
+    foreign = _live_wizard_device(
+        "foreign-domain-interface",
+        physical_label=shared_label if shared_identity == "physical" else None,
+        interface_label=shared_label if shared_identity == "interface" else None,
+        joystick_index=4,
+        controller_domain="third_party_owner",
+        suggested_role="gamepad",
+    )
+    clean_alias = _live_wizard_device(
+        "clean-foreign-alias",
+        physical_label=shared_label if shared_identity == "physical" else None,
+        interface_label=shared_label if shared_identity == "interface" else None,
+        joystick_index=5,
+        controller_domain="controller_wizard",
+        suggested_role="gamepad",
+    )
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, clean_alias["device_id"])],
+        devices=[foreign, clean_alias],
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="blocked",
+        code="device_ownership_unproven",
+    )
+
+
+@pytest.mark.parametrize("identity_quality", ["stable", "port_bound", "session_only"])
+def test_live_roster_accepts_each_controller_identity_quality(tmp_path, identity_quality):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("quality-pad", identity_quality=identity_quality)
+
+    result = _resolve_roster(manager, device)
+
+    assert result["status"] == "ready"
+    live_device = result["players"][0]["live_device"]
+    evidence = result["players"][0]["binding_evidence"]
+    assert live_device["identity_contract"] == "controller_identity.v1"
+    assert live_device["identity_quality"] == identity_quality
+    assert live_device["device_id"] == live_device["controller_interface_id"]
+    assert evidence["binding_contract"] == "controller_binding_proof.v1"
+    assert re.fullmatch(r"[0-9a-f]{64}", evidence["binding_digest"])
+    assert re.fullmatch(r"[0-9a-f]{64}", evidence["source_policy_digest"])
+
+
+def test_live_roster_keeps_raw_identity_and_sdl_evidence_private(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    raw_values = {
+        "container": "RAW-CONTAINER-MUST-NOT-LEAK",
+        "path": r"RAW\\USB\\PATH-MUST-NOT-LEAK",
+        "guid": "0123456789abcdef0123456789abcdef",
+        "mapping": {"a": "b314159", "leftx": "a271828"},
+    }
+    device = _live_wizard_device(
+        "private-proof-pad",
+        _controller_identity={
+            "container_id": raw_values["container"],
+            "interface_path": raw_values["path"],
+            "presence_contract": "controller_hotplug_presence.v1",
+            "presence_proof_method": "controlled_endpoint_cycle.v1",
+            "presence_proof_player": 1,
+            "presence_proof_digest": hashlib.sha256(b"private-proof-pad").hexdigest(),
+        },
+        _wizard_sdl_identity={
+            "sdl_guid": raw_values["guid"],
+            "sdl_instance_id": 314159,
+            "sdl_controller_mapping": raw_values["mapping"],
+        },
+    )
+
+    result = _resolve_roster(manager, device)
+
+    assert result["status"] == "ready"
+    serialized = json.dumps(result, sort_keys=True)
+    for raw_value in (
+        raw_values["container"],
+        raw_values["path"],
+        raw_values["guid"],
+        "314159",
+        "b314159",
+        "a271828",
+    ):
+        assert raw_value not in serialized
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"identity_contract": "controller_identity.v0"},
+        {"physical_device_id": "raw-physical-id"},
+        {"controller_interface_id": "raw-interface-id"},
+        {"device_id": "does-not-match-controller-interface-id"},
+        {"identity_quality": "unknown"},
+        {"_controller_identity": None},
+        {"_controller_identity": {}},
+        {"_wizard_sdl_identity": None},
+        {"_wizard_sdl_identity": {"sdl_guid": "not-a-guid", "sdl_instance_id": 2}},
+        {"_wizard_sdl_identity": {"sdl_guid": "0" * 32, "sdl_instance_id": -1}},
+    ],
+)
+def test_live_roster_rejects_malformed_identity_or_sdl_proof(tmp_path, overrides):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("malformed-proof-pad", **overrides)
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code=(
+            "controller_presence_proof_required"
+            if "_controller_identity" in overrides
+            else "live_binding_incomplete"
+        ),
+    )
+
+
+def test_live_roster_requires_proof_for_distinct_identity_sharing_chuck_ordinal(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    chuck_slot = _live_wizard_device(
+        "chuck-slot-zero",
+        joystick_index=0,
+        controller_domain="controller_chuck",
+        suggested_role="arcade_encoder",
+    )
+    unclassified_shadow = _live_wizard_device(
+        "unclassified-shadow",
+        joystick_index=0,
+        controller_domain="",
+        suggested_role="gamepad",
+    )
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, unclassified_shadow["device_id"])],
+        devices=[chuck_slot, unclassified_shadow],
+    )
+
+    assert result["status"] == "ready"
+    assert result["players"][0]["binding_evidence"]["binding_contract"] == (
+        "controller_binding_proof.v1"
+    )
+    assert (
+        result["players"][0]["live_device"]["physical_device_id"]
+        != chuck_slot["physical_device_id"]
+    )
+
+
+def test_live_roster_performs_one_fresh_server_scan(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("fresh-live-pad")
+
+    with patch("backend.services.device_scanner.scan_devices", return_value=[device]) as scan:
+        result = manager.resolve_live_device_roster(
+            [_player_selection(1, device["device_id"])],
+        )
+
+    assert result["status"] == "ready"
+    scan.assert_called_once_with()
+
+
+def test_live_roster_treats_fresh_scan_presence_as_connected(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("fresh-presence-pad")
+    device.pop("connected")
+
+    with patch("backend.services.device_scanner.scan_devices", return_value=[device]):
+        result = manager.resolve_live_device_roster(
+            [_player_selection(1, device["device_id"])],
+        )
+
+    assert result["status"] == "ready"
+    assert result["players"][0]["live_device"]["connected"] is True
+
+
+@pytest.mark.parametrize("connected", [None, False])
+def test_live_roster_requires_injected_snapshot_to_assert_connected(tmp_path, connected):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("injected-connection-pad", connected=connected)
+    if connected is None:
+        device.pop("connected")
+
+    result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="live_rebind_required",
+    )
+
+
+def test_live_roster_rejects_explicit_disconnected_fresh_scan_row(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("fresh-disconnected-pad", connected=False)
+
+    with patch("backend.services.device_scanner.scan_devices", return_value=[device]):
+        result = manager.resolve_live_device_roster(
+            [_player_selection(1, device["device_id"])],
+        )
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="live_rebind_required",
+    )
+
+
+def test_live_roster_fails_closed_when_exclusion_policy_is_unreadable(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("exclusion-warning-pad")
+
+    with patch(
+        "backend.services.console_wizard_manager.gamepad_prefs.read_wizard_cabinet_exclusions",
+        return_value={
+            "status": "ok",
+            "source": "none",
+            "exclusions": [],
+            "warning": "cabinet exclusions could not be read",
+        },
+    ):
+        result = _resolve_roster(manager, device)
+
+    _assert_roster_blocked(
+        result,
+        status="blocked",
+        code="device_ownership_unproven",
+    )
+
+
+def test_live_roster_binding_digest_is_scan_order_stable_and_policy_bound(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    selected = _live_wizard_device("selected-policy-pad", joystick_index=1)
+    pacto = _live_wizard_device(
+        "policy-pacto",
+        joystick_index=0,
+        controller_domain="controller_chuck",
+        suggested_role="arcade_encoder",
+        product="PactoTech 2000T",
+        name="PactoTech 2000T",
+    )
+    selection = [_player_selection(1, selected["device_id"])]
+
+    forward = manager.resolve_live_device_roster(selection, devices=[selected, pacto])
+    reversed_scan = manager.resolve_live_device_roster(selection, devices=[pacto, selected])
+    without_pacto = manager.resolve_live_device_roster(selection, devices=[selected])
+
+    assert forward["status"] == reversed_scan["status"] == without_pacto["status"] == "ready"
+    forward_evidence = forward["players"][0]["binding_evidence"]
+    reversed_evidence = reversed_scan["players"][0]["binding_evidence"]
+    without_evidence = without_pacto["players"][0]["binding_evidence"]
+    assert forward_evidence["source_policy_digest"] == reversed_evidence["source_policy_digest"]
+    assert forward_evidence["binding_digest"] == reversed_evidence["binding_digest"]
+    assert forward_evidence["source_policy_digest"] != without_evidence["source_policy_digest"]
+    assert forward_evidence["binding_digest"] != without_evidence["binding_digest"]
+
+
+@pytest.mark.parametrize(
+    ("selections", "expected_code"),
+    [
+        (None, "device_selection_required"),
+        ([], "device_selection_required"),
+        ([{"player": 1}], "invalid_player_roster"),
+        ([{"player": 1, "device_id": ""}], "device_selection_required"),
+        ([_player_selection(2, "pad-2")], "invalid_player_roster"),
+        (
+            [_player_selection(2, "pad-2"), _player_selection(1, "pad-1")],
+            "invalid_player_roster",
+        ),
+        (
+            [_player_selection(1, "pad-1"), _player_selection(1, "pad-2")],
+            "invalid_player_roster",
+        ),
+        (
+            [{"player": "1", "device_id": "pad-1"}],
+            "invalid_player_roster",
+        ),
+        (
+            [{"player": True, "device_id": "pad-1"}],
+            "invalid_player_roster",
+        ),
+        (
+            [{"player": 1, "device_id": "pad-1", "joystick_index": 0}],
+            "invalid_player_roster",
+        ),
+        (
+            [
+                _player_selection(1, "pad-1"),
+                _player_selection(2, "pad-2"),
+                _player_selection(3, "pad-3"),
+            ],
+            "invalid_player_roster",
+        ),
+    ],
+)
+def test_live_roster_rejects_noncanonical_or_implicit_player_selections(
+    tmp_path,
+    selections,
+    expected_code,
+):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    devices = [
+        _live_wizard_device("pad-1", joystick_index=0),
+        _live_wizard_device("pad-2", joystick_index=1),
+        _live_wizard_device("pad-3", joystick_index=2),
+    ]
+
+    result = manager.resolve_live_device_roster(selections, devices=devices)
+
+    _assert_roster_blocked(result, status="blocked", code=expected_code)
+
+
+@pytest.mark.parametrize("case", ["unknown", "offline", "saved"])
+def test_live_roster_requires_each_selector_to_resolve_live_without_fallback(tmp_path, case):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    fallback = _live_wizard_device("fallback-live-pad")
+    selected_id = "missing-pad"
+    devices = [fallback]
+    if case == "offline":
+        offline = _live_wizard_device("offline-pad", connected=False, joystick_index=1)
+        selected_id = offline["device_id"]
+        devices.append(offline)
+    elif case == "saved":
+        selected_id = "saved-gamepad-preferences"
+        devices.append(
+            _live_wizard_device(
+                selected_id,
+                joystick_index=1,
+                source="saved_gamepad_preferences",
+            )
+        )
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, selected_id)],
+        devices=devices,
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="live_rebind_required",
+    )
+
+
+@pytest.mark.parametrize("duplicate_kind", ["device_id", "physical_id", "live_slot"])
+def test_live_roster_rejects_duplicate_physical_bindings(tmp_path, duplicate_kind):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    p1 = _live_wizard_device("pad-1", interface="xinput", joystick_index=0)
+    if duplicate_kind == "device_id":
+        p2 = p1
+        selections = [
+            _player_selection(1, p1["device_id"]),
+            _player_selection(2, p1["device_id"]),
+        ]
+        devices = [p1]
+    elif duplicate_kind == "physical_id":
+        p2 = _live_wizard_device(
+            "pad-2",
+            interface="xinput",
+            joystick_index=1,
+            physical_label="pad-1",
+            presence_proof_player=2,
+        )
+        selections = [
+            _player_selection(1, p1["device_id"]),
+            _player_selection(2, p2["device_id"]),
+        ]
+        devices = [p1, p2]
+    else:
+        p2 = _live_wizard_device(
+            "pad-2",
+            interface="xinput",
+            joystick_index=0,
+            presence_proof_player=2,
+        )
+        selections = [
+            _player_selection(1, p1["device_id"]),
+            _player_selection(2, p2["device_id"]),
+        ]
+        devices = [p1, p2]
+
+    result = manager.resolve_live_device_roster(selections, devices=devices)
+
+    _assert_roster_blocked(
+        result,
+        status="blocked",
+        code="duplicate_device_binding",
+    )
+
+
+@pytest.mark.parametrize(
+    ("device", "expected_code"),
+    [
+        (
+            _live_wizard_device(
+                "chuck-board",
+                controller_domain="controller_chuck",
+                suggested_role="arcade_encoder",
+                product="PactoTech 2000T",
+                name="PactoTech 2000T",
+            ),
+            "controller_chuck_owned",
+        ),
+        (
+            _live_wizard_device(
+                "led-board",
+                controller_domain="led_blinky",
+                suggested_role="led_controller",
+                product="LED-Wiz",
+                name="LED-Wiz",
+            ),
+            "led_blinky_owned",
+        ),
+        (
+            _live_wizard_device(
+                "conflicting-led-board",
+                controller_domain="controller_wizard",
+                suggested_role="gamepad",
+                device_class="led_controller",
+            ),
+            "led_blinky_owned",
+        ),
+        (
+            _live_wizard_device(
+                "conflicting-chuck-board",
+                controller_domain="controller_wizard",
+                suggested_role="gamepad",
+                device_class="cabinet_encoder",
+                encoder_board={"registry_id": "pactotech_2000t"},
+            ),
+            "controller_chuck_owned",
+        ),
+        (
+            _live_wizard_device(
+                "ambiguous-xinput",
+                controller_domain="",
+                suggested_role="gamepad",
+                product="Generic XInput Device",
+                name="Generic XInput Device",
+                identity_ambiguous=True,
+            ),
+            "device_ownership_unproven",
+        ),
+    ],
+)
+def test_live_roster_rejects_foreign_or_unproven_ownership(tmp_path, device, expected_code):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, device["device_id"])],
+        devices=[device],
+    )
+
+    _assert_roster_blocked(result, status="blocked", code=expected_code)
+
+
+def test_live_roster_rejects_active_user_exclusions(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("excluded-pad")
+
+    with patch(
+        "backend.services.console_wizard_manager.gamepad_prefs.wizard_device_is_excluded",
+        return_value={"action": "ignore_on_this_cabinet"},
+    ):
+        result = manager.resolve_live_device_roster(
+            [_player_selection(1, device["device_id"])],
+            devices=[device],
+            user_profile_id="operator",
+        )
+
+    _assert_roster_blocked(result, status="blocked", code="device_excluded")
+
+
+@pytest.mark.parametrize(
+    "incomplete_fields",
+    [
+        {"interface": ""},
+        {"joystick_index": None},
+        {"joystick_index": -1},
+        {"joystick_index": "0"},
+        {"xinput": "yes"},
+        {"name": "", "product": ""},
+    ],
+)
+def test_live_roster_rejects_incomplete_live_binding_evidence(tmp_path, incomplete_fields):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("incomplete-pad", **incomplete_fields)
+
+    result = manager.resolve_live_device_roster(
+        [_player_selection(1, device["device_id"])],
+        devices=[device],
+    )
+
+    _assert_roster_blocked(
+        result,
+        status="rebind_required",
+        code="live_binding_incomplete",
+    )
+
+
+def test_live_roster_fails_closed_when_device_scan_fails(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+
+    with patch(
+        "backend.services.device_scanner.scan_devices",
+        side_effect=RuntimeError("scanner offline"),
+    ):
+        result = manager.resolve_live_device_roster(
+            [_player_selection(1, "selected-pad")],
+        )
+
+    _assert_roster_blocked(result, status="blocked", code="device_scan_failed")
+
+
+def test_active_selector_is_exact_and_never_substituted(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    fallback = _live_wizard_device("first-live-pad", joystick_index=0)
+    selected = _live_wizard_device("operator-selected-pad", joystick_index=1)
+
+    exact = manager._select_auto_configure_device(
+        device_id=selected["device_id"],
+        devices=[fallback, selected],
+    )
+    missing = manager._select_auto_configure_device(
+        device_id=None,
+        devices=[fallback, selected],
+    )
+    stale = manager._select_auto_configure_device(
+        device_id="offline-or-unknown-pad",
+        devices=[fallback, selected],
+    )
+
+    assert exact["status"] == "selected"
+    assert exact["device"]["device_id"] == selected["device_id"]
+    assert missing["status"] == "device_selection_required"
+    assert missing["device"] is None
+    assert stale["status"] == "rebind_required"
+    assert stale["device"] is None
+
+
+def test_live_roster_never_uses_chuck_controls_json_as_device_authority(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("selected-live-pad")
+    controls_path = tmp_path / "config" / "mappings" / "controls.json"
+    controls_path.parent.mkdir(parents=True)
+    controls_path.write_text(
+        json.dumps({"mappings": _complete_controls(), "device_id": "poison-fallback"}),
+        encoding="utf-8",
+    )
+
+    with patch.object(
+        manager.mapping_service,
+        "load_current",
+        side_effect=AssertionError("roster touched controls.json"),
+    ), patch.object(
+        manager,
+        "_controls_summary",
+        side_effect=AssertionError("roster summarized controls.json"),
+    ):
+        result = manager.resolve_live_device_roster(
+            [_player_selection(1, device["device_id"])],
+            devices=[device],
+        )
+
+    assert result["status"] == "ready"
+    assert result["players"][0]["live_device"]["device_id"] == device["device_id"]
+
+
+def _revalidate_roster(manager, expected_roster, devices):
+    with patch("backend.services.device_scanner.scan_devices", return_value=devices):
+        return manager.setup_transaction_revalidate_preview(
+            {
+                "user_profile_id": "operator",
+                "resolved_roster": expected_roster,
+            }
+        )
+
+
+def test_live_roster_revalidation_accepts_unchanged_binding_proof(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    p1 = _live_wizard_device("unchanged-p1", joystick_index=0)
+    p2 = _live_wizard_device("unchanged-p2", joystick_index=1)
+    preview = _resolve_roster(manager, p1, p2)
+
+    result = _revalidate_roster(manager, preview["players"], [p2, p1])
+
+    assert result["status"] == "ready"
+    assert result["blockers"] == []
+
+
+def test_live_roster_revalidation_rejects_legacy_preview_without_digest(tmp_path):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    device = _live_wizard_device("legacy-preview-pad")
+    preview = _resolve_roster(manager, device)
+    legacy_roster = deepcopy(preview["players"])
+    legacy_roster[0]["binding_evidence"].pop("binding_digest")
+
+    result = _revalidate_roster(manager, legacy_roster, [device])
+
+    _assert_roster_blocked(
+        {
+            "status": result["status"],
+            "binding_mode": "server_resolved_live",
+            "players": [],
+            "blockers": result["blockers"],
+        },
+        status="blocked",
+        code="live_rebind_required",
+    )
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "physical_identity",
+        "controller_interface_evidence",
+        "identity_quality",
+        "transport",
+        "slot",
+        "sdl_identity",
+        "ownership",
+        "source_policy",
+        "player_assignment",
+    ],
+)
+def test_live_roster_revalidation_rejects_identity_and_policy_drift(tmp_path, drift):
+    manager = ConsoleWizardManager(tmp_path, _mock_manifest())
+    p1 = _live_wizard_device("drift-p1", joystick_index=0)
+    p2 = _live_wizard_device("drift-p2", joystick_index=1)
+    preview = _resolve_roster(manager, p1, p2)
+    expected_roster = deepcopy(preview["players"])
+    current_devices = [p1, p2]
+
+    if drift == "physical_identity":
+        p1["physical_device_id"] = _opaque_controller_id(
+            "controller-physical", "replacement-body"
+        )
+    elif drift == "controller_interface_evidence":
+        p1._controller_identity = {
+            **p1._controller_identity,
+            "raw_container_id": "private-container-drift-p1",
+            "raw_interface_path": "different-private-interface-path",
+        }
+    elif drift == "identity_quality":
+        p1["identity_quality"] = "port_bound"
+    elif drift == "transport":
+        p1["interface"] = "sdl"
+    elif drift == "slot":
+        p1["joystick_index"] = 4
+    elif drift == "sdl_identity":
+        p1._wizard_sdl_identity = {
+            **p1._wizard_sdl_identity,
+            "sdl_instance_id": p1._wizard_sdl_identity["sdl_instance_id"] + 1,
+        }
+    elif drift == "ownership":
+        p1["controller_domain"] = ""
+    elif drift == "source_policy":
+        current_devices.append(
+            _live_wizard_device(
+                "new-pacto-policy-row",
+                joystick_index=7,
+                controller_domain="controller_chuck",
+                suggested_role="arcade_encoder",
+                product="PactoTech 2000T",
+                name="PactoTech 2000T",
+            )
+        )
+    else:
+        expected_roster = [deepcopy(expected_roster[1]), deepcopy(expected_roster[0])]
+        expected_roster[0]["player"] = 1
+        expected_roster[1]["player"] = 2
+
+    result = _revalidate_roster(manager, expected_roster, current_devices)
+
+    assert result["status"] == "blocked"
+    assert [blocker["code"] for blocker in result["blockers"]] == [
+        (
+            "controller_presence_proof_required"
+            if drift == "player_assignment"
+            else "live_binding_changed"
+        )
+    ]
 
 
 def test_profiles_and_registry_domains_are_classified(tmp_path):

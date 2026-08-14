@@ -8,6 +8,7 @@ button mappings, analog deadzone configuration, and hotkey assignments.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -36,6 +37,205 @@ class HotkeyMapping:
     screenshot: str = "6+3"   # Select + Y
     pause: str = "6+9"        # Select + Guide/Home
     reset: str = "6+2"        # Select + X
+
+
+_GLOBAL_HOTKEY_SUFFIXES = (
+    "enable_hotkey",
+    "menu_toggle",
+    "save_state",
+    "load_state",
+    "screenshot",
+    "pause_toggle",
+    "reset",
+    "fast_forward",
+    "rewind",
+    "exit_emulator",
+    "state_slot",
+    "shader_",
+    "cheat_",
+    "recording_",
+    "ai_service",
+    "netplay_",
+)
+
+_NATIVE_MAPPING_KEYS = frozenset({
+    "up", "down", "left", "right",
+    "a", "b", "x", "y",
+    "l", "r", "zl", "zr",
+    "select", "start", "l3", "r3",
+})
+
+
+def _is_ascii_digits(value: str) -> bool:
+    return value.isascii() and value.isdigit()
+
+
+def _mapping_suffix(key: str) -> Optional[str]:
+    """Return the control suffix for supported profile-template keys."""
+    if key.startswith("input_player1_"):
+        return key[len("input_player1_"):]
+    if key.startswith("input_player"):
+        return None
+    if key.startswith("input_"):
+        return key[len("input_"):]
+    return None
+
+
+def _is_global_hotkey_key(key: str) -> bool:
+    suffix = _mapping_suffix(key)
+    return bool(suffix and suffix.startswith(_GLOBAL_HOTKEY_SUFFIXES))
+
+
+def _player_mapping_key(key: str, player: int) -> Optional[str]:
+    """Scope an unscoped or player-one template key to ``player``."""
+    suffix = _mapping_suffix(key)
+    if not suffix or not suffix.endswith(("_btn", "_axis")):
+        return None
+    return f"input_player{player}_{suffix}"
+
+
+def _validated_profile_defaults(profile: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(profile, dict):
+        raise RetroArchConfigError("Controller profile must be an object")
+    if not isinstance(profile.get("name"), str) or not profile["name"].strip():
+        raise RetroArchConfigError("Profile missing required field: name")
+    defaults = profile.get("retroarch_defaults")
+    if not isinstance(defaults, dict) or not defaults:
+        raise RetroArchConfigError("Profile has no supported retroarch_defaults")
+    return defaults
+
+
+def build_retroarch_player_mapping(
+    profile: Dict[str, Any],
+    *,
+    player: int,
+    mappings: Dict[str, Any],
+    deadzone: float,
+    joystick_index: int,
+) -> Dict[str, str]:
+    """Build one native RetroArch P1/P2 mapping without global authority.
+
+    Controller profiles are templates: their unscoped ``input_*`` keys and
+    legacy ``input_player1_*`` keys are both projected into the requested
+    player namespace. Device identity remains server-owned, so only the
+    supplied, validated joystick index is emitted.
+    """
+    defaults = _validated_profile_defaults(profile)
+    if isinstance(player, bool) or player not in (1, 2):
+        raise RetroArchValidationError(f"Player number must be 1 or 2, got {player}")
+    if not isinstance(mappings, dict):
+        raise RetroArchValidationError("Mappings must be an object")
+    unknown_mappings = set(mappings) - _NATIVE_MAPPING_KEYS
+    if unknown_mappings:
+        raise RetroArchValidationError(
+            "Mappings contain unsupported controls: " + ", ".join(sorted(unknown_mappings))
+        )
+    for logical_key, raw_value in mappings.items():
+        valid = type(raw_value) is int and raw_value >= 0
+        if isinstance(raw_value, str):
+            normalized = raw_value.strip().lower()
+            parts = normalized.split("-")
+            valid = _is_ascii_digits(normalized) or (
+                len(parts) == 3
+                and parts[0] == "axis"
+                and _is_ascii_digits(parts[1])
+                and parts[2] in {"neg", "pos"}
+            )
+        if not valid:
+            raise RetroArchValidationError(
+                f"Mapping {logical_key} must be a nonnegative button index or axis-N-neg/pos"
+            )
+    if isinstance(joystick_index, bool) or not isinstance(joystick_index, int) or joystick_index < 0:
+        raise RetroArchValidationError("Joystick index must be a nonnegative integer")
+    if isinstance(deadzone, bool) or not isinstance(deadzone, (int, float)):
+        raise RetroArchValidationError("Deadzone must be a number")
+    normalized_deadzone = float(deadzone)
+    if not math.isfinite(normalized_deadzone) or not 0.0 <= normalized_deadzone <= 1.0:
+        raise RetroArchValidationError("Deadzone must be between 0 and 1")
+
+    player_mappings: Dict[str, Any] = {}
+    for key, value in defaults.items():
+        if not isinstance(key, str) or key == "input_device" or _is_global_hotkey_key(key):
+            continue
+        scoped_key = _player_mapping_key(key, player)
+        if scoped_key is None:
+            continue
+        if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
+            raise RetroArchConfigError(f"Invalid RetroArch mapping value for {key}")
+        text_value = str(value).strip()
+        if not text_value:
+            raise RetroArchConfigError(f"Invalid RetroArch mapping value for {key}")
+        player_mappings[scoped_key] = text_value
+
+    if not player_mappings:
+        raise RetroArchConfigError("Profile has no supported RetroArch controls")
+
+    player_mappings = _apply_custom_mapping_overrides(
+        player_mappings,
+        mappings,
+        player=player,
+    )
+
+    deadzone_text = format(normalized_deadzone, ".15g")
+    axes = profile.get("axes", {})
+    if axes is not None and not isinstance(axes, dict):
+        raise RetroArchConfigError("Profile axes must be an object")
+    if isinstance(axes, dict):
+        stick_axes = {
+            "left_stick_x": ("l", "x"),
+            "left_stick_y": ("l", "y"),
+            "right_stick_x": ("r", "x"),
+            "right_stick_y": ("r", "y"),
+        }
+        for axis_name, (stick, direction) in stick_axes.items():
+            if axis_name not in axes:
+                continue
+            axis_data = axes[axis_name]
+            if not isinstance(axis_data, dict):
+                raise RetroArchConfigError(f"Profile axis {axis_name} must be an object")
+            axis_index = axis_data.get("index")
+            if isinstance(axis_index, bool) or not isinstance(axis_index, int) or axis_index < 0:
+                raise RetroArchConfigError(f"Profile axis {axis_name} has an invalid index")
+            axis_prefix = f"input_player{player}_{stick}_{direction}"
+            player_mappings[f"{axis_prefix}_minus_axis"] = f"-{axis_index}"
+            player_mappings[f"{axis_prefix}_plus_axis"] = f"+{axis_index}"
+
+        if "left_stick_x" in axes or "left_stick_y" in axes:
+            player_mappings[f"input_player{player}_analog_dpad_mode"] = "0"
+            player_mappings[f"input_player{player}_l_x_deadzone"] = deadzone_text
+            player_mappings[f"input_player{player}_l_y_deadzone"] = deadzone_text
+        if "right_stick_x" in axes or "right_stick_y" in axes:
+            player_mappings[f"input_player{player}_r_x_deadzone"] = deadzone_text
+            player_mappings[f"input_player{player}_r_y_deadzone"] = deadzone_text
+
+    player_mappings[f"input_player{player}_joypad_index"] = str(joystick_index)
+
+    # An omitted opposite form can leave a stale live binding active. Emit a
+    # neutral counterpart for every button/axis binding and fail closed if a
+    # malformed profile activates both forms for the same control.
+    for key in tuple(player_mappings):
+        if key.endswith("_btn"):
+            stem = key[:-4]
+            opposite = f"{stem}_axis"
+        elif key.endswith("_axis"):
+            stem = key[:-5]
+            opposite = f"{stem}_btn"
+        else:
+            continue
+        # RetroArch analog-stick directions have only native +/- axis forms;
+        # synthesizing *_minus_btn or *_plus_btn would create false readback
+        # evidence for keys the runtime does not consume.
+        if stem.endswith(("_minus", "_plus")):
+            continue
+        if (
+            opposite in player_mappings
+            and player_mappings[key] != "nul"
+            and player_mappings[opposite] != "nul"
+        ):
+            raise RetroArchConfigError(f"Profile has conflicting RetroArch forms for {key}")
+        player_mappings.setdefault(opposite, "nul")
+
+    return {key: str(player_mappings[key]) for key in sorted(player_mappings)}
 
 
 def generate_retroarch_config(
@@ -78,12 +278,7 @@ def generate_retroarch_config(
             )
 
         # Validate profile structure
-        required_keys = ['name', 'retroarch_defaults']
-        missing_keys = [key for key in required_keys if key not in profile]
-        if missing_keys:
-            raise RetroArchConfigError(
-                f"Profile missing required keys: {', '.join(missing_keys)}"
-            )
+        retroarch_defaults = _validated_profile_defaults(profile)
 
         # Start building config lines
         config_lines = []
@@ -101,12 +296,6 @@ def generate_retroarch_config(
         device_name = profile.get('name', 'Unknown Controller')
         config_lines.append(f'input_device = "{device_name}"')
         config_lines.append("")
-
-        # Get RetroArch defaults from profile
-        retroarch_defaults = profile.get('retroarch_defaults', {})
-
-        if not retroarch_defaults:
-            logger.warning(f"Profile {profile.get('profile_id')} has no retroarch_defaults")
 
         # Hotkey keys that will be generated separately
         HOTKEY_KEYS = {
@@ -129,15 +318,18 @@ def generate_retroarch_config(
                 continue
 
             # Skip hotkey keys if we're generating them separately
-            if include_hotkeys and key in HOTKEY_KEYS:
+            if include_hotkeys and _is_global_hotkey_key(key):
+                continue
+            if not include_hotkeys and key in HOTKEY_KEYS:
+                player_mappings[key] = value
                 continue
 
-            # Replace player1 with actual player number
-            if 'player1' in key:
-                new_key = key.replace('player1', f'player{player}')
+            # Scope both real unscoped profiles and legacy player-one
+            # templates. Global hotkeys intentionally retain their legacy
+            # behavior when include_hotkeys is false.
+            new_key = _player_mapping_key(key, player)
+            if new_key:
                 player_mappings[new_key] = value
-            else:
-                player_mappings[key] = value
 
         player_mappings = _apply_custom_mapping_overrides(
             player_mappings,
@@ -257,7 +449,7 @@ def _normalize_mapping_value(value: Any) -> Optional[tuple[str, str]]:
 
     if isinstance(value, str):
         raw = value.strip().lower()
-        if raw.isdigit():
+        if _is_ascii_digits(raw):
             return ("btn", raw)
         if raw.startswith('axis-'):
             remainder = raw[len('axis-'):]
@@ -265,7 +457,7 @@ def _normalize_mapping_value(value: Any) -> Optional[tuple[str, str]]:
                 axis_index, direction = remainder.rsplit('-', 1)
             except ValueError:
                 return None
-            if axis_index.isdigit() and direction in {'neg', 'pos'}:
+            if _is_ascii_digits(axis_index) and direction in {'neg', 'pos'}:
                 prefix = '-' if direction == 'neg' else '+'
                 return ("axis", f"{prefix}{axis_index}")
 

@@ -416,10 +416,12 @@ test('out-of-sync Chuck status is context, not a casual greeting action', async 
     );
 });
 
-test('Wiz prompt and knowledge preserve current PCSX2 route and action boundaries', () => {
+test('Wiz prompt, setup route, and Engineering Bay action boundaries stay current', () => {
     const prompt = readRepoSource('prompts/controller_wizard.prompt');
     const knowledge = readRepoSource('prompts/wiz_knowledge.md');
     const sidebarSource = readFileSync(new URL('../../_kit/EngineeringBaySidebar.jsx', import.meta.url), 'utf8');
+    const contextSource = readWizardSource('wizContextAssembler.js');
+    const autoConfigureSource = readWizardSource('AutoConfigureSection.jsx');
 
     assert.match(prompt, /\/api\/local\/wiz\/chat/);
     assert.match(prompt, /LaunchBox\/Emulators\/PCSX2\/inis\/PCSX2\.ini/);
@@ -443,9 +445,16 @@ test('Wiz prompt and knowledge preserve current PCSX2 route and action boundarie
         'active Wiz knowledge should not describe TeknoParrot as supported',
     );
 
-    assert.match(sidebarSource, /Console Wizard auto-configure all/);
-    assert.match(sidebarSource, /\/api\/local\/console_wizard\/auto-configure-all/);
-    assert.match(sidebarSource, /Action endpoint is not on the Diagnostic Mode allowlist/);
+    assert.doesNotMatch(sidebarSource, /auto-configure-all/);
+    assert.doesNotMatch(contextSource, /auto-configure-all/);
+    assert.match(contextSource, /Configure All Wizard Targets/);
+    assert.doesNotMatch(contextSource, /Guide user through Scan \/ Preview \/ Apply flow/);
+    assert.match(autoConfigureSource, /\$\{API_BASE\}\/setup\/configure-all/);
+    assert.match(
+        sidebarSource,
+        /const rule = ACTION_ENDPOINT_RULES\.find\(entry => entry\.pattern\.test\(pathname\)\);\s*if \(!rule\) \{\s*return \{ ok: false, reason: `Action endpoint is not on the Diagnostic Mode allowlist: \$\{pathname\}` \};/,
+        'unlisted endpoints, including the retired legacy route, must be rejected',
+    );
 });
 
 test('cabinet-context keeps hidden domain audit truth without making it actionable', async () => {

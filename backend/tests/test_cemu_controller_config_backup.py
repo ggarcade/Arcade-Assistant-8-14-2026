@@ -6,7 +6,10 @@ import json
 from pathlib import Path
 
 import backend.services.cemu_controller_config_backup as cemu_backup
-from backend.services.cemu_controller_config_backup import backup_cemu_controller_config
+from backend.services.cemu_controller_config_backup import (
+    backup_cemu_controller_config,
+    backup_cemu_native_controller_profile_pair,
+)
 from backend.services.console_wizard_domains import LIVE_WRITE_DOMAIN_IDS
 
 
@@ -62,6 +65,64 @@ def _write_settings(root: Path, text: str = SETTINGS_XML) -> Path:
     path.parent.mkdir(parents=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def _native_profile_xml(profile_type: str, slot: int) -> str:
+    entries = "\n".join(
+        f"      <entry><mapping>{mapping_id}</mapping><button>{mapping_id}</button></entry>"
+        for mapping_id in (*range(1, 11), *range(12, 26))
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<emulated_controller>\n"
+        f"  <type>{profile_type}</type>\n"
+        "  <controller>\n"
+        "    <api>XInput</api>\n"
+        f"    <uuid>{slot}</uuid>\n"
+        f"    <display_name>Controller {slot + 1}</display_name>\n"
+        "    <mappings>\n"
+        f"{entries}\n"
+        "    </mappings>\n"
+        "  </controller>\n"
+        "</emulated_controller>\n"
+    )
+
+
+def _write_native_pair(root: Path) -> dict[str, Path]:
+    profile_root = root / "LaunchBox" / "Emulators" / "Cemu" / "controllerProfiles"
+    profile_root.mkdir(parents=True, exist_ok=True)
+    paths = {
+        "controller0.xml": profile_root / "controller0.xml",
+        "controller1.xml": profile_root / "controller1.xml",
+    }
+    paths["controller0.xml"].write_text(
+        _native_profile_xml("Wii U GamePad", 0),
+        encoding="utf-8",
+    )
+    paths["controller1.xml"].write_text(
+        _native_profile_xml("Wii U Pro Controller", 1),
+        encoding="utf-8",
+    )
+    return paths
+
+
+def _expected_native_pair_hashes(paths: dict[str, Path]) -> dict[str, str]:
+    return {
+        profile_id: hashlib.sha256(path.read_bytes()).hexdigest()
+        for profile_id, path in paths.items()
+    }
+
+
+def _backup_native_pair(root: Path, paths: dict[str, Path], **kwargs):
+    return backup_cemu_native_controller_profile_pair(
+        root,
+        expected_sha256_by_profile=kwargs.pop(
+            "expected_sha256_by_profile",
+            _expected_native_pair_hashes(paths),
+        ),
+        running_process_names=kwargs.pop("running_process_names", []),
+        **kwargs,
+    )
 
 
 def _freeze_time(monkeypatch) -> None:
@@ -481,6 +542,274 @@ def test_no_apply_or_restore_behavior(tmp_path):
     assert not any(name.startswith("restore") for name in public_names)
 
 
+def test_native_pair_backup_is_durable_private_and_manifest_last(tmp_path, monkeypatch):
+    _freeze_time(monkeypatch)
+    settings_path = _write_settings(tmp_path)
+    settings_before = settings_path.read_bytes()
+    paths = _write_native_pair(tmp_path)
+    source_bytes = {profile_id: path.read_bytes() for profile_id, path in paths.items()}
+    writes = []
+    fsync_calls = []
+    original_write = cemu_backup._write_bytes_exclusive_durable
+    original_fsync = cemu_backup.os.fsync
+
+    def observe_write(path, value):
+        writes.append(Path(path).name)
+        return original_write(path, value)
+
+    def observe_fsync(file_descriptor):
+        fsync_calls.append(file_descriptor)
+        return original_fsync(file_descriptor)
+
+    monkeypatch.setattr(cemu_backup, "_write_bytes_exclusive_durable", observe_write)
+    monkeypatch.setattr(cemu_backup.os, "fsync", observe_fsync)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "backed_up"
+    assert result["backup_written"] is True
+    assert result["manifest_written"] is True
+    assert result["settings_xml_targeted"] is False
+    assert writes == ["controller0.xml.bak", "controller1.xml.bak", "manifest.json"]
+    assert len(fsync_calls) == 3
+    assert settings_path.read_bytes() == settings_before
+
+    manifest_path = tmp_path / result["manifest_relative_path"]
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    assert result["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
+    assert manifest["backup_schema"] == "cemu_native_controller_profile_pair_backup.v1"
+    assert manifest["resolver_schema"] == "cemu_native_controller_profile_pair.v1"
+    assert manifest["settings_xml_targeted"] is False
+    assert manifest["cemu_process_running"] is False
+    assert manifest["pair_digest"] == result["pair_digest"]
+    assert manifest["targets"] == result["targets"]
+    assert [target["profile_id"] for target in manifest["targets"]] == [
+        "controller0.xml",
+        "controller1.xml",
+    ]
+    assert [target["profile_type"] for target in manifest["targets"]] == [
+        "Wii U GamePad",
+        "Wii U Pro Controller",
+    ]
+    assert [target["player"] for target in manifest["targets"]] == [1, 2]
+    assert str(tmp_path.resolve()) not in manifest_bytes.decode("utf-8")
+    assert settings_path.relative_to(tmp_path).as_posix() not in manifest_bytes.decode("utf-8")
+
+    for target in manifest["targets"]:
+        backup_path = tmp_path / target["backup_relative_path"]
+        assert backup_path.read_bytes() == source_bytes[target["profile_id"]]
+        assert target["backup_sha256"] == target["sha256_before"]
+        assert target["before_exists"] is True
+
+
+def test_native_pair_backup_requires_exact_expected_hash_contract(tmp_path):
+    paths = _write_native_pair(tmp_path)
+    invalid_contracts = (
+        {},
+        {"controller0.xml": "0" * 64},
+        {"controller0.xml": "not-a-hash", "controller1.xml": "1" * 64},
+        {
+            "controller0.xml": "0" * 64,
+            "controller1.xml": "1" * 64,
+            "controller2.xml": "2" * 64,
+        },
+    )
+
+    for invalid_contract in invalid_contracts:
+        result = _backup_native_pair(
+            tmp_path,
+            paths,
+            expected_sha256_by_profile=invalid_contract,
+        )
+        assert result["status"] == "expected_hashes_invalid"
+        assert result["backup_written"] is False
+    assert not (tmp_path / ".aa" / "backups" / "cemu" / "native_controller_profile_pair").exists()
+
+
+def test_native_pair_backup_rejects_source_drift_before_creating_artifacts(tmp_path):
+    paths = _write_native_pair(tmp_path)
+    expected = _expected_native_pair_hashes(paths)
+    paths["controller1.xml"].write_text(
+        _native_profile_xml("Wii U Pro Controller", 2),
+        encoding="utf-8",
+    )
+
+    result = _backup_native_pair(
+        tmp_path,
+        paths,
+        expected_sha256_by_profile=expected,
+    )
+
+    assert result["status"] == "source_hash_mismatch"
+    assert result["backup_written"] is False
+    assert not (tmp_path / ".aa" / "backups" / "cemu" / "native_controller_profile_pair").exists()
+
+
+def test_native_pair_backup_fails_closed_when_pair_is_missing(tmp_path):
+    paths = _write_native_pair(tmp_path)
+    expected = _expected_native_pair_hashes(paths)
+    paths["controller1.xml"].unlink()
+
+    result = backup_cemu_native_controller_profile_pair(
+        tmp_path,
+        expected_sha256_by_profile=expected,
+        running_process_names=[],
+    )
+
+    assert result["status"] == "pair_not_ready"
+    assert result["backup_written"] is False
+    assert result["settings_xml_targeted"] is False
+
+
+def test_native_pair_backup_refuses_while_cemu_is_running(tmp_path):
+    paths = _write_native_pair(tmp_path)
+
+    result = _backup_native_pair(
+        tmp_path,
+        paths,
+        running_process_names=["Cemu.exe"],
+    )
+
+    assert result["status"] == "cemu_process_running"
+    assert result["backup_written"] is False
+    assert not (tmp_path / ".aa" / "backups" / "cemu" / "native_controller_profile_pair").exists()
+
+
+def test_native_pair_backup_rejects_backup_root_escape(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    outside_name = f"outside-{tmp_path.name}"
+    monkeypatch.setattr(
+        cemu_backup,
+        "NATIVE_PAIR_BACKUP_ROOT_RELATIVE",
+        Path("..") / outside_name,
+    )
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "outside_backup_root"
+    assert result["backup_written"] is False
+    assert not (tmp_path.parent / outside_name).exists()
+
+
+def test_native_pair_second_artifact_write_failure_cleans_the_transaction(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    original_write = cemu_backup._write_bytes_exclusive_durable
+
+    def fail_second_profile(path, value):
+        if Path(path).name == "controller1.xml.bak":
+            raise OSError("P2 backup denied")
+        return original_write(path, value)
+
+    monkeypatch.setattr(cemu_backup, "_write_bytes_exclusive_durable", fail_second_profile)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "backup_write_failed"
+    assert result["cleanup_attempted"] is True
+    assert result["cleanup_succeeded"] is True
+    assert not (tmp_path / result["transaction_relative_path"]).exists()
+    assert not list(tmp_path.rglob("*.bak"))
+    assert not list(tmp_path.rglob("manifest.json"))
+
+
+def test_native_pair_second_artifact_fsync_failure_cleans_the_transaction(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    calls = 0
+    original_fsync = cemu_backup.os.fsync
+
+    def fail_second_fsync(file_descriptor):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("P2 fsync denied")
+        return original_fsync(file_descriptor)
+
+    monkeypatch.setattr(cemu_backup.os, "fsync", fail_second_fsync)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "backup_write_failed"
+    assert result["cleanup_succeeded"] is True
+    assert not (tmp_path / result["transaction_relative_path"]).exists()
+
+
+def test_native_pair_backup_readback_failure_cleans_both_artifacts(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    original_hash = cemu_backup._sha256_for_existing_file
+
+    def corrupt_p2_readback(path):
+        if Path(path).name == "controller1.xml.bak":
+            return "0" * 64
+        return original_hash(path)
+
+    monkeypatch.setattr(cemu_backup, "_sha256_for_existing_file", corrupt_p2_readback)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "backup_readback_failed"
+    assert result["cleanup_succeeded"] is True
+    assert not (tmp_path / result["transaction_relative_path"]).exists()
+
+
+def test_native_pair_manifest_failure_removes_both_verified_backups(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    original_write = cemu_backup._write_bytes_exclusive_durable
+
+    def fail_manifest(path, value):
+        if Path(path).name == "manifest.json":
+            raise OSError("manifest denied")
+        return original_write(path, value)
+
+    monkeypatch.setattr(cemu_backup, "_write_bytes_exclusive_durable", fail_manifest)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "manifest_write_failed"
+    assert result["cleanup_succeeded"] is True
+    assert not (tmp_path / result["transaction_relative_path"]).exists()
+    assert not list(tmp_path.rglob("*.bak"))
+
+
+def test_native_pair_incomplete_cleanup_is_reported_and_blocks_apply(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    original_write = cemu_backup._write_bytes_exclusive_durable
+
+    def fail_p2(path, value):
+        if Path(path).name == "controller1.xml.bak":
+            raise OSError("P2 backup denied")
+        return original_write(path, value)
+
+    monkeypatch.setattr(cemu_backup, "_write_bytes_exclusive_durable", fail_p2)
+    monkeypatch.setattr(cemu_backup, "_cleanup_native_pair_artifacts", lambda *args: False)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "backup_cleanup_failed"
+    assert result["backup_written"] is False
+    assert result["cleanup_attempted"] is True
+    assert result["cleanup_succeeded"] is False
+    assert any(warning["code"] == "backup_cleanup_failed" for warning in result["warnings"])
+
+
+def test_native_pair_backup_never_opens_live_profiles_for_write(tmp_path, monkeypatch):
+    paths = _write_native_pair(tmp_path)
+    live_targets = {path.resolve() for path in paths.values()}
+    original_open = Path.open
+
+    def reject_live_write(self, mode="r", *args, **kwargs):
+        if Path(self).resolve() in live_targets and any(flag in mode for flag in ("w", "a", "x", "+")):
+            raise AssertionError("Native Cemu profiles must remain read-only during backup")
+        return original_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", reject_live_write)
+
+    result = _backup_native_pair(tmp_path, paths)
+
+    assert result["status"] == "backed_up"
+    assert result["safety"]["writes_live_config"] is False
+
+
 def test_no_forbidden_coupling_routes_or_frontend_references():
     source = inspect.getsource(cemu_backup)
     tree = ast.parse(source)
@@ -499,8 +828,10 @@ def test_no_forbidden_coupling_routes_or_frontend_references():
         "datetime",
         "hashlib",
         "json",
+        "os",
         "pathlib",
         "typing",
+        "cemu_controller_config",
         "cemu_controller_config_preview",
         "cemu_environmental_proof",
     }
@@ -548,6 +879,7 @@ def test_code_remains_boring_explicit_and_audit_ready():
     source = inspect.getsource(cemu_backup)
 
     assert "backup_cemu_controller_config" in source
+    assert "backup_cemu_native_controller_profile_pair" in source
     assert "_candidate_validation_warning" in source
     assert "_target_path_from_candidate" in source
     assert "_first_available_backup_pair" in source

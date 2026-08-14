@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import backend.services.led_blinky_translator as translator_module
 from backend.services.led_blinky_translator import (
     GENRE_ANIMATION_CODES,
     LEDBlinkyTranslator,
@@ -15,17 +16,27 @@ from backend.services.led_blinky_translator import (
 from backend.services.led_transaction import LEDTransactionError
 
 
-def _write_active_chuck_profile(drive_root: Path, overrides=None) -> Path:
+def _write_active_chuck_profile(
+    drive_root: Path,
+    overrides=None,
+    *,
+    player_count: int = 2,
+) -> Path:
+    players = tuple(range(1, player_count + 1))
     sequences = {
         **{
             f"P{player}_BUTTON{button}": f"JOYCODE_{player}_BUTTON{button}"
-            for player in (1, 2)
-            for button in range(1, 9)
+            for player in players
+            for button in range(1, 9 if player <= 2 else 5)
         },
-        "START1": "JOYCODE_1_START",
-        "COIN1": "JOYCODE_1_SELECT",
-        "START2": "JOYCODE_2_START",
-        "COIN2": "JOYCODE_2_SELECT",
+        **{
+            f"START{player}": f"JOYCODE_{player}_START"
+            for player in players
+        },
+        **{
+            f"COIN{player}": f"JOYCODE_{player}_SELECT"
+            for player in players
+        },
         **(overrides or {}),
     }
     mame = drive_root / "Emulators" / "MAME"
@@ -112,6 +123,38 @@ def _write_shared_legend_fixture(drive_root: Path) -> Path:
     return profile
 
 
+def _write_vendor_only_channel_map(drive_root: Path, *, channel: int) -> Path:
+    mapping_path = drive_root / "configs" / "ledblinky" / "led_channels.json"
+    mapping_path.parent.mkdir(parents=True, exist_ok=True)
+    mapping_path.write_text(
+        json.dumps(
+            {
+                "channels": {
+                    "mouse.left.red": {
+                        "device_id": "ledwiz_0",
+                        "channel": channel,
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return mapping_path
+
+
+def _track_transactional_writes(monkeypatch):
+    calls = []
+    real_transaction = translator_module.transactional_write_text
+
+    def track_transaction(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(translator_module, "transactional_write_text", track_transaction)
+    return calls
+
+
 def test_normalize_genre_variants():
     assert normalize_genre("FIGHTING") == "fighting"
     assert normalize_genre("Beat 'Em Up") == "fighting"
@@ -184,6 +227,290 @@ def test_translator_generates_ledblinky_xml_from_led_channels_json(tmp_path):
     assert LEDBlinkyTranslator.validate_xml(drive_root=drive_root)["valid"] is True
 
 
+def test_translator_preserves_exact_bytes_when_only_generated_at_changes(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    initial = LEDBlinkyTranslator.translate(drive_root=drive_root)
+    assert initial["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    generated_at = ET.fromstring(xml_path.read_bytes()).get("generatedAt")
+    assert generated_at
+    sentinel = xml_path.read_bytes().replace(
+        f'generatedAt="{generated_at}"'.encode("utf-8"),
+        b'generatedAt="2000-01-01T00:00:00"',
+        1,
+    )
+    xml_path.write_bytes(sentinel)
+    before = xml_path.read_bytes()
+    transaction_calls = []
+
+    def reject_transaction(*args, **kwargs):
+        transaction_calls.append((args, kwargs))
+        raise AssertionError("timestamp-only translation must not write")
+
+    monkeypatch.setattr(translator_module, "transactional_write_text", reject_transaction)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result["status"] == "no_changes"
+    assert result["translated_count"] == 1
+    assert result["exported_count"] == 1
+    assert result["skipped_count"] == 0
+    assert result["backup_path"] is None
+    assert result["readback_verified"] is True
+    assert result["audit_log_written"] is False
+    assert transaction_calls == []
+    assert xml_path.read_bytes() == before
+
+
+def test_translator_preserves_exact_bytes_for_formatting_only_whitespace(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    formatted = existing.replace(
+        b"\n  <ledController",
+        b"\n\n        <ledController",
+        1,
+    ).replace(
+        b"\n    <port",
+        b"\n          <port",
+        1,
+    )
+    assert formatted != existing
+    xml_path.write_bytes(formatted)
+    before = xml_path.read_bytes()
+    transaction_calls = []
+
+    def reject_transaction(*args, **kwargs):
+        transaction_calls.append((args, kwargs))
+        raise AssertionError("formatting-only translation must not write")
+
+    monkeypatch.setattr(translator_module, "transactional_write_text", reject_transaction)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["status"] == "no_changes"
+    assert transaction_calls == []
+    assert xml_path.read_bytes() == before
+
+
+def test_translator_rewrites_transactionally_for_real_mapping_change(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    mapping_path = _write_vendor_only_channel_map(drive_root, channel=1)
+    initial = LEDBlinkyTranslator.translate(drive_root=drive_root)
+    assert initial["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    before = xml_path.read_bytes()
+    _write_vendor_only_channel_map(drive_root, channel=2)
+    assert mapping_path.exists()
+
+    transaction_calls = []
+    real_transaction = translator_module.transactional_write_text
+
+    def track_transaction(*args, **kwargs):
+        transaction_calls.append((args, kwargs))
+        return real_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(translator_module, "transactional_write_text", track_transaction)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert result["readback_verified"] is True
+    assert result["audit_log_written"] is True
+    assert result["backup_path"]
+    assert xml_path.read_bytes() != before
+    assert ET.parse(xml_path).find(".//port").get("number") == "2"
+
+
+@pytest.mark.parametrize(
+    "outer_marker",
+    [b"<!--operator-owned-document-comment-->", b"<?operator proof-required?>"],
+    ids=["outer-comment", "outer-processing-instruction"],
+)
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_translator_rewrites_for_document_level_comment_or_pi_difference(
+    tmp_path,
+    monkeypatch,
+    outer_marker,
+    position,
+):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    if position == "before":
+        marker_offset = existing.index(b"<LEDBlinkyInputMap")
+        changed = existing[:marker_offset] + outer_marker + b"\n" + existing[marker_offset:]
+    else:
+        closing_tag = b"</LEDBlinkyInputMap>"
+        marker_offset = existing.index(closing_tag) + len(closing_tag)
+        changed = existing[:marker_offset] + b"\n" + outer_marker + existing[marker_offset:]
+    xml_path.write_bytes(changed)
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert outer_marker not in xml_path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "nested_marker",
+    [b"<!--nested-operator-comment-->", b"<?nested operator-proof?>"],
+    ids=["nested-comment", "nested-processing-instruction"],
+)
+def test_translator_rewrites_for_nested_comment_or_pi_difference(
+    tmp_path,
+    monkeypatch,
+    nested_marker,
+):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    controller_offset = existing.index(b"<ledController")
+    xml_path.write_bytes(
+        existing[:controller_offset] + nested_marker + b"\n  " + existing[controller_offset:]
+    )
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert nested_marker not in xml_path.read_bytes()
+
+
+def test_translator_rewrites_when_existing_xml_is_malformed(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    xml_path.write_bytes(b"<LEDBlinkyInputMap")
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert ET.parse(xml_path).getroot().tag == "LEDBlinkyInputMap"
+
+
+def test_translator_rewrites_for_xml_declaration_difference(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    declaration_end = existing.index(b"\n") + 1
+    changed = b'<?xml version="1.0" encoding="UTF-8"?>\n' + existing[declaration_end:]
+    assert changed != existing
+    xml_path.write_bytes(changed)
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert xml_path.read_bytes().startswith(b'<?xml version="1.0" ?>')
+
+
+@pytest.mark.parametrize("doctype_kind", ["internal", "external"])
+def test_translator_fails_closed_for_dtd_declarations(tmp_path, monkeypatch, doctype_kind):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    declaration_end = existing.index(b"\n") + 1
+    body = existing[declaration_end:]
+    if doctype_kind == "internal":
+        doctype = (
+            b'<!DOCTYPE LEDBlinkyInputMap [<!ENTITY format "vendor-compatible">]>\n'
+        )
+        body = body.replace(
+            b'format="vendor-compatible"',
+            b'format="&format;"',
+            1,
+        )
+    else:
+        doctype = b'<!DOCTYPE LEDBlinkyInputMap SYSTEM "https://invalid.example/input-map.dtd">\n'
+    xml_path.write_bytes(existing[:declaration_end] + doctype + body)
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert b"<!DOCTYPE" not in xml_path.read_bytes()
+
+
+def test_translator_rewrites_for_existing_xml_attribute_difference(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    changed = existing.replace(
+        b'format="vendor-compatible"',
+        b'format="operator-modified"',
+        1,
+    )
+    assert changed != existing
+    xml_path.write_bytes(changed)
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert ET.parse(xml_path).getroot().get("format") == "vendor-compatible"
+
+
+def test_translator_rewrites_for_meaningful_xml_text_difference(tmp_path, monkeypatch):
+    drive_root = tmp_path / "drive"
+    _write_vendor_only_channel_map(drive_root, channel=1)
+    assert LEDBlinkyTranslator.translate(drive_root=drive_root)["success"] is True
+
+    xml_path = drive_root / "LEDBlinky" / "LEDBlinkyInputMap.xml"
+    existing = xml_path.read_bytes()
+    changed = existing.replace(b"<ledController", b"operator-owned-text<ledController", 1)
+    assert changed != existing
+    xml_path.write_bytes(changed)
+    transaction_calls = _track_transactional_writes(monkeypatch)
+
+    result = LEDBlinkyTranslator.translate(drive_root=drive_root)
+
+    assert result["success"] is True
+    assert result.get("status") != "no_changes"
+    assert len(transaction_calls) == 1
+    assert "operator-owned-text" not in "".join(ET.parse(xml_path).getroot().itertext())
+
+
 def test_translator_reports_missing_channel_map_as_downstairs_calibration(tmp_path):
     drive_root = tmp_path / "drive"
     status = LEDBlinkyTranslator.get_status(drive_root=drive_root)
@@ -235,7 +562,7 @@ def test_translator_exports_top_panel_rgb_controls(tmp_path):
 
 def test_translator_preserves_three_ledwiz_controller_boundaries(tmp_path):
     drive_root = tmp_path / "drive"
-    _write_active_chuck_profile(drive_root)
+    _write_active_chuck_profile(drive_root, player_count=4)
     source_dir = drive_root / "configs" / "ledblinky"
     source_dir.mkdir(parents=True)
     (source_dir / "led_channels.json").write_text(

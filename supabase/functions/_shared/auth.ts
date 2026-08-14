@@ -20,11 +20,27 @@ export interface DeviceAuth {
 // Rate limiting state (per-function instance, resets on cold start)
 const requestCounts: Map<string, { count: number; windowStart: number }> = new Map();
 const RATE_LIMIT_WINDOW_MS = 60_000; // 1 minute
-const RATE_LIMIT_MAX_REQUESTS = 100; // 100 requests per minute per device
+const DEFAULT_RATE_LIMIT_PER_MINUTE = 100;
+const MIN_RATE_LIMIT_PER_MINUTE = 1;
+const MAX_RATE_LIMIT_PER_MINUTE = 1_000;
 let scopedServiceClient: ReturnType<typeof createClient> | null = null;
 
-function configured(value: string): boolean {
-  return value !== "" && value.toLowerCase() !== "placeholder-boot-only";
+function configuredRateLimitPerMinute(): number {
+  const raw = (Deno.env.get("AA_EDGE_RATE_LIMIT_PER_MINUTE") || "").trim();
+  if (!raw) return DEFAULT_RATE_LIMIT_PER_MINUTE;
+
+  const parsed = Number(raw);
+  if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(parsed)) {
+    console.error("[edge-auth] AA_EDGE_RATE_LIMIT_PER_MINUTE must be an integer; using the safe default");
+    return DEFAULT_RATE_LIMIT_PER_MINUTE;
+  }
+  return Math.min(MAX_RATE_LIMIT_PER_MINUTE, Math.max(MIN_RATE_LIMIT_PER_MINUTE, parsed));
+}
+
+const RATE_LIMIT_MAX_REQUESTS = configuredRateLimitPerMinute();
+
+function configured(value: unknown): value is string {
+  return typeof value === "string" && value !== "" && value.toLowerCase() !== "placeholder-boot-only";
 }
 
 function serviceKey(): string {
@@ -42,14 +58,18 @@ function serviceKey(): string {
 }
 
 function publishableKeyAccepted(value: string): boolean {
-  if (value.startsWith("sb_publishable_")) return true;
   const configuredKeys = [(Deno.env.get("SUPABASE_ANON_KEY") || "").trim()];
   const modern = (Deno.env.get("SUPABASE_PUBLISHABLE_KEYS") || "").trim();
   if (modern) {
     try {
-      configuredKeys.push(...Object.values(JSON.parse(modern) as Record<string, string>));
+      const parsed: unknown = JSON.parse(modern);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") return false;
+      const values = Object.values(parsed as Record<string, unknown>);
+      if (!values.every(configured)) return false;
+      configuredKeys.push(...values);
     } catch {
       console.error("[edge-auth] SUPABASE_PUBLISHABLE_KEYS is invalid JSON");
+      return false;
     }
   }
   return configuredKeys.filter(configured).includes(value);
@@ -73,8 +93,33 @@ async function sha256(value: string): Promise<string> {
     .join("");
 }
 
+const DEFAULT_EDGE_ALLOWED_ORIGIN = "http://127.0.0.1:8787";
+
+function configuredAllowedOrigin(): string {
+  const raw = (Deno.env.get("AA_EDGE_ALLOWED_ORIGIN") || "").trim();
+  if (!raw || raw === "*" || raw.includes(",")) return DEFAULT_EDGE_ALLOWED_ORIGIN;
+
+  try {
+    const parsed = new URL(raw);
+    if (
+      !["http:", "https:"].includes(parsed.protocol) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash ||
+      (raw !== parsed.origin && raw !== `${parsed.origin}/`)
+    ) {
+      return DEFAULT_EDGE_ALLOWED_ORIGIN;
+    }
+    return parsed.origin;
+  } catch {
+    return DEFAULT_EDGE_ALLOWED_ORIGIN;
+  }
+}
+
 export const corsHeaders = {
-  "Access-Control-Allow-Origin": (Deno.env.get("AA_EDGE_ALLOWED_ORIGIN") || "").trim() || "http://127.0.0.1:8787",
+  "Access-Control-Allow-Origin": configuredAllowedOrigin(),
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type, x-scope, x-device-id, x-device-token",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -189,8 +234,8 @@ export async function authenticateRequest(
   //
   // Per Supabase docs, new-format keys (sb_secret_) go in the "apikey" header,
   // NOT in "Authorization: Bearer" (which is reserved for user-session JWTs).
-  // We check the apikey header first (new protocol), then fall back to Bearer
-  // (legacy protocol) for backward compatibility during the transition.
+  // We check the apikey header directly. Bearer tokens are accepted only after
+  // Supabase Auth verifies their signature and resolves a real user below.
 
   const apikeyHeader = req.headers.get("apikey");
   const authHeader = req.headers.get("authorization");
@@ -222,29 +267,6 @@ export async function authenticateRequest(
     if (supabaseServiceKey && apikeyHeader === supabaseServiceKey) {
       const deviceId = req.headers.get("x-device-id") || null;
       return { authenticated: true, deviceId, userId: "service_role", error: null };
-    }
-  }
-
-  // 0b: Legacy JWT in Bearer header (backward compatibility).
-  // Preserved during transition; becomes dead code after legacy key revocation
-  // and adapter migration. Can be removed in a later cleanup.
-  if (authHeader?.startsWith("Bearer ")) {
-    const token = authHeader.replace("Bearer ", "");
-    try {
-      const payloadB64 = token.split(".")[1];
-      if (payloadB64) {
-        const payload = JSON.parse(atob(payloadB64));
-        const isSupabaseServiceKey = (
-          payload.iss === "supabase" &&
-          payload.role === "service_role"
-        );
-        if (isSupabaseServiceKey) {
-          const deviceId = req.headers.get("x-device-id") || null;
-          return { authenticated: true, deviceId, userId: "service_role", error: null };
-        }
-      }
-    } catch {
-      // Not a valid JWT — fall through to Strategy 1
     }
   }
 
@@ -312,7 +334,7 @@ export function unauthorizedResponse(corsHeaders: Record<string, string>, messag
 export function rateLimitResponse(corsHeaders: Record<string, string>): Response {
   return new Response(
     JSON.stringify({
-      error: "Rate limit exceeded. Max 100 requests per minute.",
+      error: `Rate limit exceeded. Max ${RATE_LIMIT_MAX_REQUESTS} requests per minute.`,
       code: "RATE_LIMITED"
     }),
     {

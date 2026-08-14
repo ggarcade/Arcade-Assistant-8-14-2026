@@ -198,7 +198,7 @@ async def chuck_chat(request: Request, payload: ChuckChatRequest) -> ChuckChatRe
 
 
 @router.get("/readiness")
-async def chuck_readiness(request: Request) -> Dict[str, Any]:
+def chuck_readiness(request: Request) -> Dict[str, Any]:
     """Read-only appliance readiness for Controller Chuck."""
 
     require_scope(request, "state")
@@ -209,7 +209,7 @@ async def chuck_readiness(request: Request) -> Dict[str, Any]:
 
 
 @router.post("/diagnose")
-async def chuck_diagnose(request: Request) -> Dict[str, Any]:
+def chuck_diagnose(request: Request) -> Dict[str, Any]:
     """Read-only guided diagnosis for "why are my controls wrong?"."""
 
     require_scope(request, "state")

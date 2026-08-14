@@ -41,12 +41,74 @@ const WIZ_VOICE_MIN_CAPTURE_MS = 2500;
 const WIZ_VOICE_SILENCE_DURATION_MS = 3500;
 const WIZ_VOICE_HARD_STOP_MS = 20000;
 const WIZ_VOICE_SILENCE_THRESHOLD = 0.006;
+const WIZ_SPEECH_FAILURE_WARNING = 'Voice guidance is unavailable. Your controller and emulator settings were not affected.';
+const WIZ_SPEECH_OUTCOMES = new Set([
+  'spoken',
+  'muted',
+  'cancelled',
+  'provider_failed',
+  'playback_failed',
+]);
+const WIZ_SAFE_SPEECH_CODES = new Set([
+  'TTS_AUDIO_NOT_PLAYABLE',
+  'TTS_CANCELLED',
+  'TTS_CIRCUIT_OPEN',
+  'TTS_DUPLICATE_SUPPRESSED',
+  'TTS_EMPTY_AUDIO',
+  'TTS_EMPTY_TEXT',
+  'TTS_INVALID_OUTCOME',
+  'TTS_MUTED',
+  'TTS_NOTHING_TO_REPLAY',
+  'TTS_NOT_CONFIGURED',
+  'TTS_PLAYBACK_FAILED',
+  'TTS_PROVIDER_ERROR',
+  'TTS_QUOTA_EXCEEDED',
+  'TTS_SPOKEN',
+  'TTS_STOP_FAILED',
+  'TTS_UNEXPECTED_FAILURE',
+  'TTS_UNKNOWN',
+]);
 
-export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatInitialMessages, showVoiceToast }) {
+function safeWizardSpeechCode(value, fallback) {
+  const code = String(value || '').trim();
+  return WIZ_SAFE_SPEECH_CODES.has(code) ? code : fallback;
+}
+
+function normalizeWizardSpeechOutcome(outcome) {
+  if (!outcome || typeof outcome !== 'object' || !WIZ_SPEECH_OUTCOMES.has(outcome.status)) {
+    return {
+      status: 'provider_failed',
+      code: 'TTS_INVALID_OUTCOME',
+      message: 'Wiz voice guidance did not return a usable playback result',
+    };
+  }
+  return {
+    status: outcome.status,
+    code: safeWizardSpeechCode(outcome.code, 'TTS_UNKNOWN'),
+    message: String(outcome.message || 'Wiz voice guidance returned no detail'),
+  };
+}
+
+function normalizeWizardSpeechRejection(error) {
+  const code = safeWizardSpeechCode(error?.code, 'TTS_UNEXPECTED_FAILURE');
+  const playbackFailure = code === 'TTS_PLAYBACK_FAILED' || code === 'TTS_AUDIO_NOT_PLAYABLE';
+  return {
+    status: playbackFailure ? 'playback_failed' : 'provider_failed',
+    code,
+    message: playbackFailure
+      ? 'Wiz voice playback failed'
+      : 'Wiz voice service failed',
+  };
+}
+
+export function useWizardVoice({ wizSendRef, setChatOpen, setChatInitialMessages, showVoiceToast }) {
   const [isRecording, setIsRecording] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
-  const [warning, setWarning] = useState('');
+  const [inputWarning, setInputWarning] = useState('');
+  const [speechWarning, setSpeechWarning] = useState('');
+  const [guidanceMuted, setGuidanceMuted] = useState(false);
+  const [canReplay, setCanReplay] = useState(false);
   const [listeningLabel, setListeningLabel] = useState(false);
 
   // Voice recording refs
@@ -59,24 +121,125 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
   const voiceHardStopTimerRef = useRef(null);
   const voiceStopSignalPendingRef = useRef(false);
   const pendingVoiceChunkPromisesRef = useRef(new Set());
+  const speechGenerationRef = useRef(0);
+  const activeSpeechRequestRef = useRef(null);
+  const guidanceMutedRef = useRef(false);
+  const lastReplayablePhraseRef = useRef('');
+
+  const stopSpeaking = useCallback((owner, requestToken) => {
+    const requestedOwner = owner ? String(owner) : null;
+    if (requestedOwner) {
+      const activeRequest = activeSpeechRequestRef.current;
+      if (
+        !requestToken
+        || activeRequest?.owner !== requestedOwner
+        || activeRequest?.requestToken !== requestToken
+      ) {
+        return false;
+      }
+    }
+    speechGenerationRef.current += 1;
+    activeSpeechRequestRef.current = null;
+    try {
+      stopTTS();
+      return true;
+    } catch (err) {
+      console.warn('[ConsoleWizard] Failed to stop Wiz speech:', {
+        code: safeWizardSpeechCode(err?.code, 'TTS_STOP_FAILED'),
+      });
+      return false;
+    }
+  }, []);
 
   const speakText = useCallback(
-    async (text) => {
-      if (!speakReplies || !text) return;
-      try {
-        await ttsSpeak(String(text), { voice_profile: 'wiz', model_id: 'eleven_turbo_v2' });
-      } catch (err) {
-        console.warn('[ConsoleWizard] TTS unavailable:', err);
+    async (text, options = {}) => {
+      const phrase = String(text || '').trim();
+      const owner = String(options.owner || 'wiz-chat');
+      const requestToken = options.requestToken || Symbol(owner);
+      const allowRapidRepeat = options.allowRapidRepeat === true;
+      if (!phrase) {
+        return {
+          status: 'cancelled',
+          code: 'TTS_EMPTY_TEXT',
+          message: 'No narration text was provided',
+        };
       }
+
+      lastReplayablePhraseRef.current = phrase;
+      setCanReplay(true);
+      const generation = speechGenerationRef.current + 1;
+      speechGenerationRef.current = generation;
+      activeSpeechRequestRef.current = { owner, requestToken, generation };
+
+      let outcome;
+      try {
+        outcome = normalizeWizardSpeechOutcome(await ttsSpeak(phrase, {
+          voice_profile: 'wiz',
+          model_id: 'eleven_turbo_v2',
+          muted: guidanceMutedRef.current,
+          allowRapidRepeat,
+        }));
+      } catch (err) {
+        outcome = normalizeWizardSpeechRejection(err);
+        console.warn('[ConsoleWizard] Wiz speech failed:', { code: outcome.code });
+      }
+
+      const stillOwnsResult = (
+        speechGenerationRef.current === generation
+        && activeSpeechRequestRef.current?.generation === generation
+        && activeSpeechRequestRef.current?.owner === owner
+        && activeSpeechRequestRef.current?.requestToken === requestToken
+      );
+      if (stillOwnsResult) {
+        activeSpeechRequestRef.current = null;
+        if (outcome.status === 'spoken') {
+          setSpeechWarning('');
+        } else if (outcome.status === 'provider_failed' || outcome.status === 'playback_failed') {
+          setSpeechWarning(WIZ_SPEECH_FAILURE_WARNING);
+          if (typeof showVoiceToast === 'function') {
+            showVoiceToast(WIZ_SPEECH_FAILURE_WARNING);
+          }
+        }
+      }
+      return outcome;
     },
-    [speakReplies],
+    [showVoiceToast],
   );
 
-  const surfaceVoiceWarning = useCallback((message) => {
+  const replayVoice = useCallback(() => {
+    const phrase = lastReplayablePhraseRef.current;
+    if (!phrase) {
+      return Promise.resolve({
+        status: 'cancelled',
+        code: 'TTS_NOTHING_TO_REPLAY',
+        message: 'No voice guidance is available to replay',
+      });
+    }
+    return speakText(phrase, {
+      owner: 'wiz-manual-replay',
+      allowRapidRepeat: true,
+    });
+  }, [speakText]);
+
+  const toggleGuidanceMuted = useCallback(() => {
+    const nextMuted = !guidanceMutedRef.current;
+    guidanceMutedRef.current = nextMuted;
+    setGuidanceMuted(nextMuted);
+    if (nextMuted) {
+      stopSpeaking();
+    }
+    return nextMuted;
+  }, [stopSpeaking]);
+
+  const surfaceInputWarning = useCallback((message) => {
     const text = String(message || 'Voice input failed. Try again when you are ready.').trim();
-    setWarning(text);
-    showVoiceToast(text);
+    setInputWarning(text);
+    if (typeof showVoiceToast === 'function') {
+      showVoiceToast(text);
+    }
   }, [showVoiceToast]);
+
+  const warning = speechWarning || inputWarning;
 
   const phase = useMemo(() => {
     if (isRecording) return 'listening';
@@ -111,18 +274,14 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
       }
 
       if (role === 'assistant' && speak) {
-        speakText(String(text));
+        void speakText(String(text), { owner: 'wiz-chat' });
       }
     },
     [speakText],
   );
 
   useEffect(() => () => {
-    try {
-      stopTTS();
-    } catch (err) {
-      console.warn('[ConsoleWizard] Failed to stop TTS on unmount:', err);
-    }
+    stopSpeaking();
     if (silenceCheckIntervalRef.current) {
       clearInterval(silenceCheckIntervalRef.current);
       silenceCheckIntervalRef.current = null;
@@ -139,7 +298,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
       try { wsRef.current.close(); } catch {}
       wsRef.current = null;
     }
-  }, []);
+  }, [stopSpeaking]);
 
   // Voice recording functions
   const cleanupVoiceStream = useCallback(() => {
@@ -169,30 +328,33 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
     setListeningLabel(false);
     if (!payload) return;
     if (payload.code === 'NOT_CONFIGURED') {
-      surfaceVoiceWarning('Voice transcription is not configured for this cabinet. Check the scoped voice service credentials.');
+      surfaceInputWarning('Voice transcription is not configured for this cabinet. Check the scoped voice service credentials.');
       return;
     }
     // Error payloads from gateway/ws/audio.js carry `status` and/or `code`.
     // Drop them silently - do not route error messages into chat.
     if (payload.code || payload.status) {
-      console.warn('[ConsoleWizard] STT error payload received, not routed to chat:', payload);
-      surfaceVoiceWarning('Sorry, no transcription was returned.');
+      console.warn('[ConsoleWizard] STT error payload received', {
+        type: 'transcription_error',
+        code: 'STT_TRANSCRIPTION_ERROR',
+      });
+      surfaceInputWarning('Sorry, no transcription was returned.');
       return;
     }
     const text = payload.text || payload.transcript;
     if (typeof text === 'string' && text.trim()) {
-      setWarning('');
+      setInputWarning('');
       setChatOpen(true);
       if (wizSendRef.current) {
         wizSendRef.current(text, { turnMode: 'voice' });
       } else {
         console.warn('[ConsoleWizard] Wiz chat send bridge was not ready for transcript delivery.');
-        surfaceVoiceWarning('Wiz chat is opening. Try the mic again once the drawer is ready.');
+        surfaceInputWarning('Wiz chat is opening. Try the mic again once the drawer is ready.');
       }
     } else {
-      surfaceVoiceWarning('Sorry, no transcription was returned.');
+      surfaceInputWarning('Sorry, no transcription was returned.');
     }
-  }, [surfaceVoiceWarning]);
+  }, [surfaceInputWarning]);
 
   // Keep a stable ref to handleVoiceTranscript so the lazy WS onmessage handler
   // doesn't need to be rebuilt every time the callback identity changes.
@@ -232,9 +394,9 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
     // MIC_HARDENING: Skip Web Speech API  it drops immediately in Electron due
     // to onerror/onend being fired before the user can speak (permission model mismatch).
     // Go directly to getUserMedia + MediaRecorder + /ws/audio which is stable.
-    setWarning('');
+    setInputWarning('');
     if (!navigator?.mediaDevices?.getUserMedia || typeof window.MediaRecorder === 'undefined') {
-      surfaceVoiceWarning('Microphone capture is not available in this environment. Please check browser permissions.');
+      surfaceInputWarning('Microphone capture is not available in this environment. Please check browser permissions.');
       return;
     }
 
@@ -244,7 +406,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
     const existingWs = wsRef.current;
     if (!existingWs || existingWs.readyState === WebSocket.CLOSED || existingWs.readyState === WebSocket.CLOSING) {
       if (typeof WebSocket === 'undefined') {
-        surfaceVoiceWarning('WebSocket is not available in this environment.');
+        surfaceInputWarning('WebSocket is not available in this environment.');
         return;
       }
       let socket;
@@ -259,7 +421,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
         setIsConnecting(false);
         setWsConnected(false);
         console.error('[ConsoleWizard] Failed to build voice WebSocket URL:', err);
-        surfaceVoiceWarning('Voice service is not available. Check that Arcade Assistant is running.');
+        surfaceInputWarning('Voice service is not available. Check that Arcade Assistant is running.');
         return;
       }
 
@@ -269,7 +431,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
         if (wsRef.current === socket) {
           setWsConnected(true);
           setIsConnecting(false);
-          setWarning('');
+          setInputWarning('');
         }
       };
 
@@ -280,8 +442,11 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
             handleVoiceTranscriptRef.current?.(msg);
           } else if (msg?.type === 'error') {
             // Gateway reported a failure  surface it and unstick recording state
-            console.error('[ConsoleWizard] Voice service error:', msg);
-            surfaceVoiceWarning(`Voice error: ${msg.message || msg.detail || 'Transcription failed. Try again.'}`);
+            console.error('[ConsoleWizard] Voice service error', {
+              type: 'gateway_error',
+              code: 'STT_GATEWAY_ERROR',
+            });
+            surfaceInputWarning('Voice transcription failed. Try again when you are ready.');
             if (silenceCheckIntervalRef.current) {
               clearInterval(silenceCheckIntervalRef.current);
               silenceCheckIntervalRef.current = null;
@@ -290,8 +455,10 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
             setListeningLabel(false);
           }
           // connected / recording_started / chunk_received are informational  console only
-        } catch (err) {
-          console.error('[ConsoleWizard] Voice socket parse error', err);
+        } catch {
+          console.error('[ConsoleWizard] Voice socket parse error', {
+            code: 'STT_PAYLOAD_PARSE_ERROR',
+          });
         }
       };
 
@@ -319,7 +486,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
       if (!wsReady || socket.readyState !== WebSocket.OPEN) {
         setIsConnecting(false);
         setWsConnected(false);
-        surfaceVoiceWarning('Voice service is not available. Ensure Arcade Assistant is running and try again.');
+        surfaceInputWarning('Voice service is not available. Ensure Arcade Assistant is running and try again.');
         try { socket.close(); } catch {}
         if (wsRef.current === socket) wsRef.current = null;
         return;
@@ -334,7 +501,7 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
         ? 'Microphone permission was denied. Please allow microphone access in your system or browser settings.'
         : `Microphone could not start: ${err?.message ?? 'Unknown error'}`;
       console.error('[ConsoleWizard] getUserMedia failed:', err);
-      surfaceVoiceWarning(reason);
+      surfaceInputWarning(reason);
       return;
     }
 
@@ -355,12 +522,12 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
           chunkSequenceRef.current += 1;
           const ok = sendVoiceMessage({ type: 'audio_chunk', chunk, data: chunk, sequence: chunkSequenceRef.current });
           if (!ok) {
-            surfaceVoiceWarning('Voice service unavailable. Refresh and try again.');
+            surfaceInputWarning('Voice service unavailable. Refresh and try again.');
             stopVoiceRecording({ skipSignal: true });
           }
         } catch (err) {
           console.error('[ConsoleWizard] Failed to process audio chunk', err);
-          surfaceVoiceWarning('Failed to process microphone audio.');
+          surfaceInputWarning('Failed to process microphone audio.');
         } finally {
           pendingVoiceChunkPromisesRef.current.delete(pendingChunk);
         }
@@ -382,12 +549,12 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
 
     recorder.onerror = (event) => {
       console.error('[ConsoleWizard] Recorder error:', event);
-      surfaceVoiceWarning('Microphone error occurred. Recording stopped.');
+      surfaceInputWarning('Microphone error occurred. Recording stopped.');
       stopVoiceRecording({ skipSignal: true });
     };
 
     if (!sendVoiceMessage({ type: 'start_recording' })) {
-      surfaceVoiceWarning('Voice service unavailable. Refresh and try again.');
+      surfaceInputWarning('Voice service unavailable. Refresh and try again.');
       stopVoiceRecording({ skipSignal: true });
       return;
     }
@@ -443,21 +610,51 @@ export function useWizardVoice({ speakReplies, wizSendRef, setChatOpen, setChatI
       // Non-fatal: if Web Audio API is unavailable, user presses mic again to stop
       console.warn('[ConsoleWizard] Silence detection unavailable:', silenceErr);
     }
-  }, [sendVoiceMessage, stopVoiceRecording, surfaceVoiceWarning]);
+  }, [sendVoiceMessage, stopVoiceRecording, surfaceInputWarning]);
 
   const toggleMic = useCallback(() => {
     // If assistant is speaking, stop TTS immediately to prioritize user voice
-    try {
-      stopTTS();
-    } catch (err) {
-      console.warn('[ConsoleWizard] Failed to stop TTS before recording:', err);
-    }
+    stopSpeaking();
     if (isRecording) {
       stopVoiceRecording();
     } else {
       startVoiceRecording();
     }
-  }, [isRecording, startVoiceRecording, stopVoiceRecording]);
+  }, [isRecording, startVoiceRecording, stopSpeaking, stopVoiceRecording]);
 
-  return { isRecording, wsConnected, phase, warning, toggleMic, speakText, seedSidebarMessage };
+  const speechCoordinator = useMemo(() => ({
+    speakText,
+    stopSpeaking,
+    replayVoice,
+    toggleGuidanceMuted,
+    guidanceMuted,
+    speechWarning,
+    canReplay,
+  }), [
+    canReplay,
+    guidanceMuted,
+    replayVoice,
+    speakText,
+    speechWarning,
+    stopSpeaking,
+    toggleGuidanceMuted,
+  ]);
+
+  return {
+    isRecording,
+    wsConnected,
+    phase,
+    warning,
+    inputWarning,
+    speechWarning,
+    guidanceMuted,
+    canReplay,
+    toggleMic,
+    speakText,
+    stopSpeaking,
+    replayVoice,
+    toggleGuidanceMuted,
+    seedSidebarMessage,
+    speechCoordinator,
+  };
 }

@@ -14,6 +14,7 @@ let clientContext = { deviceId: 'unknown', panel: 'launchbox' };
 import fs from 'fs';
 import path from 'path';
 import { getDriveRoot } from '../utils/driveDetection.js';
+import { resolvePlatformLive } from '../services/platformResolver.js';
 
 // Simple circuit breaker for plugin-backed calls
 const pluginBreaker = {
@@ -122,6 +123,15 @@ function normalizePlatformName(p) {
   if (!p) return undefined;
   const key = String(p).trim().toLowerCase();
   return platformSynonyms[key] || p;
+}
+
+async function normalizeLivePlatformForTool(platform) {
+  if (!platform) return undefined;
+  const requested = String(platform).trim();
+  if (!requested) return undefined;
+
+  const resolved = await resolvePlatformLive(requested, fastapiUrl);
+  return resolved.canonical && !resolved.ambiguous ? resolved.canonical : requested;
 }
 
 let aliasCache = null;
@@ -379,14 +389,15 @@ export const launchboxTools = {
   filter_games: async (params) => {
     const { genre, decade, platform, sort_by, limit = 50 } = params;
 
-    const queryParams = new URLSearchParams();
-    if (genre) queryParams.append('genre', genre);
-    if (decade) appendDecadeRange(queryParams, decade);
-    if (platform) queryParams.append('platform', platform);
-    if (params.search) queryParams.append('search', params.search);
-    queryParams.append('limit', limit);
-
     try {
+      const normalizedPlatform = await normalizeLivePlatformForTool(platform);
+      const queryParams = new URLSearchParams();
+      if (genre) queryParams.append('genre', genre);
+      if (decade) appendDecadeRange(queryParams, decade);
+      if (normalizedPlatform) queryParams.append('platform', normalizedPlatform);
+      if (params.search) queryParams.append('search', params.search);
+      queryParams.append('limit', limit);
+
       const response = await fetch(`${fastapiUrl}/api/launchbox/games?${queryParams}`);
       if (!response.ok) throw new Error(`Backend error: ${response.status}`);
 
@@ -443,7 +454,7 @@ export const launchboxTools = {
     // Normalize user query into title + platform
     const { cleanedTitle, platformHint } = extractPlatformFromQuery(query);
     const normalizedTitle = applyTitleAlias(cleanedTitle);
-    const platform = normalizePlatformName(params.platform || platformHint);
+    const platform = await normalizeLivePlatformForTool(params.platform || platformHint);
 
     // Helper to apply "original" filter heuristic
     const filterOriginals = (list) => {
@@ -543,11 +554,12 @@ export const launchboxTools = {
   get_random_game: async (params) => {
     const { genre, platform } = params;
 
-    const queryParams = new URLSearchParams();
-    if (genre) queryParams.append('genre', genre);
-    if (platform) queryParams.append('platform', platform);
-
     try {
+      const normalizedPlatform = await normalizeLivePlatformForTool(platform);
+      const queryParams = new URLSearchParams();
+      if (genre) queryParams.append('genre', genre);
+      if (normalizedPlatform) queryParams.append('platform', normalizedPlatform);
+
       const response = await fetch(`${fastapiUrl}/api/launchbox/random?${queryParams}`);
       if (!response.ok) throw new Error(`Backend error: ${response.status}`);
 

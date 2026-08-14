@@ -1,0 +1,96 @@
+{
+  "transform_contract_version": "launchbox-identity-transform-v1.0.0",
+  "source_system": "launchbox",
+  "mappings": [
+    {
+      "source_game_id": "05358794-e8b6-4937-9be8-dade52f00428",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus31202"
+    },
+    {
+      "source_game_id": "1428087d-ba72-4241-b644-d2a1e3b3a0b4",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bles01765"
+    },
+    {
+      "source_game_id": "24c66fb0-49db-4613-a20a-3973e7f467f2",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus30177"
+    },
+    {
+      "source_game_id": "3d74038c-8b71-4273-8e28-a65fe7355ac6",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bles00296"
+    },
+    {
+      "source_game_id": "404557e5-599a-4a69-bf61-64010409b1f4",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bles01807"
+    },
+    {
+      "source_game_id": "487e9b18-9e74-4758-99e9-40a84bdac62b",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus30428"
+    },
+    {
+      "source_game_id": "4fa4bc68-9147-4615-8a55-1cacf6baee78",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus30072"
+    },
+    {
+      "source_game_id": "5ed7041b-8467-495d-80a0-49a7995645d1",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bcus98125"
+    },
+    {
+      "source_game_id": "70869ec2-881f-427d-811b-50fd5bc6f776",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bces01584"
+    },
+    {
+      "source_game_id": "8329d9b2-dc23-40a0-bf07-7d354dc6efc4",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bces01503"
+    },
+    {
+      "source_game_id": "8638a1a0-3cfb-4414-b042-c78aa0f63aa6",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bles02135"
+    },
+    {
+      "source_game_id": "8b709a88-f7ab-4e7a-b559-e3a64ddaba2c",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus30522"
+    },
+    {
+      "source_game_id": "9a692b48-8255-4283-a7c1-0ec45bfbcc8c",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus30264"
+    },
+    {
+      "source_game_id": "afec56ab-60b5-4b2d-ad28-afe658820162",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bces01908"
+    },
+    {
+      "source_game_id": "b45c7121-cebd-4b01-8782-4f4f67675267",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "blus30999"
+    },
+    {
+      "source_game_id": "c628be3a-0149-45f2-88bc-f26f34af38c2",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bcus98123"
+    },
+    {
+      "source_game_id": "e5fe836f-f5a4-4a68-967d-a99ff018fc08",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bcus98114"
+    },
+    {
+      "source_game_id": "f440b84f-469b-4ac7-96b7-7a0f7a788e1d",
+      "canonical_platform_id": "sony playstation 3",
+      "canonical_rom_alias": "bcas25003"
+    }
+  ]
+}

@@ -13,7 +13,7 @@
  *   panel.calibration   → calibration session (flash/assign for AI)
  *   panel.design       → design mode state (brush, paint, profiles)
  */
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { useLEDCalibrationWizard } from './useLEDCalibrationWizard'
 import { useLEDCalibrationSession } from './useLEDCalibrationSession'
 import useDesignMode from './useDesignMode'
@@ -73,6 +73,14 @@ export default function useLEDPanelState({ showToast }) {
 
     // ─── Calibration Wizard (blink-click-map flow) ───────────────────
     const wizard = useLEDCalibrationWizard({ onToast: showToast })
+    const skipInFlightRef = useRef(false)
+    const leaveCompletedCalibration = useCallback((result) => {
+        if (result?.status === 'complete') {
+            setMode('idle')
+            setButtonColors(IDLE_COLORS)
+        }
+        return result
+    }, [])
 
     // ─── Calibration Session (flash/assign + AI global helpers) ──────
     const calibration = useLEDCalibrationSession({
@@ -104,18 +112,15 @@ export default function useLEDPanelState({ showToast }) {
     const toggleCalibration = useCallback(async () => {
         if (mode === 'calibration') {
             // Exit — finish or cancel based on progress
-            if (wizard.mappedCount > 0) {
-                try {
+            try {
+                if (wizard.mappedCount > 0) {
                     await wizard.finishWizard()
-                } catch {
-                    // finishWizard already toasts errors
-                }
-            } else {
-                try {
+                } else {
                     await wizard.cancelWizard()
-                } catch {
-                    // cancelWizard already toasts errors
                 }
+            } catch {
+                // The wizard already reported the error. Stay on this output.
+                return
             }
             setMode('idle')
             setButtonColors(IDLE_COLORS)
@@ -143,11 +148,17 @@ export default function useLEDPanelState({ showToast }) {
     // ─── Button click dispatcher (mode-aware) ────────────────────────
     const handleLogicalButtonClick = useCallback((logicalId) => {
         if (mode === 'calibration') {
-            wizard.confirmLogicalId(logicalId, `Output ${wizard.currentPort} mapped by GUI selection ${logicalId}`)
+            const request = wizard.confirmLogicalId(
+                logicalId,
+                `Output ${wizard.currentPort} mapped by GUI selection ${logicalId}`
+            )
+            request.then(leaveCompletedCalibration).catch(() => {})
+            return request
         } else if (mode === 'design') {
             design.paintLogicalButton(logicalId)
         }
-    }, [mode, wizard, design])
+        return null
+    }, [mode, wizard, design, leaveCompletedCalibration])
 
     const handleButtonClick = useCallback((player, buttonId) => {
         handleLogicalButtonClick(`p${player}.${buttonId}`)
@@ -155,18 +166,34 @@ export default function useLEDPanelState({ showToast }) {
 
     const handleTrackballClick = useCallback(() => {
         if (mode === 'calibration') {
-            wizard.confirmTrackball()
+            const request = wizard.confirmTrackball()
+            request.then(leaveCompletedCalibration).catch(() => {})
+            return request
         } else if (mode === 'design') {
             design.paintLogicalButton(BLINKY_TRACKBALL_CONTROL.id)
         }
-    }, [design, mode, wizard])
+        return null
+    }, [design, leaveCompletedCalibration, mode, wizard])
 
     // ─── Skip port (calibration only) ────────────────────────────────
     const skipPort = useCallback(() => {
-        if (mode === 'calibration') {
-            wizard.skipPort()
-        }
-    }, [mode, wizard])
+        if (
+            mode !== 'calibration'
+            || !wizard.isActive
+            || wizard.isLoading
+            || skipInFlightRef.current
+        ) return null
+
+        skipInFlightRef.current = true
+        const request = wizard.skipPort()
+        request
+            .then(leaveCompletedCalibration)
+            .catch(() => {})
+            .finally(() => {
+                skipInFlightRef.current = false
+            })
+        return request
+    }, [leaveCompletedCalibration, mode, wizard])
 
     // ─── Animation preset (idle only) ────────────────────────────────
     const playPreset = useCallback(async (presetId) => {

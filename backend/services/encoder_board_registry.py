@@ -10,6 +10,8 @@ from typing import Any, Dict, Iterable, List, Optional
 
 REGISTRY_PATH = Path(__file__).resolve().parents[1] / "configs" / "encoder_boards.json"
 UNKNOWN_FALLBACK_ID = "unknown_arcade_encoder_fallback"
+_XINPUT_INTERFACE_RE = re.compile(r"&IG_([0-9A-Fa-f]{2})(?:[\\&#]|$)", re.IGNORECASE)
+_XINPUT_TOPOLOGY_SOURCE = "windows_pnp_xinput_topology"
 
 
 def _clean_hex(value: Any) -> Optional[str]:
@@ -95,6 +97,134 @@ def build_evidence(source: Dict[str, Any]) -> Dict[str, Any]:
         "parent_hub": source.get("parent_hub"),
         "xinput_nodes": source.get("xinput_nodes"),
     }
+
+
+def exact_xinput_topology_member_ids(source: Dict[str, Any]) -> List[str]:
+    """Return only exact USB IG_xx members proven on the declared parent."""
+    evidence = build_evidence(source)
+    if evidence.get("detection_source") != _XINPUT_TOPOLOGY_SOURCE:
+        return []
+
+    declared_interfaces = list(evidence.get("xinput_interfaces") or [])
+    interfaces = {
+        str(value).strip().upper() for value in declared_interfaces
+        if re.fullmatch(r"IG_[0-9A-Fa-f]{2}", str(value).strip(), re.IGNORECASE)
+    }
+    raw_device_ids = [
+        str(value).strip()
+        for value in evidence.get("raw_device_ids") or []
+        if str(value).strip()
+    ]
+    parent_hub = str(evidence.get("parent_hub") or "").strip().lower()
+    vid_pid = str(evidence.get("vid_pid") or "").strip().lower()
+    if (
+        not interfaces
+        or len(interfaces) != len(declared_interfaces)
+        or not raw_device_ids
+        or not parent_hub
+        or not vid_pid
+    ):
+        return []
+
+    for device_id in raw_device_ids:
+        match = re.search(
+            r"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})",
+            device_id,
+            re.IGNORECASE,
+        )
+        if not match or f"{match.group(1).lower()}:{match.group(2).lower()}" != vid_pid:
+            return []
+
+    anchors = set()
+    members: List[str] = []
+    member_interfaces = set()
+    for device_id in raw_device_ids:
+        upper = device_id.upper()
+        interface_match = _XINPUT_INTERFACE_RE.search(device_id)
+        if not upper.startswith("USB\\") or interface_match is None:
+            continue
+        tail = upper.rsplit("\\", 1)[-1]
+        match = re.match(r"(.+)&0&\d{2}$", tail)
+        if not match:
+            return []
+        anchors.add(match.group(1).lower())
+        member_interfaces.add(f"IG_{interface_match.group(1).upper()}")
+        members.append(device_id)
+    if member_interfaces != interfaces or len(anchors) != 1:
+        return []
+    if parent_hub != f"{vid_pid}:{next(iter(anchors))}":
+        return []
+    return sorted(set(members), key=str.casefold)
+
+
+def has_exact_xinput_topology_proof(source: Dict[str, Any]) -> bool:
+    """Return whether exact child membership—not counts or labels—is proven."""
+
+    return bool(exact_xinput_topology_member_ids(source))
+
+
+def exact_chuck_native_xinput_slots(source: Dict[str, Any]) -> List[int]:
+    """Return native slots authorized by exact cabinet topology guards.
+
+    XInput user slots are derived from IG_xx only when the matching registry
+    profile explicitly declares that relationship. Names, VID/PID alone,
+    player counts, and joystick enumeration order never grant this authority.
+    """
+
+    members = exact_xinput_topology_member_ids(source)
+    if not members:
+        return []
+
+    registry_id = str(source.get("registry_id") or "").strip()
+    profile = get_encoder_board_profile(registry_id)
+    if not profile:
+        return []
+    candidates = match_encoder_board_candidates(source)
+    candidate = next(
+        (
+            entry
+            for entry in candidates
+            if entry.get("registry_id") == registry_id
+            and entry.get("authority_status") == "cabinet_authoritative"
+            and "topology" in (entry.get("matched_rules") or [])
+        ),
+        None,
+    )
+    if candidate is None:
+        return []
+
+    guards = profile.get("source_guard_rules") or {}
+    required_guards = {
+        "require_vid_pid_match",
+        "require_interface_membership",
+        "expected_joystick_indices_from_interfaces",
+    }
+    if any(guards.get(name) is not True for name in required_guards):
+        return []
+
+    declared_interfaces = {
+        str(value).strip().upper()
+        for value in source.get("xinput_interfaces") or []
+    }
+    member_interfaces = {
+        f"IG_{match.group(1).upper()}"
+        for member in members
+        for match in [_XINPUT_INTERFACE_RE.search(member)]
+        if match is not None
+    }
+    if not declared_interfaces or member_interfaces != declared_interfaces:
+        return []
+
+    slots = sorted(int(interface[3:], 16) for interface in declared_interfaces)
+    players_supported = profile.get("players_supported")
+    if (
+        any(slot not in range(4) for slot in slots)
+        or len(slots) != len(set(slots))
+        or type(players_supported) is not int
+        or players_supported != len(slots)
+    ):
+        return []
+    return slots
 
 
 def match_encoder_board_candidates(source: Dict[str, Any], include_fallback: bool = False) -> List[Dict[str, Any]]:

@@ -638,6 +638,7 @@ def test_preview_forwards_active_profile_and_returns_verified_binding_contract(
             "controller_profile_name": "8BitDo Ultimate",
             "controller_binding": {
                 "connected": True,
+                "device_id": "live-controller-1",
                 "product": "Xbox 360 Controller",
                 "api": "XInput",
                 "slot": 1,
@@ -656,13 +657,20 @@ def test_preview_forwards_active_profile_and_returns_verified_binding_contract(
 
     response = _post_preview(
         _client(tmp_path),
-        payload={"user_profile_id": "fergdaddy"},
+        payload={
+            "user_profile_id": "fergdaddy",
+            "device_id": "live-controller-1",
+        },
     )
 
     assert response.status_code == 200
     body = response.json()
-    assert observed == {"user_profile_id": "fergdaddy", "device_id": None}
+    assert observed == {
+        "user_profile_id": "fergdaddy",
+        "device_id": "live-controller-1",
+    }
     assert body["safe_to_apply"] is True
+    assert body["device_id"] == "live-controller-1"
     assert body["controller_binding"]["slot"] == 1
     assert body["controller_binding_fingerprint"] == "binding-fingerprint"
     assert body["mapping_coverage"] == {
@@ -670,6 +678,69 @@ def test_preview_forwards_active_profile_and_returns_verified_binding_contract(
         "mapped_count": 24,
         "required_count": 24,
     }
+
+
+def test_preview_without_explicit_device_remains_read_only_and_not_safe_to_apply(
+    tmp_path,
+    monkeypatch,
+):
+    _write_profile_xml(tmp_path)
+
+    def binding(_manager, *, user_profile_id, device_id=None):
+        assert user_profile_id == "fergdaddy"
+        assert device_id is None
+        return {
+            "safe_to_apply": True,
+            "user_profile_id": user_profile_id,
+            "controller_binding": {
+                "connected": True,
+                "device_id": "implicit-device-must-not-be-trusted",
+            },
+            "blockers": [],
+        }
+
+    monkeypatch.setattr(console_wizard.ConsoleWizardManager, "cemu_profile_binding", binding)
+
+    response = _post_preview(
+        _client(tmp_path),
+        payload={"user_profile_id": "fergdaddy"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is True
+    assert body["safe_to_apply"] is False
+    assert body["device_id"] is None
+    assert any(
+        blocker["code"] == "device_selection_required"
+        for blocker in body["blockers"]
+    )
+
+
+def test_preview_rejects_invalid_device_id_before_binding_resolution(
+    tmp_path,
+    monkeypatch,
+):
+    def forbidden_binding(*args, **kwargs):
+        raise AssertionError("Invalid device_id must not reach binding resolution")
+
+    monkeypatch.setattr(
+        console_wizard.ConsoleWizardManager,
+        "cemu_profile_binding",
+        forbidden_binding,
+    )
+
+    client = _client(tmp_path)
+    for invalid_device_id in ("", "   ", 17, []):
+        response = _post_preview(
+            client,
+            payload={
+                "user_profile_id": "fergdaddy",
+                "device_id": invalid_device_id,
+            },
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "device_id must be a non-empty string."
 
 
 def test_cemu_running_or_apply_not_ready_warning_is_added_but_preview_still_allowed(

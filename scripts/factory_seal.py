@@ -603,6 +603,11 @@ def _render_seal_report_md(report: dict) -> str:
             lines.append(f"- .env {key}: {action}")
     lines.append("- config/mappings/controls.json: restored from factory-default.json")
     lines.append("- Emulators MAME/MAME Gamepad cfg/default.cfg: regenerated from factory defaults")
+    lines.append("- Cabinet binding evidence, applied coordination state, and active LED channel calibration: removed")
+    lines.append("- config/mappings/cabinet_layout_intents.json: preserved when present (portable logical intent only)")
+    lines.append(
+        f"- Receipt-owned LEDBlinky control groups removed: {report.get('managed_led_groups_removed', 0)}"
+    )
     prompt_sanitization = report.get("prompt_sanitization", {})
     lines.extend(["", "## Prompt sanitization", ""])
     if prompt_sanitization:
@@ -626,6 +631,83 @@ def _render_seal_report_md(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _read_mapping_document(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SealBlocked(f"cabinet mapping state is unreadable: {path}") from exc
+    if not isinstance(payload, dict):
+        raise SealBlocked(f"cabinet mapping state must be an object: {path}")
+    return payload
+
+
+def _managed_led_groups(target: Path) -> list[str]:
+    repo = target / REPO_DIR_NAME
+    records: list[dict] = []
+    natural_fit = _read_mapping_document(
+        target / "config" / "mappings" / "natural_fit.json"
+    )
+    records.extend(
+        record
+        for record in (natural_fit.get("applied") or {}).values()
+        if isinstance(record, dict)
+    )
+    for state_path in (
+        target / ".aa" / "state" / "cabinet-coordination" / "state.json",
+        repo / ".aa" / "state" / "cabinet-coordination" / "state.json",
+    ):
+        state = _read_mapping_document(state_path)
+        records.extend(
+            record
+            for record in (state.get("active") or {}).values()
+            if isinstance(record, dict)
+        )
+    return list(
+        dict.fromkeys(
+            group
+            for record in records
+            if (group := record.get("led_group")) and isinstance(group, str)
+        )
+    )
+
+
+def _remove_exact_fragment_line(text: str, fragment: str) -> str:
+    if text.count(fragment) != 1:
+        raise SealBlocked(
+            "receipt-owned LEDBlinky group is missing or ambiguous; "
+            "factory seal will not guess at vendor configuration"
+        )
+    start = text.index(fragment)
+    end = start + len(fragment)
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    else:
+        line_end += 1
+    if not text[line_start:start].strip() and not text[end:line_end].strip():
+        return text[:line_start] + text[line_end:]
+    return text[:start] + text[end:]
+
+
+def _sanitized_vendor_controls(target: Path) -> tuple[Path | None, bytes | None, int]:
+    groups = _managed_led_groups(target)
+    if not groups:
+        return None, None, 0
+    controls_path = target / "LEDBlinky" / "LEDBlinkyControls.xml"
+    try:
+        text = controls_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SealBlocked(
+            "LEDBlinkyControls.xml is required to remove receipt-owned layout groups"
+        ) from exc
+    for group in groups:
+        text = _remove_exact_fragment_line(text, group)
+    return controls_path, text.encode("utf-8"), len(groups)
+
+
 def _collect_removals(target: Path) -> list[Path]:
     repo = target / REPO_DIR_NAME
     paths: list[Path] = []
@@ -647,6 +729,9 @@ def _collect_removals(target: Path) -> list[Path]:
             target / "golden-drive",
             target / "launchbox-plugin",
             target / ".vscode",
+            target / "config" / "mappings" / "cabinet_bindings.json",
+            target / "config" / "mappings" / "natural_fit.json",
+            target / "configs" / "ledblinky" / "led_channels.json",
             repo / ".git",
             repo / ".venv",
             repo / ".pytest_cache",
@@ -684,6 +769,11 @@ def _collect_removals(target: Path) -> list[Path]:
     paths.extend(_iter_repo_cache_paths(repo))
     paths.extend(_license_paths(target))
     paths.extend(_iter_stray_log_paths(target))
+    paths.extend(
+        path
+        for path in (target / "config" / "mappings").glob("controls.json.*")
+        if path.is_file()
+    )
 
     for cfg_dir in (target / "Emulators" / "MAME" / "cfg", target / "Emulators" / "MAME Gamepad" / "cfg"):
         if cfg_dir.is_dir():
@@ -740,6 +830,9 @@ def seal_target(
         for path in _license_paths(target)
         if path.is_file()
     }
+    vendor_controls_path, vendor_controls_bytes, managed_led_groups_removed = (
+        _sanitized_vendor_controls(target)
+    )
 
     removals = _collect_removals(target)
     journal = MutationJournal(target)
@@ -770,6 +863,8 @@ def seal_target(
         journal.replace_bytes(target / "config" / "mappings" / "controls.json", factory_bytes)
         for path, data in mame_defaults.items():
             journal.replace_bytes(path, data)
+        if vendor_controls_path is not None and vendor_controls_bytes is not None:
+            journal.replace_bytes(vendor_controls_path, vendor_controls_bytes)
 
         # Marker proves permission to seal but is identity-bearing factory residue.
         marker_size = _path_size(target / TARGET_MARKER)
@@ -819,6 +914,7 @@ def seal_target(
             "preserved": preserved_after,
             "env_audit": env_audit,
             "removed_license_sha256": license_hashes,
+            "managed_led_groups_removed": managed_led_groups_removed,
             "prompt_sanitization": prompt_sanitized,
             "residual": {
                 "sizes_bytes": residual_sizes,

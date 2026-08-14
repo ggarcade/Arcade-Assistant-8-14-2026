@@ -931,12 +931,23 @@ class GameLauncher:
                 except Exception:
                     pass
             if result.get("success"):
+                reported_pid = result.get("pid")
+                launch_pid = (
+                    reported_pid
+                    if (
+                        isinstance(reported_pid, int)
+                        and not isinstance(reported_pid, bool)
+                        and reported_pid > 0
+                    )
+                    else None
+                )
                 return LaunchResponse(
                     success=True,
                     game_id=game.id,
                     method_used=method_name,
                     command=result.get("command", ""),
                     message=f"Launched {game.title} via {method_name}",
+                    pid=launch_pid,
                 ), None
             failure_msg = result.get("message") or result.get("error") or str(result)
             logger.warning(
@@ -1080,13 +1091,22 @@ class GameLauncher:
 
                 cleanup_cb = _cleanup
 
-            self._run_adapter_process(str(emulator_exe), args, str(Path(emulator_exe).parent), cleanup_cb)
-            return {"success": True, "command": " ".join([str(emulator_exe), *args])}
+            pid = self._run_adapter_process(
+                str(emulator_exe),
+                args,
+                str(Path(emulator_exe).parent),
+                cleanup_cb,
+            )
+            return {
+                "success": True,
+                "command": " ".join([str(emulator_exe), *args]),
+                "pid": pid,
+            }
 
         # Default path for other emulators
         command = self._build_emulator_command(game, emulator, mapping)
-        self._execute_emulator(command, emulator)
-        return {"success": True, "command": " ".join(command)}
+        pid = self._execute_emulator(command, emulator)
+        return {"success": True, "command": " ".join(command), "pid": pid}
 
     def _build_emulator_command(
         self, game: Game, emulator: Any, mapping: Any
@@ -1168,13 +1188,20 @@ class GameLauncher:
         else:
             raise ValueError(f"No ROM path found for game: {game.title}")
 
-    def _execute_emulator(self, command: List[str], emulator: Any) -> None:
+    def _execute_emulator(
+        self,
+        command: List[str],
+        emulator: Any,
+    ) -> Optional[int]:
         """
         Execute the emulator command with proper error handling.
 
         Args:
             command: Command line as list of strings
             emulator: EmulatorDefinition for working directory
+
+        Returns:
+            The exact spawned emulator PID when the launch path exposes it.
         """
         logger.info(f"Launching with detected emulator: {emulator.title}")
         logger.debug(f"Command (before conversion): {' '.join(command)}")
@@ -1208,20 +1235,21 @@ class GameLauncher:
                 if agent_result.get("ok"):
                     logger.info("[DetectedEmu] Launched %s via agent, PID=%s",
                                 emu_title, agent_result.get('pid'))
+                    return agent_result.get("pid")
                 else:
                     raise RuntimeError(
                         f"Launcher Agent failed for {emu_title}: "
                         f"{agent_result.get('error', 'unknown')}"
                     )
             elif working_dir and working_dir.exists():
-                subprocess.Popen(win_command, cwd=wsl_cwd)
+                return subprocess.Popen(win_command, cwd=wsl_cwd).pid
             else:
                 if working_dir:
                     logger.warning(
                         f"Working directory {working_dir} doesn't exist, "
                         "launching without cwd"
                     )
-                subprocess.Popen(win_command)
+                return subprocess.Popen(win_command).pid
         except OSError as e:
             raise RuntimeError(f"Failed to launch emulator: {e}")
 
@@ -1517,7 +1545,11 @@ class GameLauncher:
                 trap_result = self._launch_with_stderr_trap(win_command, cwd=wsl_cwd)
                 if trap_result["success"]:
                     logger.info(f"[DIRECT] MAME launch SUCCESS: {' '.join(win_command)}")
-                    return {"success": True, "command": " ".join(win_command)}
+                    return {
+                        "success": True,
+                        "command": " ".join(win_command),
+                        "pid": trap_result.get("pid"),
+                    }
                 else:
                     logger.warning(f"[DIRECT] MAME launch FAILED (code {trap_result['return_code']})")
                     return {
@@ -1612,7 +1644,11 @@ class GameLauncher:
                 trap_result = self._launch_with_stderr_trap(win_command, cwd=wsl_cwd)
                 if trap_result["success"]:
                     logger.info(f"[DIRECT] Hypseus launch SUCCESS: {' '.join(win_command)}")
-                    return {"success": True, "command": " ".join(win_command)}
+                    return {
+                        "success": True,
+                        "command": " ".join(win_command),
+                        "pid": trap_result.get("pid"),
+                    }
                 logger.warning(f"[DIRECT] Hypseus launch FAILED (code {trap_result['return_code']})")
                 return {
                     "success": False,
@@ -1800,7 +1836,7 @@ class GameLauncher:
                         logger.info(f"[DIRECT] Adapter {adapter_name} DRY-RUN: {' '.join([exe, *[str(a) for a in args]])}")
                         return {"success": True, "command": " ".join([exe, *[str(a) for a in args]]), "notes": (cfg or {}).get("notes", "")}
                     no_pipe = bool((cfg or {}).get("no_pipe"))
-                    self._run_adapter_process(
+                    pid = self._run_adapter_process(
                         exe,
                         args,
                         cwd,
@@ -1809,7 +1845,12 @@ class GameLauncher:
                         skip_agent=has_registered_adapter,
                     )
                     logger.info(f"[DIRECT] Adapter {adapter_name} launch SUCCESS: {' '.join([exe, *[str(a) for a in args]])}")
-                    return {"success": True, "command": " ".join([exe, *[str(a) for a in args]]), "notes": (cfg or {}).get("notes", "")}
+                    return {
+                        "success": True,
+                        "command": " ".join([exe, *[str(a) for a in args]]),
+                        "notes": (cfg or {}).get("notes", ""),
+                        "pid": pid,
+                    }
 
             # No adapter handled this platform
             logger.warning(f"[DIRECT] No adapter found for platform={game.platform}, adapters_tried={adapters_tried}")
@@ -1832,7 +1873,7 @@ class GameLauncher:
         *,
         no_pipe: bool = False,
         skip_agent: bool = False,
-    ) -> None:
+    ) -> Optional[int]:
         """Execute adapter-provided command line.
 
         Uses working directory if provided; otherwise defaults to exe parent.
@@ -1842,9 +1883,15 @@ class GameLauncher:
             no_pipe: If True, launch without stdout/stderr PIPE capture.
                      Required for OpenGL/DirectX emulators (e.g. Supermodel)
                      that fail with 'OpenGL not available' when pipes are attached.
+
+        Returns:
+            The exact spawned emulator PID when available. WSL ``cmd start``
+            launches intentionally return ``None`` because that wrapper PID is
+            not the emulator process.
         """
         workdir = Path(cwd) if cwd else Path(exe).parent
         exe_name = Path(str(exe)).name.lower()
+        launched_pid: Optional[int] = None
         daphne_wrapper_bypass = exe_name in {
             "daphne",
             "daphne.exe",
@@ -1909,6 +1956,7 @@ class GameLauncher:
                     agent_result = _launch_via_agent(win_command, cwd=wsl_cwd)
                     if agent_result.get("ok"):
                         logger.info("[Adapter] Launched %s via launcher agent, PID=%s", exe_name, agent_result.get('pid'))
+                        launched_pid = agent_result.get("pid")
                     else:
                         raise RuntimeError(
                             f"Launcher Agent failed: {agent_result.get('error', 'unknown')}"
@@ -1927,10 +1975,10 @@ class GameLauncher:
                                 except Exception:
                                     pass
                         threading.Thread(target=_delayed_agent, daemon=True).start()
-                    return
+                    return launched_pid
                 create_new_process_group = 0x00000200
                 detached_process = 0x00000008
-                subprocess.Popen(
+                process = subprocess.Popen(
                     win_command,
                     cwd=wsl_cwd,
                     creationflags=create_new_process_group | detached_process,
@@ -1938,6 +1986,7 @@ class GameLauncher:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+                launched_pid = process.pid
                 if on_exit:
                     try:
                         ttl = int(os.getenv('AA_TMP_CLEANUP_TTL_S', '900'))
@@ -1960,6 +2009,7 @@ class GameLauncher:
                 agent_result = _launch_via_agent(win_command, cwd=wsl_cwd)
                 if agent_result.get("ok"):
                     logger.info("[Adapter] Launched via agent, PID=%s", agent_result.get('pid'))
+                    launched_pid = agent_result.get("pid")
                 else:
                     raise RuntimeError(
                         f"Launcher Agent failed: {agent_result.get('error', 'unknown')}"
@@ -1985,11 +2035,12 @@ class GameLauncher:
                 full_command = [exe, *safe_args]
                 win_command = _convert_wsl_paths_for_windows(full_command)
                 wsl_cwd = str(workdir)
-                subprocess.Popen(
+                process = subprocess.Popen(
                     win_command,
                     cwd=wsl_cwd,
                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
                 )
+                launched_pid = process.pid
                 if on_exit:
                     try:
                         ttl = int(os.getenv('AA_TMP_CLEANUP_TTL_S', '900'))
@@ -2012,6 +2063,7 @@ class GameLauncher:
                 wsl_cwd = str(workdir)
                 # Use stderr trap for crash detection
                 trap_result = GameLauncher._launch_with_stderr_trap(win_command, cwd=wsl_cwd)
+                launched_pid = trap_result.get("pid")
                 if not trap_result["success"]:
                     logger.warning(
                         "[Adapter] Process crashed (code %s): %s",
@@ -2043,6 +2095,7 @@ class GameLauncher:
                             on_exit()
                         except Exception:
                             pass
+            return launched_pid
         except OSError as e:
             raise RuntimeError(f"Failed to launch adapter process: {e}")
 

@@ -11,21 +11,21 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from backend.constants.drive_root import get_drive_root
 from backend.services.drive_a_ai_client import SecureAIClient
 
 logger = logging.getLogger(__name__)
 
-_CANONICAL_DRIVE_ROOT = get_drive_root(context="doc_service")
+_DOC_MAX_TOKENS = 1024
+_DOC_TRUNCATED_REPLY = (
+    "I couldn't complete that response within the safe length limit. "
+    "Please retry with a narrower question."
+)
 _PROMPT_CACHE: Optional[str] = None
 
 
 def _prompt_candidates() -> List[Path]:
     project_root = Path(__file__).resolve().parents[2]
-    return [
-        project_root / "prompts" / "doc.prompt",
-        _CANONICAL_DRIVE_ROOT / "prompts" / "doc.prompt",
-    ]
+    return [project_root / "prompts" / "doc.prompt"]
 
 
 def _load_prompt() -> str:
@@ -38,7 +38,7 @@ def _load_prompt() -> str:
             _PROMPT_CACHE = candidate.read_text(encoding="utf-8").strip()
             return _PROMPT_CACHE
 
-    raise FileNotFoundError(f"panel=doc prompt file not found; tried: {_prompt_candidates()}")
+    raise FileNotFoundError("panel=doc repository prompt file not found: prompts/doc.prompt")
 
 
 def _build_system_prompt(extra_context: Optional[Dict[str, Any]]) -> str:
@@ -116,16 +116,60 @@ def chat_with_doc(
         messages=messages,
         cabinet_id=resolved_cabinet_id,
         system=_build_system_prompt(extra_context),
-        max_tokens=220,
+        max_tokens=_DOC_MAX_TOKENS,
         temperature=0.4,
     )
 
-    reply = _extract_reply(result)
-    if not reply:
-        raise ValueError("panel=doc SecureAIClient returned an empty response")
-
     provider = result.get("provider", "unknown")
     model = result.get("model", "unknown")
+    raw_stop_reason = result.get("stop_reason")
+    stop_reason = (
+        raw_stop_reason.strip().lower()
+        if isinstance(raw_stop_reason, str)
+        else ""
+    )
+    if stop_reason == "max_tokens":
+        usage = result.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        input_tokens = (
+            usage.get("input_tokens")
+            if "input_tokens" in usage
+            else usage.get("prompt_tokens")
+        )
+        output_tokens = (
+            usage.get("output_tokens")
+            if "output_tokens" in usage
+            else usage.get("completion_tokens")
+        )
+        if (
+            not isinstance(input_tokens, int)
+            or isinstance(input_tokens, bool)
+            or input_tokens < 0
+        ):
+            input_tokens = None
+        if (
+            not isinstance(output_tokens, int)
+            or isinstance(output_tokens, bool)
+            or output_tokens < 0
+        ):
+            output_tokens = None
+        logger.warning(
+            "panel=doc response_truncated provider=%s model=%s stop_reason=%s "
+            "input_tokens=%s output_tokens=%s max_tokens=%s",
+            provider,
+            model,
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            _DOC_MAX_TOKENS,
+        )
+        reply = _DOC_TRUNCATED_REPLY
+    else:
+        reply = _extract_reply(result)
+        if not reply:
+            raise ValueError("panel=doc SecureAIClient returned an empty response")
+
     logger.info(
         "panel=doc service_complete cabinet_id=%s provider=%s model=%s",
         resolved_cabinet_id,

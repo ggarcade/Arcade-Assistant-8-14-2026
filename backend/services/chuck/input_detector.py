@@ -22,14 +22,14 @@ except Exception:  # pragma: no cover - gracefully degrade when unavailable
 import os
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
-_PYGAME_IMPORT_ERROR: Optional[str] = None
-try:  # pragma: no cover - pygame for XInput gamepad detection (better Windows support)
-    import pygame
-    pygame.init()
-    pygame.joystick.init()
-except Exception as exc:  # pragma: no cover
-    pygame = None  # type: ignore
-    _PYGAME_IMPORT_ERROR = str(exc)
+from ..pygame_runtime import (
+    PYGAME_ACCESS_LOCK,
+    pygame,
+    pygame_import_error,
+    run_on_sdl_thread,
+)
+
+_PYGAME_IMPORT_ERROR: Optional[str] = pygame_import_error()
 
 
 _XINPUT_ERROR: Optional[str] = None
@@ -194,7 +194,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _pygame_joystick_snapshot() -> Dict[str, Any]:
+def _pygame_joystick_snapshot_unlocked() -> Dict[str, Any]:
     """Return read-only pygame joystick state without starting listeners."""
     if pygame is None:
         return {
@@ -249,6 +249,10 @@ def _pygame_joystick_snapshot() -> Dict[str, Any]:
     except Exception as exc:
         snapshot["capture_loop_error"] = str(exc)
     return snapshot
+
+
+def _pygame_joystick_snapshot() -> Dict[str, Any]:
+    return run_on_sdl_thread(_pygame_joystick_snapshot_unlocked)
 
 
 def get_pygame_diagnostics_snapshot() -> Dict[str, Any]:
@@ -711,7 +715,9 @@ class InputDetectionService:
                     # This fixes "first axis input lost" bug where joystick directions
                     # don't register until after first button press
                     if self._gamepad_ready_event.wait(timeout=2.0):
-                        joystick_count = pygame.joystick.get_count()
+                        joystick_count = run_on_sdl_thread(
+                            pygame.joystick.get_count
+                        )
                         logger.info(
                             "[InputDetector] Gamepad listener ready for %s (%d gamepads)",
                             self.board_type,
@@ -951,33 +957,96 @@ class InputDetectionService:
             "JOYDEVICEADDED",
             "JOYDEVICEREMOVED",
         ]
-        seen: List[str] = []
-        for event_name in event_names:
-            event_type = getattr(pygame, event_name, None)
-            if event_type is None:
-                continue
-            try:
-                if pygame.event.peek(event_type):
-                    seen.append(event_name)
-            except Exception:
-                logger.debug("Could not peek pygame event type %s", event_name, exc_info=True)
-        return seen
+        def _peek() -> List[str]:
+            seen: List[str] = []
+            for event_name in event_names:
+                event_type = getattr(pygame, event_name, None)
+                if event_type is None:
+                    continue
+                try:
+                    if pygame.event.peek(event_type):
+                        seen.append(event_name)
+                except Exception:
+                    logger.debug("Could not peek pygame event type %s", event_name, exc_info=True)
+            return seen
 
-    def _sample_joystick_state(self, js: Any) -> Tuple[List[bool], List[float], List[Tuple[int, int]]]:
-        buttons = [bool(js.get_button(i)) for i in range(min(js.get_numbuttons(), 16))]
-        axes = [round(float(js.get_axis(i)), 3) for i in range(min(js.get_numaxes(), 8))]
-        hats = [tuple(js.get_hat(i)) for i in range(min(js.get_numhats(), 4))]
-        return buttons, axes, hats
+        return run_on_sdl_thread(_peek)
+
+    def _sample_pygame_listener_frame(
+        self,
+    ) -> Tuple[List[str], List[Dict[str, Any]]]:
+        """Return one owner-thread SDL frame containing primitives only."""
+
+        if pygame is None:
+            return [], []
+
+        def _sample() -> Tuple[List[str], List[Dict[str, Any]]]:
+            pygame.event.pump()
+            event_types = self._peek_pygame_event_types()
+            frames: List[Dict[str, Any]] = []
+            for index in range(pygame.joystick.get_count()):
+                joystick = None
+                try:
+                    joystick = pygame.joystick.Joystick(index)
+                    if not joystick.get_init():
+                        joystick.init()
+                    instance_id = (
+                        joystick.get_instance_id()
+                        if hasattr(joystick, "get_instance_id")
+                        else index
+                    )
+                    if type(instance_id) is not int or instance_id < 0:
+                        instance_id = index
+                    guid = (
+                        str(joystick.get_guid())
+                        if hasattr(joystick, "get_guid")
+                        else ""
+                    )
+                    frames.append(
+                        {
+                            "index": index,
+                            "instance_id": instance_id,
+                            "guid": guid,
+                            "name": str(joystick.get_name()),
+                            "buttons": [
+                                bool(joystick.get_button(i))
+                                for i in range(joystick.get_numbuttons())
+                            ],
+                            "axes": [
+                                round(float(joystick.get_axis(i)), 3)
+                                for i in range(joystick.get_numaxes())
+                            ],
+                            "hats": [
+                                tuple(joystick.get_hat(i))
+                                for i in range(joystick.get_numhats())
+                            ],
+                        }
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Could not sample pygame joystick %s: %s",
+                        index,
+                        exc,
+                    )
+                finally:
+                    # Release the wrapper reference on the SDL owner thread.
+                    joystick = None
+            return event_types, frames
+
+        return run_on_sdl_thread(_sample)
 
     def _ensure_pygame_joystick_runtime(self) -> None:
         if pygame is None:
             return
-        if not pygame.get_init():
-            pygame.init()
-        if not pygame.joystick.get_init():
-            pygame.joystick.init()
+        def _ensure() -> None:
+            if not pygame.get_init():
+                pygame.init()
+            if not pygame.joystick.get_init():
+                pygame.joystick.init()
 
-    def _initialize_gamepad_state(
+        run_on_sdl_thread(_ensure)
+
+    def _initialize_gamepad_state_unlocked(
         self,
     ) -> Tuple[List[Any], Dict[int, List[bool]], Dict[int, List[float]], Dict[int, List[Tuple[int, int]]]]:
         if pygame is None:
@@ -989,34 +1058,37 @@ class InputDetectionService:
         self._last_axis_states_sample = {}
         self._last_hat_states_sample = {}
 
-        joysticks: List[Any] = []
+        joystick_ids: List[Any] = []
         prev_buttons: Dict[int, List[bool]] = {}
         prev_axes: Dict[int, List[float]] = {}
         prev_hats: Dict[int, List[Tuple[int, int]]] = {}
 
-        for index in range(pygame.joystick.get_count()):
-            try:
-                joystick = pygame.joystick.Joystick(index)
-                if hasattr(joystick, "get_init"):
-                    if not joystick.get_init():
-                        joystick.init()
-                else:
-                    joystick.init()
+        _, frames = self._sample_pygame_listener_frame()
+        for frame in frames:
+            index = int(frame["index"])
+            instance_id = int(frame["instance_id"])
+            buttons = list(frame["buttons"])
+            axes = list(frame["axes"])
+            hats = list(frame["hats"])
+            joystick_ids.append(instance_id)
+            prev_buttons[instance_id] = buttons
+            prev_axes[instance_id] = axes
+            prev_hats[instance_id] = hats
+            self._last_button_states_sample[index] = buttons
+            self._last_axis_states_sample[index] = axes
+            self._last_hat_states_sample[index] = hats
+            logger.info(
+                "[InputDetector] Initialized joystick %d: %s",
+                index,
+                frame.get("name"),
+            )
 
-                js_idx = len(joysticks)
-                joysticks.append(joystick)
-                prev_buttons[js_idx] = [False] * joystick.get_numbuttons()
-                prev_axes[js_idx] = [0.0] * joystick.get_numaxes()
-                prev_hats[js_idx] = [(0, 0)] * max(1, joystick.get_numhats())
-                buttons, axes, hats = self._sample_joystick_state(joystick)
-                self._last_button_states_sample[js_idx] = buttons
-                self._last_axis_states_sample[js_idx] = axes
-                self._last_hat_states_sample[js_idx] = hats
-                logger.info("[InputDetector] Initialized joystick %d: %s", index, joystick.get_name())
-            except Exception as exc:
-                logger.warning("[InputDetector] Failed to init joystick %d: %s", index, exc)
+        return joystick_ids, prev_buttons, prev_axes, prev_hats
 
-        return joysticks, prev_buttons, prev_axes, prev_hats
+    def _initialize_gamepad_state(
+        self,
+    ) -> Tuple[List[Any], Dict[int, List[bool]], Dict[int, List[float]], Dict[int, List[Tuple[int, int]]]]:
+        return run_on_sdl_thread(self._initialize_gamepad_state_unlocked)
 
     def _is_dead_pygame_joystick_error(self, exc: Exception) -> bool:
         return _DEAD_PYGAME_JOYSTICK_FRAGMENT in str(exc).lower()
@@ -1560,13 +1632,19 @@ class InputDetectionService:
                 logger.debug("Could not resolve WinMM identity for device %s", joystick_index, exc_info=True)
         if pygame is not None:
             try:
-                if not pygame.joystick.get_init():
-                    pygame.joystick.init()
-                if int(joystick_index) < pygame.joystick.get_count():
-                    joystick = pygame.joystick.Joystick(int(joystick_index))
-                    if not joystick.get_init():
-                        joystick.init()
-                    identity["name"] = joystick.get_name()
+                def _pygame_name() -> str | None:
+                    if not pygame.joystick.get_init():
+                        pygame.joystick.init()
+                    if int(joystick_index) < pygame.joystick.get_count():
+                        joystick = pygame.joystick.Joystick(int(joystick_index))
+                        if not joystick.get_init():
+                            joystick.init()
+                        return str(joystick.get_name())
+                    return None
+
+                joystick_name = run_on_sdl_thread(_pygame_name)
+                if joystick_name:
+                    identity["name"] = joystick_name
             except Exception:
                 logger.debug("Could not resolve joystick identity for JS%s", joystick_index, exc_info=True)
 
@@ -1730,12 +1808,12 @@ class InputDetectionService:
         
         # Track previous button/axis/hat states to detect changes.
         try:
-            joysticks, prev_buttons, prev_axes, prev_hats = self._initialize_gamepad_state()
+            joystick_ids, prev_buttons, prev_axes, prev_hats = self._initialize_gamepad_state()
         except Exception as exc:
             self._capture_loop_error = f"pygame gamepad initialization failed: {exc}"
             self._last_exception = str(exc)
             logger.exception("[InputDetector] Gamepad initialization failed")
-            joysticks, prev_buttons, prev_axes, prev_hats = [], {}, {}, {}
+            joystick_ids, prev_buttons, prev_axes, prev_hats = [], {}, {}, {}
         AXIS_THRESHOLD = 0.5  # Threshold for axis to count as pressed
         
         # Signal that initialization is complete - fixes "first input lost" bug
@@ -1745,17 +1823,21 @@ class InputDetectionService:
         
         while not self._gamepad_stop_event.is_set():
             try:
-                # Process pygame events (required for joystick state updates)
-                pygame.event.pump()
+                event_types, joystick_frames = self._sample_pygame_listener_frame()
                 self._poll_iterations += 1
                 self._last_poll_time = time.time()
-                event_types = self._peek_pygame_event_types()
                 if event_types:
                     self._last_pygame_event_types = event_types
                 
-                for js_idx, js in enumerate(joysticks):
+                active_instance_ids: Set[int] = set()
+                for frame in joystick_frames:
+                    js_idx = int(frame["index"])
+                    instance_id = int(frame["instance_id"])
+                    buttons_sample = list(frame["buttons"])
+                    axes_sample = list(frame["axes"])
+                    hats_sample = list(frame["hats"])
+                    active_instance_ids.add(instance_id)
                     self._last_polled_joystick_index = js_idx
-                    buttons_sample, axes_sample, hats_sample = self._sample_joystick_state(js)
                     self._record_joystick_state_sample(
                         js_idx,
                         buttons_sample,
@@ -1763,10 +1845,22 @@ class InputDetectionService:
                         hats_sample,
                     )
 
+                    if (
+                        instance_id not in prev_buttons
+                        or len(prev_buttons[instance_id]) != len(buttons_sample)
+                        or len(prev_axes[instance_id]) != len(axes_sample)
+                        or len(prev_hats[instance_id]) != len(hats_sample)
+                    ):
+                        # A newly attached or reshaped endpoint is baselined for
+                        # one frame so hotplug never fabricates a button press.
+                        prev_buttons[instance_id] = list(buttons_sample)
+                        prev_axes[instance_id] = list(axes_sample)
+                        prev_hats[instance_id] = list(hats_sample)
+                        continue
+
                     # Check buttons
-                    for btn_idx in range(js.get_numbuttons()):
-                        pressed = js.get_button(btn_idx)
-                        was_pressed = prev_buttons[js_idx][btn_idx]
+                    for btn_idx, pressed in enumerate(buttons_sample):
+                        was_pressed = prev_buttons[instance_id][btn_idx]
                         
                         if pressed and not was_pressed:
                             # Button just pressed
@@ -1774,18 +1868,17 @@ class InputDetectionService:
                             logger.debug("[InputDetector] Gamepad button: %s", display_code)
                             self._handle_gamepad_input(display_code)
                         
-                        prev_buttons[js_idx][btn_idx] = pressed
+                        prev_buttons[instance_id][btn_idx] = pressed
                     
                     # Check axes (for joystick directions)
                     # Note: Xbox triggers (axes 4 & 5) rest at -1.0, so we detect CHANGES
-                    for axis_idx in range(js.get_numaxes()):
-                        value = js.get_axis(axis_idx)
-                        prev_value = prev_axes[js_idx][axis_idx]
+                    for axis_idx, value in enumerate(axes_sample):
+                        prev_value = prev_axes[instance_id][axis_idx]
                         
                         # Skip if this axis hasn't changed significantly
                         axis_delta = abs(value - prev_value)
                         if axis_delta < 0.3:
-                            prev_axes[js_idx][axis_idx] = value
+                            prev_axes[instance_id][axis_idx] = value
                             continue
                         
                         # Detect meaningful axis movement (joystick pushed to a direction)
@@ -1807,12 +1900,15 @@ class InputDetectionService:
                                 logger.debug("[InputDetector] Gamepad axis: %s", display_code)
                                 self._handle_gamepad_input(display_code)
                         
-                        prev_axes[js_idx][axis_idx] = value
+                        prev_axes[instance_id][axis_idx] = value
                     
                     # Check HATs (D-pad) - critical for arcade encoder D-pads!
-                    for hat_idx in range(js.get_numhats()):
-                        hat = js.get_hat(hat_idx)
-                        prev_hat = prev_hats[js_idx][hat_idx] if hat_idx < len(prev_hats[js_idx]) else (0, 0)
+                    for hat_idx, hat in enumerate(hats_sample):
+                        prev_hat = (
+                            prev_hats[instance_id][hat_idx]
+                            if hat_idx < len(prev_hats[instance_id])
+                            else (0, 0)
+                        )
                         
                         if hat != prev_hat:
                             # Hat state changed - decode direction
@@ -1834,8 +1930,14 @@ class InputDetectionService:
                                 self._handle_gamepad_input(display_code)
                             
                             # Update state
-                            if hat_idx < len(prev_hats[js_idx]):
-                                prev_hats[js_idx][hat_idx] = hat
+                            if hat_idx < len(prev_hats[instance_id]):
+                                prev_hats[instance_id][hat_idx] = hat
+
+                for removed_instance_id in set(prev_buttons) - active_instance_ids:
+                    prev_buttons.pop(removed_instance_id, None)
+                    prev_axes.pop(removed_instance_id, None)
+                    prev_hats.pop(removed_instance_id, None)
+                joystick_ids = list(active_instance_ids)
                 
                 if (
                     self._capture_loop_error
@@ -1854,7 +1956,7 @@ class InputDetectionService:
                 self._last_exception = str(e)
                 recovered = self._recover_pygame_joysticks_after_error(e)
                 if recovered is not None:
-                    joysticks, prev_buttons, prev_axes, prev_hats = recovered
+                    joystick_ids, prev_buttons, prev_axes, prev_hats = recovered
                     time.sleep(0.01)
                     continue
 

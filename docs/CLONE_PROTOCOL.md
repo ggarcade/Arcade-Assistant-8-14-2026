@@ -17,13 +17,17 @@ The seal runs from the golden source against a verified disposable target. It mu
 | ScoreKeeper history and tournaments | Remove only after exact `DELETE SCOREKEEPER` confirmation |
 | Profiles, handoffs, controller state, hardware fingerprints, input proofs, Wizard sync state | Remove |
 | `config\mappings\controls.json` | Reset byte-for-byte from `factory-default.json` |
+| `config\mappings\cabinet_bindings.json`, `natural_fit.json`, and `controls.json.*` backups | Remove; these are cabinet-specific evidence, applied state, or donor input residue |
+| `configs\ledblinky\led_channels.json` | Remove; final-cabinet LED Blinky calibration must create the active map |
+| Receipt-owned generated groups in `LEDBlinky\LEDBlinkyControls.xml` | Remove only when the exact stored Natural Fit/coordination receipt matches; otherwise block the seal |
+| `config\mappings\cabinet_layout_intents.json` | Preserve; it contains portable logical game intent only and no encoder codes or LED channels |
 | MAME and MAME Gamepad `default.cfg` | Regenerate from factory controls |
 | Other MAME/MAME Gamepad per-game `*.cfg` | Remove |
 | Repo/drive `.git`, `.venv`, caches, agent scratch, internal Markdown, logs, backups | Remove |
 | `LaunchBox\License.xml`, personalized LEDBlinky registration `.dat`, LEDBlinky `reg.dat` | Remove; each customer cabinet receives a purchased seat later |
 | Service-role/`sb_secret_` material or credential backups | Block before mutation; do not silently scrub |
 
-Wizard-owned live console/emulator configuration is not reset by the seal. Commercial LEDBlinky configuration and binaries remain product data; only donor activation artifacts are removed.
+Wizard-owned live console/emulator configuration is not reset by the seal. Commercial LEDBlinky configuration and binaries remain product data; only donor activation artifacts and receipt-owned generated game groups are removed. Checked-in LED board templates remain untrusted starting points; a clone never treats the donor cabinet's active `led_channels.json` as truth.
 
 ## Strict preservation manifest
 

@@ -19,8 +19,10 @@ from fastapi import Request
 from pydantic import BaseModel, Field
 
 from backend.constants.paths import Paths
+from backend.services import audit_log
 from backend.services.blinky_service import BlinkyService
 from backend.services.led_engine.led_channel_mapping_service import LEDChannelMappingService
+from backend.services.led_transaction import transactional_write_set
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,9 @@ DEFAULT_PLAYER_COUNT = 4
 DEFAULT_BLINK_INTENSITY = 48
 DEFAULT_BLINK_MS = 400
 DEFAULT_BLINK_GAP_SECONDS = 0.3
+MUTATION_BUSY_MESSAGE = "Another LEDBlinky command or configuration mutation is active"
+PULSE_BUSY_RETRY_ATTEMPTS = 3
+PULSE_BUSY_RETRY_DELAY_SECONDS = 0.05
 RGB_COMPONENTS = ("red", "green", "blue")
 
 
@@ -60,6 +65,8 @@ class CalibrationSession(BaseModel):
     started_at: str = ""
     skipped_ports: List[int] = Field(default_factory=list)
     duplicate_reassignments: List[Dict[str, Any]] = Field(default_factory=list)
+    ready_to_finish: bool = False
+    error: str = ""
 
 
 class CalibrationStatus(BaseModel):
@@ -77,6 +84,8 @@ class CalibrationStatus(BaseModel):
     current_board_index: int = 1
     board_count: int = 1
     duplicate_reassignments: List[Dict[str, Any]] = Field(default_factory=list)
+    ready_to_finish: bool = False
+    error: str = ""
 
 
 class LEDCalibrationService:
@@ -119,6 +128,74 @@ class LEDCalibrationService:
     ) -> LEDChannelMappingService:
         resolved_drive_root = cls._resolve_drive_root(request=request, drive_root=drive_root)
         return LEDChannelMappingService(resolved_drive_root, cls._resolve_manifest(request))
+
+    @staticmethod
+    def _snapshot_finish_files(paths: List[Path]) -> Dict[Path, Optional[bytes]]:
+        return {
+            Path(path).resolve(): Path(path).read_bytes() if Path(path).exists() else None
+            for path in paths
+        }
+
+    @staticmethod
+    def _restore_finish_files(
+        drive_root: Path,
+        snapshots: Dict[Path, Optional[bytes]],
+    ) -> List[str]:
+        """Restore exact pre-Finish bytes after any coordinated stage fails."""
+
+        root = Path(drive_root).resolve()
+        writes: List[Dict[str, Any]] = []
+        remove_after: List[Path] = []
+        restored: List[str] = []
+
+        for target, before in snapshots.items():
+            resolved = Path(target).resolve()
+            if resolved != root and root not in resolved.parents:
+                raise RuntimeError(f"Calibration rollback target escaped drive root: {resolved}")
+            current = resolved.read_bytes() if resolved.exists() else None
+            if current == before:
+                continue
+            if before is None:
+                remove_after.append(resolved)
+                continue
+            writes.append(
+                {
+                    "target_path": resolved,
+                    "expected_before": current,
+                    "payload": before,
+                }
+            )
+
+        if writes:
+            transaction = transactional_write_set(
+                drive_root=root,
+                writes=writes,
+                audit_entry={
+                    "scope": "led_calibration",
+                    "action": "led_calibration_finish_rollback",
+                },
+            )
+            restored.extend(transaction.get("targets") or [])
+
+        removed: List[str] = []
+        for target in remove_after:
+            target.unlink(missing_ok=True)
+            if target.exists():
+                raise RuntimeError(f"Calibration rollback could not remove new file: {target}")
+            relative = str(target.relative_to(root)).replace("\\", "/")
+            restored.append(relative)
+            removed.append(relative)
+        if removed:
+            audit_log.append_strict(
+                {
+                    "scope": "led_calibration",
+                    "action": "led_calibration_finish_rollback_remove_new_files",
+                    "targets": removed,
+                },
+                drive_root=root,
+            )
+
+        return restored
 
     @classmethod
     def _document_from_session(cls, service: LEDChannelMappingService) -> Dict[str, Any]:
@@ -171,7 +248,18 @@ class LEDCalibrationService:
     def get_status(cls) -> CalibrationStatus:
         """Return current calibration wizard status."""
 
-        completed_outputs = max(0, min(cls._session.current_port - 1, cls._session.total_ports))
+        review_ready = (
+            cls._session.is_active
+            and cls._session.ready_to_finish
+            and cls._session_has_complete_coverage()
+        )
+        if review_ready or cls._session_is_complete():
+            completed_outputs = cls._session.total_ports
+        else:
+            completed_outputs = max(
+                0,
+                min(cls._session.current_port - 1, cls._session.total_ports - 1),
+            )
         progress = (
             round(completed_outputs / cls._session.total_ports * 100, 1)
             if cls._session.total_ports > 0
@@ -193,6 +281,8 @@ class LEDCalibrationService:
             current_board_index=current_board_index,
             board_count=max(1, len(cls._session.device_ids)),
             duplicate_reassignments=list(cls._session.duplicate_reassignments),
+            ready_to_finish=review_ready,
+            error=cls._session.error,
         )
 
     @classmethod
@@ -225,7 +315,13 @@ class LEDCalibrationService:
                 "LEDBlinky frontend session could not start: "
                 f"{frontend_start.get('message') or 'unknown vendor process failure'}"
             )
-        await cls._stop_blinking()
+        new_controller_ids = {
+            BlinkyService.normalize_controller_id(value)
+            for value in (clean_device_ids or [clean_device_id])
+        }
+        await cls._stop_blinking(
+            controller_ids=sorted(set(cls._session_controller_ids()) | new_controller_ids)
+        )
         cls._session = CalibrationSession(
             is_active=True,
             token=str(uuid.uuid4()),
@@ -239,6 +335,8 @@ class LEDCalibrationService:
             started_at=datetime.now().isoformat(),
             skipped_ports=[],
             duplicate_reassignments=[],
+            ready_to_finish=False,
+            error="",
         )
 
         logger.info(
@@ -261,6 +359,11 @@ class LEDCalibrationService:
 
         if not cls._session.is_active:
             raise ValueError("No active calibration session")
+        if cls._session.ready_to_finish:
+            raise ValueError(
+                "Calibration is ready to review. Go back or choose Finish & Save."
+            )
+        cls._raise_if_hardware_error()
 
         normalized_logical = str(logical_id or "").strip().lower()
         if not normalized_logical:
@@ -297,7 +400,11 @@ class LEDCalibrationService:
             normalized_logical,
             color_component,
         )
-        await cls._advance_or_finish(request=request)
+        try:
+            await cls._advance_or_finish(request=request)
+        except Exception:
+            cls._session.mappings.pop(port_key, None)
+            raise
         return cls._session
 
     @classmethod
@@ -305,13 +412,91 @@ class LEDCalibrationService:
         """Skip the current output when no LED is visible or it is intentionally unused."""
 
         if not cls._session.is_active:
+            if cls._session_is_complete():
+                return cls._session
             raise ValueError("No active calibration session")
+        if cls._session.ready_to_finish:
+            raise ValueError(
+                "Calibration is ready to review. Go back or choose Finish & Save."
+            )
+        cls._raise_if_hardware_error()
 
         port = int(cls._session.current_port)
         if port not in cls._session.skipped_ports:
             cls._session.skipped_ports.append(port)
         logger.info("[Calibration] Skipped output %s", port)
-        await cls._advance_or_finish(request=request)
+        try:
+            await cls._advance_or_finish(request=request)
+        except Exception:
+            if port in cls._session.skipped_ports:
+                cls._session.skipped_ports.remove(port)
+            raise
+        return cls._session
+
+    @classmethod
+    async def back_one_output(
+        cls,
+        *,
+        token: str,
+        expected_current_port: int,
+        expected_ready_to_finish: bool,
+    ) -> CalibrationSession:
+        """Discard the latest in-memory answer and pulse that output again."""
+
+        if not cls._session.is_active:
+            raise ValueError("No active calibration session")
+        if str(token or "") != cls._session.token:
+            raise ValueError(
+                "Calibration session changed before Back was applied. Refresh the wizard and try again."
+            )
+        if int(expected_current_port) != cls._session.current_port:
+            raise ValueError(
+                "Calibration output changed before Back was applied. Refresh the wizard and try again."
+            )
+        if bool(expected_ready_to_finish) != cls._session.ready_to_finish:
+            raise ValueError(
+                "Calibration review state changed before Back was applied. Refresh the wizard and try again."
+            )
+        cls._raise_if_hardware_error()
+
+        target_port = (
+            cls._session.current_port
+            if cls._session.ready_to_finish
+            else cls._session.current_port - 1
+        )
+        if target_port < 1:
+            raise ValueError("Already at the first calibration output")
+
+        port_key = str(target_port)
+        has_mapping = port_key in cls._session.mappings
+        has_skip = target_port in cls._session.skipped_ports
+        if has_mapping == has_skip:
+            raise ValueError(
+                "Calibration history is inconsistent. Cancel without saving and restart calibration."
+            )
+
+        await cls._stop_blinking()
+        previous_port = cls._session.current_port
+        previous_ready = cls._session.ready_to_finish
+        previous_mappings = dict(cls._session.mappings)
+        previous_skips = list(cls._session.skipped_ports)
+
+        cls._session.mappings.pop(port_key, None)
+        if has_skip:
+            cls._session.skipped_ports.remove(target_port)
+        cls._session.current_port = target_port
+        cls._session.ready_to_finish = False
+
+        try:
+            await cls._start_blinking(target_port)
+        except Exception:
+            cls._session.current_port = previous_port
+            cls._session.ready_to_finish = previous_ready
+            cls._session.mappings = previous_mappings
+            cls._session.skipped_ports = previous_skips
+            raise
+
+        logger.info("[Calibration] Returned to output %s", target_port)
         return cls._session
 
     @classmethod
@@ -344,52 +529,86 @@ class LEDCalibrationService:
     ) -> Dict[str, Any]:
         """Write led_channels.json, export LEDBlinky XML, validate, and report touched files."""
 
+        if not cls._session.is_active:
+            raise ValueError("No active calibration session")
+        cls._raise_if_hardware_error()
+        if not cls._session.ready_to_finish or not cls._session_has_complete_coverage():
+            raise ValueError(
+                "Calibration is not ready to save. Complete every output, then review the mapping."
+            )
         await cls._stop_blinking()
-        cls._session.is_active = False
 
         resolved_drive_root = cls._resolve_drive_root(request=request, drive_root=drive_root)
         service = cls._mapping_service(request=request, drive_root=resolved_drive_root)
         document = cls._document_from_session(service)
         preview_result = service.preview(document)
-        apply_result = service.apply(
-            document,
-            dry_run=False,
-            request=request,
-            preview=preview_result,
+        from backend.services.led_blinky_translator import LEDBlinkyTranslator
+        from backend.services.led_native_integration import LEDNativeIntegrationService
+
+        native_service = LEDNativeIntegrationService(resolved_drive_root)
+        snapshots = cls._snapshot_finish_files(
+            [
+                resolved_drive_root / LEDChannelMappingService.RELATIVE_PATH,
+                LEDBlinkyTranslator.xml_path(resolved_drive_root),
+                native_service.launchbox_settings,
+            ]
         )
 
-        export_result: Dict[str, Any]
-        validation_result: Dict[str, Any]
         try:
-            from backend.services.led_blinky_translator import LEDBlinkyTranslator
+            native_integration = native_service.ensure_launchbox_integration()
+            if not native_integration.get("ready"):
+                raise RuntimeError(
+                    native_integration.get("error")
+                    or "LaunchBox LEDBlinky integration was not ready after configuration"
+                )
 
+            apply_result = service.apply(
+                document,
+                dry_run=False,
+                request=request,
+                preview=preview_result,
+            )
             export_result = LEDBlinkyTranslator.translate(drive_root=resolved_drive_root)
+            if not export_result.get("success"):
+                raise RuntimeError(
+                    export_result.get("error") or "LEDBlinky InputMap export failed"
+                )
             validation_result = LEDBlinkyTranslator.validate_xml(drive_root=resolved_drive_root)
-        except Exception as exc:  # pragma: no cover - defensive hardware-path guard
-            logger.error("[Calibration] LEDBlinky export error: %s", exc)
-            export_result = {"success": False, "error": str(exc)}
-            validation_result = {"valid": False, "error": str(exc)}
+            if not validation_result.get("valid"):
+                raise RuntimeError(
+                    validation_result.get("error") or "LEDBlinky InputMap validation failed"
+                )
 
-        try:
-            from backend.services.led_native_integration import LEDNativeIntegrationService
-
-            native_integration = LEDNativeIntegrationService(
-                resolved_drive_root
-            ).ensure_launchbox_integration()
+            backup_path = apply_result.get("backup_path")
+            await cls._log_finish_event(
+                request=request,
+                drive_root=resolved_drive_root,
+                backup_path=backup_path,
+                mapped_count=len(cls._session.mappings),
+                skipped_count=len(cls._session.skipped_ports),
+                export_result=export_result,
+                target_file=apply_result.get("target_file") or preview_result.target_file,
+            )
         except Exception as exc:
-            logger.error("[Calibration] LaunchBox LEDBlinky integration error: %s", exc)
-            native_integration = {"status": "failed", "ready": False, "error": str(exc)}
+            try:
+                restored = cls._restore_finish_files(resolved_drive_root, snapshots)
+            except Exception as rollback_exc:
+                cls._session.error = (
+                    "Recovery required. Calibration Finish failed and exact file recovery "
+                    f"could not be verified: {rollback_exc}"
+                )
+                logger.critical("[Calibration] %s", cls._session.error, exc_info=True)
+                raise RuntimeError(cls._session.error) from exc
 
-        backup_path = apply_result.get("backup_path")
-        await cls._log_finish_event(
-            request=request,
-            drive_root=resolved_drive_root,
-            backup_path=backup_path,
-            mapped_count=len(cls._session.mappings),
-            skipped_count=len(cls._session.skipped_ports),
-            export_result=export_result,
-            target_file=apply_result.get("target_file") or preview_result.target_file,
-        )
+            logger.error(
+                "[Calibration] Finish failed; restored %s: %s",
+                restored or "unchanged files",
+                exc,
+            )
+            raise RuntimeError(
+                "Calibration was not saved. Every changed file was restored. "
+                f"Review remains available: {exc}"
+            ) from exc
 
         files_touched = [apply_result.get("target_file")]
         if backup_path:
@@ -399,6 +618,8 @@ class LEDCalibrationService:
         if export_result.get("backup_path"):
             files_touched.append(export_result["backup_path"])
 
+        cls._session.is_active = False
+        cls._session.ready_to_finish = False
         return {
             "status": "complete",
             "mapped_count": len(cls._session.mappings),
@@ -451,10 +672,15 @@ class LEDCalibrationService:
     @classmethod
     async def _advance_or_finish(cls, request: Optional[Request]) -> None:
         await cls._stop_blinking()
-        cls._session.current_port += 1
-        if cls._session.current_port > cls._session.total_ports:
-            await cls.finish(request=request)
+        cls._raise_if_hardware_error()
+        if cls._session.current_port >= cls._session.total_ports:
+            cls._session.ready_to_finish = True
+            logger.info(
+                "[Calibration] All %s outputs recorded; awaiting explicit review and save",
+                cls._session.total_ports,
+            )
             return
+        cls._session.current_port += 1
         await cls._start_blinking(cls._session.current_port)
 
     @classmethod
@@ -463,30 +689,144 @@ class LEDCalibrationService:
 
         port = max(1, int(global_port))
         if not cls._session.device_ids:
-            return cls._session.device_id, port, 1
+            controller_id = BlinkyService.normalize_controller_id(cls._session.device_id)
+            return cls._session.device_id, port, controller_id
 
         ports_per_device = max(1, int(cls._session.ports_per_device))
         board_offset = min((port - 1) // ports_per_device, len(cls._session.device_ids) - 1)
         local_port = ((port - 1) % ports_per_device) + 1
-        return cls._session.device_ids[board_offset], local_port, board_offset + 1
+        device_id = cls._session.device_ids[board_offset]
+        controller_id = BlinkyService.normalize_controller_id(device_id, board_offset + 1)
+        return device_id, local_port, controller_id
+
+    @classmethod
+    def _session_controller_ids(cls) -> List[int]:
+        """Return every LED-Wiz controller addressed by this session."""
+
+        device_ids = cls._session.device_ids or [cls._session.device_id]
+        return sorted({
+            BlinkyService.normalize_controller_id(value)
+            for value in device_ids
+        })
+
+    @classmethod
+    def _session_is_complete(cls) -> bool:
+        return not cls._session.is_active and cls._session_has_complete_coverage()
+
+    @classmethod
+    def _session_has_complete_coverage(cls) -> bool:
+        if cls._session.error or cls._session.current_port != cls._session.total_ports:
+            return False
+
+        try:
+            mapped_ports = {int(port) for port in cls._session.mappings}
+        except (TypeError, ValueError):
+            return False
+        skipped_ports = set(cls._session.skipped_ports)
+        expected_ports = set(range(1, cls._session.total_ports + 1))
+
+        return (
+            len(mapped_ports) == len(cls._session.mappings)
+            and len(skipped_ports) == len(cls._session.skipped_ports)
+            and mapped_ports.isdisjoint(skipped_ports)
+            and mapped_ports | skipped_ports == expected_ports
+        )
+
+    @classmethod
+    def _raise_if_hardware_error(cls) -> None:
+        if cls._session.error:
+            raise ValueError(cls._session.error)
+
+    @classmethod
+    async def _record_output_failure(
+        cls,
+        *,
+        global_port: int,
+        local_port: int,
+        board_index: int,
+        phase: str,
+        reason: str,
+    ) -> None:
+        """Fail safe, preserve the error, and leave the wizard on this output."""
+
+        cls._session.error = (
+            f"Calibration output {global_port} failed during {phase}: {reason}. "
+            "Fail-safe OFF and all-board clear are in progress. "
+            "The wizard remains on this output."
+        )
+        logger.error("[Calibration] %s", cls._session.error)
+
+        try:
+            targeted_off = await BlinkyService.set_port(
+                port=local_port,
+                intensity=0,
+                controller_id=board_index,
+            )
+        except Exception as exc:  # pragma: no cover - defensive hardware guard
+            targeted_off = {"success": False, "message": str(exc)}
+
+        try:
+            all_off = await BlinkyService.all_off(
+                controller_ids=cls._session_controller_ids()
+            )
+        except Exception as exc:  # pragma: no cover - defensive hardware guard
+            all_off = {"success": False, "message": str(exc)}
+
+        targeted_summary = (
+            "succeeded"
+            if targeted_off.get("success")
+            else f"failed: {targeted_off.get('message') or 'unknown error'}"
+        )
+        all_off_summary = (
+            "succeeded"
+            if all_off.get("success")
+            else f"failed: {all_off.get('message') or 'unknown error'}"
+        )
+        cls._session.error = (
+            f"Calibration output {global_port} failed during {phase}: {reason}. "
+            f"Targeted OFF {targeted_summary}; all-board clear {all_off_summary}. "
+            "The wizard remains on this output. Cancel and inspect the LED hardware before restarting."
+        )
+        logger.error("[Calibration] %s", cls._session.error)
 
     @classmethod
     async def _start_blinking(cls, port: int):
         """Start a non-blocking background task to pulse the current output."""
 
         if cls._blink_task and not cls._blink_task.done():
-            cls._blink_task.cancel()
-            try:
-                await cls._blink_task
-            except asyncio.CancelledError:
-                pass
+            await cls._stop_blinking()
 
         cls._blink_task = asyncio.create_task(cls._blink_loop(port))
-        logger.debug("[Calibration] Started blinking output %s", port)
+        logger.debug("[Calibration] Started pulsing output %s", port)
 
     @classmethod
-    async def _stop_blinking(cls):
-        """Stop the blink loop and ask LEDBlinky to turn outputs off."""
+    async def _set_port_with_busy_retry(
+        cls,
+        *,
+        port: int,
+        intensity: int,
+        controller_id: int,
+    ) -> Dict[str, Any]:
+        """Retry only brief shared-lease contention; fail every other error immediately."""
+
+        result: Dict[str, Any] = {"success": False, "message": MUTATION_BUSY_MESSAGE}
+        for attempt in range(PULSE_BUSY_RETRY_ATTEMPTS):
+            result = await BlinkyService.set_port(
+                port=port,
+                intensity=intensity,
+                controller_id=controller_id,
+            )
+            if result.get("success"):
+                return result
+            if str(result.get("message") or "") != MUTATION_BUSY_MESSAGE:
+                return result
+            if attempt + 1 < PULSE_BUSY_RETRY_ATTEMPTS:
+                await asyncio.sleep(PULSE_BUSY_RETRY_DELAY_SECONDS)
+        return result
+
+    @classmethod
+    async def _stop_blinking(cls, controller_ids: Optional[List[int]] = None):
+        """Stop the pulse loop and clear every board used by the session."""
 
         if cls._blink_task and not cls._blink_task.done():
             cls._blink_task.cancel()
@@ -495,31 +835,79 @@ class LEDCalibrationService:
             except asyncio.CancelledError:
                 pass
         cls._blink_task = None
-        await BlinkyService.all_off()
+        try:
+            result = await BlinkyService.all_off(
+                controller_ids=(
+                    list(controller_ids)
+                    if controller_ids is not None
+                    else cls._session_controller_ids()
+                )
+            )
+        except Exception as exc:
+            result = {"success": False, "message": str(exc)}
+        if not result.get("success"):
+            cls._session.error = (
+                "Calibration could not clear every session board: "
+                f"{result.get('message') or 'unknown all-off failure'}"
+            )
+            logger.error("[Calibration] %s", cls._session.error)
+            raise RuntimeError(cls._session.error)
 
     @classmethod
     async def _blink_loop(cls, port: int):
-        """Continuously pulse one output until the wizard advances or stops."""
+        """Pulse one addressed output with checked, non-overlapping writes."""
 
+        _device_id, local_port, board_index = cls._output_address(port)
         try:
-            _device_id, local_port, board_index = cls._output_address(port)
-            while True:
-                result = await BlinkyService.flash_port(
+            while (
+                cls._session.is_active
+                and cls._session.current_port == port
+                and not cls._session.error
+            ):
+                on_result = await cls._set_port_with_busy_retry(
                     port=local_port,
                     intensity=DEFAULT_BLINK_INTENSITY,
-                    duration_ms=DEFAULT_BLINK_MS,
                     controller_id=board_index,
                 )
-                if not result.get("success"):
-                    logger.error(
-                        "[Calibration] LEDBlinky rejected board %s port %s: %s",
-                        board_index,
-                        local_port,
-                        result.get("message") or "unknown command failure",
+                if not on_result.get("success"):
+                    await cls._record_output_failure(
+                        global_port=port,
+                        local_port=local_port,
+                        board_index=board_index,
+                        phase="ON",
+                        reason=on_result.get("message") or "unknown command failure",
                     )
                     return
+
+                await asyncio.sleep(DEFAULT_BLINK_MS / 1000.0)
+
+                off_result = await cls._set_port_with_busy_retry(
+                    port=local_port,
+                    intensity=0,
+                    controller_id=board_index,
+                )
+                if not off_result.get("success"):
+                    await cls._record_output_failure(
+                        global_port=port,
+                        local_port=local_port,
+                        board_index=board_index,
+                        phase="OFF",
+                        reason=off_result.get("message") or "unknown command failure",
+                    )
+                    return
+
                 await asyncio.sleep(DEFAULT_BLINK_GAP_SECONDS)
         except asyncio.CancelledError:
-            pass
+            # The parent _stop_blinking task owns the checked all-board clear.
+            # Issuing OFF here would contend with that parent's mutation lease.
+            raise
         except Exception as exc:
-            logger.error("[Calibration] Blink loop error: %s", exc)
+            await cls._record_output_failure(
+                global_port=port,
+                local_port=local_port,
+                board_index=board_index,
+                phase="hardware command",
+                reason=str(exc),
+            )
+
+

@@ -1,5 +1,36 @@
 # ROLLING LOG — Arcade Assistant
 
+## 2026-08-14 (Grok Session — Controller Wizard Configure All finish + 2P topology)
+
+**Net Progress:** Finished the Controller Wizard **backend** so Configure All is the only customer write door on this 2-player Pacto (`pacto_2000t`) cabinet. Live-read disproved an unverified Claude “done” report. Physical id (`controller-physical-v1`) is now prefs/compile identity; `joystick_index` is a this-boot lookup only. Certified apply is 7 lanes (not 9). Leftover subset writers and `sync_from_chuck` 409. This cabinet was declared `pacto_2000t` / 2 via the existing encoder-declaration path (saved `2026-08-14T13:49:31`). A live 2P declaration now excludes cabinet endpoints even when Chuck publishes **no** XInput slots, so leftover 8BitDo XInput can become P1/P2. Leftover RA/Dolphin helpers no longer compile slot into mappings. Frontend frozen. No commit/push.
+
+### What landed
+
+1. **Live vs Claude claim** — manager.py 560126 bytes / 13052 lines. Shared bind helper and encoder-declaration routes were real; joystick_index-as-identity, 5-lane STRICT set, leftover subset preview, and missing declaration were not.
+2. **7-lane physical-id compile** — RA, Dolphin, PCSX2, Cemu, RPCS3, DuckStation, PPSSPP bind physical first, then look up boot slot. Prefs no longer hash/persist `joystick_index`.
+3. **Configure All gates** — `controlled_presence` + `physical_identity_joined`; reject `slot_projection` as identity. Redream/Yuzu installed no longer block the inventory.
+4. **Subset writers dead** — `preview_auto_configure_all`, `apply_auto_configure_all`, POST `/auto-configure-all`, and `sync_from_chuck` / POST `/sync-from-chuck` are 409 `legacy_batch_disabled`.
+5. **Cabinet declare** — `W:\.aa\state\controller\encoder_declaration.json` is `pacto_2000t` / 2. Same-model idempotent. Not 4P. No declare UI.
+6. **8BitDo detect** — leftover Xbox-360-named XInput after cabinet exclude is a handheld (no name match). `2dc8` receivers are `selectable_by_wizard`. Live scan still showed 8BitDos as `2dc8` HID with **0 leftover XInput slots** until they are woken in XInput mode.
+7. **Chuck-silent topology** — empty `chuck_slot_owners` no longer fail-closes if a valid 2P/4P declaration exists. Declaration VID/PID + declared player count exclude cabinet endpoints. 4P zero-leftover still fail-closes.
+8. **Leftover RA/Dolphin helpers** — `_retroarch_mapping_for_device` and `_dolphin_mapping_for_device` require physical id and do **not** write `input_player1_joypad_index` or `GCPad1/Device = XInput/{slot}/Gamepad`.
+
+### Tests
+
+- Pass 2 wizard/scanner/prefs suite: 437 passed, 1 skipped (project `.venv`).
+- Pass 4 scanner + leftover RA/Dolphin + roster/pairing: 75 passed.
+- System Python FastAPI 0.124 still cannot collect some router-import tests (separate env task).
+
+### Handoff
+
+- Full narrative: `logs/2026-08-14.md`
+- First-read snapshot (partially superseded): `logs/auditor-live-read-2026-08-14.txt`
+- Restart backend, wake both 8BitDos in XInput (leftover slots 2/3), Configure All once.
+- Configure All still needs `controlled_presence` + a live physical pair (July 2026 prefs on this cab are not that pair).
+- Auditor confirm, then Lead commit. Do not push from this agent.
+
+---
+
 ## 2026-06-18 (Antigravity Session — Local AI + Fleet Readiness + Dewey Console Cataloging)
 
 **Net Progress:** Completed Local AI agent installation (Ollama + Gemma 4 models on W: drive, Phases 1–5), verified fleet update readiness infrastructure, discovered and audited the ARCADE_CLONE Drive Manager tool, orchestrated Grok for Dewey console game cataloging, and audited all working tree changes across 3 agents (Antigravity, Grok, Codex). Dewey now has a data-driven platform manifest (`dewey_platforms.json`, 162 platforms) and platform-filtered artwork lookup for consoles.
@@ -10451,3 +10482,590 @@ No live Cemu configuration was applied during this software pass.
   Next: complete/Finish the 28-control pass, clear `cabinet_binding_missing`,
   and obtain the post-Try owner photon confirmation. Physical 4P validation
   waits for an actual 4000T clone.
+
+## 2026-07-29 - Controller Chuck / LED Blinky Cabinet Coordination Layer
+
+- Implemented the neutral coordination layer above the two independent board
+  calibrations. Controller Chuck remains the encoder/input authority, Wizard
+  `led_channels` remains LED endpoint authority, and version-3 cabinet bindings
+  are evidence only. No reconciliation path can rewrite `controls.json`.
+- Added portable `cabinet_layout_intent.v1` game layouts with logical controls
+  only, Lighting Only and Gameplay + Lighting modes, one-through-four-player
+  bounds, MAME metadata player validation, and P3/P4 Button 1-4/Start/Coin
+  limits. Hardware codes, device IDs, and LED channels are rejected.
+- Added a neutral `/api/local/cabinet-coordination` status/preview/apply/revert
+  API with owner-separated previews, exact existence-aware transactions,
+  backups, readback, audit, activation rollback, receipt-backed revert,
+  idempotency, and interrupted-transaction recovery.
+- Targeted binding repair now permits only isolated attestation drift while
+  preserving untouched evidence. Topology, full-proof, or multi-control drift
+  still requires a complete physical marry.
+- Updated the Blinky UI with an always-reachable Cabinet Coordination surface,
+  readable `aria-live` and audible feedback, shared-legend proof, full or
+  targeted marry, designer-to-lighting intent, confirmed apply, and receipt
+  revert. The chat drawer no longer intercepts cabinet controls.
+- Updated factory seal so portable intents survive cloning while cabinet UUID,
+  binding evidence, active LED channel maps, transaction state, receipts, and
+  exact receipt-owned commercial groups are removed or fail closed on drift.
+- Emulator capability is explicit: MAME is the proven end-to-end per-ROM lane;
+  MAME Gamepad and Supermodel coordination adapters are deferred; Model 2 is
+  blocked on hardware proof of native binary `CFG/*.input`.
+- Verification passed in the pinned repository runtime: 87 focused
+  backend/translator/factory tests, 68 Blinky frontend tests, a 226-module Vite
+  production build, browser proof that Cabinet Coordination remains clickable
+  with chat open, route-registration proof, Python compilation, and diff
+  validation. The first global-Python test attempt exposed only the machine's
+  unrelated FastAPI/Starlette mismatch; the repository `.venv` is green.
+- No physical command, marry capture, calibration write, backend restart,
+  LEDBlinky restart, commit, push, branch switch, or blanket staging occurred.
+  The live old-process marry handoff remains 2P, armed at 0/28 on
+  `p1.button1`, cue visible, no reported error.
+- Session 1 remains OPEN. Next physical session: controlled load of the new
+  build, fresh no-skip 28-control marry, shared-legend verification, one
+  deliberately visible 2P MAME apply, owner photon confirmation, and neutral
+  DEFAULT restoration proof including P2 Buttons 6/8, trackball, and both
+  Start/Coin controls. A real 4000T cabinet still needs an independent
+  48-control P3/P4 acceptance pass.
+
+## 2026-07-29 - LED Calibration, Restore, Legend Diagnosis, and Indexer Handoff
+
+- Repaired the LED calibration interaction so each output waits for an explicit
+  matching on-screen control or an intentional Skip. The wizard no longer
+  auto-skips after 15 seconds, no longer asks the owner to press the physical
+  control, pulses the selected output ON/OFF, polls live status, clears every
+  session board, and fails visibly instead of advancing after hardware errors.
+- The owner-observed pass was excellent through outputs 1-95. Output 96 showed
+  `Failed to skip output: No active calibration session` because the backend
+  had already completed while the final client request was still arriving.
+  Final-output completion is now idempotent, so that harmless race returns the
+  completed session instead of displaying a false failure.
+- Calibration finished with 75 mapped and 21 explicitly skipped outputs.
+  `W:\configs\ledblinky\led_channels.json` was validated as unchanged at
+  SHA-256
+  `CEE9EA0E6571E9139F08931A5C94E48D45178B99E3D23837670515A302E4B094`;
+  the regenerated `W:\LEDBlinky\LEDBlinkyInputMap.xml` is SHA-256
+  `A0F46498487A6EC48BD47BDFF6F9BF4F96155904E4B4F7964B2ACD2E017CAB66`.
+  The audit recorded `led_channel_mapping_apply` as `no_changes` and the XML
+  export as successful.
+- Controller Chuck's completed encoder calibration and the LED wizard output
+  map remain separate authorities that the coordination layer joins by logical
+  control identity. The evidence is compatible, but this does not replace the
+  still-open physical 28-control marry proof.
+- Implemented an atomic neutral-DEFAULT restore path for real game exit and
+  game-selection clearing. It attempts every cleanup step, preserves the
+  canonical LEDBlinky process, restores the authoritative 25-control/75-RGB
+  neutral overlay, propagates exact launcher PIDs, and reports readable,
+  audible, sticky restore errors until recovery. Focused restore/launcher tests
+  and an independent security review passed.
+- The owner confirmed that Galaga gameplay and its active gameplay button
+  worked correctly. The post-game physical DEFAULT was not correct: P1 Buttons
+  1/3 appeared blue and the trackball was dark. The new restore path still
+  needs one owner-observed photon pass covering those controls, P2 Buttons 6/8,
+  trackball, and both players' Start/Coin controls.
+- The later Galaga color discrepancy was traced to the old per-ROM vendor
+  legend, not to calibration or crossed RGB values. The unchanged 2007
+  `[galaga]` record in `W:\LEDBlinky\Colors.ini` explicitly assigns Orange to
+  P1/P2 Coin and Start and Red to Button 1; other ROM records differ, explaining
+  why only some games look wrong. `Colors.ini` and `Color-RGB.ini` were not
+  modified today.
+- The scalable legend repair remains pending: default Start/Select/Coin to
+  white for P1-P4, preserve vendor gameplay-button colors, and let an explicit
+  owner per-game design win. Do not repair this by hand-editing every game or
+  globally replacing Orange.
+- Scorekeeper Sam successfully captured the Galaga high score in one menu but
+  not another. Record this as a positive integration result with a separate
+  menu-parity follow-up, not as an LED calibration failure.
+- Architectural research approved one Shared Catalog Core with persona-owned
+  projections for LED Blinky, Scorekeeper Sam, Dewey, LaunchBox Laura,
+  Controller Chuck/Controller Wizard, and Gunner. It will preserve each
+  persona's writer and action authority while layering portable golden-catalog,
+  tenant, and cabinet-local facts. Local paths, wiring, HID evidence, secrets,
+  private scores, and hardware actions remain local and fail closed.
+- The repository already contains a useful LaunchBox in-memory index and cache,
+  but several personas still duplicate XML parsing and persisted views can
+  drift. No indexer code was written today. LED legend work is deliberately
+  paused until the shared catalog proves parity, scoped access, fast
+  deterministic lookup, atomic snapshots, offline last-known-good behavior,
+  and golden-drive portability.
+- No new commit was created on 2026-07-29. Branch `v2-clean` remains at
+  `90c561cb9af8b55516f2ddff7bdfec1e0803c660`
+  (`docs: record LED Blinky 2P/4P session checkpoint`); today's coordination,
+  calibration, restore, tests, and documentation remain uncommitted in the
+  existing mixed worktree. Nothing was staged or pushed.
+- Session 1 remains OPEN. The exact next fresh session is Indexer Foundation
+  Session 1: capture cold/warm lookup and launch baselines, freeze the shared
+  identity/security/provenance contracts, and inventory existing indexes and
+  duplicate parsers before implementation. After the index parity/performance
+  gates, resume the LED legend repair and the owner-observed physical gates:
+  fresh no-skip 28-control marry, shared-legend proof, visible 2P MAME apply,
+  correct neutral DEFAULT photons, and later a separate 4000T 48-control
+  P3/P4 acceptance pass.
+
+## 2026-08-01 - LED Blinky Pre-Indexing Recovery and Calibration Stabilization
+
+- The restart, not a proven Catalog import, activated unfinished July 28–29 LED
+  work. Targeted isolation searches still find no live shadow-catalog/SQLite
+  coupling in LED, calibration, lifecycle, Natural Fit, coordination, frontend,
+  or voice paths. Catalog artifacts remain untouched and separate.
+- Recovered Design interaction and full-control color preview behavior. Stale
+  calibration errors no longer disable Design outside calibration, sparse
+  mapping-form data is not used as display authority, and missing controls do
+  not become synthetic white or fuchsia/gold. The owner confirmed Design works;
+  the later red palette was intentional.
+- Hardened Physical Try admission/dispatch cleanup and recovered one commercial
+  lifecycle owner. Game start/stop goes through `BlinkyProcessManager`, duplicate
+  PID launches/exits are suppressed, and endpoint-reachable direct-HID fallback
+  washes were removed while legacy helpers remain for rollback.
+- Recovered Blinky narration scheduling and Electron playback controls, added
+  persistent Replay/Mute/Stop UI, and redacted narration/provider bodies from
+  gateway logs. A 226-module production frontend build was activated after an
+  exact backup and controlled restart. The owner heard Blinky during calibration,
+  proving the end-to-end path, but voice later stopped.
+- Added fixed-height calibration feedback, visible Cancel, replay-safe Back One
+  Output, Review Ready, and atomic fail-closed Finish & Save in source. Backend
+  87/87, frontend 75/75, and the temporary 226-module build passed; this newest
+  source was not installed into the running cabinet.
+- The owner-observed run then exposed three separable issues: stale renderer
+  layout shift, intermittent Supabase Edge `elevenlabs-proxy` v39 HTTP 401s plus
+  client circuit-breaker accounting, and cross-task mutation self-contention at
+  output 10/96. Nine unsaved mappings were cancelled through the normal gateway;
+  the wizard is inactive at output 1 and no authority file changed.
+- The approved three-file backend stability slice made child cancellation
+  command-free, left the parent as the sole all-board clear owner, boundedly
+  retried only canonical transient busy responses, and rejected speaking-light
+  pattern output during calibration with HTTP 409 and zero dispatch. Python
+  compilation, 36 focused tests, 159 combined tests, diff hygiene, and an
+  independent security/compatibility audit all passed.
+- Authority state remains locked: `led_channels.json`
+  `CEE9EA0E6571E9139F08931A5C94E48D45178B99E3D23837670515A302E4B094`,
+  `LEDBlinkyInputMap.xml`
+  `2E7AC568DF1D1049492C4876BA48699A7EF44E13D792A2570E03A58B6A8F0247`,
+  `Settings.ini`
+  `32202A08683185577AE5675CA2D207C8DD133D810656F7AB85B01E7D9269D200`,
+  and `LightPlayerStartCoin=1` exactly once.
+- Honest status: close in source, not fully restored or appliance-grade. Open
+  gates are privacy-safe voice 401 classification, client breaker recovery on
+  valid audio, controlled build/install/restart, one complete stationary
+  96-output calibration, one bounded Design Try, and one known-game launch/exit
+  with exactly one accepted neutral restore. Cabinet Coordination marry and the
+  disabled Neo Geo bundle remain later, separate work.
+- The exact next approval is `Clear for Voice Reliability Slice 1.` No commit,
+  push, branch switch, deployment, new cabinet output, or Catalog continuation
+  was performed during the session handoff.
+- Full dated handoff: `logs/2026-08-01.md`. A focused manual fallback context
+  pack is at `logs/context-pack.md`; Scout was unavailable because Ollama was
+  stopped, and Repomix was unavailable without installing a package.
+
+## 2026-08-06 - Controller Wizard Native Identity and RPCS3 Handoff
+
+- Replaced unreliable long-lived SDL hot-plug identity with bracketed Windows
+  PnP ContainerID plus native XInput-slot deltas. SDL remains inventory-only;
+  all pygame work uses a single owner thread.
+- Preserved vendor-neutral P1/P2 assignment and exact Pacto/Controller Chuck
+  exclusion. Duplicate PnP source observations are canonicalized without
+  merging identical controllers that have distinct physical identities.
+- Added exact proofed native-XInput roster support to the RPCS3 compiler only;
+  all other emulator lanes retain their existing evidence gates. Configure All
+  remains locked.
+- Verification passed: 304 focused PS3 backend tests, 40 scanner tests, 195
+  independent adversarial tests, prior 310/310 frontend evidence, production
+  build, and two clear security audits.
+- Live cabinet evidence proved the two-endpoint Pacto baseline, a successful
+  P1 on/off/on proof, and the correct four-endpoint/three-identity state with
+  both handhelds awake. A P2 attempt failed closed because an out-of-band API
+  capture overlapped GUI polling; no identity was misassigned.
+- The Windows restart cleared all volatile capture/proof state. The three RPCS3
+  managed files remain byte-identical to their pre-state; no Preview, Apply,
+  Undo, reapply, or SoulCalibur IV acceptance was completed.
+- Final blocker: the new RPCS3 card is not wired to Wiz's existing
+  `speechCoordinator`, so its guided instructions are silent and its off-state
+  wording is confusing. Patch and test that three-file frontend slice first,
+  then perform a GUI-owned capture and finish the RPCS3 physical transaction.
+- Full handoff: `logs/2026-08-06.md` and the current section at the top of
+  `README.md`.
+- No staging, commit, push, branch switch, Supabase write, emulator write, or
+  blanket dirty-worktree operation occurred.
+- Clean recovery worktree created at
+  `W:\Arcade Assistant PS3 Controller Wizard Backup 2026-08-06` on branch
+  `codex/ps3-controller-wizard-backup-20260806`, based on the exact source
+  HEAD `4158fdf137e435634434049ca8c1712fb32fea2a`. This branch is the isolated
+  PS3/Controller Wizard continuation checkpoint; `origin/master` remains the
+  later reviewed integration target, and the original `v2-clean` worktree
+  remains intentionally dirty and must not be reset or blanket-staged.
+- Recovery-checkout validation passed Python compilation, `322/322` direct
+  PS3/identity backend tests, `56/56` isolated Controller Wizard frontend
+  tests, diff hygiene, and a production Vite build outside the worktree. A
+  deliberately broader cross-lane run passed `408/422`; its 14 failures were
+  confined to the already-parked Redream and legacy Cemu/Yuzu Configure-All
+  expectations and are not to be relabeled as PS3 completion evidence.
+- The isolated recovery payload is committed at
+  `13511f03786d9dd5da26866fe6330c70b8a115bf`. A push to the mandated `origin`
+  was attempted and failed with `Repository not found` because GitHub CLI is
+  logged out after the reboot; the malformed user SSH configuration also
+  prevents SSH fallback. No credentials, SSH configuration, remote URL, or
+  alternate repository was changed. The verified standalone recovery archive
+  is `W:\Arcade Assistant PS3 Controller Wizard Backup 2026-08-06.bundle`.
+
+## 2026-08-12 - LED Blinky Pause, Controller Chuck Recovery, Persona Fleet Recovery, and Doc Handoff
+
+- This entry deliberately records the order of events in detail. The work did
+  not drift casually away from LED Blinky. It paused at a safe software
+  checkpoint when Controller Chuck exposed an experience-critical problem, and
+  that investigation then uncovered two independent cloud failures affecting
+  the persona fleet. Those failures were repaired immediately so they would
+  not be buried beneath later cabinet work.
+
+- The session inherited the coherent, unpushed 2026-08-10 LED / Natural Fit /
+  cabinet-coordination freeze on branch
+  `fleet-command-agent-ping-2026-08-09`. Relevant checkpoint commits remain
+  local: `24d30eef` (panel visualizer), `c135b1b9` (LED engine/translator),
+  `7f946060` (version-3 marry/binding gate), and `e23c6061` (cabinet
+  coordination). The worktree was already large and mixed; it was preserved
+  without blanket staging, reset, or cleanup.
+
+- The governing LED truths remained unchanged throughout: commercial
+  `W:\LEDBlinky\LEDBlinky.exe` is the only photon path; the in-house LED engine
+  remains simulation-only; live runtime authority is under `W:\`; and the repo
+  `configs/ledblinky` copy is not runtime authority. No physical LED command,
+  process start/stop, `Settings.ini` mutation, proof acceptance, cabinet marry,
+  or Natural Fit apply was performed during the software and persona work
+  summarized below.
+
+- First, Phase 0 closed the live channel map's dual-address-space defect. The
+  20 unsuffixed `device_id:"1"` scalar rows were physical-alias fossils and
+  were removed only after explicit human approval. Every one of the 75
+  RGB-qualified rows under `ledwiz_0`, `ledwiz_1`, and `ledwiz_2` was preserved.
+  The authoritative live map now contains exactly 25 complete, non-aliasing
+  RGB triplets and zero scalar fossils:
+  `W:\configs\ledblinky\led_channels.json`, SHA-256
+  `034BA224E91D331C39CCD26054F308EAB025F81DD3CB234839322DE0C46C03A7`.
+  This is a closed foundation and the scalar fossils must never be
+  reintroduced.
+
+- Next, the roll-call and per-LED diagnostic proof paths became board-aware.
+  Roll-call now enumerates mapped commercial controller IDs `[1, 2, 3]` rather
+  than sending every port to the default board. Per-component diagnostics
+  resolve and pass the exact `(controller_id, port)`. Proof/result structures
+  distinguish attempted endpoints from successfully exercised endpoints; a
+  failed command or cleanup cannot be reported as complete or exercised. The
+  tests used mocked command boundaries only. No cabinet LED was pulsed and no
+  physical proof was accepted.
+
+- Natural Fit was then made strict at its MAME joycode boundary. Unsupported
+  captured input such as `MYSTERY_INPUT` can no longer be converted into a
+  plausible but invented `JOYCODE_1_BUTTON8`. Natural Fit calls the existing
+  converter with `strict=True`, translates `MAMEConfigError` into a handled
+  `NaturalFitError`, and blocks the preview before a MAME cfg target can be
+  staged. The proven Neo Geo 4/5/6/8, Missile Command 5/6/8, and sparse-layout
+  paths retained their exact established joycodes. No Natural Fit plan was
+  applied to the cabinet.
+
+- Phase 1 then repaired the identity foundation feeding LEDBlinky Command 15.
+  ID-bearing selection requests already failed closed instead of guessing by
+  title. The success-path cache was upgraded to a signed LaunchBox parser cache
+  version `1.1`: unsigned, legacy, unavailable-signature, mismatched-signature,
+  and backstop-expired caches are rejected; XML is parsed into local
+  collections; the complete games/platforms/genres/timestamp/XML-count snapshot
+  is published atomically under an `RLock`; manual revalidation no longer
+  clears last-good state first; and a failed rebuild retains the last-good
+  in-memory snapshot. No title alias, clone substitution, or parent guessing
+  was introduced. Lookup remains pure LaunchBox source identity.
+
+- The authorized live LaunchBox rebuild produced one clean pass over 47 XML
+  files and 9,889 unique game IDs. The signed cache is version `1.1`, carries
+  source signature `4b656fa4b38569488d6953a7d32795aeca39570c`, reports
+  `xml_files_parsed=47`, and has SHA-256
+  `D203AE0F34E0DDCBE63119B42D6ED4EDF8AB570E58EA753ACAB2B0BCC4895DFF`.
+  A complete source/cache comparison found zero missing IDs, zero extra IDs,
+  and zero changed identity tuples. Representative identities remained exact:
+  `puckman/MAME`, `sf2/MAME`, `10yard/MAME`,
+  `10-Yard Fight (USA, Europe)/OTHER`, and `Adventure (USA)/OTHER`.
+
+- The Layer 1 color comparison then used the owner's concrete good/bad pair:
+  `openice` (2 On 2 Open Ice Challenge, described by the owner as Ice Hockey)
+  displayed authentic colors, while `88games` displayed the correct control
+  count/layout but the AA purple/fuchsia buttons and amber/gold Start/Coin
+  palette. Both identities reached commercial LEDBlinky correctly. The live
+  vendor `Colors.ini` contains an exact `[openice]` record but no `[88games]`
+  record; `Controls.ini` contains controls for both. Natural/Comfort Fit had no
+  live store or per-ROM group and therefore was not the active cause. The
+  visible failing palette came from the AA-published MAME DEFAULT fallback,
+  which made the vendor's missing `88games` color coverage obvious.
+
+- The approved two-file commercial-preference slice is preview-only. It stages
+  retirement of the exactly owned AA `MAME::default` publication, restores an
+  exact recorded base when one exists, fails closed on ownership/XML/base
+  mismatch, preserves OTHER DEFAULT, and preserves authentic per-ROM sources
+  such as `openice`. The staged runtime registry resolves `88games/MAME` to no
+  AA global preference while retaining exact per-ROM `openice` ownership. It
+  does not invent an `88games` palette. Crucially, this reviewed preview has
+  **not** been applied to live `LEDBlinkyControls.xml` or
+  `commercial_preferences.json`; `Colors.ini` and `Controls.ini` were not
+  edited. Physical Try remains deliberately fail-closed for the resulting
+  OTHER-only baseline until a separately reviewed physical contract exists.
+
+- At that safe LED checkpoint, the owner reported that Controller Chuck was
+  not launching/loading correctly and that Arcade Assistant itself was having
+  a difficult boot. This justified the first deliberate deviation from the LED
+  plan. Chuck is a primary operating surface; attempting physical LED work
+  while the controller persona and its status path were unreliable would have
+  reduced both safety and diagnostic truth.
+
+- The read-only Chuck audit separated several issues. Opening the panel could
+  generate a serialized hardware-scan pile-up: multiple status/readiness/device
+  requests performed blocking Windows enumeration from `async def` handlers,
+  the device scanner serialized PowerShell/PnP work under a global lock, and
+  the frontend issued overlapping refresh waves without bounded fetch timeouts.
+  The hardware WebSocket also had a CONNECTING-state close race and no genuine
+  retry after a later feed drop. Separately, the generated frontend build graph
+  was internally complete on disk but wholly uncommitted as one hashed artifact
+  set; partial deployment would omit required Chuck chunks. The stale
+  `scripts/clean-start.ps1` still targeted a nonexistent `A:\` tree and was
+  explicitly identified as unsafe to use.
+
+- The bounded first Chuck repair addressed event-loop starvation only. The
+  blocking `/controller/status`, `/controller/devices`, `/controller/refresh`,
+  `/chuck/readiness`, and `/chuck/diagnose` handlers were changed to ordinary
+  synchronous FastAPI handlers so Starlette executes their unchanged hardware
+  work in the worker thread pool. A regression deliberately blocks the real
+  readiness builder and proves an unrelated async route still responds. Route
+  paths, response shapes, cache invalidation, errors, and hardware semantics
+  were preserved. Automatic mount refresh reduction, shared snapshot caching,
+  WebSocket reconnect/CONNECTING cleanup, and atomic frontend build deployment
+  remain separate follow-ups; they were not falsely claimed as completed.
+
+- After Arcade Assistant was restarted and eventually loaded, the owner paused
+  button-click testing and simply asked Chuck how he was doing. Chuck answered
+  that the AI provider was unavailable. Gateway evidence proved this was not an
+  STT or TTS failure: Whisper transcription succeeded and ElevenLabs returned
+  HTTP 200, while Chuck spoke the exact 221-character local-readiness fallback.
+  That branch is reached only after the cloud AI call raises an HTTP/transport
+  request exception. This exposed a second, independent problem beyond the
+  Chuck hardware-status performance work.
+
+- The first cloud root cause was deployed authentication drift. The cabinet had
+  moved to scoped `cabinet_credentials`, while the affected Anthropic/Gemini
+  bundles still carried obsolete credential assumptions. The shared auth was
+  repaired to require the exact publishable key, cabinet ID plus SHA-256 token,
+  active/unexpired/unrevoked credential, and `ai` scope. Two security bypasses
+  found during review were also closed: arbitrary strings beginning with
+  `sb_publishable_` are not accepted, and an unsigned bearer payload claiming
+  `service_role` is not trusted. User bearer authentication now reaches
+  `auth.getUser(token)`. The reviewed auth source SHA-256 is
+  `122C3AE3A4297B500A4D664E069EA5760497D9D7D632C39B8FC1E3FD1687FBF6`.
+
+- That corrected auth was deployed to Supabase project
+  `zlkhsxacfyxsctqpvbsh` as Anthropic proxy version 45 and initially Gemini
+  proxy version 51. `verify_jwt=false` remains intentional because the custom,
+  fail-closed cabinet/user authentication executes inside each function before
+  provider access. Missing, fake, wrong, revoked/expired, unscoped, and forged
+  credentials remained rejected. Chuck then passed a safe Anthropic chat
+  canary, and Control-a-Wizard passed as the other Anthropic-backed core
+  persona.
+
+- The owner correctly asked that every persona be checked before returning to
+  cabinet repairs, describing the personas as the backbone of the experience
+  and the GUI as their customer-facing cockpit. The audit therefore expanded
+  in a controlled way to all nine customer-facing personas. Neutral prompts
+  explicitly prohibited running, previewing, launching, scanning, testing,
+  calibrating, applying, saving, or changing anything. LoRa's real GUI route
+  `/api/launchbox/chat` was not invoked because its tool loop can launch games;
+  only its safe provider-only `/api/local/lora/chat` path was tested.
+
+- The first fleet pass proved that the Chuck auth repair was necessary but not
+  sufficient. Chuck and Control-a-Wizard passed on Anthropic, and LoRa passed
+  on Grok. All six Gemini-backed lanes were still broken: Vicky, Doc, Gunner,
+  and ScoreKeeper Sam returned backend failures rooted in upstream 404s; Dewey
+  returned its sanitized provider failure; and Blinky returned its local
+  degraded message stating that its AI provider was unavailable. The earlier
+  Chuck-only validation was therefore too narrow, and that limitation was
+  explicitly owned rather than hidden.
+
+- The second cloud root cause was model/location drift. Six panel configs had
+  been upgraded on 2026-07-01 from Gemini 2.5 Pro to
+  `gemini-3.5-flash`, but Gemini proxy v51 still sent Vertex requests to
+  `us-central1`. Vertex returned an exact 404 MODEL_NOT_FOUND for
+  `projects/gandg-arcade-reborn/locations/us-central1/publishers/google/models/gemini-3.5-flash`.
+  The supported route is the canonical Vertex host with the resource location
+  `global`. Restarting Arcade Assistant did not create this mismatch; it merely
+  exposed the already deployed configuration drift.
+
+- Configured fallback providers did not rescue those calls. `SecureAIClient`
+  retries only `429`, `500`, `502`, `503`, and `504`; the model/location error
+  was `404`. The fallback-on-404 policy remains a separately identified
+  hardening item. It was not silently expanded into the endpoint repair.
+
+- The approved Gemini repair touched exactly two files. In
+  `supabase/functions/gemini-proxy/index.ts`, the emergency default became the
+  already deployed `gemini-3.6-flash`, the resource location became `global`,
+  and the Vertex target became
+  `https://aiplatform.googleapis.com/v1/projects/${projectId}/locations/${location}/publishers/google/models/${model}:generateContent`.
+  The proxy did not invent a `global-aiplatform.googleapis.com` host. Existing
+  model selection from panel config, auth, CORS, request/response shape, tool
+  calling, search grounding, telemetry, error translation, and AI Studio
+  fallback behavior were preserved. The only new test belonging to this slice
+  was the focused global-endpoint guard in
+  `tests/test_preflight_appliance.py`; that already-dirty test file's unrelated
+  prior changes were preserved.
+
+- Local verification passed: the focused endpoint selection produced 4 passes
+  with 24 deselected; the combined preflight, `SecureAIClient`, and Supabase
+  proxy-auth suites passed 45 tests in 2.47 seconds; the independent Security
+  Judge ran the complete preflight file with 28 passes; and `git diff --check`
+  found no error beyond existing LF/CRLF advisories. Local SHA-256 values are:
+  Gemini proxy source
+  `1A54F2F25B72BADD681CE591C77CC5C482375550D0D03EF90B962D4997E00ADC`;
+  preflight test
+  `CD7C36E8C276544D1757435FEE310327DCF4F90D48E9EC75CC7FF0BD291CC3A1`.
+
+- Before deployment, the exact live Gemini v51 bundle was captured for
+  rollback. Only `gemini-proxy` was deployed. Version 52 is ACTIVE with bundle
+  SHA-256
+  `E0F94CA9624A04336F71F88EA3D53E8B32A1225B44F9360060D08052D6E6FACE`.
+  Post-deploy inspection confirmed the global host/location and 3.6 default,
+  preserved the reviewed `cabinet_credentials` auth, and found neither the
+  permissive publishable-prefix path nor unsigned service-role shortcut.
+  Rollback is the exact captured v51 bundle; shared auth must not be rolled
+  back.
+
+- The v52 admission matrix remained fail-closed: missing credentials returned
+  401; a fake publishable key returned 401; a wrong scoped cabinet token
+  returned 401; a forged unsigned service-role bearer returned 401; and a
+  valid scoped cabinet credential reached body validation, where intentionally
+  empty messages correctly returned 400. A direct Gemini 3.5 probe with only
+  64 output tokens returned no visible text because the small budget was
+  consumed; the bounded 512-token canary returned HTTP 200, provider `gemini`,
+  model `gemini-3.5-flash`, and visible text `GEMINI READY`.
+
+- Post-deployment provider availability is 9/9. Chuck responded through
+  Anthropic with the correct controller/mapping identity and boundaries;
+  Control-a-Wizard responded through Anthropic with the correct console and
+  emulator specialty; LoRa responded through Grok 4.3 on the provider-only
+  lane with the correct LaunchBox identity; Vicky responded through Gemini
+  with the correct voice/TTS identity; Gunner responded through Gemini with the
+  correct light-gun identity; ScoreKeeper Sam responded through Gemini with the
+  correct score/tournament identity; Blinky responded through Gemini with the
+  correct LED identity and no local-unavailable fallback or action request;
+  and Dewey responded through Gemini/SSE with the correct arcade-historian
+  identity.
+
+- Doc is the one honest exception to full persona-quality acceptance. Doc is
+  authenticated, online, and reaches Gemini with HTTP 200, but its prose is
+  reproducibly truncated. The first identity canary ended at
+  `I am Doc, the System Health Monitor for`; an even tighter one-sentence retry
+  ended at `I am Doc, Arcade Assistant's`. Gunner completed the equivalent
+  one-sentence control canary. Therefore the final status is provider
+  availability 9/9 but persona-quality acceptance 8/9.
+
+- The highest-confidence Doc cause is its bounded 220-token ceiling in
+  `backend/services/doc_service.py`, compared with Gunner's 1,024 tokens.
+  Gemini reasoning can consume that output allowance. The proxy already maps
+  Vertex `MAX_TOKENS` to `stop_reason="max_tokens"`, but Doc discards the stop
+  reason and usage metadata and presents partial text as a successful HTTP 200
+  response. This is a truthfulness defect because health severity, next action,
+  or the requested prognosis can disappear while the route claims success.
+  It is not evidence that the global endpoint repair failed, and v52 must not
+  be rolled back for it.
+
+- Tomorrow's first narrow slice is Doc, before returning to LED Blinky:
+  (1) reconfirm Gemini v52 and take a read-only Doc/Gunner baseline;
+  (2) freeze a no-more-than-two-file plan for Doc service plus focused tests;
+  (3) raise Doc's bounded allowance from 220 to 1,024, not unlimited;
+  (4) inspect and handle `stop_reason="max_tokens"` so partial guidance cannot
+  masquerade as success;
+  (5) cover complete, max-token, empty, and provider-error results with mocks
+  and assert the exact bounded request;
+  (6) run the focused Doc, SecureAIClient, and persona-contract regressions plus
+  independent security review; and
+  (7) only after explicit human approval, perform any backend activation needed
+  and run exactly one safe Doc canary plus one Gunner control canary.
+
+- Do not mix the Doc slice with the separate fallback-policy/configuration
+  follow-ups. `SecureAIClient` still does not fall back on a provider 404, and
+  Blinky's configured Anthropic fallback label `Haiku 3.5` remains unverified.
+  These are latent resilience risks, not current outages, because the repaired
+  Gemini primary is healthy. They require their own evidence and approval.
+
+- After Doc acceptance, resume LED Blinky from the exact paused checkpoint:
+  review the MAME DEFAULT retirement preview; do not treat it as live; preserve
+  `openice`; do not invent `88games` colors; authorize any commercial-file
+  activation separately; then return to Layer 1 physical acceptance. Other
+  deferred work remains separate: Chuck mount-scan deduplication/shared cache,
+  Chuck WebSocket retry and CONNECTING cleanup, atomic `frontend/dist`
+  deployment/build-graph coverage, Command 15 terminal-result truthfulness,
+  and pending-selection cleanup.
+
+- No physical LED or controller command, cabinet mapping write, `Settings.ini`
+  change, persona panel-config/database-config mutation, frontend activation,
+  or cabinet process start/stop was performed in the persona repair. Safe
+  canaries produced normal provider usage and credential last-used telemetry.
+  The only cloud production mutation after approval was the narrowly reviewed
+  proxy deployment sequence described above. No Git stage, commit, push,
+  branch switch, or blanket worktree operation was performed.
+
+- NotebookLM read/write was attempted for the required Second Brain handoff but
+  local authentication had expired. Scout/Ollama also failed or stalled and
+  was stopped without saving a report. Therefore this detailed Rolling Log is
+  the durable overnight handoff. Re-authenticate NotebookLM before claiming a
+  Master Project Log upload; no upload succeeded during this session.
+
+- The August 12 continuation completed Doc's narrow truncation slice before
+  any return to LED Blinky. A fresh inert baseline reproduced Doc ending at
+  `I am Doc, the System Health Monitor for`, while Gunner completed the same
+  one-sentence identity control through Gemini 3.5 Flash. Supabase inspection
+  reconfirmed `gemini-proxy` v52 ACTIVE with the recorded bundle SHA-256
+  `E0F94CA9624A04336F71F88EA3D53E8B32A1225B44F9360060D08052D6E6FACE`.
+
+- The approved implementation remained exactly two code/test files. Doc now
+  requests a bounded 1,024 output tokens, matching the accepted Gunner control,
+  and inspects normalized top-level `stop_reason` before extracting prose. A
+  `max_tokens` result discards every byte of partial model prose and returns
+  the fixed truthful message `I couldn't complete that response within the
+  safe length limit. Please retry with a narrower question.` Provider/model,
+  validated nonnegative token counts, stop reason, and the ceiling are logged;
+  prompts, user messages, partial replies, and fallback prose are not logged.
+  Completed replies, empty-response failure, request shape, panel selection,
+  provider exceptions, auth, proxy, prompt, and fallback policy remain intact.
+
+- Focused verification passed 4/4 new Doc service tests. The repository virtual
+  environment then passed 114/114 combined Doc service/constitution/
+  diagnostics/health/readiness, SecureAIClient, Gunner constitution, cabinet
+  security, and fleet-membership tests. Python compilation and diff hygiene
+  passed. The independent Security Judge approved the exact two-file slice
+  with no High, Medium, or Low findings and no auth/RLS change, fail-open path,
+  exception swallowing, partial-output leak, sensitive logging, or unbounded
+  cost path. The pre-existing Doc clone-readiness prompt-path hunk was preserved.
+
+- After the explicit human signal `Clear for dock back end activation`, the
+  existing elevated backend could not be stopped from the non-elevated agent
+  process (`Access is denied`). The owner restarted Arcade Assistant manually
+  after reporting it had been locked. The old backend and gateway exited
+  cleanly. The replacement backend became healthy on PID 25588 with zero
+  startup errors and `All systems operational`; the gateway later served
+  `/assistants` with HTTP 200 on PID 31676 and SPA build `227735dc`.
+
+- Exactly one inert post-activation Doc canary and one Gunner control were run.
+  Doc returned one complete sentence identifying himself as Arcade Assistant's
+  System Health Monitor, specializing in cabinet diagnostics, with the correct
+  observe/evaluate-only and never-repair boundary. It did not return the
+  truncation fallback. Gunner returned one complete light-gun calibration
+  sentence with the correct cannot-directly-scan/test/modify boundary through
+  Gemini 3.5 Flash. Neither response requested or performed an action.
+  Persona status is therefore 9/9 provider availability and 9/9 persona-quality
+  acceptance, combining last night's eight accepted lanes with today's Doc
+  acceptance.
+
+- The restart also exposed a separate cold-start bottleneck: before binding
+  port 8787, the gateway synchronously loaded the approximately 241 MB Dewey
+  image index and 90 MB knowledge index. The process remained responsive and
+  eventually completed; this was observed, not modified, and belongs in a
+  separate startup-performance slice rather than the accepted Doc repair.
+
+- No Supabase deployment, database or panel-config mutation, frontend build,
+  LED/controller command, cabinet mapping write, `Settings.ini` change, Git
+  stage/commit/push/branch switch, or blanket worktree operation occurred.
+  NotebookLM remained unavailable because local authentication was expired,
+  and Scout remained unavailable because Ollama was not listening. The next
+  product checkpoint is the paused LED Blinky MAME DEFAULT retirement review:
+  preserve `openice`, invent no `88games` palette, and treat the existing
+  retirement result as preview-only until separately authorized for activation.

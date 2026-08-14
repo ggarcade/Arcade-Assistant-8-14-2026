@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from . import input_detector
+from ..pygame_runtime import run_on_sdl_thread
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +312,9 @@ class RawInputMonitorService:
         return None
 
     def _pygame_row(self) -> Dict[str, Any]:
+        return run_on_sdl_thread(self._pygame_row_unlocked)
+
+    def _pygame_row_unlocked(self) -> Dict[str, Any]:
         pygame = input_detector.pygame
         if pygame is None:
             return {

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { getGatewayUrl } from '../../services/gateway';
 import { buildStandardHeaders } from '../../utils/identity';
 import { generateCorrelationId } from '../../utils/network';
@@ -10,6 +10,69 @@ const CEMU_METADATA_RELATIVE_PATH_PATTERN = /^\.aa\/backups\/cemu\/.+\.metadata\
 const CEMU_BACKUP_CREATE_ROUTE_ACKNOWLEDGEMENT = 'BACKUP CEMU CONTROLLER PROFILE';
 const CEMU_APPLY_ROUTE_ACKNOWLEDGEMENT = 'APPLY CEMU CONTROLLER PROFILE';
 const CEMU_RESTORE_ROUTE_ACKNOWLEDGEMENT = 'RESTORE CEMU CONTROLLER PROFILE';
+const CEMU_DEVICE_REDETECT_MESSAGE =
+  'The selected controller is no longer the reviewed live device. Re-detect it and rerun Cemu preview.';
+
+export const isCurrentWizardCemuDevice = (device = null) => {
+  if (!device || typeof device !== 'object') return false;
+  const deviceId = typeof device.device_id === 'string' ? device.device_id.trim() : '';
+  const domain = typeof device.controller_domain === 'string'
+    ? device.controller_domain.trim().toLowerCase()
+    : '';
+  const source = [device.source, device.scan_fallback]
+    .filter((value) => typeof value === 'string')
+    .join(' ')
+    .toLowerCase();
+  return Boolean(
+    deviceId
+    && device.connected === true
+    && device.selectable_by_wizard === true
+    && domain === 'controller_wizard'
+    && deviceId !== 'saved-gamepad-preferences'
+    && !/(?:saved|preference|offline)/.test(source)
+  );
+};
+
+export const cemuDeviceRequestMatchesCurrent = (
+  requestIdentity,
+  currentGeneration,
+  currentDeviceId,
+) => Boolean(
+  requestIdentity
+  && requestIdentity.generation === currentGeneration
+  && requestIdentity.deviceId === currentDeviceId
+);
+
+const cemuBindingFailureMessage = (result = null) => {
+  const detail = result?.detail && typeof result.detail === 'object' ? result.detail : null;
+  const code = String(
+    detail?.error
+    || detail?.code
+    || detail?.status
+    || result?.error
+    || result?.code
+    || result?.status
+    || result?.route_status
+    || result?.service_status
+    || '',
+  ).toLowerCase();
+  if (
+    code.includes('controller_binding')
+    || code.includes('controller_device')
+    || code.includes('device_selection')
+    || code.includes('live_rebind')
+    || code.includes('device_excluded')
+    || code.includes('device_ownership')
+    || code.includes('device_scan')
+    || code.includes('rebind_required')
+    || code.includes('live_binding_incomplete')
+    || code.includes('controller_chuck_owned')
+    || code.includes('led_blinky_owned')
+  ) {
+    return CEMU_DEVICE_REDETECT_MESSAGE;
+  }
+  return null;
+};
 
 const cemuPreviewFingerprint = (previewResult = null) => {
   const fingerprint = previewResult?.fingerprints?.preview_fingerprint;
@@ -27,12 +90,15 @@ const cemuTargetIdentityHash = (previewResult = null) => {
 
 const buildCemuProposedConfigIntent = (previewResult = null, userProfileId = null) => {
   const normalizedProfileId = typeof userProfileId === 'string' ? userProfileId.trim() : '';
+  const deviceId = previewResult?.device_id;
   const bindingFingerprint = previewResult?.controller_binding_fingerprint;
   if (!normalizedProfileId || previewResult?.safe_to_apply !== true) return null;
+  if (typeof deviceId !== 'string' || !deviceId.trim()) return null;
   if (typeof bindingFingerprint !== 'string' || !bindingFingerprint.trim()) return null;
 
   return {
     user_profile_id: normalizedProfileId,
+    device_id: deviceId.trim(),
     controller_binding_fingerprint: bindingFingerprint.trim(),
   };
 };
@@ -127,6 +193,9 @@ const cemuApplyErrorMessage = (result = null, fallback = 'Cemu controller profil
   const routeStatus = typeof result?.route_status === 'string' ? result.route_status : '';
   const serviceStatus = typeof result?.service_status === 'string' ? result.service_status : '';
   const combinedStatus = routeStatus || serviceStatus;
+  const bindingFailure = cemuBindingFailureMessage(result);
+
+  if (bindingFailure) return bindingFailure;
 
   if (
     routeStatus === 'operator_confirmation_phrase_mismatch'
@@ -297,10 +366,198 @@ export function useCemuControllerProfile({
     correlationId: null,
     lastRestoredAt: null,
   });
+  const [cemuSelectedDeviceId, setCemuSelectedDeviceId] = useState('');
+  const [cemuDeviceScanLoading, setCemuDeviceScanLoading] = useState(false);
+  const [cemuDeviceScanState, setCemuDeviceScanState] = useState({
+    status: 'idle',
+    devices: [],
+    error: null,
+    lastRefreshedAt: null,
+  });
+  const cemuSelectedDeviceIdRef = useRef('');
+  const cemuDeviceSelectionGenerationRef = useRef(0);
+
+  const invalidateCemuDeviceBoundState = useCallback(() => {
+    setCemuPreviewLoading(false);
+    setCemuProposedConfigLoading(false);
+    setCemuApplyPlanLoading(false);
+    setCemuApplyLoading(false);
+    setCemuPreviewState({
+      status: 'idle',
+      result: null,
+      error: null,
+      correlationId: null,
+      lastRefreshedAt: null,
+    });
+    setCemuBackupCreateState({
+      status: 'idle',
+      result: null,
+      error: null,
+      correlationId: null,
+      lastCreatedAt: null,
+      backupListRefreshed: false,
+      selectedMetadataRelativePath: null,
+    });
+    setCemuProposedConfigState({
+      status: 'idle',
+      result: null,
+      error: null,
+      correlationId: null,
+      lastRefreshedAt: null,
+    });
+    setCemuApplyPlanState({
+      status: 'idle',
+      result: null,
+      error: null,
+      correlationId: null,
+    });
+    setCemuApplyArmed(false);
+    setCemuApplyState({
+      status: 'idle',
+      result: null,
+      error: null,
+      correlationId: null,
+      lastAppliedAt: null,
+    });
+  }, []);
+
+  const replaceCemuSelectedDevice = useCallback((deviceId = '') => {
+    const normalizedDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
+    const generation = cemuDeviceSelectionGenerationRef.current + 1;
+    cemuDeviceSelectionGenerationRef.current = generation;
+    cemuSelectedDeviceIdRef.current = normalizedDeviceId;
+    setCemuDeviceScanLoading(false);
+    setCemuSelectedDeviceId(normalizedDeviceId);
+    invalidateCemuDeviceBoundState();
+    return generation;
+  }, [invalidateCemuDeviceBoundState]);
+
+  const captureCemuDeviceRequest = useCallback((expectedDeviceId = null) => {
+    const selectedDeviceId = cemuSelectedDeviceIdRef.current;
+    if (!selectedDeviceId) return null;
+    if (expectedDeviceId && expectedDeviceId !== selectedDeviceId) return null;
+    return {
+      generation: cemuDeviceSelectionGenerationRef.current,
+      deviceId: selectedDeviceId,
+    };
+  }, []);
+
+  const cemuDeviceRequestIsCurrent = useCallback((requestIdentity) => Boolean(
+    cemuDeviceRequestMatchesCurrent(
+      requestIdentity,
+      cemuDeviceSelectionGenerationRef.current,
+      cemuSelectedDeviceIdRef.current,
+    )
+  ), []);
+
+  const handleCemuControllerDeviceScan = useCallback(async () => {
+    const correlationId = generateCorrelationId('cemu-controller-device-scan');
+    const scanGeneration = replaceCemuSelectedDevice('');
+    setCemuDeviceScanLoading(true);
+    setCemuDeviceScanState({
+      status: 'loading',
+      devices: [],
+      error: null,
+      lastRefreshedAt: null,
+    });
+    logEvent('Cemu live controller scan requested', { correlationId });
+
+    try {
+      const profileQuery = typeof userProfileId === 'string' && userProfileId.trim()
+        ? `?user_profile_id=${encodeURIComponent(userProfileId.trim())}`
+        : '';
+      const response = await fetch(`${API_BASE}${ENDPOINTS.devices}${profileQuery}`, {
+        method: 'GET',
+        headers: buildStandardHeaders({
+          panel: 'console-wizard',
+          scope: 'state',
+          extraHeaders: {
+            'x-diagnostic-mode': 'false',
+            'x-wiz-mode': 'chat',
+            'x-corr-id': correlationId,
+          },
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || (typeof data?.error === 'string' && data.error.trim())) {
+        const error = new Error('The current controller roster could not be scanned.');
+        error.status = response.status;
+        error.body = data;
+        throw error;
+      }
+      if (scanGeneration !== cemuDeviceSelectionGenerationRef.current) return;
+      const eligibleDevices = (Array.isArray(data?.devices) ? data.devices : [])
+        .filter(isCurrentWizardCemuDevice);
+      const deviceIdCounts = eligibleDevices.reduce((counts, device) => {
+        const deviceId = device.device_id.trim();
+        counts.set(deviceId, (counts.get(deviceId) || 0) + 1);
+        return counts;
+      }, new Map());
+      const devices = eligibleDevices.filter(
+        (device) => deviceIdCounts.get(device.device_id.trim()) === 1,
+      );
+      setCemuDeviceScanState({
+        status: 'ready',
+        devices,
+        error: null,
+        lastRefreshedAt: new Date().toISOString(),
+      });
+      logEvent('Cemu live controller scan received', {
+        correlationId,
+        eligibleDeviceCount: devices.length,
+      });
+    } catch (err) {
+      if (scanGeneration !== cemuDeviceSelectionGenerationRef.current) return;
+      const detail = 'The current controller roster could not be scanned. Re-detect controllers before previewing Cemu.';
+      setCemuDeviceScanState({
+        status: 'error',
+        devices: [],
+        error: detail,
+        lastRefreshedAt: null,
+      });
+      setPanelError(detail);
+      showErrorToast('Cemu controller scan failed', { ...err, message: detail });
+      logEvent('Cemu live controller scan failed', { correlationId, error: detail });
+    } finally {
+      if (scanGeneration === cemuDeviceSelectionGenerationRef.current) {
+        setCemuDeviceScanLoading(false);
+      }
+    }
+  }, [ENDPOINTS.devices, logEvent, replaceCemuSelectedDevice, showErrorToast, userProfileId]);
+
+  const handleCemuControllerDeviceSelection = useCallback((deviceId) => {
+    const normalizedDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
+    const selectedDeviceId = cemuDeviceScanState.devices.some(
+      (device) => device.device_id === normalizedDeviceId,
+    ) ? normalizedDeviceId : '';
+    replaceCemuSelectedDevice(selectedDeviceId);
+    setPanelError(selectedDeviceId ? null : 'Select a current local controller before previewing Cemu.');
+  }, [cemuDeviceScanState.devices, replaceCemuSelectedDevice]);
 
   const handleCemuControllerProfilePreview = useCallback(
-    async () => {
+    async (request = null) => {
+      if (request?.action === 'rescan_devices') {
+        await handleCemuControllerDeviceScan();
+        return;
+      }
+      if (request?.action === 'select_device') {
+        handleCemuControllerDeviceSelection(request.deviceId);
+        return;
+      }
       const correlationId = generateCorrelationId('cemu-controller-profile-preview');
+      const requestIdentity = captureCemuDeviceRequest();
+      if (!requestIdentity) {
+        const detail = 'Select a current local controller before previewing Cemu.';
+        setCemuPreviewState({
+          status: 'blocked',
+          result: null,
+          error: detail,
+          correlationId,
+          lastRefreshedAt: null,
+        });
+        setPanelError(detail);
+        return;
+      }
       if (wizDiagnosticModeActive) {
         const detail = 'Switch to regular chat before previewing Cemu controller profile changes.';
         setCemuPreviewState({
@@ -379,6 +636,7 @@ export function useCemuControllerProfile({
           body: JSON.stringify({
             correlation_id: correlationId,
             user_profile_id: userProfileId,
+            device_id: requestIdentity.deviceId,
           }),
         });
 
@@ -391,9 +649,11 @@ export function useCemuControllerProfile({
             data = text;
           }
         }
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
 
         if (!response.ok) {
           const detail =
+            cemuBindingFailureMessage(data) ||
             (data &&
               typeof data === 'object' &&
               data !== null &&
@@ -410,6 +670,12 @@ export function useCemuControllerProfile({
         }
 
         const result = data ?? {};
+        if (result.device_id !== requestIdentity.deviceId) {
+          const error = new Error(CEMU_DEVICE_REDETECT_MESSAGE);
+          error.status = 409;
+          error.body = result;
+          throw error;
+        }
         const resultCorrelationId = result.correlation_id || correlationId;
         setCemuPreviewState({
           status: 'previewed',
@@ -428,6 +694,7 @@ export function useCemuControllerProfile({
           routeStatus: result.route_status,
         });
       } catch (err) {
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
         const detail = err.message ?? 'Cemu controller profile preview failed.';
         setCemuPreviewState({
           status: 'error',
@@ -443,10 +710,21 @@ export function useCemuControllerProfile({
           error: detail,
         });
       } finally {
-        setCemuPreviewLoading(false);
+        if (cemuDeviceRequestIsCurrent(requestIdentity)) {
+          setCemuPreviewLoading(false);
+        }
       }
     },
-    [logEvent, showErrorToast, userProfileId, wizDiagnosticModeActive],
+    [
+      captureCemuDeviceRequest,
+      cemuDeviceRequestIsCurrent,
+      handleCemuControllerDeviceScan,
+      handleCemuControllerDeviceSelection,
+      logEvent,
+      showErrorToast,
+      userProfileId,
+      wizDiagnosticModeActive,
+    ],
   );
 
   const handleCemuControllerProfileBackupsList = useCallback(
@@ -869,6 +1147,17 @@ export function useCemuControllerProfile({
         setPanelError(error);
         return { status: 'blocked', result: null, writeCompleted: false };
       }
+      const requestIdentity = captureCemuDeviceRequest(intent.device_id);
+      if (!requestIdentity) {
+        setCemuProposedConfigState({
+          status: 'blocked',
+          result: null,
+          error: CEMU_DEVICE_REDETECT_MESSAGE,
+          correlationId,
+          lastRefreshedAt: null,
+        });
+        return { status: 'blocked', result: null, writeCompleted: false };
+      }
 
       setCemuProposedConfigLoading(true);
       setCemuProposedConfigState({
@@ -926,9 +1215,10 @@ export function useCemuControllerProfile({
             data = text;
           }
         }
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
 
         if (response.status === 409) {
-          const error = 'Preview changed; rerun preview.';
+          const error = cemuBindingFailureMessage(data) || 'Preview changed; rerun preview.';
           setCemuProposedConfigState({
             status: 'stale_preview',
             result: data && typeof data === 'object' ? data : null,
@@ -945,6 +1235,7 @@ export function useCemuControllerProfile({
         const result = data && typeof data === 'object' ? data : {};
         if (!response.ok) {
           const detail =
+            cemuBindingFailureMessage(result) ||
             (result && typeof result.detail === 'string' && result.detail) ||
             (result && typeof result.status === 'string' && result.status) ||
             (typeof data === 'string' && data) ||
@@ -976,7 +1267,8 @@ export function useCemuControllerProfile({
           unifiedDiffLines: result.unified_diff_lines,
         });
       } catch (err) {
-        const detail = err.message ?? 'Cemu proposed diff request failed.';
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
+        const detail = cemuBindingFailureMessage(err.body) || err.message || 'Cemu proposed diff request failed.';
         setCemuProposedConfigState({
           status: 'error',
           result: null,
@@ -991,10 +1283,19 @@ export function useCemuControllerProfile({
           error: detail,
         });
       } finally {
-        setCemuProposedConfigLoading(false);
+        if (cemuDeviceRequestIsCurrent(requestIdentity)) {
+          setCemuProposedConfigLoading(false);
+        }
       }
     },
-    [cemuPreviewState.result, logEvent, showErrorToast, userProfileId],
+    [
+      captureCemuDeviceRequest,
+      cemuDeviceRequestIsCurrent,
+      cemuPreviewState.result,
+      logEvent,
+      showErrorToast,
+      userProfileId,
+    ],
   );
 
   const handleCemuControllerProfileSelectBackup = useCallback(
@@ -1085,6 +1386,16 @@ export function useCemuControllerProfile({
         });
         return;
       }
+      const requestIdentity = captureCemuDeviceRequest(intent.device_id);
+      if (!requestIdentity) {
+        setCemuApplyPlanState({
+          status: 'blocked',
+          result: null,
+          error: CEMU_DEVICE_REDETECT_MESSAGE,
+          correlationId,
+        });
+        return;
+      }
 
       setCemuApplyPlanLoading(true);
       setCemuApplyPlanState({
@@ -1139,12 +1450,13 @@ export function useCemuControllerProfile({
           }
         }
         const result = data && typeof data === 'object' ? data : {};
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
 
         if (response.status === 409) {
           const hashMismatch = result.route_status === 'expected_proposed_hash_mismatch';
-          const error = hashMismatch
+          const error = cemuBindingFailureMessage(result) || (hashMismatch
             ? 'The proposed change is out of date. Regenerate the proposed diff and try again.'
-            : 'Your Cemu profile changed since preview. Rerun preview, then regenerate the diff.';
+            : 'Your Cemu profile changed since preview. Rerun preview, then regenerate the diff.');
           setCemuApplyPlanState({
             status: hashMismatch ? 'hash_mismatch' : 'stale_preview',
             result,
@@ -1162,6 +1474,7 @@ export function useCemuControllerProfile({
 
         if (!response.ok) {
           const detail =
+            cemuBindingFailureMessage(result) ||
             (result && typeof result.detail === 'string' && result.detail) ||
             (result && typeof result.route_status === 'string' && result.route_status) ||
             (typeof data === 'string' && data) ||
@@ -1192,7 +1505,8 @@ export function useCemuControllerProfile({
           planHash: result.apply_plan_hash,
         });
       } catch (err) {
-        const detail = err.message ?? 'Cemu pre-flight check failed.';
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
+        const detail = cemuBindingFailureMessage(err.body) || err.message || 'Cemu pre-flight check failed.';
         setCemuApplyPlanState({
           status: 'error',
           result: null,
@@ -1206,11 +1520,15 @@ export function useCemuControllerProfile({
           error: detail,
         });
       } finally {
-        setCemuApplyPlanLoading(false);
+        if (cemuDeviceRequestIsCurrent(requestIdentity)) {
+          setCemuApplyPlanLoading(false);
+        }
       }
     },
     [
+      captureCemuDeviceRequest,
       cemuBackupsState.result,
+      cemuDeviceRequestIsCurrent,
       cemuPreviewState.result,
       cemuProposedConfigState.result,
       cemuSelectedBackupMetadataRelativePath,
@@ -1358,6 +1676,18 @@ export function useCemuControllerProfile({
         });
         return;
       }
+      const requestIdentity = captureCemuDeviceRequest(intent.device_id);
+      if (!requestIdentity) {
+        setCemuApplyState({
+          status: 'blocked',
+          result: null,
+          error: CEMU_DEVICE_REDETECT_MESSAGE,
+          correlationId,
+          lastAppliedAt: null,
+        });
+        setCemuApplyArmed(false);
+        return;
+      }
 
       setCemuApplyLoading(true);
       setCemuApplyState({
@@ -1410,6 +1740,7 @@ export function useCemuControllerProfile({
           }
         }
         const result = data && typeof data === 'object' ? data : {};
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
 
         if (!response.ok) {
           const warningStatus =
@@ -1550,6 +1881,7 @@ export function useCemuControllerProfile({
           setCemuBackupsLoading(false);
         }
       } catch (err) {
+        if (!cemuDeviceRequestIsCurrent(requestIdentity)) return;
         const detail = err.message ?? 'Cemu controller profile Apply failed.';
         setCemuApplyState({
           status: 'error',
@@ -1566,16 +1898,20 @@ export function useCemuControllerProfile({
           error: detail,
         });
       } finally {
-        setCemuApplyLoading(false);
+        if (cemuDeviceRequestIsCurrent(requestIdentity)) {
+          setCemuApplyLoading(false);
+        }
       }
     },
     [
+      captureCemuDeviceRequest,
       cemuApplyArmed,
       cemuApplyLoading,
       cemuApplyPlanLoading,
       cemuApplyPlanState.result,
       cemuApplyState.status,
       cemuBackupsState.result,
+      cemuDeviceRequestIsCurrent,
       cemuPreviewState.result,
       cemuProposedConfigState.result,
       cemuRestoreLoading,
@@ -1895,10 +2231,24 @@ export function useCemuControllerProfile({
   const cemuIntentAvailable = Boolean(
     buildCemuProposedConfigIntent(cemuPreviewState.result, userProfileId),
   );
+  const cemuPreviewEnvelope = {
+    ...cemuPreviewState,
+    deviceScan: {
+      ...cemuDeviceScanState,
+      loading: cemuDeviceScanLoading,
+      selectedDeviceId: cemuSelectedDeviceId,
+      requestLocked: Boolean(
+        cemuPreviewLoading
+        || cemuProposedConfigLoading
+        || cemuApplyPlanLoading
+        || cemuApplyLoading
+      ),
+    },
+  };
 
   return {
     cemuPreviewLoading,
-    cemuPreviewState,
+    cemuPreviewState: cemuPreviewEnvelope,
     cemuBackupsLoading,
     cemuBackupsState,
     cemuBackupCreateLoading,

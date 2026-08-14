@@ -1,19 +1,16 @@
 """Voice Vicky Advanced NLP router with multi-stage parsing pipeline."""
 
 from fastapi import APIRouter, HTTPException, Depends, Request
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
 import asyncio
-import json
 import structlog
 import os
 from backend.services.supabase_client import send_telemetry as sb_send_telemetry
 from backend.services.led_priority_arbiter import get_led_arbiter, LEDPriority
 from backend.services.policies import require_scope
 
-from ..services.voice.pipeline import get_pipeline, ParsingPipeline, ParseResult
-from ..services.voice.models import LightingIntent
+from ..services.voice.pipeline import get_pipeline, ParsingPipeline
 
 logger = structlog.get_logger(__name__)
 
@@ -24,6 +21,7 @@ _VOICE_ACK_LABEL = "Vicky Voice Acknowledged"
 _VOICE_ACK_SECONDS = 1.5
 
 
+# Retained for rollback reference; no mounted mutation route calls this helper.
 async def _flash_voice_acknowledged() -> None:
     """Pulse the LED arbiter with a short VOICE-priority magenta acknowledgement."""
     arbiter = None
@@ -166,108 +164,17 @@ async def process_lighting_command_advanced(
     payload: LightingCommandRequest,
     request: Request,
 ):
-    """
-    Process lighting command with advanced multi-stage parsing.
-
-    Returns Server-Sent Events with progress from each parsing stage.
-
-    Example SSE responses:
-    - data: {"stage": "keyword", "confidence": 0.9, "status": "parsed"}
-    - data: {"stage": "spacy", "confidence": 0.75, "status": "parsed"}
-    - data: {"stage": "best", "intent": {...}, "status": "applying"}
-    - data: {"status": "complete", "success": true}
-    """
+    """Reject mutations while preserving the separate advanced parse preview."""
     require_scope(request, "state")
-    pipeline = await get_parsing_pipeline()
-
-    async def event_generator():
-        try:
-            yield f"data: {json.dumps({'status': 'parsing', 'transcript': payload.transcript})}\n\n"
-
-            # Build context
-            context = {}
-            if payload.user_id:
-                context['user_id'] = payload.user_id
-            if payload.active_panel:
-                context['active_panel'] = payload.active_panel
-
-            # Parse through pipeline
-            best_result = None
-            best_confidence = 0.0
-
-            async for result in pipeline.parse(payload.transcript, context):
-                # Stream each stage result
-                stage_update = {
-                    "stage": result.stage,
-                    "confidence": result.confidence,
-                    "status": "parsed"
-                }
-
-                if result.intent:
-                    stage_update["intent"] = result.intent.dict()
-
-                yield f"data: {json.dumps(stage_update)}\n\n"
-
-                # Track best
-                if result.intent and result.confidence > best_confidence:
-                    best_result = result
-                    best_confidence = result.confidence
-
-            # Check confidence threshold
-            if not best_result or best_confidence < payload.confidence_threshold:
-                error_update = {
-                    "status": "error",
-                    "error": "Low confidence - command unclear",
-                    "confidence": best_confidence,
-                    "threshold": payload.confidence_threshold,
-                    "suggestion": "Try rephrasing or use 'parse-preview' to test"
-                }
-                yield f"data: {json.dumps(error_update)}\n\n"
-                return
-
-            # Apply best intent
-            apply_update = {
-                "status": "applying",
-                "intent": best_result.intent.dict(),
-                "confidence": best_confidence,
-                "stage": best_result.stage
-            }
-            yield f"data: {json.dumps(apply_update)}\n\n"
-
-            try:
-                asyncio.create_task(_flash_voice_acknowledged())
-            except Exception as led_exc:
-                logger.warning("voice_led_ack_schedule_failed", error=str(led_exc))
-
-            await asyncio.sleep(0.2)
-
-            # Complete
-            complete_update = {
-                "status": "complete",
-                "success": True,
-                "intent": best_result.intent.dict(),
-                "confidence": best_confidence,
-                "stage": best_result.stage,
-                "tts_response": f"Applied {best_result.intent.action} to {best_result.intent.target}"
-            }
-            yield f"data: {json.dumps(complete_update)}\n\n"
-
-        except Exception as e:
-            try:
-                device_id = os.getenv('AA_DEVICE_ID', '')
-                await asyncio.to_thread(sb_send_telemetry, device_id, 'ERROR', 'VOICE_ERROR', str(e))
-            except Exception:
-                pass
-            error_update = {"status": "error", "error": str(e)}
-            yield f"data: {json.dumps(error_update)}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        }
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "COMMERCIAL_LEDBLINKY_OWNS_OUTPUT",
+            "message": (
+                "Advanced voice lighting commands cannot change cabinet lights "
+                "because commercial LEDBlinky owns physical output."
+            ),
+        },
     )
 
 

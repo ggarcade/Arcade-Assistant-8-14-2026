@@ -1,18 +1,13 @@
 """Voice Vicky router with lighting command endpoints."""
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, Depends, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Depends, Request
 from pydantic import BaseModel
 from typing import Optional
 import asyncio
-import json
 import structlog
-import os
-from backend.services.supabase_client import send_telemetry as sb_send_telemetry
 from backend.services.policies import require_scope
 
 from ..services.voice.service import VoiceService
-from ..services.voice.models import LightingIntent
 
 logger = structlog.get_logger(__name__)
 
@@ -32,18 +27,15 @@ class ParseCommandRequest(BaseModel):
 
 # Dependency injection
 def get_voice_service() -> VoiceService:
-    """Get voice service instance with real LED and Supabase dependencies."""
-    from ..services.led_hardware import LEDHardwareService
-    led_hw = LEDHardwareService()  # Singleton — returns existing instance
-
+    """Get the non-hardware voice service used for parsing and history."""
     supabase = None
     try:
         from ..services.supabase_client import get_supabase_client
         supabase = get_supabase_client()
     except Exception:
-        pass  # Supabase optional — voice commands work without logging
+        pass  # Supabase is optional for nonmutating voice operations.
 
-    return VoiceService(led_service=led_hw, supabase_client=supabase)
+    return VoiceService(led_service=None, supabase_client=supabase)
 
 
 @router.post("/lighting-command")
@@ -51,51 +43,17 @@ async def process_lighting_command_stream(
     payload: LightingCommandRequest,
     request: Request,
 ):
-    """
-    Process lighting command with streaming progress.
-
-    Returns Server-Sent Events with progress updates.
-
-    Example SSE responses:
-    - data: {"status": "parsing", "transcript": "light P1 red"}
-    - data: {"status": "parsed", "intent": {...}, "confidence": 0.9}
-    - data: {"status": "applying", "target": "p1"}
-    - data: {"status": "complete", "success": true, "tts_response": "..."}
-    """
+    """Reject native lighting mutations while commercial LEDBlinky owns output."""
     require_scope(request, "state")
-    service = get_voice_service()
-
-    async def event_generator():
-        try:
-            async for update in service.process_lighting_command(
-                payload.transcript,
-                payload.user_id
-            ):
-                yield f"data: {json.dumps(update)}\n\n"
-        except asyncio.TimeoutError:
-            try:
-                device_id = os.getenv('AA_DEVICE_ID', '')
-                await asyncio.to_thread(sb_send_telemetry, device_id, 'ERROR', 'STT_TIMEOUT', 'Speech-to-text request timed out', {'timeout_seconds': 10})
-            except Exception:
-                pass
-            error_update = {"status": "error", "error": "STT timeout"}
-            yield f"data: {json.dumps(error_update)}\n\n"
-        except Exception as e:
-            try:
-                device_id = os.getenv('AA_DEVICE_ID', '')
-                await asyncio.to_thread(sb_send_telemetry, device_id, 'ERROR', 'VOICE_PROCESSING_ERROR', str(e), {'error_type': type(e).__name__})
-            except Exception:
-                pass
-            error_update = {"status": "error", "error": str(e)}
-            yield f"data: {json.dumps(error_update)}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        }
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "COMMERCIAL_LEDBLINKY_OWNS_OUTPUT",
+            "message": (
+                "Voice lighting commands cannot change cabinet lights because "
+                "commercial LEDBlinky owns physical output."
+            ),
+        },
     )
 
 

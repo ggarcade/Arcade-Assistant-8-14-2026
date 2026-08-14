@@ -195,9 +195,9 @@ describe('shared platform resolver', () => {
       ambiguous: false,
     });
     expect(resolvePlatform('pinball', fixtureMetadata)).toEqual({
-      canonical: null,
-      candidates: [],
-      ambiguous: false,
+      canonical: 'Pinball FX3',
+      candidates: ['Pinball FX3', 'Pinball FX2'],
+      ambiguous: true,
     });
   });
 
@@ -389,5 +389,39 @@ describe('LaunchBox tool platform normalization', () => {
       'Super Nintendo Entertainment System',
       'Sega 32X',
     ]);
+  });
+
+  it('preserves ambiguous platform families instead of silently choosing one', async () => {
+    const observedPlatforms = [];
+    setFastapiUrl('http://platform-tools-ambiguous.test');
+
+    global.fetch = jest.fn(async (url, init = {}) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname === '/api/launchbox/platforms') {
+        return jsonResponse(fixtureMetadata.platforms);
+      }
+      if (parsed.pathname === '/api/launchbox/platform-aliases') {
+        return jsonResponse(fixtureMetadata.aliases);
+      }
+      if (parsed.pathname === '/api/launchbox/games') {
+        observedPlatforms.push(parsed.searchParams.get('platform'));
+        return jsonResponse({ games: [], total: 0 });
+      }
+      if (parsed.pathname === '/api/launchbox/resolve') {
+        observedPlatforms.push(JSON.parse(init.body).platform);
+        return jsonResponse({ candidates: [] });
+      }
+      if (parsed.pathname === '/api/launchbox/random') {
+        observedPlatforms.push(parsed.searchParams.get('platform'));
+        return jsonResponse({ id: 'game-1', title: 'Example', platform: 'pinball' });
+      }
+      throw new Error(`unexpected_fetch=${parsed.pathname}`);
+    });
+
+    await launchboxTools.filter_games({ platform: 'pinball' });
+    await launchboxTools.search_games({ query: 'Example', platform: 'pinball' });
+    await launchboxTools.get_random_game({ platform: 'pinball' });
+
+    expect(observedPlatforms).toEqual(['pinball', 'pinball', 'pinball']);
   });
 });

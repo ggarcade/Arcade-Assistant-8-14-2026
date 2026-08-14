@@ -2,7 +2,7 @@
  * useLEDCalibrationWizard - output-first LED calibration.
  *
  * Flow:
- * 1. Backend blinks LED output N.
+ * 1. Backend pulses LED output N.
  * 2. Operator clicks the matching control on the GUI panel map.
  * 3. LED wizard records logical control -> output N.
  * 4. Finish writes configs/ledblinky/led_channels.json and exports LEDBlinkyInputMap.xml.
@@ -14,7 +14,10 @@ import { useState, useCallback, useEffect, useRef } from 'react'
 import { getGatewayUrl } from '../services/gateway'
 import { buildStandardHeaders } from '../utils/identity'
 
-const UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS = 15
+export const CALIBRATION_GUI_GUIDANCE = (
+    'Look at the illuminated cabinet control, then click its matching on-screen control. ' +
+    'Do not press a physical cabinet button. Use Skip only when you intentionally want to leave this output unmapped.'
+)
 
 const getApiBase = () => {
     if (typeof window === 'undefined' || !window.location) return getGatewayUrl()
@@ -78,8 +81,13 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
     const [token, setToken] = useState(null)
     const [lastPreview, setLastPreview] = useState(null)
     const [lastFinish, setLastFinish] = useState(null)
-    const [autoSkipSeconds, setAutoSkipSeconds] = useState(UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS)
+    const [hardwareError, setHardwareError] = useState(null)
+    const [voiceWarning, setVoiceWarning] = useState('')
+    const [readyToFinish, setReadyToFinish] = useState(false)
+    const [stepRevision, setStepRevision] = useState(0)
     const confirmingRef = useRef(false)
+    const backInFlightRef = useRef(false)
+    const lastHardwareErrorRef = useRef('')
 
     const requestJson = useCallback(async (path, { method = 'POST', scope = 'config', body } = {}) => {
         const response = await fetch(`${getApiBase()}${path}`, {
@@ -104,6 +112,10 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
 
     const confirmLogicalId = useCallback(async (logicalId, description) => {
         if (confirmingRef.current || !isActive || !logicalId) return null
+        if (hardwareError) {
+            onToast(`Calibration is blocked on output ${currentPort}: ${hardwareError}`, 'error')
+            return null
+        }
 
         confirmingRef.current = true
         setIsLoading(true)
@@ -122,11 +134,11 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setCurrentLocalPort(data.current_local_port || currentLocalPort)
             setCurrentBoardIndex(data.current_board_index || currentBoardIndex)
             setBoardCount(data.board_count || boardCount)
-            setMappedCount(data.mapped_count || mappedCount + 1)
+            setMappedCount(data.mapped_count ?? mappedCount + 1)
+            setReadyToFinish(Boolean(data.ready_to_finish))
 
-            if (data.status === 'complete') {
-                setIsActive(false)
-                onToast(`Calibration complete. Mapped ${data.mapped_count} controls.`, 'success')
+            if (data.status === 'review_ready') {
+                onToast('All outputs are recorded. Review, go back if needed, or choose Finish & Save.', 'info')
             } else {
                 const component = data.color_component
                     ? `${data.color_component.charAt(0).toUpperCase()}${data.color_component.slice(1)}`
@@ -145,11 +157,17 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
                 confirmingRef.current = false
             }, 300)
         }
-    }, [boardCount, currentBoardIndex, currentDeviceId, currentLocalPort, currentPort, isActive, mappedCount, onToast, requestJson])
+    }, [boardCount, currentBoardIndex, currentDeviceId, currentLocalPort, currentPort, hardwareError, isActive, mappedCount, onToast, requestJson])
 
     const startWizard = useCallback(async (config = {}) => {
         setIsLoading(true)
         setError(null)
+        setHardwareError(null)
+        setVoiceWarning('')
+        setReadyToFinish(false)
+        setStepRevision(0)
+        setToken(null)
+        lastHardwareErrorRef.current = ''
         setLastPreview(null)
         setLastFinish(null)
 
@@ -173,7 +191,7 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setMappedCount(0)
             setSkippedCount(0)
             setToken(data.token)
-            onToast('Calibration started. Click the matching control on the GUI panel map.', 'success')
+            onToast(CALIBRATION_GUI_GUIDANCE, 'success')
             return data
         } catch (err) {
             setError(err.message)
@@ -194,6 +212,10 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
     ), [confirmLogicalId, currentPort])
 
     const skipPort = useCallback(async () => {
+        if (hardwareError) {
+            onToast(`Calibration is blocked on output ${currentPort}: ${hardwareError}`, 'error')
+            return null
+        }
         setIsLoading(true)
         setError(null)
         try {
@@ -203,11 +225,11 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setCurrentLocalPort(data.current_local_port || currentLocalPort)
             setCurrentBoardIndex(data.current_board_index || currentBoardIndex)
             setBoardCount(data.board_count || boardCount)
-            setSkippedCount(data.skipped_count || skippedCount + 1)
+            setSkippedCount(data.skipped_count ?? skippedCount + 1)
+            setReadyToFinish(Boolean(data.ready_to_finish))
 
-            if (data.status === 'complete') {
-                setIsActive(false)
-                onToast('Calibration complete.', 'success')
+            if (data.status === 'review_ready') {
+                onToast('All outputs are recorded. Review, go back if needed, or choose Finish & Save.', 'info')
             } else {
                 onToast(`Skipped output ${currentPort}`, 'warning')
             }
@@ -220,28 +242,62 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         } finally {
             setIsLoading(false)
         }
-    }, [boardCount, currentBoardIndex, currentDeviceId, currentLocalPort, currentPort, onToast, requestJson, skippedCount])
+    }, [boardCount, currentBoardIndex, currentDeviceId, currentLocalPort, currentPort, hardwareError, onToast, requestJson, skippedCount])
 
-    useEffect(() => {
-        if (!isActive || isLoading) return undefined
-
-        setAutoSkipSeconds(UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS)
-        const startedAt = Date.now()
-        const interval = setInterval(() => {
-            const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000)
-            setAutoSkipSeconds(Math.max(0, UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS - elapsedSeconds))
-        }, 250)
-        const timer = setTimeout(() => {
-            if (confirmingRef.current) return
-            onToast(`No GUI control selected for output ${currentPort}; advancing automatically.`, 'warning')
-            skipPort().catch(() => {})
-        }, UNCONFIRMED_OUTPUT_AUTO_SKIP_SECONDS * 1000)
-
-        return () => {
-            clearInterval(interval)
-            clearTimeout(timer)
+    const backOneOutput = useCallback(async () => {
+        if (backInFlightRef.current || !isActive || !token) return null
+        if (hardwareError) {
+            onToast(`Calibration is blocked on output ${currentPort}: ${hardwareError}`, 'error')
+            return null
         }
-    }, [currentPort, isActive, isLoading, onToast, skipPort])
+
+        backInFlightRef.current = true
+        setIsLoading(true)
+        setError(null)
+        try {
+            const data = await requestJson('/api/local/led/calibrate/wizard/back', {
+                body: {
+                    token,
+                    expected_current_port: currentPort,
+                    expected_ready_to_finish: readyToFinish
+                }
+            })
+            setCurrentPort(data.current_port)
+            setCurrentDeviceId(data.current_device_id || currentDeviceId)
+            setCurrentLocalPort(data.current_local_port || currentLocalPort)
+            setCurrentBoardIndex(data.current_board_index || currentBoardIndex)
+            setBoardCount(data.board_count || boardCount)
+            setMappedCount(data.mapped_count ?? mappedCount)
+            setSkippedCount(data.skipped_count ?? skippedCount)
+            setReadyToFinish(false)
+            setHardwareError(null)
+            lastHardwareErrorRef.current = ''
+            setStepRevision(value => value + 1)
+            onToast(`Returned to output ${data.current_port}. Choose its mapping again.`, 'info')
+            return data
+        } catch (err) {
+            setError(err.message)
+            onToast(`Could not go back: ${err.message}`, 'error')
+            throw err
+        } finally {
+            setIsLoading(false)
+            backInFlightRef.current = false
+        }
+    }, [
+        boardCount,
+        currentBoardIndex,
+        currentDeviceId,
+        currentLocalPort,
+        currentPort,
+        hardwareError,
+        isActive,
+        mappedCount,
+        onToast,
+        readyToFinish,
+        requestJson,
+        skippedCount,
+        token
+    ])
 
     const previewWizard = useCallback(async () => {
         setIsLoading(true)
@@ -261,12 +317,19 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
     }, [onToast, requestJson])
 
     const finishWizard = useCallback(async () => {
+        if (!readyToFinish) {
+            onToast('Finish & Save becomes available after every output is reviewed.', 'warning')
+            return null
+        }
         setIsLoading(true)
         setError(null)
 
         try {
             const data = await requestJson('/api/local/led/calibrate/wizard/finish')
             setIsActive(false)
+            setReadyToFinish(false)
+            setVoiceWarning('')
+            setToken(null)
             setLastFinish(data)
             setLastPreview(data.preview ? { preview: data.preview } : null)
 
@@ -291,7 +354,7 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         } finally {
             setIsLoading(false)
         }
-    }, [onToast, requestJson])
+    }, [onToast, readyToFinish, requestJson])
 
     const cancelWizard = useCallback(async () => {
         setIsLoading(true)
@@ -303,13 +366,20 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setCurrentPort(1)
             setMappedCount(0)
             setSkippedCount(0)
+            setHardwareError(null)
+            setVoiceWarning('')
+            setReadyToFinish(false)
+            setStepRevision(0)
+            setToken(null)
+            lastHardwareErrorRef.current = ''
             setLastPreview(null)
             setLastFinish(null)
             onToast('Calibration cancelled', 'info')
             return { status: 'cancelled' }
         } catch (err) {
             setError(err.message)
-            setIsActive(false)
+            setHardwareError(err.message)
+            setIsActive(true)
             onToast(`Failed to cancel: ${err.message}`, 'error')
             throw err
         } finally {
@@ -332,14 +402,31 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
             setBoardCount(data.board_count)
             setMappedCount(data.mapped_count)
             setSkippedCount(data.skipped_count)
+            setReadyToFinish(Boolean(data.ready_to_finish))
+            const nextHardwareError = data.error || null
+            setHardwareError(nextHardwareError)
+            if (nextHardwareError && nextHardwareError !== lastHardwareErrorRef.current) {
+                onToast(`Calibration stopped on output ${data.current_port}: ${nextHardwareError}`, 'error')
+            }
+            lastHardwareErrorRef.current = nextHardwareError || ''
             return data
         } catch (err) {
             console.warn('Failed to refresh calibration status:', err)
             return null
         }
-    }, [requestJson])
+    }, [onToast, requestJson])
 
-    const progressPercent = totalPorts > 0
+    useEffect(() => {
+        if (!isActive) return undefined
+
+        refreshStatus()
+        const interval = setInterval(refreshStatus, 750)
+        return () => clearInterval(interval)
+    }, [isActive, refreshStatus])
+
+    const progressPercent = readyToFinish
+        ? 100
+        : totalPorts > 0
         ? Math.round((currentPort - 1) / totalPorts * 100)
         : 0
 
@@ -354,21 +441,27 @@ export function useLEDCalibrationWizard({ onToast = () => { } } = {}) {
         mappedCount,
         skippedCount,
         progressPercent,
-        autoSkipSeconds,
         isLoading,
         error,
+        hardwareError,
+        voiceWarning,
+        readyToFinish,
+        stepRevision,
+        setVoiceWarning,
+        guidance: CALIBRATION_GUI_GUIDANCE,
         token,
         lastPreview,
         lastFinish,
         lastDetectedInput: null,
         inputListenerActive: false,
-        inputListenerMessage: 'GUI selection mode; controller input is intentionally not captured.',
+        inputListenerMessage: CALIBRATION_GUI_GUIDANCE,
         inputSourceWarning: '',
         startWizard,
         confirmLogicalId,
         confirmButton,
         confirmTrackball,
         skipPort,
+        backOneOutput,
         previewWizard,
         finishWizard,
         cancelWizard,

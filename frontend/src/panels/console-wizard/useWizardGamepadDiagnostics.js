@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { speak as ttsSpeak, stopSpeaking as stopTTS } from '../../services/ttsClient';
 
 const WIZ_DIAG_INPUT_FIRST_MISS_MS = 5000;
 const WIZ_DIAG_INPUT_SECOND_MISS_MS = 6500;
 const WIZ_DIAG_SPEAK_COOLDOWN_MS = 1200;
+const WIZ_DIAG_SPEECH_OWNER = 'wiz-gamepad-diagnostic';
 const WIZ_DIAG_AXIS_THRESHOLD = 0.55;
 const WIZ_DIAG_INPUT_TEST_IDLE = Object.freeze({
   status: 'idle',
@@ -230,7 +230,7 @@ function readWizardDiagnosticGamepadSnapshot(previousPressed = new Set()) {
 }
 
 export function useWizardGamepadDiagnostics({
-  speakReplies,
+  speechCoordinator,
   tendenciesData,
   wizDiagnosticModeActive,
   setWizDiagnosticModeActive,
@@ -249,6 +249,9 @@ export function useWizardGamepadDiagnostics({
   }));
   const wizardDiagnosticPrevPressedRef = useRef(new Set());
   const wizardDiagnosticSpeakCooldownRef = useRef(0);
+  const wizardDiagnosticSpeechTokenRef = useRef(null);
+  const coordinatorSpeakText = speechCoordinator?.speakText;
+  const coordinatorStopSpeaking = speechCoordinator?.stopSpeaking;
 
   // Controller detection state
   const [detectedControllers, setDetectedControllers] = useState([]);
@@ -304,23 +307,49 @@ export function useWizardGamepadDiagnostics({
     return 'Ready';
   }, [wizardDiagnosticInputTest]);
 
-  const speakWizardDiagnosticMessage = useCallback(
-    (text, options = {}) => {
-      if (!speakReplies || !text) return;
-      const now = Date.now();
-      if (!options.force && now - wizardDiagnosticSpeakCooldownRef.current < WIZ_DIAG_SPEAK_COOLDOWN_MS) {
-        return;
-      }
-      wizardDiagnosticSpeakCooldownRef.current = now;
-      try {
-        stopTTS();
-      } catch {}
-      ttsSpeak(String(text), { voice_profile: 'wiz', model_id: 'eleven_turbo_v2' }).catch((err) => {
-        console.warn('[ConsoleWizard] Diagnostic TTS unavailable:', err);
+  const stopWizardDiagnosticSpeech = useCallback(() => {
+    const requestToken = wizardDiagnosticSpeechTokenRef.current;
+    if (!requestToken) return false;
+    wizardDiagnosticSpeechTokenRef.current = null;
+    if (typeof coordinatorStopSpeaking !== 'function') return false;
+    try {
+      return coordinatorStopSpeaking(WIZ_DIAG_SPEECH_OWNER, requestToken);
+    } catch {
+      return false;
+    }
+  }, [coordinatorStopSpeaking]);
+
+  const speakWizardDiagnosticMessage = useCallback((text, options = {}) => {
+    if (!text || typeof coordinatorSpeakText !== 'function') return;
+    const now = Date.now();
+    if (!options.force && now - wizardDiagnosticSpeakCooldownRef.current < WIZ_DIAG_SPEAK_COOLDOWN_MS) return;
+
+    stopWizardDiagnosticSpeech();
+    wizardDiagnosticSpeakCooldownRef.current = now;
+    const requestToken = Symbol(WIZ_DIAG_SPEECH_OWNER);
+    wizardDiagnosticSpeechTokenRef.current = requestToken;
+
+    let pendingSpeech;
+    try {
+      pendingSpeech = coordinatorSpeakText(String(text), {
+        owner: WIZ_DIAG_SPEECH_OWNER,
+        requestToken,
       });
-    },
-    [speakReplies],
-  );
+    } catch {
+      if (wizardDiagnosticSpeechTokenRef.current === requestToken) {
+        wizardDiagnosticSpeechTokenRef.current = null;
+      }
+      return;
+    }
+
+    Promise.resolve(pendingSpeech)
+      .catch(() => undefined)
+      .finally(() => {
+        if (wizardDiagnosticSpeechTokenRef.current === requestToken) {
+          wizardDiagnosticSpeechTokenRef.current = null;
+        }
+      });
+  }, [coordinatorSpeakText, stopWizardDiagnosticSpeech]);
 
   const startWizardDiagnosticInputTest = useCallback(
     (payload = {}, source = 'ui') => {
@@ -364,6 +393,8 @@ export function useWizardGamepadDiagnostics({
   );
 
   const cancelWizardDiagnosticInputTest = useCallback(() => {
+    stopWizardDiagnosticSpeech();
+    wizardDiagnosticSpeakCooldownRef.current = 0;
     wizardDiagnosticPrevPressedRef.current = new Set();
     setWizardDiagnosticInputTest({ ...WIZ_DIAG_INPUT_TEST_IDLE });
     return {
@@ -371,7 +402,11 @@ export function useWizardGamepadDiagnostics({
       message: 'Wizard input test cancelled.',
       suppressAssistantSpeech: true,
     };
-  }, []);
+  }, [stopWizardDiagnosticSpeech]);
+
+  useEffect(() => () => {
+    stopWizardDiagnosticSpeech();
+  }, [stopWizardDiagnosticSpeech]);
 
   useEffect(() => {
     if (!wizDiagnosticModeActive && wizardDiagnosticInputTest.status !== 'idle') {

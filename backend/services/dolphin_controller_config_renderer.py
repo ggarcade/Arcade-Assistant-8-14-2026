@@ -13,6 +13,164 @@ RENDERER_ID = "dolphin_controller_config_renderer_v1"
 GCPAD_SECTION_NAMES = ("GCPad1", "GCPad2", "GCPad3", "GCPad4")
 KNOWN_GCPAD_BINDING_KEY_SET = frozenset(KNOWN_GCPAD_BINDING_KEYS)
 
+_NATIVE_MAPPING_KEYS = frozenset({
+    "up", "down", "left", "right",
+    "a", "b", "x", "y",
+    "l", "r", "zl", "zr",
+    "select", "start", "l3", "r3",
+})
+_NATIVE_DEFAULT_BUTTONS = {
+    "a": 0,
+    "b": 1,
+    "x": 2,
+    "y": 3,
+    "l": 4,
+    "r": 5,
+    "zl": 6,
+    "zr": 7,
+    "select": 8,
+    "start": 9,
+    "l3": 10,
+    "r3": 11,
+    "up": 12,
+    "down": 13,
+    "left": 14,
+    "right": 15,
+}
+_NATIVE_BUTTON_EXPRESSIONS = {
+    0: "`Button A`",
+    1: "`Button B`",
+    2: "`Button X`",
+    3: "`Button Y`",
+    4: "`Shoulder L`",
+    5: "`Shoulder R`",
+    6: "`Trigger L`",
+    7: "`Trigger R`",
+    8: "Back",
+    9: "Start",
+    10: "`Thumb L`",
+    11: "`Thumb R`",
+    12: "`Pad N`",
+    13: "`Pad S`",
+    14: "`Pad W`",
+    15: "`Pad E`",
+}
+_NATIVE_AXIS_EXPRESSIONS = {
+    "axis-0-neg": "`Left X-`",
+    "axis-0-pos": "`Left X+`",
+    # Dolphin's XInput vocabulary uses + for physical stick-up.
+    "axis-1-neg": "`Left Y+`",
+    "axis-1-pos": "`Left Y-`",
+}
+_NATIVE_CONTROL_KEYS = {
+    "a": "Buttons/A",
+    "b": "Buttons/B",
+    "x": "Buttons/X",
+    "y": "Buttons/Y",
+    "l": "Triggers/L",
+    "r": "Triggers/R",
+    "zl": "Triggers/L-Analog",
+    "zr": "Triggers/R-Analog",
+    "select": "Buttons/Z",
+    "start": "Buttons/Start",
+    "l3": "Main Stick/Modifier",
+    "r3": "C-Stick/Modifier",
+    "up": "D-Pad/Up",
+    "down": "D-Pad/Down",
+    "left": "D-Pad/Left",
+    "right": "D-Pad/Right",
+}
+_NATIVE_FIXED_STICKS = {
+    "Main Stick/Up": "`Left Y+`",
+    "Main Stick/Down": "`Left Y-`",
+    "Main Stick/Left": "`Left X-`",
+    "Main Stick/Right": "`Left X+`",
+    "C-Stick/Up": "`Right Y+`",
+    "C-Stick/Down": "`Right Y-`",
+    "C-Stick/Left": "`Right X-`",
+    "C-Stick/Right": "`Right X+`",
+}
+
+
+def build_dolphin_native_player_mapping(
+    *,
+    player: int,
+    mappings: Mapping[str, Any],
+    deadzone: Any,
+    joystick_index: int,
+) -> Dict[str, str]:
+    """Compile one server-bound Dolphin P1/P2 mapping without file I/O."""
+
+    if isinstance(player, bool) or player not in (1, 2):
+        raise ValueError(f"Player number must be 1 or 2, got {player}")
+    if not isinstance(mappings, Mapping):
+        raise ValueError("Mappings must be an object")
+    unknown_mappings = set(mappings) - _NATIVE_MAPPING_KEYS
+    if unknown_mappings:
+        raise ValueError(
+            "Mappings contain unsupported controls: "
+            + ", ".join(sorted(str(key) for key in unknown_mappings))
+        )
+    if (
+        isinstance(joystick_index, bool)
+        or not isinstance(joystick_index, int)
+        or joystick_index < 0
+    ):
+        raise ValueError("Joystick index must be a nonnegative integer")
+    if isinstance(deadzone, bool) or not isinstance(deadzone, (int, float)):
+        raise ValueError("Deadzone must be a number")
+    normalized_deadzone = float(deadzone)
+    if (
+        normalized_deadzone != normalized_deadzone
+        or normalized_deadzone in (float("inf"), float("-inf"))
+        or not 0.0 <= normalized_deadzone <= 0.5
+    ):
+        raise ValueError("Deadzone must be between 0 and 0.5")
+
+    normalized_mappings = dict(_NATIVE_DEFAULT_BUTTONS)
+    normalized_mappings.update(mappings)
+    section = f"GCPad{player}"
+    compiled = {
+        f"{section}/Device": f"XInput/{joystick_index}/Gamepad",
+        **{
+            f"{section}/{key}": value
+            for key, value in _NATIVE_FIXED_STICKS.items()
+        },
+        f"{section}/Main Stick/Dead Zone": format(normalized_deadzone * 100.0, ".15g"),
+        f"{section}/C-Stick/Dead Zone": format(normalized_deadzone * 100.0, ".15g"),
+        f"{section}/Main Stick/Modifier/Range": "50.0",
+        f"{section}/C-Stick/Modifier/Range": "50.0",
+    }
+    for logical_key in sorted(_NATIVE_MAPPING_KEYS):
+        compiled[f"{section}/{_NATIVE_CONTROL_KEYS[logical_key]}"] = (
+            _native_mapping_expression(logical_key, normalized_mappings[logical_key])
+        )
+    return {key: compiled[key] for key in sorted(compiled)}
+
+
+def _native_mapping_expression(logical_key: str, raw_value: Any) -> str:
+    if type(raw_value) is int:
+        button_index = raw_value
+    elif isinstance(raw_value, str):
+        normalized = raw_value.strip().lower()
+        if normalized in _NATIVE_AXIS_EXPRESSIONS:
+            return _NATIVE_AXIS_EXPRESSIONS[normalized]
+        if not normalized.isascii() or not normalized.isdigit():
+            raise ValueError(
+                f"Mapping {logical_key} must be a button index 0-15 or axis-0/1-neg/pos"
+            )
+        button_index = int(normalized)
+    else:
+        raise ValueError(
+            f"Mapping {logical_key} must be a button index 0-15 or axis-0/1-neg/pos"
+        )
+    try:
+        return _NATIVE_BUTTON_EXPRESSIONS[button_index]
+    except KeyError as exc:
+        raise ValueError(
+            f"Mapping {logical_key} must be a button index 0-15 or axis-0/1-neg/pos"
+        ) from exc
+
 
 def build_dolphin_controller_config_proposal(
     parsed_config: Mapping[str, Any],

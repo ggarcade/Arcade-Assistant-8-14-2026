@@ -2629,6 +2629,27 @@ class LaunchEndEvent(BaseModel):
     score: Optional[int] = None
 
 
+_SYSTEM_LAUNCH_PANELS = frozenset({"launchbox", "retrofe", "pegasus"})
+
+
+def _require_system_launch_event(request: Request, action: str) -> str:
+    """Fail closed before a launch event can reach tendency or runtime state."""
+    reject_voice_write(request, action)
+    require_scope(request, "state")
+    turn_mode = (request.headers.get("x-turn-mode") or "").strip().lower()
+    if turn_mode != "system":
+        raise HTTPException(status_code=403, detail="Launch events require system turn mode")
+    panel = (request.headers.get("x-panel") or "").strip().lower()
+    if panel not in _SYSTEM_LAUNCH_PANELS:
+        raise HTTPException(
+            status_code=403,
+            detail="Launch events are accepted only from LaunchBox, RetroFE, or Pegasus",
+        )
+    if request.headers.get("x-aa-system-origin") != "launchbox-scores":
+        raise HTTPException(status_code=403, detail="Launch event system origin is missing or invalid")
+    return panel
+
+
 
 # NOTE: ScoreAttemptReviewRequest moved above review_score_attempt route (near line 1258)
 
@@ -2649,11 +2670,11 @@ async def track_launch_start(request: Request, event: LaunchStartEvent):
     Called when a game is launched through LoRa or LaunchBox.
     Attributes the launch to the active player session.
     """
+    panel = _require_system_launch_event(request, "game launch tracking")
     try:
         drive_root = request.app.state.drive_root
         tracking_opted_in = _is_tracking_opted_in(drive_root)
         player_name = event.player or get_active_player()
-        panel = (request.headers.get("x-panel") or "launchbox").strip().lower()
 
         if tracking_opted_in:
             service = PlayerTendencyService(drive_root)
@@ -2733,6 +2754,7 @@ async def track_launch_end(request: Request, event: LaunchEndEvent):
 
     Called when a game exits. Updates play duration in tendency file.
     """
+    _require_system_launch_event(request, "game completion tracking")
     try:
         drive_root = request.app.state.drive_root
         tracking_opted_in = _is_tracking_opted_in(drive_root)
@@ -2899,26 +2921,6 @@ async def get_current_session(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/tendencies/{player_name}")
-async def get_player_tendencies(request: Request, player_name: str):
-    """
-    Get a player's tendency file.
-    
-    Returns play history, favorite genres/platforms, and recommendations.
-    """
-    try:
-        drive_root = request.app.state.drive_root
-        service = PlayerTendencyService(drive_root)
-        
-        tendencies = service.load_tendencies(player_name)
-        
-        return tendencies
-    
-    except Exception as e:
-        logger.error("tendencies_load_failed", player=player_name, error=str(e))
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @router.get("/tendencies/current")
 async def get_current_player_tendencies(request: Request):
     """
@@ -2940,6 +2942,26 @@ async def get_current_player_tendencies(request: Request):
     
     except Exception as e:
         logger.error("current_tendencies_failed", error=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/tendencies/{player_name}")
+async def get_player_tendencies(request: Request, player_name: str):
+    """
+    Get a player's tendency file.
+
+    Returns play history, favorite genres/platforms, and recommendations.
+    """
+    try:
+        drive_root = request.app.state.drive_root
+        service = PlayerTendencyService(drive_root)
+
+        tendencies = service.load_tendencies(player_name)
+
+        return tendencies
+
+    except Exception as e:
+        logger.error("tendencies_load_failed", player=player_name, error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -3908,8 +3930,6 @@ async def get_mame_sync_status(request: Request):
     except Exception as e:
         logger.error("mame_status_failed", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
-
-
 
 
 

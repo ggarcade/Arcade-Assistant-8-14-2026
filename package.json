@@ -13,6 +13,8 @@
     "dev:backend:legacy": "python backend/app.py",
     "dev:frontend": "cd frontend && npm run dev",
     "build:frontend": "cd frontend && npm run build",
+    "preflight:appliance": "python scripts/preflight_appliance.py",
+    "release:rc": "python scripts/release_candidate_check.py",
     "audit:nes-media": "node scripts/audit-nes-media.js",
     "audit:snes-media": "node scripts/audit-nes-media.js --platform \"Super Nintendo Entertainment System\"",
     "audit:genesis-media": "node scripts/audit-nes-media.js --platform \"Sega Genesis\"",

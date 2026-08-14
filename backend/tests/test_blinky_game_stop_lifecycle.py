@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import asyncio
+import json
 
 
 def _fresh_manager(monkeypatch):
@@ -507,8 +508,103 @@ async def test_frontend_session_refuses_foreign_primary_and_clears_stale_flag(
     assert manager._is_running is False
 
 
-async def test_game_stop_invokes_command_4_after_game_launch_without_frontend_running(monkeypatch):
+def _neutral_default_documents():
+    control_ids = [
+        *(
+            f"p{player}.button{button}"
+            for player in (1, 2)
+            for button in range(1, 9)
+        ),
+        *(
+            f"p{player}.{control}"
+            for player in (1, 2)
+            for control in ("start", "coin")
+        ),
+        "mouse.left",
+        "mouse.right",
+        "aux.1",
+        "aux.2",
+    ]
+    controls = [
+        {
+            "control_id": control_id,
+            "color": (
+                "#9333EA"
+                if ".button" in control_id
+                else "#06B6D4"
+                if control_id.startswith("mouse.")
+                else "#F59E0B"
+            ),
+        }
+        for control_id in control_ids
+    ]
+    registry = {
+        "revision": 8,
+        "preferences": {
+            "global:global": {
+                "draft": {
+                    "controls": controls,
+                }
+            }
+        },
+    }
+
+    channels = {}
+    for output_index, control_id in enumerate(
+        [*control_ids, "trackball"]
+    ):
+        for component_index, component in enumerate(
+            ("red", "green", "blue")
+        ):
+            zero_based_endpoint = output_index * 3 + component_index
+            controller_index, zero_based_port = divmod(
+                zero_based_endpoint,
+                32,
+            )
+            channels[f"{control_id}.{component}"] = {
+                "device_id": f"ledwiz_{controller_index}",
+                "channel": zero_based_port + 1,
+            }
+    return (
+        json.dumps(registry).encode("utf-8"),
+        json.dumps({"channels": channels}).encode("utf-8"),
+    )
+
+
+def _neutral_game_stop_manager(monkeypatch, tmp_path):
+    from backend.services.blinky_service import BlinkyProcessManager
+
+    executable = tmp_path / "LEDBlinky" / "LEDBlinky.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"test executable")
+    monkeypatch.setattr(
+        BlinkyProcessManager,
+        "executable_path",
+        property(lambda _self: executable),
+    )
     manager = _fresh_manager(monkeypatch)
+    registry_payload, channel_mapping_payload = _neutral_default_documents()
+    source_directory = tmp_path / "configs" / "ledblinky"
+    source_directory.mkdir(parents=True)
+    (source_directory / "commercial_preferences.json").write_bytes(
+        registry_payload
+    )
+    (source_directory / "led_channels.json").write_bytes(
+        channel_mapping_payload
+    )
+    monkeypatch.setattr(
+        manager,
+        "_process_partitions",
+        lambda: ([], [{"pid": 7001}], []),
+    )
+    return manager
+
+
+async def test_game_stop_restores_complete_neutral_default_after_game_launch(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
     calls = []
 
     async def fake_run_cli(*args, timeout=5.0, **_options):
@@ -527,13 +623,96 @@ async def test_game_stop_invokes_command_4_after_game_launch_without_frontend_ru
 
     assert stop["success"] is True
     assert stop.get("noop") is not True
-    assert calls[-1] == ("4",)
+    assert [call[0] for call in calls] == ["sf2", "4", "15", "14"]
+    assert calls[1] == ("4",)
+    assert calls[2] == ("15", "DEFAULT", "MAME")
+    overlay = set(calls[3][1].split("|"))
+    assert len(overlay) == 75
+    assert {
+        "LW,3,9,3",
+        "LW,3,10,31",
+        "LW,3,11,44",
+    }.issubset(overlay)
+    assert stop["canonical_pid_stable"] is True
+    assert stop["neutral_overlay"] == {
+        "control_count": 25,
+        "mapped_outputs": 75,
+    }
     assert manager.get_status()["current_game"] is None
     assert manager.get_status()["game_lighting_active"] is False
 
 
-async def test_repeated_game_stop_is_idempotent(monkeypatch):
-    manager = _fresh_manager(monkeypatch)
+async def test_game_stop_failure_attempts_every_restore_step_and_retains_state(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        if args == ("15", "DEFAULT", "MAME"):
+            return False, "DEFAULT refused"
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    launch = await manager.game_launch("sf2", "MAME")
+    assert launch["success"] is True
+    manager._pending_game = ("queued", "MAME")
+    manager._pending_selection = {"rom": "queued", "emulator": "MAME"}
+    state_before = manager.get_status()
+
+    stop = await manager.game_stop()
+
+    assert stop["success"] is False
+    assert [call[0] for call in calls] == ["sf2", "4", "15", "14"]
+    assert calls[1] == ("4",)
+    assert calls[2] == ("15", "DEFAULT", "MAME")
+    assert "Command 15 DEFAULT/MAME failed: DEFAULT refused" in stop["message"]
+    state_after = manager.get_status()
+    assert state_after["current_game"] == state_before["current_game"] == "sf2"
+    assert state_after["current_selection"] == state_before["current_selection"]
+    assert state_after["game_lighting_active"] is True
+    assert manager._pending_game == ("queued", "MAME")
+    assert manager._pending_selection == {
+        "rom": "queued",
+        "emulator": "MAME",
+    }
+
+
+async def test_game_stop_pid_change_retains_game_state_after_all_commands(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
+    process_checks = 0
+    calls = []
+
+    def changing_process():
+        nonlocal process_checks
+        process_checks += 1
+        pid = 7001 if process_checks == 1 else 7002
+        return [], [{"pid": pid}], []
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_process_partitions", changing_process)
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    await manager.game_launch("sf2", "MAME")
+
+    stop = await manager.game_stop()
+
+    assert stop["success"] is False
+    assert stop["canonical_pid_stable"] is False
+    assert [call[0] for call in calls] == ["sf2", "4", "15", "14"]
+    assert manager.get_status()["current_game"] == "sf2"
+    assert manager.get_status()["game_lighting_active"] is True
+
+
+async def test_repeated_game_stop_is_idempotent(monkeypatch, tmp_path):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
     calls = []
 
     async def fake_run_cli(*args, timeout=5.0, **_options):
@@ -549,7 +728,7 @@ async def test_repeated_game_stop_is_idempotent(monkeypatch):
     assert first["success"] is True
     assert second["success"] is True
     assert second["noop"] is True
-    assert calls == [("sf2", "MAME"), ("4",)]
+    assert [call[0] for call in calls] == ["sf2", "4", "15", "14"]
     assert manager.get_status()["current_game"] is None
     assert manager.get_status()["game_lighting_active"] is False
 
@@ -569,6 +748,167 @@ async def test_game_stop_no_active_game_does_not_run_vendor_command(monkeypatch)
     assert stop["success"] is True
     assert stop["noop"] is True
     assert calls == []
+
+
+async def test_game_stop_already_at_default_is_an_idempotent_noop(monkeypatch):
+    manager = _fresh_manager(monkeypatch)
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    manager._current_game = "DEFAULT"
+    manager._current_selection = {"rom": "DEFAULT", "emulator": "MAME"}
+
+    stop = await manager.game_stop()
+
+    assert stop["success"] is True
+    assert stop["noop"] is True
+    assert stop["reason"] == "game_exit"
+    assert stop["lighting_mode"] == "default"
+    assert stop["restore_state"] == "noop"
+    assert calls == []
+    assert manager._current_game == "DEFAULT"
+    assert manager._current_selection == {
+        "rom": "DEFAULT",
+        "emulator": "MAME",
+    }
+    assert manager.has_game_lighting_state() is False
+
+
+async def test_lighting_mode_transitions_preview_running_default(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+    assert manager.get_status()["lighting_mode"] == "default"
+
+    manager._record_restore_failure("stale preview restore error")
+    preview = await manager.show_game_controls("sf2", "MAME")
+
+    assert preview["success"] is True
+    preview_status = manager.get_status()
+    assert preview_status["lighting_mode"] == "preview"
+    assert preview_status["last_restore_error"] is None
+
+    manager._record_restore_failure("stale launch restore error")
+    launch = await manager.game_launch("sf2", "MAME")
+
+    assert launch["success"] is True
+    running_status = manager.get_status()
+    assert running_status["lighting_mode"] == "running"
+    assert running_status["last_restore_error"] is None
+
+    restored = await manager.game_stop(reason="game_exit")
+
+    assert restored["success"] is True
+    assert restored["lighting_mode"] == "default"
+    assert restored["restore_state"] == "restored"
+    assert manager.get_status()["lighting_mode"] == "default"
+    assert [call[0] for call in calls] == ["15", "sf2", "4", "15", "14"]
+
+
+async def test_selection_clear_restores_default_without_command_4(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
+    manager._current_game = "sf2"
+    manager._current_selection = {"rom": "sf2", "emulator": "MAME"}
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.game_stop(reason="selection_clear")
+
+    assert result["success"] is True
+    assert result["reason"] == "selection_clear"
+    assert result["lighting_mode"] == "default"
+    assert result["restore_state"] == "restored"
+    assert result["restore_control_count"] == 25
+    assert [call[0] for call in calls] == ["15", "14"]
+    assert calls[0] == ("15", "DEFAULT", "MAME")
+    assert len(calls[1][1].split("|")) == 75
+
+
+async def test_selection_clear_rejects_running_game_without_commands(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
+    manager._current_game = "sf2"
+    manager._game_lighting_active = True
+    calls = []
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    result = await manager.game_stop(reason="selection_clear")
+
+    assert result["success"] is False
+    assert result["reason"] == "selection_clear"
+    assert result["lighting_mode"] == "running"
+    assert result["restore_state"] == "rejected"
+    assert calls == []
+    assert manager.get_status()["game_lighting_active"] is True
+
+
+async def test_restore_failure_persists_until_successful_recovery(
+    monkeypatch,
+    tmp_path,
+):
+    manager = _neutral_game_stop_manager(monkeypatch, tmp_path)
+    manager._current_game = "sf2"
+    manager._current_selection = {"rom": "sf2", "emulator": "MAME"}
+    calls = []
+    fail_default = True
+
+    async def fake_run_cli(*args, timeout=5.0, **_options):
+        calls.append(args)
+        if fail_default and args == ("15", "DEFAULT", "MAME"):
+            return False, "DEFAULT refused"
+        return True, "OK"
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run_cli)
+
+    failed = await manager.game_stop(reason="selection_clear")
+
+    assert failed["success"] is False
+    assert failed["restore_state"] == "restore_failed"
+    assert failed["lighting_mode"] == "restore_failed"
+    assert "DEFAULT refused" in failed["restore_message"]
+    failed_status = manager.get_status()
+    assert failed_status["lighting_mode"] == "restore_failed"
+    assert "DEFAULT refused" in failed_status["last_restore_error"]
+    assert manager._current_game == "sf2"
+    assert [call[0] for call in calls] == ["15", "14"]
+
+    fail_default = False
+    recovered = await manager.game_stop(reason="selection_clear")
+
+    assert recovered["success"] is True
+    assert recovered["restore_state"] == "restored"
+    assert recovered["lighting_mode"] == "default"
+    recovered_status = manager.get_status()
+    assert recovered_status["lighting_mode"] == "default"
+    assert recovered_status["last_restore_error"] is None
+    assert [call[0] for call in calls] == ["15", "14", "15", "14"]
 
 
 async def test_stop_effects_sends_all_off_even_when_animation_stop_times_out(monkeypatch):
@@ -813,43 +1153,45 @@ async def test_pid_tracked_game_exit_calls_blinky_game_stop(monkeypatch):
     from backend.services import game_lifecycle as lifecycle
     from backend.services.game_lifecycle import GameLifecycleService, TrackedGame
 
-    class FakeArbiter:
-        def __init__(self):
-            self.released = []
-
-        async def release(self, priority):
-            self.released.append(priority)
-
     class FakeBlinky:
         def __init__(self):
-            self.stop_calls = 0
+            self.stop_reasons = []
+            self.active = True
 
         def has_game_lighting_state(self):
-            return True
+            return self.active
 
-        async def game_stop(self):
-            self.stop_calls += 1
+        async def game_stop(self, *, reason):
+            self.stop_reasons.append(reason)
+            self.active = False
             return {"success": True, "event": "game_stop"}
 
     class FakeTrackingService:
         def close_session(self, **_kwargs):
             return None
 
-    fake_arbiter = FakeArbiter()
     fake_blinky = FakeBlinky()
+    tracking_service = FakeTrackingService()
 
-    monkeypatch.setattr(lifecycle, "get_led_arbiter", lambda: fake_arbiter)
-    monkeypatch.setattr(lifecycle.BlinkyProcessManager, "get_instance", staticmethod(lambda: fake_blinky))
+    def fail_if_arbiter_is_used():
+        raise AssertionError("PID exit must not release the legacy LED arbiter")
+
+    monkeypatch.setattr(lifecycle, "get_led_arbiter", fail_if_arbiter_is_used)
+    monkeypatch.setattr(
+        lifecycle.BlinkyProcessManager,
+        "get_existing_instance",
+        staticmethod(lambda: fake_blinky),
+    )
     monkeypatch.setattr(lifecycle, "get_drive_root", lambda context=None: Path("W:/Arcade Assistant Master Build"))
-    monkeypatch.setattr(lifecycle, "get_score_tracking_service", lambda _root: FakeTrackingService())
+    monkeypatch.setattr(lifecycle, "get_score_tracking_service", lambda _root: tracking_service)
 
     service = GameLifecycleService()
 
     async def no_vision(_tracked):
-        return None
+        raise AssertionError("missing score session must not trigger Vision")
 
     async def no_log(_tracked, _duration):
-        return None
+        raise AssertionError("missing score session must not log the PID exit twice")
 
     monkeypatch.setattr(service, "_trigger_vision_capture", no_vision)
     monkeypatch.setattr(service, "_log_game_session", no_log)
@@ -865,9 +1207,9 @@ async def test_pid_tracked_game_exit_calls_blinky_game_stop(monkeypatch):
     )
 
     await service._on_game_exit(tracked)
+    await service._on_game_exit(tracked)
 
-    assert fake_arbiter.released == [lifecycle.LEDPriority.GAME]
-    assert fake_blinky.stop_calls == 1
+    assert fake_blinky.stop_reasons == ["game_exit"]
 
 
 async def test_track_game_launches_blinky_when_process_running_but_manager_flag_false(monkeypatch):

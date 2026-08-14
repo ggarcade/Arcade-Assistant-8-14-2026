@@ -11,9 +11,103 @@ from pathlib import Path
 import time
 import json
 import logging as _logging
+import re as _re
+import traceback as _traceback
 from datetime import datetime
 from glob import glob as _glob
 from typing import Any, Dict, Optional
+
+
+class _SensitiveValueFilter(_logging.Filter):
+    """Redact credentials before a log record reaches any configured sink."""
+
+    _REDACTED = "[REDACTED]"
+    _BEARER = _re.compile(r"(?i)\b(Bearer\s+)([^\s,;\"'}]+)")
+    _AUTHORIZATION = _re.compile(
+        r"(?i)(\bAuthorization\b\s*[\"']?\s*[:=]\s*[\"']?)"
+        r"(?!\[REDACTED\])([^\"'&,;}\]\r\n]+)"
+    )
+    _JWT = _re.compile(
+        r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
+    )
+    _SUPABASE_SECRET = _re.compile(r"\bsb_secret_[A-Za-z0-9_-]+\b")
+    _PROVIDER_SECRET = _re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b")
+    _SENSITIVE_FIELD = _re.compile(
+        r"(?ix)"
+        r"(?P<prefix>\b(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
+        r"service[_-]?role[_-]?key|supabase[_-]?service[_-]?key)\b"
+        r"\s*[\"']?\s*[:=]\s*[\"']?)"
+        r"(?P<value>(?!\[REDACTED\])[^\"'&,\s}\]]+)"
+    )
+
+    @classmethod
+    def redact(cls, value: object) -> str:
+        redacted = str(value)
+        redacted = cls._AUTHORIZATION.sub(
+            lambda match: f"{match.group(1)}{cls._REDACTED}",
+            redacted,
+        )
+        redacted = cls._BEARER.sub(
+            lambda match: f"{match.group(1)}{cls._REDACTED}",
+            redacted,
+        )
+        redacted = cls._JWT.sub(cls._REDACTED, redacted)
+        redacted = cls._SUPABASE_SECRET.sub(cls._REDACTED, redacted)
+        redacted = cls._PROVIDER_SECRET.sub(cls._REDACTED, redacted)
+        return cls._SENSITIVE_FIELD.sub(
+            lambda match: f"{match.group('prefix')}{cls._REDACTED}",
+            redacted,
+        )
+
+    def filter(self, record: "_logging.LogRecord") -> bool:
+        try:
+            record.msg = self.redact(record.getMessage())
+            record.args = ()
+            if record.exc_info:
+                record.exc_text = self.redact(
+                    "".join(_traceback.format_exception(*record.exc_info))
+                )
+            elif record.exc_text:
+                record.exc_text = self.redact(record.exc_text)
+            if record.stack_info:
+                record.stack_info = self.redact(record.stack_info)
+        except Exception:
+            # Logging must never take down the appliance.
+            pass
+        return True
+
+
+_SENSITIVE_VALUE_FILTER = _SensitiveValueFilter()
+
+
+def _install_sensitive_value_filter() -> None:
+    """Install redaction on current loggers and handlers without duplication."""
+    loggers = [_logging.getLogger()]
+    loggers.extend(
+        logger
+        for logger in _logging.Logger.manager.loggerDict.values()
+        if isinstance(logger, _logging.Logger)
+    )
+    loggers.extend(
+        _logging.getLogger(name)
+        for name in ("aa.startup", "uvicorn", "uvicorn.error", "uvicorn.access")
+    )
+
+    for target in dict.fromkeys(loggers):
+        if not any(
+            isinstance(item, _SensitiveValueFilter)
+            for item in target.filters
+        ):
+            target.addFilter(_SENSITIVE_VALUE_FILTER)
+        for handler in tuple(target.handlers):
+            if not any(
+                isinstance(item, _SensitiveValueFilter)
+                for item in handler.filters
+            ):
+                handler.addFilter(_SENSITIVE_VALUE_FILTER)
+
+
+_install_sensitive_value_filter()
 
 # ── Secrets vault (DPAPI — must load before any router reads env) ──────────
 try:
@@ -392,11 +486,8 @@ from backend.routers import engineering_bay
 from backend.routers import enrollment as enrollment_router
 print("DEBUG: Importing tts router...")
 from backend.routers import tts as tts_router
-from backend.routers import blinky as blinky_patterns
 print("DEBUG: Importing launchbox_plugin_client...")
 from backend.services.launchbox_plugin_client import get_plugin_client
-from backend.services.led_hardware import write_port as led_write_port
-from backend.services.led_priority_arbiter import led_priority_arbiter
 print("DEBUG: All imports complete!")
 
 def _is_wsl() -> bool:
@@ -630,8 +721,6 @@ def _start_blinky_resolver_task() -> None:
         async def _initialize() -> None:
             try:
                 await PatternResolver.initialize()
-                led_priority_arbiter.set_fire_callback(led_write_port)
-                logger.info("Blinky: fire callback registered -> led_hardware.write_port")
                 print("LED Blinky resolver ready (background)")
             except Exception as exc:
                 print(f"WARNING: LED Blinky resolver background init failed: {exc}")
@@ -898,6 +987,7 @@ async def lifespan(app: FastAPI):
     print("=" * 50, flush=True)
     print("LIFESPAN STARTUP BEGINNING", flush=True)
     print("=" * 50, flush=True)
+    _install_sensitive_value_filter()
     _install_health_probe_access_filter()
     _initialize_readiness_state(app)
     app.state._deferred_startup_task = asyncio.create_task(_run_startup_warmup(app))
@@ -942,7 +1032,19 @@ app.add_middleware(
       ],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["content-type", "authorization", "x-scope", "x-device-id", "x-panel", "x-corr-id"],
+    allow_headers=[
+        "content-type",
+        "authorization",
+        "x-scope",
+        "x-turn-mode",
+        "x-aa-preview-required",
+        "x-device-id",
+        "x-panel",
+        "x-corr-id",
+        "x-user-profile",
+        "x-user-name",
+        "x-session-owner",
+    ],
 )
 
 # Attach device id middleware to populate request.state.device_id
@@ -1018,10 +1120,6 @@ app.include_router(pegasus_router.router)  # Pegasus frontend status and metadat
 app.include_router(theme_assets_router.router, prefix="/api/local/theme-assets", tags=["theme-assets"])  # Theme asset management
 app.include_router(runtime_state.router)
 app.include_router(runtime_state.state_router)
-# blinky_patterns router — active (aliased from backend.routers.blinky)
-# Endpoints under /api/blinky/* are unavailable until blinky.__init__
-# is converted to lazy exports.
-app.include_router(blinky_patterns.router, prefix="/api/blinky", tags=["led-blinky-patterns"])
 app.include_router(updates_router.router)  # Update plumbing (Phase 0)
 # REMOVED: provisioning router
 app.include_router(tendencies_router.router)  # User tendency/preference tracking

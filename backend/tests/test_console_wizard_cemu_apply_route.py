@@ -16,6 +16,7 @@ from backend.services.console_wizard_domains import LIVE_WRITE_DOMAIN_IDS
 
 
 PREVIEW_ROUTE = "/api/local/console_wizard/cemu/controller-profile/preview"
+PROPOSED_CONFIG_ROUTE = "/api/local/console_wizard/cemu/controller-profile/proposed-config"
 APPLY_PLAN_ROUTE = "/api/local/console_wizard/cemu/controller-profile/apply-plan"
 BACKUP_CREATE_ROUTE = "/api/local/console_wizard/cemu/controller-profile/backups/create"
 APPLY_ROUTE = "/api/local/console_wizard/cemu/controller-profile/apply"
@@ -229,6 +230,16 @@ def _structured_intent() -> dict:
         "selected_profile_id": "controller0",
         "cemu_controls": {"ButtonA": "button_1"},
     }
+
+
+def _profile_scoped_intent(*, device_id: str | None = "live-controller-1") -> dict:
+    intent = {
+        "user_profile_id": "fergdaddy",
+        "controller_binding_fingerprint": "binding-fingerprint",
+    }
+    if device_id is not None:
+        intent["device_id"] = device_id
+    return intent
 
 
 def _structured_renderer_result() -> dict:
@@ -1328,3 +1339,170 @@ def test_top_level_route_fields_contain_no_drive_absolute_strings(
             continue
         if isinstance(value, str):
             assert not value.startswith(root_text)
+
+
+def _profile_scoped_route_requests(*, device_id: str | None):
+    intent = _profile_scoped_intent(device_id=device_id)
+    return (
+        (
+            PROPOSED_CONFIG_ROUTE,
+            _state_headers(),
+            {
+                "preview_fingerprint": "preview",
+                "intent": intent,
+            },
+        ),
+        (
+            APPLY_PLAN_ROUTE,
+            _state_headers(),
+            {
+                "preview_fingerprint": "preview",
+                "backup_metadata_relative_path": ".aa/backups/cemu/a.metadata.json",
+                "intent": intent,
+                "expected_proposed_hash": "0" * 64,
+            },
+        ),
+        (
+            APPLY_ROUTE,
+            _config_headers(),
+            {
+                "preview_fingerprint": "preview",
+                "apply_plan_hash": "plan",
+                "backup_metadata_relative_path": ".aa/backups/cemu/a.metadata.json",
+                "intent": intent,
+                "expected_proposed_hash": "0" * 64,
+                "operator_confirmation_phrase": APPLY_PHRASE,
+            },
+        ),
+    )
+
+
+def _forbid_profile_scoped_render_or_write(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Blocked controller selection must not render or write Cemu config")
+
+    monkeypatch.setattr(console_wizard, "preview_cemu_controller_config", forbidden)
+    monkeypatch.setattr(console_wizard, "render_canonical_to_cemu_profile_preview", forbidden)
+    monkeypatch.setattr(console_wizard, "plan_cemu_controller_profile_apply", forbidden)
+    monkeypatch.setattr(console_wizard, "apply_cemu_controller_profile", forbidden)
+
+
+def test_profile_scoped_routes_require_explicit_json_device_before_resolution_or_write(
+    tmp_path,
+    monkeypatch,
+):
+    def forbidden_binding(*args, **kwargs):
+        raise AssertionError("Missing device_id must not reach binding resolution")
+
+    monkeypatch.setattr(
+        console_wizard.ConsoleWizardManager,
+        "cemu_profile_binding",
+        forbidden_binding,
+    )
+    _forbid_profile_scoped_render_or_write(monkeypatch)
+    client = _client(tmp_path)
+
+    for route, headers, payload in _profile_scoped_route_requests(device_id=None):
+        response = client.post(route, headers=headers, json=payload)
+        assert response.status_code == 400, route
+        assert response.json()["detail"] == (
+            "intent.device_id is required for profile-scoped Cemu configuration."
+        )
+
+
+def test_profile_scoped_routes_forward_json_device_and_block_unverified_selection(
+    tmp_path,
+    monkeypatch,
+):
+    observed = []
+
+    def blocked_binding(_manager, *, user_profile_id, device_id=None):
+        observed.append((user_profile_id, device_id))
+        return {
+            "safe_to_apply": False,
+            "controller_binding": {},
+            "blockers": [
+                {
+                    "code": "device_selection_required",
+                    "reason": "The selected controller is not a current Wizard device.",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        console_wizard.ConsoleWizardManager,
+        "cemu_profile_binding",
+        blocked_binding,
+    )
+    _forbid_profile_scoped_render_or_write(monkeypatch)
+    client = _client(tmp_path)
+
+    for route, headers, payload in _profile_scoped_route_requests(
+        device_id="live-controller-1"
+    ):
+        response = client.post(route, headers=headers, json=payload)
+        assert response.status_code == 409, route
+        assert response.json()["detail"]["error"] == "cemu_controller_binding_blocked"
+
+    assert observed == [("fergdaddy", "live-controller-1")] * 3
+    assert _config_headers()["x-device-id"] != "live-controller-1"
+
+
+def test_profile_scoped_routes_reject_changed_device_before_render_or_write(
+    tmp_path,
+    monkeypatch,
+):
+    def changed_binding(_manager, *, user_profile_id, device_id=None):
+        assert user_profile_id == "fergdaddy"
+        assert device_id == "live-controller-1"
+        return {
+            "safe_to_apply": True,
+            "controller_binding": {"device_id": "different-live-controller"},
+            "controller_binding_fingerprint": "binding-fingerprint",
+            "blockers": [],
+        }
+
+    monkeypatch.setattr(
+        console_wizard.ConsoleWizardManager,
+        "cemu_profile_binding",
+        changed_binding,
+    )
+    _forbid_profile_scoped_render_or_write(monkeypatch)
+    client = _client(tmp_path)
+
+    for route, headers, payload in _profile_scoped_route_requests(
+        device_id="live-controller-1"
+    ):
+        response = client.post(route, headers=headers, json=payload)
+        assert response.status_code == 409, route
+        assert response.json()["detail"]["error"] == "cemu_controller_device_changed"
+
+
+def test_profile_scoped_routes_reject_binding_fingerprint_drift_before_render_or_write(
+    tmp_path,
+    monkeypatch,
+):
+    def drifted_binding(_manager, *, user_profile_id, device_id=None):
+        assert user_profile_id == "fergdaddy"
+        assert device_id == "live-controller-1"
+        return {
+            "safe_to_apply": True,
+            "controller_binding": {"device_id": "live-controller-1"},
+            "controller_binding_fingerprint": "new-binding-fingerprint",
+            "blockers": [],
+        }
+
+    monkeypatch.setattr(
+        console_wizard.ConsoleWizardManager,
+        "cemu_profile_binding",
+        drifted_binding,
+    )
+    _forbid_profile_scoped_render_or_write(monkeypatch)
+    client = _client(tmp_path)
+
+    for route, headers, payload in _profile_scoped_route_requests(
+        device_id="live-controller-1"
+    ):
+        response = client.post(route, headers=headers, json=payload)
+        assert response.status_code == 409, route
+        assert response.json()["detail"]["error"] == "cemu_controller_binding_stale"

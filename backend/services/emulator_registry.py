@@ -347,7 +347,7 @@ def _built_in_patterns() -> List[EmulatorPattern]:
             type="rpcs3",
             display_name="RPCS3",
             executable_patterns=["rpcs3.exe"],
-            config_path_pattern="config.yml",
+            config_path_pattern="config/config.yml",
             config_format="yaml",
             priority=50,
             key_mapping_rules=_rpcs3_mapping_rules(),

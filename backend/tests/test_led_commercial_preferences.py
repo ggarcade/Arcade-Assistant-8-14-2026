@@ -355,6 +355,148 @@ def _tree_snapshot(root: Path) -> dict[str, bytes]:
     }
 
 
+def _global_proposal() -> dict:
+    draft = _draft()
+    draft["draft_id"] = "cabinet-default-without-mame-fallback"
+    draft["effect_assignments"] = []
+    proposal = _proposal(
+        rom="global",
+        scope={"kind": "global", "id": "global", "label": "Cabinet Default"},
+    )
+    proposal["preference_id"] = "design_global_cabinet_default"
+    proposal["draft"] = draft
+    proposal["draft_digest"] = hashlib.sha256(
+        json.dumps(draft, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return proposal
+
+
+def _default_group(*, voice: str, button_color: str, start_color: str) -> str:
+    return f'''<controlGroup groupName="DEFAULT" voice="{voice}" numPlayers="1" alternating="0">
+  <player number="1">
+    <control name="P1_BUTTON1" voice="Button" color="{button_color}"/>
+    <control name="START1" voice="Start" color="{start_color}"/>
+    <control name="COIN1" voice="Coin" color="{start_color}"/>
+  </player>
+</controlGroup>'''
+
+
+def _with_mame_group(document: str, group: str) -> str:
+    indented = "\n".join(f"    {line}" for line in group.splitlines())
+    return document.replace("  </emulator>", f"{indented}\n  </emulator>", 1)
+
+
+def _seed_managed_mame_default(env: dict, *, base_group: str | None = None) -> dict:
+    controls_path = env["vendor_root"] / "LEDBlinkyControls.xml"
+    aa_default = _default_group(
+        voice="Arcade Assistant Default",
+        button_color="28,10,44",
+        start_color="46,30,2",
+    )
+    controls_path.write_text(
+        _with_mame_group(_controls_xml(operator_rom="openice"), aa_default),
+        encoding="utf-8",
+    )
+    bridge = LEDVendorControlGroupBridge(env["root"])
+    bridge.controls_path = controls_path
+    controls_text = controls_path.read_bytes().decode("utf-8")
+    exact_default = bridge.find_group(controls_text, "MAME", "DEFAULT")
+    exact_openice = bridge.find_group(controls_text, "MAME", "openice")
+    assert exact_default is not None
+    assert exact_openice is not None
+
+    exact_base = None
+    if base_group is not None:
+        exact_base = bridge.find_group(
+            _with_mame_group(
+                _controls_xml(operator_rom="openice"),
+                base_group,
+            ).replace("\n", "\r\n"),
+            "MAME",
+            "DEFAULT",
+        )
+        assert exact_base is not None
+
+    registry = CommercialPreferenceRegistry.empty()
+    registry["revision"] = 8
+    registry["preferences"] = {
+        "global:global": {
+            "preference_id": "design_global_cabinet_default",
+            "scope": {"kind": "global", "id": "global", "label": "Cabinet Default"},
+            "publication_targets": [
+                {"lane": "MAME", "rom": "DEFAULT", "title": "Cabinet Default"},
+                {"lane": "OTHER", "rom": "DEFAULT", "title": "Cabinet Default"},
+            ],
+            "compiled_animation": None,
+            "confirmed_at": "2026-07-27T00:00:00+00:00",
+        },
+        "game:openice": {
+            "preference_id": "openice_authentic",
+            "scope": {"kind": "game", "id": "openice", "label": "Open Ice"},
+            "publication_targets": [
+                {"lane": "MAME", "rom": "openice", "title": "Open Ice"}
+            ],
+            "compiled_animation": None,
+            "confirmed_at": "2026-07-28T00:00:00+00:00",
+        },
+    }
+    registry["vendor_publications"]["published_groups"] = {
+        "MAME::default": {
+            "lane": "MAME",
+            "rom": "DEFAULT",
+            "group_xml": exact_default,
+            "base_group": exact_base,
+            "owner_type": "global",
+            "owner_profile_id": "design_global_cabinet_default",
+            "owner_key": "global:global",
+            "updated_at": "2026-07-27T00:00:00+00:00",
+        },
+        "MAME::openice": {
+            "lane": "MAME",
+            "rom": "openice",
+            "group_xml": exact_openice,
+            "base_group": None,
+            "owner_type": "game",
+            "owner_profile_id": "openice_authentic",
+            "owner_key": "game:openice",
+            "updated_at": "2026-07-28T00:00:00+00:00",
+        },
+    }
+    registry_path = env["root"] / "configs/ledblinky/commercial_preferences.json"
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+
+    colors_path = env["vendor_root"] / "Colors.ini"
+    colors_path.write_text(
+        "[openice]\nP1_BUTTON1=White\nP1_START=Red\nP1_COIN=Red\n",
+        encoding="utf-8",
+    )
+    vendor_controls_path = env["vendor_root"] / "Controls.ini"
+    vendor_controls_path.write_text(
+        "[88games]\nP1_BUTTON1=Run\n[openice]\nP1_BUTTON1=Turbo\n",
+        encoding="utf-8",
+    )
+    return {
+        "registry_path": registry_path,
+        "colors_path": colors_path,
+        "vendor_controls_path": vendor_controls_path,
+        "exact_openice": exact_openice,
+        "exact_base": exact_base,
+    }
+
+
+def _preview_payload(
+    coordinator: CommercialPreferenceCoordinator,
+    preview: dict,
+    kind: str,
+) -> bytes:
+    return next(
+        write["payload"]
+        for write in coordinator._previews[preview["preview_id"]]["writes"]
+        if write["kind"] == kind
+    )
+
+
 def test_installed_catalog_is_allowlisted_validated_and_source_digested(tmp_path):
     env = _write_environment(tmp_path)
     catalog = InstalledEffectCatalog(env["vendor_root"])
@@ -1261,10 +1403,15 @@ def test_preview_preserves_operator_owned_xml_groups_and_runcommands(tmp_path):
         )
 
 
-def test_global_preview_adopts_existing_default_as_rollback_base_for_both_lanes(
+def test_global_preview_preserves_untracked_mame_default_and_adopts_other_base(
     tmp_path,
 ):
     env = _write_environment(tmp_path)
+    existing_mame_default = _default_group(
+        voice="Operator MAME Default",
+        button_color="12,12,12",
+        start_color="12,12,12",
+    )
     existing_other_default = """    <controlGroup groupName="DEFAULT" voice="Operator Default" numPlayers="1" alternating="0">
       <player number="1">
         <control name="P1_BUTTON1" voice="Button" color="12,12,12"/>
@@ -1275,6 +1422,7 @@ def test_global_preview_adopts_existing_default_as_rollback_base_for_both_lanes(
         f"""<?xml version="1.0"?>
 <controls>
   <emulator emuname="MAME">
+{existing_mame_default}
   </emulator>
   <emulator emuname="OTHER">
 {existing_other_default}
@@ -1294,28 +1442,244 @@ def test_global_preview_adopts_existing_default_as_rollback_base_for_both_lanes(
         request_id="global_request",
         cabinet_id="cabinet_1",
     )
-    result = coordinator.apply(
-        preview["preview_id"],
-        preview["preview_token"],
-        preview["preview_digest"],
-        preview["confirmation_token"],
-        "global_apply",
-        "cabinet_1",
-    )
-
-    assert result["status"] == "applied"
-    registry = json.loads(
-        (
-            tmp_path / "configs/ledblinky/commercial_preferences.json"
-        ).read_text(encoding="utf-8")
-    )
+    registry = json.loads(_preview_payload(coordinator, preview, "preference_registry"))
     published = registry["vendor_publications"]["published_groups"]
     assert published["OTHER::default"]["base_group"].replace(
         "\r\n", "\n"
     ) == existing_other_default.lstrip()
-    assert published["MAME::default"]["base_group"] is None
-    rendered = controls_path.read_text(encoding="utf-8")
+    assert "MAME::default" not in published
+    rendered = _preview_payload(coordinator, preview, "controls_xml").decode("utf-8")
     assert rendered.count('groupName="DEFAULT"') == 2
+    assert 'voice="Operator MAME Default"' in rendered
+    assert controls_path.read_text(encoding="utf-8").count('groupName="DEFAULT"') == 2
+
+
+def test_global_preview_retires_owned_mame_default_and_preserves_openice(tmp_path):
+    env = _write_environment(tmp_path)
+    seeded = _seed_managed_mame_default(env)
+    before = _tree_snapshot(tmp_path)
+
+    def reject_transaction(**_kwargs):
+        raise AssertionError("Preview must not invoke the transaction writer")
+
+    coordinator = _coordinator(env, transaction_writer=reject_transaction)
+    preview = coordinator.preview(
+        _global_proposal(),
+        request_id="retire_mame_default",
+        cabinet_id="cabinet_1",
+    )
+
+    assert _tree_snapshot(tmp_path) == before
+    assert preview["preference"]["publication_targets"] == [
+        {
+            "lane": "OTHER",
+            "rom": "DEFAULT",
+            "title": "Cabinet Default",
+            "emulator": "OTHER",
+        }
+    ]
+    assert preview["activation"]["publication_targets"] == preview["preference"][
+        "publication_targets"
+    ]
+    assert {change["kind"] for change in preview["changes"]} == {
+        "controls_xml",
+        "preference_registry",
+    }
+
+    staged_controls = _preview_payload(coordinator, preview, "controls_xml").decode(
+        "utf-8"
+    )
+    bridge = LEDVendorControlGroupBridge(env["root"])
+    assert bridge.find_group(staged_controls, "MAME", "DEFAULT") is None
+    assert (
+        bridge.find_group(staged_controls, "MAME", "openice")
+        == seeded["exact_openice"]
+    )
+
+    staged_registry = json.loads(
+        _preview_payload(coordinator, preview, "preference_registry")
+    )
+    before_registry = json.loads(seeded["registry_path"].read_text(encoding="utf-8"))
+    published = staged_registry["vendor_publications"]["published_groups"]
+    assert "MAME::default" not in published
+    assert published["MAME::openice"] == before_registry["vendor_publications"][
+        "published_groups"
+    ]["MAME::openice"]
+    assert "OTHER::default" in published
+    assert CommercialPreferenceRegistry.resolve_runtime(
+        staged_registry,
+        game="88games",
+        system="MAME",
+    ) is None
+    assert CommercialPreferenceRegistry.resolve_runtime(
+        staged_registry,
+        game="openice",
+        system="MAME",
+    )["preference_id"] == "openice_authentic"
+    assert CommercialPreferenceRegistry.resolve_runtime(
+        staged_registry,
+        game="Adventure",
+        system="OTHER",
+    )["preference_id"] == "design_global_cabinet_default"
+    assert seeded["colors_path"].read_bytes() == before["LEDBlinky/Colors.ini"]
+    assert seeded["vendor_controls_path"].read_bytes() == before[
+        "LEDBlinky/Controls.ini"
+    ]
+
+
+def test_global_preview_restores_exact_mame_default_base(tmp_path):
+    env = _write_environment(tmp_path)
+    operator_base = _default_group(
+        voice="Operator MAME Default",
+        button_color="12,12,12",
+        start_color="9,9,9",
+    )
+    seeded = _seed_managed_mame_default(env, base_group=operator_base)
+    before = _tree_snapshot(tmp_path)
+    coordinator = _coordinator(env)
+
+    preview = coordinator.preview(
+        _global_proposal(),
+        request_id="restore_mame_base",
+        cabinet_id="cabinet_1",
+    )
+
+    assert _tree_snapshot(tmp_path) == before
+    staged_controls = _preview_payload(coordinator, preview, "controls_xml").decode(
+        "utf-8"
+    )
+    bridge = LEDVendorControlGroupBridge(env["root"])
+    assert (
+        bridge.find_group(staged_controls, "MAME", "DEFAULT")
+        == seeded["exact_base"]
+    )
+    staged_registry = json.loads(
+        _preview_payload(coordinator, preview, "preference_registry")
+    )
+    assert (
+        "MAME::default"
+        not in staged_registry["vendor_publications"]["published_groups"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("owner_type", "game"),
+        ("owner_key", "game:88games"),
+        ("owner_profile_id", "another_profile"),
+        ("lane", "OTHER"),
+        ("rom", "88games"),
+        ("lower_publication", {}),
+        ("base_group", ""),
+        ("base_group", '<controlGroup groupName="openice"/>'),
+        ("group_xml", '<controlGroup groupName="openice"/>'),
+    ],
+)
+def test_global_preview_refuses_mame_default_ownership_mismatch_without_writes(
+    tmp_path,
+    field,
+    value,
+):
+    env = _write_environment(tmp_path)
+    seeded = _seed_managed_mame_default(env)
+    registry = json.loads(seeded["registry_path"].read_text(encoding="utf-8"))
+    registry["vendor_publications"]["published_groups"]["MAME::default"][field] = value
+    seeded["registry_path"].write_text(json.dumps(registry, indent=2), encoding="utf-8")
+    before = _tree_snapshot(tmp_path)
+    coordinator = _coordinator(env)
+
+    with pytest.raises(CommercialPreferenceError):
+        coordinator.preview(
+            _global_proposal(),
+            request_id=f"ownership_mismatch_{field}",
+            cabinet_id="cabinet_1",
+        )
+
+    assert _tree_snapshot(tmp_path) == before
+    assert coordinator._previews == {}
+
+
+def test_global_preview_refuses_externally_changed_mame_default_without_writes(
+    tmp_path,
+):
+    env = _write_environment(tmp_path)
+    _seed_managed_mame_default(env)
+    controls_path = env["vendor_root"] / "LEDBlinkyControls.xml"
+    controls_path.write_text(
+        controls_path.read_text(encoding="utf-8").replace("28,10,44", "1,2,3", 1),
+        encoding="utf-8",
+    )
+    before = _tree_snapshot(tmp_path)
+    coordinator = _coordinator(env)
+
+    with pytest.raises(CommercialPreferenceError, match="changed externally"):
+        coordinator.preview(
+            _global_proposal(),
+            request_id="externally_changed_default",
+            cabinet_id="cabinet_1",
+        )
+
+    assert _tree_snapshot(tmp_path) == before
+    assert coordinator._previews == {}
+
+
+@pytest.mark.parametrize("unsafe_id", ["", "   ", "../unsafe"])
+def test_global_preview_refuses_unsafe_prior_owner_identity_without_writes(
+    tmp_path,
+    unsafe_id,
+):
+    env = _write_environment(tmp_path)
+    seeded = _seed_managed_mame_default(env)
+    registry = json.loads(seeded["registry_path"].read_text(encoding="utf-8"))
+    registry["preferences"]["global:global"]["preference_id"] = unsafe_id
+    registry["vendor_publications"]["published_groups"]["MAME::default"][
+        "owner_profile_id"
+    ] = unsafe_id
+    seeded["registry_path"].write_text(json.dumps(registry, indent=2), encoding="utf-8")
+    before = _tree_snapshot(tmp_path)
+    coordinator = _coordinator(env)
+
+    with pytest.raises(CommercialPreferenceError, match="ownership does not match"):
+        coordinator.preview(
+            _global_proposal(),
+            request_id="unsafe_prior_owner",
+            cabinet_id="cabinet_1",
+        )
+
+    assert _tree_snapshot(tmp_path) == before
+    assert coordinator._previews == {}
+
+
+def test_other_only_global_registry_keeps_physical_try_fail_closed(tmp_path):
+    env = _write_environment(tmp_path)
+    _seed_managed_mame_default(env)
+    coordinator = _coordinator(env)
+    preview = coordinator.preview(
+        _global_proposal(),
+        request_id="other_only_baseline",
+        cabinet_id="cabinet_1",
+    )
+    staged_registry = json.loads(
+        _preview_payload(coordinator, preview, "preference_registry")
+    )
+    staged_registry["revision"] = 8
+    global_record = staged_registry["preferences"]["global:global"]
+    global_record["draft"]["draft_id"] = "cabinet-default-neutral-20260727"
+    staged_registry["preferences"] = {"global:global": global_record}
+    (tmp_path / "configs/ledblinky/commercial_preferences.json").write_text(
+        json.dumps(staged_registry),
+        encoding="utf-8",
+    )
+    before = _tree_snapshot(tmp_path)
+
+    with pytest.raises(
+        CommercialPreferenceError,
+        match="baseline is not the authoritative neutral DEFAULT",
+    ):
+        coordinator.prepare_physical_try(_draft(), duration_seconds=15)
+
+    assert _tree_snapshot(tmp_path) == before
 
 
 def test_apply_is_transactional_idempotent_audited_and_runtime_authenticated(

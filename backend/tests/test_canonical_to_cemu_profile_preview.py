@@ -7,6 +7,10 @@ import pytest
 
 from backend.services.canonical_to_cemu_profile_preview import (
     render_canonical_to_cemu_profile_preview,
+    render_canonical_to_cemu_profile_pair_preview,
+)
+from backend.services.cemu_controller_config import (
+    resolve_cemu_native_controller_profile_pair,
 )
 from backend.services.cemu_controller_config_parser import (
     parse_cemu_controller_profile_xml_text,
@@ -172,6 +176,44 @@ def _complete_native_emulated_xml():
   </controller>
 </emulated_controller>
 """
+
+
+def _native_pair_profile_xml(profile_type, slot, *, newline="\n", declaration=True):
+    xml_text = _complete_native_emulated_xml()
+    xml_text = xml_text.replace("Wii U GamePad", profile_type, 1)
+    xml_text = xml_text.replace("<uuid>0</uuid>", f"<uuid>{slot}</uuid>", 1)
+    xml_text = xml_text.replace(
+        "<display_name>Controller 1</display_name>",
+        f"<display_name>Controller {slot + 1}</display_name>",
+        1,
+    )
+    xml_text = xml_text.replace(
+        "  </controller>\n</emulated_controller>",
+        "  </controller>\n"
+        "  <controller vendor=\"preserved\">\n"
+        "    <api>SDLController</api><uuid>secondary</uuid>\n"
+        "    <display_name>Preserve Me</display_name><mappings />\n"
+        "  </controller>\n"
+        "  <futureSetting enabled=\"yes\">unchanged</futureSetting>\n"
+        "</emulated_controller>",
+    )
+    if not declaration:
+        xml_text = xml_text.split("\n", 1)[1]
+    if newline != "\n":
+        xml_text = xml_text.replace("\n", newline)
+    return xml_text
+
+
+def _native_pair_intent(player, slot):
+    intent = _complete_native_canonical_mapping()
+    intent["players"][0]["player_index"] = player
+    intent["controller_binding"] = {
+        "api": "XInput",
+        "slot": slot,
+        "source": "live_device_scan",
+        "connected": True,
+    }
+    return intent
 
 
 def _mapping_values(xml_text):
@@ -469,3 +511,156 @@ def test_native_xinput_mapping_fails_loudly_when_required_controls_are_missing()
     assert result["status"] == "incomplete_mapping"
     assert result["mapping_coverage"]["complete"] is False
     assert any(warning["code"] == "incomplete_required_mapping" for warning in result["warnings"])
+
+
+def test_native_pair_renders_distinct_controller0_and_controller1_profiles():
+    profiles = {
+        1: _native_pair_profile_xml("Wii U GamePad", 1, declaration=False),
+        2: _native_pair_profile_xml("Wii U Pro Controller", 1, newline="\r\n"),
+    }
+
+    result = render_canonical_to_cemu_profile_pair_preview(
+        profiles,
+        {1: _native_pair_intent(1, 0), 2: _native_pair_intent(2, 1)},
+    )
+
+    assert result["status"] == "preview_ready"
+    assert result["target_profile_ids"] == ["controller0.xml", "controller1.xml"]
+    assert result["settings_xml_targeted"] is False
+    assert result["current_binding_collision"] is True
+    assert result["safety"]["writes_files"] is False
+    for player, expected_type, slot in (
+        (1, "Wii U GamePad", 0),
+        (2, "Wii U Pro Controller", 1),
+    ):
+        profile = result["profiles"][player - 1]
+        proposed = profile["preview"]["proposed_xml_text"]
+        root = _root(proposed)
+        assert profile["player"] == player
+        assert profile["expected_type"] == expected_type
+        assert root.find("type").text == expected_type
+        assert root.find("./controller/uuid").text == str(slot)
+        assert root.find("./controller/display_name").text == f"Controller {slot + 1}"
+        assert root.find("./controller[2]").attrib["vendor"] == "preserved"
+        assert root.find("futureSetting").text == "unchanged"
+        assert profile["preview"]["mapping_coverage"]["complete"] is True
+        assert len(_emulated_mapping_values(proposed)) == 24
+    assert not result["profiles"][0]["preview"]["proposed_xml_text"].startswith("<?xml")
+    assert result["profiles"][1]["preview"]["proposed_xml_text"].startswith("<?xml")
+    assert "\r\n" in result["profiles"][1]["preview"]["proposed_xml_text"]
+
+
+@pytest.mark.parametrize(
+    "intent_update, error_text",
+    [
+        ({"slot": 0}, "distinct live XInput slots"),
+        ({"source": "saved_preference"}, "server live device scan"),
+        ({"connected": False}, "currently connected"),
+    ],
+)
+def test_native_pair_rejects_unproven_or_duplicate_bindings(intent_update, error_text):
+    p1 = _native_pair_intent(1, 0)
+    p2 = _native_pair_intent(2, 1)
+    p2["controller_binding"].update(intent_update)
+    profiles = {
+        1: _native_pair_profile_xml("Wii U GamePad", 0),
+        2: _native_pair_profile_xml("Wii U Pro Controller", 1),
+    }
+
+    with pytest.raises(ValueError, match=error_text):
+        render_canonical_to_cemu_profile_pair_preview(profiles, {1: p1, 2: p2})
+
+
+def test_native_pair_rejects_missing_player_wrong_type_and_duplicate_mapping_id():
+    valid_profiles = {
+        1: _native_pair_profile_xml("Wii U GamePad", 0),
+        2: _native_pair_profile_xml("Wii U Pro Controller", 1),
+    }
+    intents = {1: _native_pair_intent(1, 0), 2: _native_pair_intent(2, 1)}
+
+    with pytest.raises(ValueError, match="exactly controller0 and controller1"):
+        render_canonical_to_cemu_profile_pair_preview({1: valid_profiles[1]}, intents)
+
+    wrong_type = dict(valid_profiles)
+    wrong_type[2] = wrong_type[2].replace("Wii U Pro Controller", "Wii U GamePad", 1)
+    with pytest.raises(ValueError, match="Wii U Pro Controller"):
+        render_canonical_to_cemu_profile_pair_preview(wrong_type, intents)
+
+    duplicate_id = dict(valid_profiles)
+    duplicate_id[1] = duplicate_id[1].replace("<mapping>25</mapping>", "<mapping>24</mapping>", 1)
+    with pytest.raises(ValueError, match="exact 24 native mapping IDs"):
+        render_canonical_to_cemu_profile_pair_preview(duplicate_id, intents)
+
+
+def test_native_pair_renderer_is_pure_and_deterministic(monkeypatch):
+    def fail_file_io(*_args, **_kwargs):
+        raise AssertionError("Native Cemu pair renderer must remain pure")
+
+    monkeypatch.setattr("builtins.open", fail_file_io)
+    monkeypatch.setattr(Path, "read_text", fail_file_io)
+    monkeypatch.setattr(Path, "read_bytes", fail_file_io)
+    monkeypatch.setattr(Path, "write_text", fail_file_io)
+    monkeypatch.setattr(Path, "write_bytes", fail_file_io)
+    profiles = {
+        1: _native_pair_profile_xml("Wii U GamePad", 0),
+        2: _native_pair_profile_xml("Wii U Pro Controller", 1),
+    }
+    intents = {1: _native_pair_intent(1, 0), 2: _native_pair_intent(2, 1)}
+
+    first = render_canonical_to_cemu_profile_pair_preview(profiles, intents)
+    second = render_canonical_to_cemu_profile_pair_preview(profiles, intents)
+
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def test_read_only_pair_resolver_selects_one_same_root_pair_and_never_settings(tmp_path):
+    profiles_root = tmp_path / "LaunchBox" / "Emulators" / "cemu_1.26.2" / "controllerProfiles"
+    profiles_root.mkdir(parents=True)
+    (profiles_root / "controller0.xml").write_text(
+        _native_pair_profile_xml("Wii U GamePad", 1), encoding="utf-8"
+    )
+    (profiles_root / "controller1.xml").write_text(
+        _native_pair_profile_xml("Wii U Pro Controller", 1), encoding="utf-8"
+    )
+    (profiles_root.parent / "settings.xml").write_text("<content />", encoding="utf-8")
+
+    result = resolve_cemu_native_controller_profile_pair(tmp_path)
+
+    assert result["status"] == "ready"
+    assert result["current_binding_collision"] is True
+    assert [profile["profile_id"] for profile in result["profiles"]] == [
+        "controller0.xml",
+        "controller1.xml",
+    ]
+    assert result["target_files"] == [
+        "LaunchBox/Emulators/cemu_1.26.2/controllerProfiles/controller0.xml",
+        "LaunchBox/Emulators/cemu_1.26.2/controllerProfiles/controller1.xml",
+    ]
+    assert result["settings_xml_targeted"] is False
+    assert not any(path.endswith("settings.xml") for path in result["target_files"])
+    assert result["safety"]["writes_files"] is False
+
+
+def test_read_only_pair_resolver_fails_closed_for_missing_or_ambiguous_pair(tmp_path):
+    first_root = tmp_path / "LaunchBox" / "Emulators" / "cemu_1.26.2" / "controllerProfiles"
+    first_root.mkdir(parents=True)
+    (first_root / "controller0.xml").write_text(
+        _native_pair_profile_xml("Wii U GamePad", 0), encoding="utf-8"
+    )
+    assert resolve_cemu_native_controller_profile_pair(tmp_path)["status"] == "missing"
+
+    (first_root / "controller1.xml").write_text(
+        _native_pair_profile_xml("Wii U Pro Controller", 1), encoding="utf-8"
+    )
+    second_root = tmp_path / "LaunchBox" / "Emulators" / "Cemu" / "controllerProfiles"
+    second_root.mkdir(parents=True)
+    (second_root / "controller0.xml").write_text(
+        _native_pair_profile_xml("Wii U GamePad", 2), encoding="utf-8"
+    )
+    (second_root / "controller1.xml").write_text(
+        _native_pair_profile_xml("Wii U Pro Controller", 3), encoding="utf-8"
+    )
+
+    ambiguous = resolve_cemu_native_controller_profile_pair(tmp_path)
+    assert ambiguous["status"] == "ambiguous"
+    assert ambiguous["target_files"] == []

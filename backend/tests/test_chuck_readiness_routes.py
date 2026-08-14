@@ -1,3 +1,8 @@
+import asyncio
+import inspect
+import threading
+
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -11,6 +16,65 @@ def make_app(tmp_path):
     app.include_router(chuck.router, prefix="/api/local/chuck")
     app.include_router(chuck_hardware.router, prefix="/api/local/controller")
     return app
+
+
+def test_hardware_heavy_routes_are_synchronous_for_fastapi_threadpool_dispatch():
+    handlers = [
+        chuck.chuck_readiness,
+        chuck.chuck_diagnose,
+        chuck_hardware.get_controller_devices,
+        chuck_hardware.cabinet_control_status,
+        chuck_hardware.refresh_controller_detection,
+    ]
+
+    assert all(not inspect.iscoroutinefunction(handler) for handler in handlers)
+
+
+async def test_blocked_readiness_builder_does_not_block_lightweight_async_route(
+    tmp_path,
+    monkeypatch,
+):
+    builder_started = threading.Event()
+    release_builder = threading.Event()
+
+    def blocked_readiness_builder(drive_root, latest_input_event=None):
+        builder_started.set()
+        release_builder.wait(timeout=2)
+        return {
+            "status": "ready",
+            "summary": "Chuck controls are ready.",
+            "blockers": [],
+            "warnings": [],
+            "evidence": {},
+            "next_action": "No action needed.",
+            "owner_panel": "Chuck",
+            "timestamp": "2026-06-04T12:00:00Z",
+        }
+
+    monkeypatch.setattr(chuck, "build_chuck_readiness", blocked_readiness_builder)
+    app = make_app(tmp_path)
+
+    @app.get("/lightweight")
+    async def lightweight():
+        return {"status": "responsive"}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        readiness_task = asyncio.create_task(
+            client.get("/api/local/chuck/readiness", headers={"x-scope": "state"})
+        )
+        try:
+            assert await asyncio.to_thread(builder_started.wait, 1)
+            lightweight_response = await asyncio.wait_for(client.get("/lightweight"), timeout=0.5)
+            assert lightweight_response.status_code == 200
+            assert lightweight_response.json() == {"status": "responsive"}
+        finally:
+            release_builder.set()
+
+        readiness_response = await readiness_task
+
+    assert readiness_response.status_code == 200
+    assert readiness_response.json()["status"] == "ready"
 
 
 def test_chuck_readiness_route_returns_appliance_payload(tmp_path, monkeypatch):

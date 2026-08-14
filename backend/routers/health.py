@@ -142,6 +142,16 @@ def _check_payload(status: str, summary: str, detail: Optional[str] = None, **ex
     return payload
 
 
+def _dependency_path(path: Optional[Path], drive_root: Optional[Path]) -> Optional[str]:
+    """Render a runtime path relative to the cabinet root for API responses."""
+    if path is None or drive_root is None:
+        return None
+    try:
+        return str(path.resolve().relative_to(drive_root.resolve()))
+    except (OSError, ValueError):
+        return "<outside-cabinet-root>"
+
+
 def _resolved_drive_root(request: Request) -> Optional[Path]:
     state_root = getattr(request.app.state, "drive_root", None)
     if isinstance(state_root, Path) and _path_exists(state_root):
@@ -179,6 +189,7 @@ def _resolve_emulator_path(
 def _build_dependency_checks(request: Request) -> Dict[str, Any]:
     drive_root_env = os.getenv("AA_DRIVE_ROOT", "").strip()
     drive_root = _resolved_drive_root(request)
+    display_root = drive_root or (Path(drive_root_env) if drive_root_env else None)
     manifest = getattr(request.app.state, "manifest", {}) or {}
     startup_errors = list(getattr(request.app.state, "startup_errors", []) or [])
     write_block_reason = getattr(request.app.state, "write_block_reason", None)
@@ -198,15 +209,16 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         configured_root = _check_payload(
             "error",
             "Configured cabinet root is unreachable.",
-            f"Expected cabinet root: {drive_root_env}",
-            path=drive_root_env,
+            "Expected the configured cabinet root.",
+            path=_dependency_path(display_root, display_root),
         )
     else:
+        root_display = _dependency_path(drive_root, display_root)
         configured_root = _check_payload(
             "ok",
             "Configured cabinet root is reachable.",
-            str(drive_root),
-            path=str(drive_root),
+            root_display,
+            path=root_display,
         )
 
     if not _path_exists(drive_root):
@@ -215,10 +227,11 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
             "Manifest cannot be validated until the configured root is reachable.",
         )
     elif not manifest_exists:
+        manifest_display = _dependency_path(manifest_path, display_root)
         manifest_check = _check_payload(
             "error",
             "Cabinet manifest is missing.",
-            f"Expected manifest at {manifest_path}",
+            f"Expected manifest at {manifest_display}",
         )
     elif not sanctioned_paths:
         manifest_check = _check_payload(
@@ -230,14 +243,15 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         manifest_check = _check_payload(
             "error",
             "Manifest drive root does not match AA_DRIVE_ROOT.",
-            f"Manifest: {manifest_drive_root} | Environment: {drive_root_env}",
+            "The manifest and configured root identify different locations.",
         )
     else:
+        manifest_display = _dependency_path(manifest_path, display_root)
         manifest_check = _check_payload(
             "ok",
             f"Manifest loaded with {len(sanctioned_paths)} sanctioned paths.",
-            str(manifest_path),
-            path=str(manifest_path),
+            manifest_display,
+            path=manifest_display,
         )
 
     if not _path_exists(drive_root):
@@ -253,39 +267,44 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         platform_xml_count = len(list(platforms_dir.glob("*.xml"))) if platforms_dir.exists() else 0
 
         if not launchbox_root.exists():
+            launchbox_display = _dependency_path(launchbox_root, display_root)
             launchbox_check = _check_payload(
                 "error",
                 "LaunchBox folder is missing.",
-                str(launchbox_root),
-                path=str(launchbox_root),
+                launchbox_display,
+                path=launchbox_display,
             )
         elif not (launchbox_root / "LaunchBox.exe").exists():
+            executable_display = _dependency_path(launchbox_root / "LaunchBox.exe", display_root)
             launchbox_check = _check_payload(
                 "error",
                 "LaunchBox.exe is missing.",
-                str(launchbox_root / "LaunchBox.exe"),
-                path=str(launchbox_root / "LaunchBox.exe"),
+                executable_display,
+                path=executable_display,
             )
         elif not platforms_dir.exists():
+            platforms_display = _dependency_path(platforms_dir, display_root)
             launchbox_check = _check_payload(
                 "error",
                 "LaunchBox platform XMLs are missing.",
-                str(platforms_dir),
-                path=str(platforms_dir),
+                platforms_display,
+                path=platforms_display,
             )
         elif not emulators_xml.exists():
+            launchbox_display = _dependency_path(launchbox_root, display_root)
+            platforms_display = _dependency_path(platforms_dir, display_root)
             launchbox_check = _check_payload(
                 "warning",
                 "LaunchBox is installed, but Emulators.xml is missing.",
-                f"{platform_xml_count} platform XMLs detected in {platforms_dir}",
-                path=str(launchbox_root),
+                f"{platform_xml_count} platform XMLs detected in {platforms_display}",
+                path=launchbox_display,
             )
         else:
             launchbox_check = _check_payload(
                 "ok",
                 "LaunchBox installation looks healthy.",
                 f"{platform_xml_count} platform XMLs and Emulators.xml detected.",
-                path=str(launchbox_root),
+                path=_dependency_path(launchbox_root, display_root),
                 platform_xml_count=platform_xml_count,
             )
 
@@ -346,21 +365,22 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
                 valid_count=valid_count,
                 missing_count=missing_count,
                 missing_examples=_trim_names(missing_titles),
-                path=str(emulators_root),
+                path=_dependency_path(emulators_root, display_root),
             )
         elif emulators_root.exists():
             emulators_check = _check_payload(
                 "warning",
                 "Emulators root exists, but no configured emulator definitions were detected.",
                 "Doc can confirm the folder exists, but it cannot validate per-emulator executables until LaunchBox Emulators.xml or saved emulator_paths.json is available.",
-                path=str(emulators_root),
+                path=_dependency_path(emulators_root, display_root),
             )
         else:
+            emulators_display = _dependency_path(emulators_root, display_root)
             emulators_check = _check_payload(
                 "error",
                 "Emulators root is missing.",
-                str(emulators_root),
-                path=str(emulators_root),
+                emulators_display,
+                path=emulators_display,
             )
 
     if not _path_exists(drive_root):
@@ -387,21 +407,22 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
                 "ok",
                 "ROM folder structure looks healthy.",
                 "Arcade, MAME, and console ROM roots are present.",
-                path=str(roms_root),
+                path=_dependency_path(roms_root, display_root),
             )
         elif present_labels:
             roms_check = _check_payload(
                 "warning",
                 "ROM folder structure is only partially present.",
                 f"Present: {', '.join(present_labels)}",
-                path=str(roms_root),
+                path=_dependency_path(roms_root, display_root),
             )
         else:
+            roms_display = _dependency_path(roms_root, display_root)
             roms_check = _check_payload(
                 "error",
                 "ROM folders are missing.",
-                str(roms_root),
-                path=str(roms_root),
+                roms_display,
+                path=roms_display,
             )
 
     if not _path_exists(drive_root):
@@ -416,32 +437,37 @@ def _build_dependency_checks(request: Request) -> Dict[str, Any]:
         system_bios_has_entries = _path_has_entries(system_bios_root)
 
         if system_bios_root.exists() and system_bios_has_entries:
+            system_bios_display = _dependency_path(system_bios_root, display_root)
             bios_check = _check_payload(
                 "ok",
                 "BIOS folder is present.",
-                f"System BIOS files detected in {system_bios_root}",
-                path=str(system_bios_root),
+                f"System BIOS files detected in {system_bios_display}",
+                path=system_bios_display,
             )
         elif bios_root.exists() and bios_has_entries:
+            bios_display = _dependency_path(bios_root, display_root)
+            system_bios_display = _dependency_path(system_bios_root, display_root)
             bios_check = _check_payload(
                 "warning",
                 "BIOS files exist, but the expected system BIOS folder is incomplete.",
-                f"Expected cabinet BIOS folder: {system_bios_root}",
-                path=str(bios_root),
+                f"Expected cabinet BIOS folder: {system_bios_display}",
+                path=bios_display,
             )
         elif bios_root.exists():
+            bios_display = _dependency_path(bios_root, display_root)
             bios_check = _check_payload(
                 "warning",
                 "BIOS folder is present but appears empty.",
-                str(bios_root),
-                path=str(bios_root),
+                bios_display,
+                path=bios_display,
             )
         else:
+            bios_display = _dependency_path(bios_root, display_root)
             bios_check = _check_payload(
                 "error",
                 "BIOS folder is missing.",
-                str(bios_root),
-                path=str(bios_root),
+                bios_display,
+                path=bios_display,
             )
 
     checks = {

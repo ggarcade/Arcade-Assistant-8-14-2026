@@ -12,7 +12,6 @@ import React, {
   useState,
 } from 'react';
 import './console-wizard.css';
-import { stopSpeaking as stopTTS } from '../../services/ttsClient';
 import { EngineeringBaySidebar, ENGINEERING_BAY_EMPTY_CHAT_PLACEHOLDER } from '../_kit/EngineeringBaySidebar';
 import '../_kit/EngineeringBaySidebar.css';
 import { ExecutionCard } from '../controller/ExecutionCard';
@@ -234,7 +233,6 @@ const PANEL_STATUS_META = {
 const ENDPOINTS = {
   emulators: '/api/local/console_wizard/emulators',
   generateConfigs: '/api/local/console_wizard/generate-configs',
-  autoConfigureAll: '/api/local/console_wizard/auto-configure-all',
   syncFromChuck: '/api/local/console_wizard/sync-from-chuck',
   dolphinGcpadNewPreview: '/api/local/console_wizard/dolphin/gcpadnew/preview',
   dolphinGcpadNewApply: '/api/local/console_wizard/dolphin/gcpadnew/apply',
@@ -1036,7 +1034,6 @@ export default function ConsoleWizardPanel() {
   const [chatInitialMessages, setChatInitialMessages] = useState([]);
   const [handoffReady, setHandoffReady] = useState(false);
   const handoffProcessedRef = useRef(null); // Track last processed handoff context
-  const [speakReplies, setSpeakReplies] = useState(true);
   const [backendDisconnected, setBackendDisconnected] = useState(false);
   const [backendDisconnectMessage, setBackendDisconnectMessage] = useState('');
   const [chuckMappingMissing, setChuckMappingMissing] = useState(false);
@@ -1333,18 +1330,20 @@ export default function ConsoleWizardPanel() {
     phase: wizardVoicePhase,
     warning: wizardVoiceWarning,
     toggleMic,
+    speechCoordinator,
   } = useWizardVoice({
-    speakReplies, wizSendRef, setChatOpen, setChatInitialMessages, showVoiceToast,
+    wizSendRef, setChatOpen, setChatInitialMessages, showVoiceToast,
   });
   const wizardMicHandlers = useMemo(() => ({
     isRecording,
     onToggle: toggleMic,
-    stopSpeaking: stopTTS,
+    stopSpeaking: speechCoordinator.stopSpeaking,
     wsConnected: wizardVoiceWsConnected,
     phase: wizardVoicePhase,
     warning: wizardVoiceWarning,
   }), [
     isRecording,
+    speechCoordinator.stopSpeaking,
     toggleMic,
     wizardVoicePhase,
     wizardVoiceWarning,
@@ -1352,15 +1351,17 @@ export default function ConsoleWizardPanel() {
   ]);
 
   const fetchJSON = useCallback(
-    async (path, { method = 'GET', scope = DEFAULT_SCOPE, body } = {}) => {
+    async (path, { method = 'GET', scope = DEFAULT_SCOPE, body, signal } = {}) => {
       let response;
       try {
         response = await fetch(`${API_BASE}${path}`, {
           method,
           headers: panelHeaders(scope),
           body: body ? JSON.stringify(body) : undefined,
+          signal,
         });
       } catch (networkErr) {
+        if (networkErr?.name === 'AbortError') throw networkErr;
         const error = new Error(networkErr?.message || 'Network error');
         error.status = 0;
         error.statusText = 'Network Error';
@@ -1420,7 +1421,7 @@ export default function ConsoleWizardPanel() {
     handleDetectControllers,
     handleWizardDeviceRoutingChange,
   } = useWizardGamepadDiagnostics({
-    speakReplies,
+    speechCoordinator,
     tendenciesData,
     wizDiagnosticModeActive,
     setWizDiagnosticModeActive,
@@ -4253,9 +4254,9 @@ export default function ConsoleWizardPanel() {
     loadHandoff();
     return () => {
       cancelled = true;
-      try { stopTTS() } catch { }
+      speechCoordinator.stopSpeaking();
     };
-  }, [fetchJSON, logEvent, refreshAll]);
+  }, [fetchJSON, logEvent, refreshAll, speechCoordinator.stopSpeaking]);
 
   useEffect(() => {
     let cancelled = false;
@@ -4534,6 +4535,7 @@ export default function ConsoleWizardPanel() {
             fetchJSON={fetchJSON}
             userProfileId={activeUserProfileId}
             userDisplayName={activeUserDisplayName}
+            speechCoordinator={speechCoordinator}
             onClose={() => setActiveNav('dashboard')}
           />
         )
@@ -4553,21 +4555,45 @@ export default function ConsoleWizardPanel() {
               <p>Configure handheld/gamepad emulator controls. Controller Chuck owns arcade cabinet/control-panel mappings.</p>
             </div>
             <div className="panel-actions">
-              {wizDiagnosticModeActive && (
-                <button
-                  type="button"
-                  className="secondary wizard-diagnostic-test-btn"
-                  onClick={() => startWizardDiagnosticInputTest({}, 'ui')}
-                  disabled={wizardDiagnosticInputTest.status === 'listening' || wizardDiagnosticInputTest.status === 'missed'}
-                >
-                  TEST NEXT GAMEPAD INPUT
-                </button>
-              )}
+              <button
+                type="button"
+                className="secondary"
+                onClick={speechCoordinator.toggleGuidanceMuted}
+                aria-pressed={speechCoordinator.guidanceMuted}
+              >
+                {speechCoordinator.guidanceMuted ? 'Unmute Guidance' : 'Mute Guidance'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => { void speechCoordinator.replayVoice(); }}
+                disabled={speechCoordinator.guidanceMuted || !speechCoordinator.canReplay}
+                title={speechCoordinator.guidanceMuted
+                  ? 'Unmute guidance to replay the last phrase'
+                  : 'Replay the last Wiz phrase'}
+              >
+                Replay Voice
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => speechCoordinator.stopSpeaking()}
+              >
+                Stop Speaking
+              </button>
               <span className={`status-pill ${panelStatus.tone}`}>
                 {panelStatus.label}
               </span>
             </div>
           </header>
+
+          {speechCoordinator.speechWarning && (
+            <div className="panel-banner warning" role="alert">
+              <div>
+                <span>{speechCoordinator.speechWarning}</span>
+              </div>
+            </div>
+          )}
 
           {panelError && (
             <div className="panel-banner error">
@@ -4608,10 +4634,10 @@ export default function ConsoleWizardPanel() {
             />
           )}
 
-          {(wizDiagnosticModeActive || wizardDiagnosticInputTest.status !== 'idle') && (
+          {wizardDiagnosticInputTest.status !== 'idle' && (
             <section className={`wizard-diagnostic-test wizard-diagnostic-test--${wizardDiagnosticInputTest.status}`} aria-live="polite">
               <div className="wizard-diagnostic-test__body">
-                <span className="wizard-diagnostic-test__eyebrow">Wizard Diagnostic Mode</span>
+                <span className="wizard-diagnostic-test__eyebrow">Controller check</span>
                 <strong>{wizardDiagnosticStatusLabel}</strong>
                 <p>{wizardDiagnosticInputTest.message || 'Ready for a read-only handheld/gamepad input check.'}</p>
                 <div className="wizard-diagnostic-test__meta">
@@ -4627,19 +4653,9 @@ export default function ConsoleWizardPanel() {
                 </div>
               </div>
               <div className="wizard-diagnostic-test__actions">
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => startWizardDiagnosticInputTest({}, 'ui')}
-                  disabled={wizardDiagnosticInputTest.status === 'listening' || wizardDiagnosticInputTest.status === 'missed'}
-                >
-                  TEST NEXT GAMEPAD INPUT
+                <button type="button" className="secondary" onClick={cancelWizardDiagnosticInputTest}>
+                  Stop check
                 </button>
-                {wizardDiagnosticInputTest.status !== 'idle' && (
-                  <button type="button" className="secondary" onClick={cancelWizardDiagnosticInputTest}>
-                    CANCEL TEST
-                  </button>
-                )}
               </div>
             </section>
           )}
@@ -4650,6 +4666,7 @@ export default function ConsoleWizardPanel() {
             controllerNameOverride={backendControllerLabel}
             userProfileId={activeUserProfileId}
             userDisplayName={activeUserDisplayName}
+            speechCoordinator={speechCoordinator}
           />
 
           {/* -- Tab Content ----------------------- */}
@@ -4699,6 +4716,8 @@ export default function ConsoleWizardPanel() {
             persona={WIZ_PERSONA}
             contextAssembler={assembleWizardChatContext}
             micHandlers={wizardMicHandlers}
+            isOpen={chatOpen}
+            speechCoordinator={speechCoordinator}
             onSendRef={wizSendRef}
             initialMessages={chatInitialMessages}
             actionFilter={filterWizardEngineeringBayAction}

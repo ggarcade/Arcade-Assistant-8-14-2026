@@ -11,6 +11,8 @@
 .gp-header {
   display: flex;
   align-items: center;
+  min-height: 64px;
+  box-sizing: border-box;
   gap: 1rem;
   padding: 0.75rem 1rem;
   background: linear-gradient(135deg, rgba(15, 23, 42, 0.85), rgba(30, 41, 59, 0.75));
@@ -42,6 +44,7 @@
   font-size: 0.8rem;
   color: #94a3b8;
   margin-top: 2px;
+  min-height: 1.2em;
 }
 
 .gp-status-dot {
@@ -260,6 +263,9 @@
   border-radius: 10px;
   width: 100%;
   max-width: 520px;
+  min-height: 176px;
+  box-sizing: border-box;
+  justify-content: center;
   position: relative;
   z-index: 1;
 }
@@ -269,6 +275,10 @@
   font-weight: 600;
   color: #fef3c7;
   text-align: center;
+  min-height: 2.6em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .gp-wizard-prompt__text strong {
@@ -305,10 +315,40 @@
   font-weight: 600;
 }
 
+.gp-wizard-progress-detail {
+  min-height: 1.2em;
+  color: #cbd5e1;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.gp-wizard-warning {
+  min-height: 2.5em;
+  color: #fecaca;
+  font-size: 0.76rem;
+  line-height: 1.25;
+  text-align: center;
+}
+
+.gp-wizard-warning:empty {
+  visibility: hidden;
+}
+
+.gp-wizard-warning--neutral {
+  color: #bae6fd;
+}
+
 .gp-wizard-actions {
   display: flex;
   gap: 0.5rem;
   margin-top: 0.25rem;
+  min-height: 34px;
+  align-items: center;
+  justify-content: center;
+}
+
+.gp-finish-review-btn {
+  min-width: 10.75rem;
 }
 
 /* ── Sidebar ───────────────────────────────────────────────── */
@@ -340,6 +380,8 @@
   justify-content: space-between;
   padding: 0.3rem 0.4rem;
   border-radius: 6px;
+  border: 1px solid transparent;
+  box-sizing: border-box;
   font-size: 0.78rem;
   transition: background 0.15s;
 }
@@ -372,6 +414,17 @@
 }
 .gp-mapping-row__pending {
   color: #64748b;
+  font-style: italic;
+}
+
+.gp-mapping-row--skipped {
+  border-color: rgba(148, 163, 184, 0.24);
+  opacity: 0.72;
+}
+
+.gp-mapping-row__skipped {
+  color: #94a3b8;
+  font-size: 0.72rem;
   font-style: italic;
 }
 
@@ -625,6 +678,19 @@
   margin-top: 0.25rem;
   flex-wrap: wrap;
   justify-content: center;
+}
+
+.gp-complete--review {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(30, 64, 175, 0.08));
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.gp-complete--review .gp-complete__title {
+  color: #bae6fd;
+}
+
+.gp-complete--review .gp-complete__sub {
+  color: #7dd3fc;
 }
 
 /* ── Animations ────────────────────────────────────────────── */
